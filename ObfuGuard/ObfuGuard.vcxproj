@@ -161,6 +161,7 @@
     <ClCompile Include="common\unwind_index.cpp" />
     <ClCompile Include="common\branch_target_index.cpp" />
     <ClCompile Include="common\eligibility.cpp" />
+    <ClCompile Include="common\pdata_builder.cpp" />
     <ClCompile Include="func2rva\func2rva.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="obfuscatecff\obfuscatecff.cpp" />
@@ -176,6 +177,7 @@
     <ClInclude Include="common\unwind_index.h" />
     <ClInclude Include="common\branch_target_index.h" />
     <ClInclude Include="common\eligibility.h" />
+    <ClInclude Include="common\pdata_builder.h" />
     <ClInclude Include="cfflattening\cfflattening.h" />
     <ClInclude Include="func2rva\func2rva.h" />
     <ClInclude Include="obfuscatecff\obfuscatecff.h" />

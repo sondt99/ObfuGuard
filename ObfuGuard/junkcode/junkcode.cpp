@@ -14,6 +14,7 @@
 #include <sstream>
 #include <set>
 #include <filesystem>
+#include <system_error>
 
 #include <LIEF/LIEF.hpp>
 #include <keystone/keystone.h>
@@ -114,7 +115,8 @@ uint32_t TrampolineInjector::calculate_max_injectable_functions() const {
     }
 
     uint32_t current_sections = get_current_section_count();
-    uint32_t max_usable_sections = ObfuGuard::PE_MAX_SECTIONS - ObfuGuard::PE_SECTION_SAFETY_MARGIN - ObfuGuard::PE_RESERVED_SYSTEM_SECTIONS;
+    uint32_t max_usable_sections = ObfuGuard::PE_MAX_SECTIONS - ObfuGuard::PE_SECTION_SAFETY_MARGIN
+        - ObfuGuard::PE_RESERVED_SYSTEM_SECTIONS - ObfuGuard::PE_RESERVED_PDATA_SECTIONS;
 
     if (current_sections >= max_usable_sections) {
         return 0; // Cannot inject any more functions if limit is reached
@@ -934,6 +936,13 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             std::cerr << "Error creating trampoline for function " << item.name << std::endl;
             return false;
         }
+
+        ObfuGuard::MovedFunction record;
+        record.old_rva = item.rva;
+        record.new_rva = new_section_ptr->virtual_address();
+        record.size = static_cast<uint32_t>(item.original_processed_size);
+        record.name = item.name;
+        moved_.push_back(std::move(record));
     }
 
     return true;
@@ -1188,12 +1197,37 @@ bool TrampolineInjector::save_pe(const std::string& output_path) {
         builder.build();
         builder.write(output_path);
         /*std::cout << "Successfully wrote modified PE to: " << output_path << std::endl;*/
-        return true;
     }
     catch (const std::exception& e) {
         std::cerr << "LIEF Error during final build/write: " << e.what() << std::endl;
         return false;
     }
+
+    // Relocated bodies need their own unwind coverage, or the OS treats them as
+    // leaf frames and any exception crossing one corrupts the unwind state.
+    // Done on the finished file so it does not depend on LIEF's data-directory
+    // API, which differs between versions.
+    ObfuGuard::PdataRebuildStats stats;
+    std::string pdata_error;
+    if (!ObfuGuard::rebuild_exception_directory(output_path, moved_, stats, pdata_error)) {
+        std::cerr << "Error: could not rebuild the exception directory: " << pdata_error
+            << "\nThe output would have relocated code with no unwind data, so it is "
+            "being discarded.\n";
+        std::error_code ec;
+        std::filesystem::remove(output_path, ec);
+        return false;
+    }
+
+    if (stats.emitted > 0 || stats.skipped_handler > 0) {
+        std::cout << "Exception directory: +" << stats.emitted << " entries for relocated code";
+        if (stats.skipped_handler > 0)
+            std::cout << ", " << stats.skipped_handler << " skipped (handler/chained unwind info)";
+        if (stats.skipped_no_entry > 0)
+            std::cout << ", " << stats.skipped_no_entry << " leaf function(s) needed none";
+        std::cout << std::endl;
+    }
+
+    return true;
 }
 
 // Static function: inject a single function

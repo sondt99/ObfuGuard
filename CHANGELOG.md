@@ -59,13 +59,35 @@ Format follows [Semantic Versioning](https://semver.org/).
 - `.github/workflows/ci.yml` — Windows build + corpus build + behavioural and
   structural checks; a fast Linux job byte-compiles the harness.
 
+### Added (unwind coverage for relocated code)
+- `common/pdata_builder.*` — after junk mode writes the output, the exception
+  directory is rebuilt so every relocated body gets its own
+  `RUNTIME_FUNCTION {new_rva, new_rva + length, original UnwindInfoAddress}`.
+  This is sound because the body is copied byte-for-byte: `UNWIND_INFO` prolog
+  codes are offsets *within* the function, not absolute addresses.
+  Functions with `UNW_FLAG_EHANDLER` / `UNW_FLAG_UHANDLER` / `UNW_FLAG_CHAININFO`
+  are skipped — their scope tables store RVAs of the original body.
+- The combined table is sorted by `Begin` and checked for duplicate `Begin`
+  RVAs, because `RtlLookupFunctionEntry` binary-searches it and a duplicate
+  makes the result depend on probe order.
+- Works on the finished file rather than through LIEF, so it does not depend on
+  a particular LIEF version's data-directory API. Writes atomically via a
+  temporary file; on any failure the output is **deleted**, since a binary with
+  relocated code and no unwind data is worse than no output at all.
+- One section slot (`PE_RESERVED_PDATA_SECTIONS`) is now reserved in the
+  injection budget for the rebuilt directory.
+- The algorithm was prototyped in Python and validated against a real
+  `loop.junk.exe` before being written in C++: that run is what surfaced the
+  duplicate-`Begin` hazard now guarded against.
+
 ### Known gaps
-- Relocated code still carries **no `RUNTIME_FUNCTION` entries**. The gates stop
-  unsafe functions from moving; they do not yet emit unwind data for the ones
-  that do. Emitting `{new_begin, new_end, original UnwindInfoAddress}` for
-  prolog-only functions is the follow-up that would restore junk-mode coverage.
-- The `.exe`/`.pdb` files committed under `binary_test/` and `x64/Release/` were
-  produced by a v4.0-era build and fail `verify_pe.py`. Regenerate them.
+- **CFF still cannot carry unwind data.** Flattening rewrites the instruction
+  stream, so prolog unwind codes describe code that no longer exists and no
+  rewrite is possible. CFF therefore only accepts functions that need no unwind
+  data (~1% of a typical binary). This is inherent to the technique, not a bug.
+- The `.exe`/`.pdb` files committed under `binary_test/` were produced by a
+  v4.0-era build and fail `verify_pe.py`. Regenerate them with
+  `build_tests.ps1` + `create_ObfuGuard_obfu.py`.
 
 ### Repository hygiene
 - Untracked MSBuild intermediates (`ObfuGuard/x64/**`: `.tlog`, `.obj`,

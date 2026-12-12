@@ -12,6 +12,9 @@ namespace ObfuGuard {
     constexpr uint32_t PE_MAX_SECTIONS = 96;
     constexpr uint32_t PE_SECTION_SAFETY_MARGIN = 10;
     constexpr uint32_t PE_RESERVED_SYSTEM_SECTIONS = 5;
+    // One slot kept free for the rebuilt exception directory (.0Pdata),
+    // which is appended after injection; see common/pdata_builder.h.
+    constexpr uint32_t PE_RESERVED_PDATA_SECTIONS = 1;
     constexpr uint32_t PE_HEADER_SIZE = 0x1000;
     constexpr uint32_t MAX_PE_IMAGE_SIZE = 512 * 1024 * 1024;
 

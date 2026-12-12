@@ -167,9 +167,12 @@ used to be. Before either engine touches the image, two structural gates run:
 Consequences differ per mode, because they move code differently:
 
 - **Junk/trampoline** copies the body verbatim, so prolog-only unwind data stays
-  valid for the copy — those functions are still eligible.
+  valid for the copy. Those functions stay eligible, and after the output is
+  written the exception directory is rebuilt so each relocated body gets its own
+  `RUNTIME_FUNCTION` entry.
 - **CFF** rewrites the instruction stream, so prolog unwind codes describe code
-  that no longer exists — those functions are skipped.
+  that no longer exists. No rewrite is possible, so those functions are skipped —
+  which is why CFF coverage is much lower than junk coverage.
 
 The CLI prints what was skipped and why. To disable the gates for research:
 
@@ -179,8 +182,7 @@ $env:OBFUGUARD_UNWIND_POLICY = "permissive"
 
 This restores the pre-gate behaviour and produces binaries that crash on any
 exception crossing a moved frame. See [CHANGELOG.md](CHANGELOG.md) for the
-measured coverage impact and the remaining gap (relocated code still carries no
-`RUNTIME_FUNCTION` entries of its own).
+measured coverage impact.
 
 ---
 
