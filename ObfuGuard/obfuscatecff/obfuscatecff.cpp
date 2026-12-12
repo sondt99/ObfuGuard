@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include <cstring>
+#include <vector>
 #define REG_PAIR(zreg, areg) { ZYDIS_REGISTER_##zreg, asmjit::x86::areg }
 
 ZydisFormatter obfuscatecff::formatter;

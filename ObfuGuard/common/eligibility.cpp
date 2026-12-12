@@ -10,6 +10,9 @@
 #include <iostream>
 #include <stdexcept>
 
+#include <cstdint>
+#include <string>
+#include <vector>
 namespace ObfuGuard {
 namespace {
 
