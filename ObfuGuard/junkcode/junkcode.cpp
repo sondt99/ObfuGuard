@@ -1204,7 +1204,11 @@ bool TrampolineInjector::inject_trampoline_to_multiple_functions(
 // Implement automatic code injection mode
 int JunkCodeManager::run_auto_injection_mode(const std::string& input_pe_path,
     const std::string& output_pe_path,
-    bool is_64_bit,
+    // Unused: TrampolineInjector::load_pe() reads the machine type out of the
+    // PE itself, so the caller's opinion is redundant. Kept in the signature
+    // because main.cpp passes it and the check it performs is still worth doing
+    // there, before any of this runs.
+    [[maybe_unused]] bool is_64_bit,
     const std::vector<ObfuGuard::FunctionInfo>& discovered_functions) {
     std::cout << "Running auto-injection mode..." << std::endl;
 
@@ -1262,7 +1266,11 @@ int JunkCodeManager::run_auto_injection_mode(const std::string& input_pe_path,
 // Implement manual injection mode
 int JunkCodeManager::run_manual_injection_mode(const std::string& input_pe_path,
     const std::string& output_pe_path,
-    bool is_64_bit,
+    // Unused: TrampolineInjector::load_pe() reads the machine type out of the
+    // PE itself, so the caller's opinion is redundant. Kept in the signature
+    // because main.cpp passes it and the check it performs is still worth doing
+    // there, before any of this runs.
+    [[maybe_unused]] bool is_64_bit,
     const std::vector<ObfuGuard::FunctionInfo>& discovered_functions) {
     std::cout << "Running manual injection mode..." << std::endl;
 

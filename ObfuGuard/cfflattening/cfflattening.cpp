@@ -324,12 +324,14 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 			// Replace JMP with transition: insert after, then we leave original JMP pointing to transition start
 			last_inst = func->instructions.insert(last_inst + 1,
 				transition_sequence.begin(), transition_sequence.end());
-			// Point original JMP at first transition insn
-			auto jmp_inst = last_inst - 1;
-			// last_inst now points to first inserted; original is just before
-			// After insert(last_inst+1), last_inst was old last; insert returns iterator to first new
-			// Re-find original jmp
-			auto orig_jmp = std::find_if(func->instructions.begin(), func->instructions.end(),
+			// Re-find the original JMP: the insert above invalidated `last_inst`.
+			// Search the body only, never the dispatcher -- the synthesized
+			// `push rax` carries the entry instruction's inst_id, so a search
+			// from begin() can match it instead. Same hazard as the terminator
+			// lookup higher up in this function.
+			auto orig_jmp = std::find_if(
+				func->instructions.begin() + static_cast<std::ptrdiff_t>(dispatcher_size),
+				func->instructions.end(),
 				[&](const obfuscatecff::instruction_t& inst) {
 					return inst.inst_id == last_orig.inst_id;
 				});
