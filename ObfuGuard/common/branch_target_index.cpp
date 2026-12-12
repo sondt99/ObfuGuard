@@ -46,7 +46,12 @@ BranchTargetIndex::BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& 
     const uint64_t text_end =
         text_start + (std::max)(text->Misc.VirtualSize, text->SizeOfRawData);
 
-    available_ = true;
+    // available_ is set AFTER the scan, from whether anything was actually indexed.
+    // Setting it up front meant that a run which skipped every function (a PDB with
+    // only public symbols, code outside .text) still advertised itself as an active
+    // gate: refs_ stayed empty, has_external_inbound_target() was always false, and
+    // every function passed with no rejection shown in the report.
+    std::size_t scanned = 0;
 
     for (const auto& fn : functions) {
         if (fn.size < ObfuGuard::MIN_FUNCTION_SIZE)
@@ -59,6 +64,7 @@ BranchTargetIndex::BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& 
         if (end <= begin || begin < text_start || end > text_end || end > image_size)
             continue;
 
+        ++scanned;
         uint32_t offset = 0;
         while (offset < fn.size) {
             ZydisDisassembledInstruction insn{};
@@ -91,6 +97,9 @@ BranchTargetIndex::BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& 
             offset += insn.info.length;
         }
     }
+
+    // An index that scanned nothing is not a gate, and must not claim to be one.
+    available_ = scanned > 0;
 
     std::sort(refs_.begin(), refs_.end(), [](const Ref& a, const Ref& b) {
         return a.target != b.target ? a.target < b.target : a.source < b.source;

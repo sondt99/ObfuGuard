@@ -57,6 +57,13 @@ struct FileImage {
         const IMAGE_SECTION_HEADER* s = section_of_rva(rva);
         if (!s)
             return SIZE_MAX;
+        // section_of_rva() matches the VIRTUAL span, which may exceed SizeOfRawData.
+        // Converting such an RVA through PointerToRawData returns the NEXT section's
+        // bytes, so the UNWIND_INFO header read below would test handler flags
+        // against unrelated data and could emit a relocated entry for a function
+        // that actually carries a handler scope table.
+        if (rva - s->VirtualAddress >= s->SizeOfRawData)
+            return SIZE_MAX;
         const std::size_t off = static_cast<std::size_t>(s->PointerToRawData) +
                                 (rva - s->VirtualAddress);
         return off < bytes.size() ? off : SIZE_MAX;
@@ -182,6 +189,17 @@ bool rebuild_exception_directory(const std::string& pe_path,
     FileImage img;
     if (!load_image(pe_path, img, error))
         return false;
+
+    // The DataDirectory array is only NumberOfRvaAndSizes entries long. Indexing
+    // slot 3 of a shorter one reads -- and later WRITES -- over the start of the
+    // section header table, corrupting the first section of the file we are about
+    // to hand back as the finished product.
+    if (img.nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        error = "optional header has no exception data directory slot "
+                "(NumberOfRvaAndSizes <= " +
+                std::to_string(IMAGE_DIRECTORY_ENTRY_EXCEPTION) + ")";
+        return false;
+    }
 
     auto& dir = img.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     if (dir.VirtualAddress == 0 || dir.Size < RUNTIME_FUNCTION_SIZE) {
@@ -355,6 +373,14 @@ bool rebuild_exception_directory(const std::string& pe_path,
 
     exception_dir.VirtualAddress = new_rva;
     exception_dir.Size = payload_size;
+
+    // A section header, section data, NumberOfSections, SizeOfImage and a data
+    // directory have all been rewritten since LIEF computed this. A stale checksum
+    // is a hard load failure for drivers and for DLLs loaded into protected
+    // processes, and a trivially detectable tamper signal everywhere else. Zero is
+    // the value linkers emit for images that do not require one, and is what the
+    // loader accepts for ordinary user-mode executables.
+    img.nt->OptionalHeader.CheckSum = 0;
 
     std::memcpy(img.bytes.data() + new_raw, combined.data(), payload_size);
 

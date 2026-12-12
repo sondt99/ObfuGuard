@@ -152,6 +152,12 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
             std::cout << "Select function by No. (enter 0 to cancel): ";
             std::cin >> choice;
 
+            if (std::cin.eof()) {
+                // clear() + ignore() at EOF immediately re-sets failbit, so the
+                // old recovery path looped forever on a closed stdin.
+                std::cerr << "\nInput stream closed; aborting selection." << std::endl;
+                return false;
+            }
             if (std::cin.fail()) {
                 std::cin.clear(); 
                 std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n'); 
@@ -207,7 +213,10 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
         std::string input_str;
         while (true) {
             std::cout << "Select functions by No. (comma-separated, e.g., '1,3,5' or enter 0 to cancel): ";
-            std::getline(std::cin, input_str);
+            if (!std::getline(std::cin, input_str)) {
+                std::cerr << "\nInput stream closed; aborting selection." << std::endl;
+                return false;
+            }
 
             if (input_str.empty()) {
                 std::cout << "Invalid input. Please enter numbers separated by commas." << std::endl;

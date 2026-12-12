@@ -52,19 +52,37 @@ UnwindIndex::UnwindIndex(pe64& pe) {
     if (!nt)
         return;
 
-    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-    if (dir.VirtualAddress == 0 || dir.Size < sizeof(RuntimeFunctionEntry))
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        // The directory array is shorter than slot 3; reading it would be a
+        // header over-read, and we cannot tell whether unwind data exists.
+        malformed_ = true;
         return;
+    }
+
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (dir.VirtualAddress == 0 || dir.Size == 0)
+        return;  // genuinely no exception directory: nothing to invalidate
+    if (dir.Size < sizeof(RuntimeFunctionEntry)) {
+        malformed_ = true;
+        return;
+    }
 
     std::vector<uint8_t>* buffer = pe.get_buffer();
-    if (!buffer)
+    if (!buffer) {
+        malformed_ = true;
         return;
+    }
     const uint8_t* image = buffer->data();
     const std::size_t image_size = buffer->size();
 
-    // The directory itself must be fully mapped before we walk it.
-    if (static_cast<std::size_t>(dir.VirtualAddress) + dir.Size > image_size)
+    // The directory itself must be fully mapped before we walk it. A truncated or
+    // packed .pdata is a malformed image, not an image without unwind data: leaving
+    // available_ false here let every function sail through the gate unchecked
+    // while the report said "image has no exception directory".
+    if (static_cast<std::size_t>(dir.VirtualAddress) + dir.Size > image_size) {
+        malformed_ = true;
         return;
+    }
 
     available_ = true;
 
@@ -161,6 +179,16 @@ bool UnwindIndex::has_inner_entry(uint32_t func_rva, uint32_t size) const {
     return it != entries_.end() && static_cast<uint64_t>(it->begin) < limit;
 }
 
+bool UnwindIndex::is_inside_other_entry(uint32_t func_rva) const {
+    // First entry whose begin is strictly greater than func_rva.
+    auto it = std::upper_bound(entries_.begin(), entries_.end(), func_rva,
+                               [](uint32_t value, const Entry& e) { return value < e.begin; });
+    if (it == entries_.begin())
+        return false;
+    --it;  // greatest entry with begin <= func_rva
+    return it->begin < func_rva && func_rva < it->end;
+}
+
 namespace {
 
 // Shared gate: reject anything we cannot reason about, regardless of mode.
@@ -177,6 +205,12 @@ bool common_reject(const UnwindIndex& idx,
         reason = "malformed unwind info";
         return true;
     }
+    if (idx.is_inside_other_entry(func_rva)) {
+        reason = "this address lies inside another function's RUNTIME_FUNCTION range "
+                 "(separated/cold code or an ICF-folded tail); the enclosing function "
+                 "is still live";
+        return true;
+    }
     return false;
 }
 
@@ -191,6 +225,12 @@ bool cff_unwind_allows(const UnwindIndex& idx,
 
     if (policy == UnwindPolicy::Permissive)
         return true;
+
+    if (idx.malformed()) {
+        reason = "exception directory is present but unreadable; cannot determine "
+                 "what moving this function would break";
+        return false;
+    }
 
     // Without an exception directory there is nothing to invalidate.
     if (!idx.available())
@@ -225,6 +265,12 @@ bool junk_unwind_allows(const UnwindIndex& idx,
 
     if (policy == UnwindPolicy::Permissive)
         return true;
+
+    if (idx.malformed()) {
+        reason = "exception directory is present but unreadable; cannot determine "
+                 "what moving this function would break";
+        return false;
+    }
 
     if (!idx.available())
         return true;

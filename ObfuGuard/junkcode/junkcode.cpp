@@ -37,7 +37,15 @@ bool TrampolineInjector::ensure_disasm_engines() {
             std::cerr << "Error: Failed to initialize Capstone." << std::endl;
             return false;
         }
-        cs_option(cs_handle_, CS_OPT_DETAIL, CS_OPT_ON);
+        // Without detail, Capstone leaves insn[0].detail == nullptr and the
+        // relocation loop dereferences it on the very first instruction -- while
+        // halfway through rewriting an executable.
+        if (cs_option(cs_handle_, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK) {
+            std::cerr << "Error: Failed to enable Capstone detail mode." << std::endl;
+            cs_close(&cs_handle_);
+            cs_handle_ = 0;
+            return false;
+        }
         cs_ready_ = true;
     }
     if (!ks_engine_) {

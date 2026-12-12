@@ -27,6 +27,7 @@ struct EligibilityReport {
     std::vector<std::string> samples;
 
     bool unwind_index_available = false;
+    bool unwind_index_malformed = false;
     bool branch_index_available = false;
 };
 

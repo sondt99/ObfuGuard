@@ -54,6 +54,12 @@ public:
     explicit UnwindIndex(pe64& pe);
 
     [[nodiscard]] bool available() const noexcept { return available_; }
+
+    // True when an exception directory is present but could not be read (truncated
+    // or packed .pdata). Distinct from "no directory at all": with no directory
+    // there is nothing to invalidate, but an unreadable one means the gates have
+    // no idea what they would be breaking.
+    [[nodiscard]] bool malformed() const noexcept { return malformed_; }
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
     [[nodiscard]] const std::vector<Entry>& entries() const noexcept { return entries_; }
 
@@ -68,10 +74,17 @@ public:
     // parent's PDB-reported range; moving the parent would strand them.
     [[nodiscard]] bool has_inner_entry(uint32_t func_rva, uint32_t size) const;
 
+    // True if some other entry's [begin, end) strictly contains func_rva. find()
+    // only matches an exact Begin, so a PDB-reported chunk interior to a live
+    // function (separated/cold code, S_SEPCODE, an ICF-folded tail) classified as
+    // None -- "true leaf, nothing to preserve" -- and sailed through both gates.
+    [[nodiscard]] bool is_inside_other_entry(uint32_t func_rva) const;
+
 private:
     std::vector<Entry> entries_;                      // sorted ascending by begin
     std::unordered_map<uint32_t, std::size_t> by_begin_;
     bool available_ = false;
+    bool malformed_ = false;
 };
 
 // Eligibility gates. `reason` receives a human-readable explanation when the
