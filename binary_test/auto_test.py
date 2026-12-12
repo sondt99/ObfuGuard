@@ -38,6 +38,20 @@ def run_obfuscation(mode_input: str):
             err = process.stderr.decode(errors="ignore")
             raise RuntimeError(f"Process returned non-zero exit code: {err or output}")
 
+        # Surface the safety-gate report. auto_test.py captured the tool's stdout
+        # and printed only the output path, so "Safety gates (junk): N of M
+        # function(s) remain" and every per-function skip reason were discarded --
+        # which is exactly the information needed when the gates let something
+        # through and the result crashes.
+        for line in output.splitlines():
+            stripped = line.strip()
+            if (stripped.startswith("Safety gates")
+                    or stripped.startswith("- ")
+                    or stripped.startswith("note:")
+                    or stripped.startswith("skip ")
+                    or "Skipped " in stripped):
+                print(f"    | {stripped}")
+
         match = re.search(r"Output saved to:\s*(.*\.exe)", output)
         return match.group(1) if match else "[!] Output path not found."
 
