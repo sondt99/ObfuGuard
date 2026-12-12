@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Thai Son Dinh (sondt)
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      audit_committed_artifacts:
+        description: "Also run verify_pe.py over the .exe files committed in binary_test/"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast feedback that needs no Windows toolchain.
+  harness:
+    name: Python harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install harness dependencies
+        run: python -m pip install --upgrade pip capstone
+
+      - name: Byte-compile every harness script
+        run: python -m compileall -q binary_test benchmark
+
+      - name: Self-test the structural verifier
+        # verify_pe.py is the regression gate for the two failure modes that
+        # match_check.py cannot see. If it cannot even parse a PE, the gate is
+        # worthless, so prove it runs before trusting a green build below.
+        run: python binary_test/verify_pe.py --help
+
+  build:
+    name: Build and verify (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --upgrade pip capstone
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg/installed
+            ~/AppData/Local/vcpkg/archives
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+
+      - name: Set up vcpkg
+        run: |
+          if (-not (Test-Path vcpkg)) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git
+          }
+          ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+        shell: pwsh
+
+      - name: Install dependencies
+        # LIEF dominates this step; the cache above is what keeps it tolerable.
+        run: |
+          ./vcpkg/vcpkg.exe install `
+            capstone:x64-windows `
+            keystone:x64-windows `
+            lief:x64-windows `
+            asmjit:x64-windows `
+            zydis:x64-windows
+          ./vcpkg/vcpkg.exe integrate install
+        shell: pwsh
+
+      - name: Build ObfuGuard
+        run: msbuild ObfuGuard.sln /p:Configuration=Release /p:Platform=x64 /m
+        shell: pwsh
+
+      - name: Build test programs
+        working-directory: binary_test
+        run: powershell -ExecutionPolicy Bypass -File build_tests.ps1
+        shell: pwsh
+
+      - name: Obfuscate the freshly built test programs
+        working-directory: binary_test
+        env:
+          OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
+        run: python create_ObfuGuard_obfu.py
+        shell: pwsh
+
+      - name: Behavioural check (exit code + stdout + stderr)
+        working-directory: binary_test
+        run: python match_check.py --verbose
+        shell: pwsh
+
+      - name: Structural check (unwind data + branch targets)
+        # This is the gate for the two defects a stdout comparison cannot see:
+        # relocated code with no RUNTIME_FUNCTION entry, and branches into
+        # bytes the obfuscator overwrote.
+        working-directory: binary_test
+        run: python verify_pe.py --suite
+        shell: pwsh
+
+      - name: Upload obfuscated artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: obfuscated-binaries
+          path: |
+            binary_test/**/*.exe
+            binary_test/**/*.pdb
+          retention-days: 7
+
+  # Opt-in: the .exe files committed to the repo were produced by an older
+  # build and are known to fail the structural checks. Kept behind a manual
+  # switch so it documents the gap without permanently reddening CI.
+  audit-committed:
+    name: Audit committed artifacts (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.audit_committed_artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip capstone
+      - run: python binary_test/verify_pe.py --suite
