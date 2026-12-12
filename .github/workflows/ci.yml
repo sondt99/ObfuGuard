@@ -40,9 +40,24 @@ jobs:
 
       - name: Self-test the structural verifier
         # verify_pe.py is the regression gate for the two failure modes that
-        # match_check.py cannot see. If it cannot even parse a PE, the gate is
-        # worthless, so prove it runs before trusting a green build below.
-        run: python binary_test/verify_pe.py --help
+        # match_check.py cannot see. A gate that has quietly stopped detecting
+        # anything still reports a green build, so feed it synthetic PEs with
+        # known verdicts before trusting it below. `--help` only proved argparse
+        # worked. Verified by mutation: reverting the interior-zero-slot check
+        # makes this step fail.
+        run: python binary_test/selftest_verify_pe.py
+
+      - name: Empty-suite gate must fail
+        # A suite that discovers no pairs must not go green having verified zero
+        # binaries; --allow-empty is the only way to opt out.
+        run: |
+          mkdir -p "$RUNNER_TEMP/empty"
+          cp binary_test/verify_pe.py "$RUNNER_TEMP/empty/"
+          if python "$RUNNER_TEMP/empty/verify_pe.py" --suite; then
+            echo "empty suite returned success; the gate is not gating"; exit 1
+          fi
+          python "$RUNNER_TEMP/empty/verify_pe.py" --suite --allow-empty
+        shell: bash
 
   build:
     name: Build and verify (Windows)
@@ -61,18 +76,25 @@ jobs:
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ github.workspace }}/vcpkg/installed
-            ~/AppData/Local/vcpkg/archives
+          # Binary cache only. Caching vcpkg/installed also recreated the vcpkg/
+          # directory on restore, so the clone below was skipped and bootstrap was
+          # then invoked on a script that had never been checked out -- under
+          # $ErrorActionPreference='stop' every run after the first cache hit died
+          # there. The archives cache is what actually saves the time (LIEF).
+          path: ~/AppData/Local/vcpkg/archives
           key: vcpkg-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: vcpkg-${{ runner.os }}-
 
       - name: Set up vcpkg
         run: |
-          if (-not (Test-Path vcpkg)) {
-            git clone --depth 1 https://github.com/microsoft/vcpkg.git
+          # Gate on the bootstrap product, not the directory: whatever the cache
+          # restores must never be mistaken for a bootstrapped checkout.
+          if (-not (Test-Path vcpkg/vcpkg.exe)) {
+            if (-not (Test-Path vcpkg)) {
+              git clone --depth 1 https://github.com/microsoft/vcpkg.git
+            }
+            ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
           }
-          ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
         shell: pwsh
 
       - name: Install dependencies
@@ -97,23 +119,38 @@ jobs:
         shell: pwsh
 
       - name: Obfuscate the freshly built test programs
+        # auto_test.py is the corpus obfuscator. create_ObfuGuard_obfu.py, which
+        # used to be invoked here, obfuscates x64/Release/ObfuGuard.exe itself and
+        # never touches binary_test/ -- so both gates below ran against the stale
+        # committed artifacts instead, which the audit-committed job exists to keep
+        # out of CI. --with-source restricts the run to the folders build_tests.ps1
+        # can actually rebuild, so a gate can only ever judge output of this build.
         working-directory: binary_test
         env:
           OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
-        run: python create_ObfuGuard_obfu.py
+        run: python auto_test.py --with-source
         shell: pwsh
 
       - name: Behavioural check (exit code + stdout + stderr)
         working-directory: binary_test
-        run: python match_check.py --verbose
+        run: python match_check.py --verbose --with-source
         shell: pwsh
 
       - name: Structural check (unwind data + branch targets)
         # This is the gate for the two defects a stdout comparison cannot see:
         # relocated code with no RUNTIME_FUNCTION entry, and branches into
-        # bytes the obfuscator overwrote.
+        # bytes the obfuscator overwrote. No --allow-empty: a suite that discovers
+        # nothing must fail rather than go green having verified zero binaries.
         working-directory: binary_test
-        run: python verify_pe.py --suite
+        run: python verify_pe.py --suite --with-source
+        shell: pwsh
+
+      - name: Self-obfuscation smoke test
+        # Separate from the corpus gates: this one runs ObfuGuard on its own binary.
+        working-directory: binary_test
+        env:
+          OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
+        run: python create_ObfuGuard_obfu.py
         shell: pwsh
 
       - name: Upload obfuscated artifacts on failure

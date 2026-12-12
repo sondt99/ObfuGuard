@@ -71,7 +71,10 @@ $failed = @()
 
 foreach ($s in $sources) {
     if ($Clean) {
-        Get-ChildItem -Path $s.Dir -Include '*.exe', '*.pdb', '*.obj', '*.ilk' -File -ErrorAction SilentlyContinue |
+        # -Include is only honoured when -Path carries a wildcard (or with -Recurse).
+        # Without the trailing '*' this matched nothing and -Clean was a silent no-op,
+        # so a stale .exe survived a failed rebuild and got tested instead.
+        Get-ChildItem -Path (Join-Path $s.Dir '*') -Include '*.exe', '*.pdb', '*.obj', '*.ilk' -File -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
 
@@ -94,7 +97,7 @@ foreach ($s in $sources) {
         $failed += $s.Name
     }
     finally {
-        Get-ChildItem -Path $s.Dir -Include '*.obj', '*.ilk' -File -ErrorAction SilentlyContinue |
+        Get-ChildItem -Path (Join-Path $s.Dir '*') -Include '*.obj', '*.ilk' -File -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
         Pop-Location
     }
