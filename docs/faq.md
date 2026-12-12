@@ -4,7 +4,7 @@
 
 ### What is ObfuGuard?
 
-A Windows **PE post-link obfuscator** with two modes: **control-flow flattening** (x64) and **junk + trampoline** relocation (x86/x64). It needs a **PDB** for function discovery.
+A Windows **PE post-link obfuscator** with two modes: **control-flow flattening** and **junk + trampoline** relocation, both x64-only. It needs a **PDB** for function discovery.
 
 ### Will it make my software uncrackable?
 

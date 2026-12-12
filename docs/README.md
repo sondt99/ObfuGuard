@@ -29,7 +29,7 @@ vcpkg install capstone:x64-windows keystone:x64-windows lief:x64-windows asmjit:
 .\x64\Release\ObfuGuard.exe
 ```
 
-You need a **64-bit PE + PDB** for CFF, and PE + PDB for junk (32- or 64-bit).
+You need a **64-bit PE + PDB** for both modes. 32-bit input is rejected.
 
 ## Related repo files
 

@@ -12,7 +12,11 @@ ObfuGuard/
 │   ├── common/
 │   │   ├── function_info.h         # FunctionInfo { name, pdb_offset, rva, size }
 │   │   ├── function_discovery.*    # pe64 + pdbparser → FunctionInfo list
-│   │   └── function_filter.*       # blacklist, size filter, interactive select
+│   │   ├── function_filter.*       # blacklist, size filter, interactive select
+│   │   ├── unwind_index.*          # .pdata/UNWIND_INFO classification + gates
+│   │   ├── branch_target_index.*   # who branches into a non-entry address
+│   │   ├── eligibility.*           # composes both gates per engine, reports why
+│   │   └── pdata_builder.*         # rebuilds the exception directory after junk
 │   ├── pe/                         # pe64: VA-mapped PE, create_section, save
 │   ├── pdbparser/                  # DbgHelp Sym* API
 │   ├── obfuscatecff/               # CFF engine
@@ -44,6 +48,13 @@ ObfuGuard/
                     │ FunctionFilter       │
                     │  size + blacklist    │
                     └──────────┬───────────┘
+                               │
+                    ┌──────────▼───────────┐
+                    │ apply_safety_gates   │
+                    │  unwind_index +      │
+                    │  branch_target_index │
+                    │  (per engine mode)   │
+                    └──────────┬───────────┘
                  ┌─────────────┴─────────────┐
                  ▼                           ▼
         ┌─────────────────┐        ┌─────────────────────┐
@@ -52,9 +63,19 @@ ObfuGuard/
         │  cfflattening   │        │ TrampolineInjector  │
         └────────┬────────┘        └──────────┬──────────┘
                  │                            │
+                 │                            ▼
+                 │              ┌─────────────────────────┐
+                 │              │ rebuild_exception_       │
+                 │              │ directory (.0Pdata)      │
+                 │              │ runs on the saved file   │
+                 │              └─────────────┬───────────┘
                  ▼                            ▼
            *.cff.exe                     *.junk.exe
 ```
+
+CFF has no `.pdata` stage: flattening rewrites the instruction stream, so the
+prolog unwind codes describe code that no longer exists. Its gate instead limits
+flattening to functions that need no unwind data.
 
 ## Module responsibilities
 

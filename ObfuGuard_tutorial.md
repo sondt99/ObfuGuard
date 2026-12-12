@@ -16,7 +16,7 @@ This file is a pointer. Full documentation lives under **`docs/`**.
 # After Release|x64 build
 .\x64\Release\ObfuGuard.exe
 # 1 = Control Flow Flattening (x64 PE + PDB)
-# 2 = Junk + trampoline (x86/x64 PE + PDB)
+# 2 = Junk + trampoline (x64 PE + PDB)
 # 0 = Exit
 ```
 

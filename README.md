@@ -211,7 +211,7 @@ ObfuGuard/
 │   ├── main.cpp               # CLI
 │   ├── constants.h
 │   ├── blacklist_default.txt
-│   ├── common/                # FunctionDiscovery, FunctionFilter, FunctionInfo
+│   ├── common/                # discovery, filtering, safety gates, .pdata rebuild
 │   ├── pe/                    # pe64 manual PE map + section create
 │   ├── pdbparser/             # DbgHelp PDB
 │   ├── obfuscatecff/          # CFF engine

@@ -10,6 +10,187 @@ Format follows [Semantic Versioning](https://semver.org/).
 > authored in, so they have **not been compiled or run**. Build and run
 > `binary_test/match_check.py` plus `binary_test/verify_pe.py` before release.
 
+### Fixed (build blocker — affects every v4.x tag)
+
+- **`obfuscatecff.cpp` did not compile.** `obfuscatecff::instruction_t::load()`
+  read `instruction_id`, a **non-static** member of the enclosing class. A nested
+  class has no enclosing object, so this is ill-formed (`[class.nest]`); MSVC
+  rejects it with C2597 and the project builds with `/permissive-` + `stdcpp20`.
+  It was declared `static int instruction_id;` when the module was created
+  (`41259c2`, 2025-06-23) and changed to a non-static member in `32d74cf`
+  (2026-08-02) — the **v4.0.0** commit.
+
+  Corroborating evidence: the last build output ever committed,
+  `x64/Release/ObfuGuard.exe`, is from 2025-06-25, before that change; every
+  `binary_test/` artifact predates it as well. **v4.0.0, v4.1.0 and v4.2.0 were
+  tagged from a tree that does not build**, which is why none of the defects
+  below had ever been observed at runtime.
+
+  The declaration is `static` again, defined beside `formatter`/`decoder` and
+  reset per instance in the constructor body.
+
+### Fixed (each mode was unusable in its own way)
+
+- **Junk mode aborted on the first function containing an outbound `call`.**
+  Phase 1 passed a provisional base VA of `0`, so every outbound `rel32`
+  evaluated to roughly `image_base`, exceeded `INT32` range and tripped the
+  fail-closed branch — taking the whole run down. Introduced by two commits on
+  the same day: `9980834` added the phase, `47ce6bf` made out-of-range fatal.
+  Phase 1 now passes the function's own VA, reproducing the original
+  displacements exactly; only the encoded length matters at that stage.
+- **CFF skewed the stack by 8 bytes for the whole function** whenever the entry
+  basic block held a single instruction: the synthesized `push rax` carries the
+  entry's `inst_id`, so the block-reconfigure loop matched it and spliced a
+  transition into the dispatcher prologue — three pushes against one
+  `popfq; pop rax` on exit, every `[rsp+X]` argument shifted, and `ret`
+  returning to a saved RAX.
+- **`call` between two flattened functions encoded against address 0.** That
+  same `push rax` inherits `is_first_instruction` but `instruction_t::load()`
+  never sets `runtime_address`.
+- **The last dispatcher `jne` had no target**, kept `relative{0,0}` and was
+  resolved against function 0 / instruction 0 — an arbitrary branch, or a hard
+  throw when neither existed.
+- **Branch distances were computed into `signed int` from `uint64_t` addresses**,
+  wrapping multi-gigabyte differences back into `rel8`/`rel16` range and skipping
+  the widening.
+- **`fix_relative_jmps` recursed once per widening with a cap of depth 100.**
+  Flattening forces nearly every original `rel8` `jcc` to widen, so any function
+  with more than 100 conditional branches aborted the run. Driven to a fixed
+  point from `convert_relative_jmps` now.
+- **`find_inst_at_dst` indexed `functions` with `func_id`**, which is an
+  allocation counter, not a position — after the first skipped function the
+  lookup read the wrong function or past the end of the vector. (Regression
+  introduced by this project's own partial-decode fix.)
+- **Junk mode re-targeted only `0xE8`/`0xE9`.** Every `jcc rel8`, `jcc rel32`
+  and `jmp rel8` leaving the moved body was copied with a stale displacement.
+  All relative forms go through one path now, keyed on capstone's
+  `BRANCH_RELATIVE` group and `encoding.imm_offset`/`imm_size`.
+- **Junk mode tolerated a 16-byte shortfall** in the copied body while still
+  reporting the full PDB size back, so the trampoline junk-filled bytes that
+  were never copied and a function could lose its epilogue. Exact match required.
+- **One unrelocatable function killed a whole batch.** Per-function failures now
+  skip and report; the run fails only when nothing was injected.
+
+### Fixed (gates that were not gating)
+
+- `UnwindIndex::classify()` returned `None` — "true leaf" — for any RVA interior
+  to another function's `RUNTIME_FUNCTION` range, so separated/cold code and
+  ICF-folded tails passed both gates. Added `is_inside_other_entry()`.
+- An exception directory that exists but cannot be read left `available_` false,
+  which both gates treat as "nothing to invalidate" — they **failed open**,
+  against the promise in `eligibility.h`. `malformed()` is now distinct from
+  absent and rejects under `Safe`.
+- `BranchTargetIndex` set `available_ = true` before scanning, so an index that
+  indexed nothing still advertised itself as an active gate. Derived from the
+  scanned count now, and an inactive gate says so in the report.
+- `FunctionDiscovery` continued with a warning when `.text` was missing, making
+  every RVA a raw PDB offset. Throws now.
+
+### Fixed (PDB identity)
+
+- The embedded CodeView path was preferred over the sibling `.pdb`, contradicting
+  the comment that had always said otherwise. Sibling first now.
+- `GUID`/`Age` were parsed and never compared. `SymLoadModuleEx` does not
+  validate identity for an explicit path, so a stale PDB from an earlier build
+  loaded silently and every offset came from the wrong binary. Verified via
+  `SymGetModuleInfo64` now; `codeviewInfo_t`, declared for this and never
+  referenced, is finally wired up.
+- The `TI_GET_ADDRESSOFFSET` fallback's return value was discarded, so an
+  unresolvable symbol became a function at `.text + 0` — and poisoned
+  `seen_offsets` so every later failure was dropped silently.
+
+### Fixed (PE writer)
+
+- `save_to_disk` read `nt->OptionalHeader.SizeOfImage` **after** the move that
+  freed the buffer `nt` points into, to decide the output length.
+- `create_section` returned `get_section(name)`, a first-match lookup: running
+  the tool on its own output returned the **old** header, so the payload
+  overwrote the previous section. Duplicate names rejected; appended header
+  returned by index.
+- The new section's placement used the last header's `VirtualSize` alone. The
+  table need not be sorted by `VirtualAddress`, and the loader maps
+  `SizeOfRawData` when `VirtualSize` is 0 — so a last section with
+  `VirtualSize == 0` gave the new section the same `VirtualAddress`.
+- `align()` wrapped silently on overflow.
+- `pdata_builder` read and wrote `DataDirectory[3]` without checking
+  `NumberOfRvaAndSizes`, converted RVAs past `SizeOfRawData` into the next
+  section's bytes, and left `CheckSum` as LIEF computed it for the pre-`.pdata`
+  image.
+- CFF wrote straight to its final path; a short write left a truncated but
+  plausibly executable `.cff.exe`. Staged through `.tmp` + rename now, as junk
+  mode already was.
+
+### Fixed (the gates could not fail)
+
+- **CI obfuscated the wrong binary.** The step named "Obfuscate the freshly built
+  test programs" ran `create_ObfuGuard_obfu.py`, which obfuscates
+  `x64/Release/ObfuGuard.exe` itself and never touches `binary_test/` — so both
+  gates judged the stale committed artifacts. Measured: **120 pairs checked, 120
+  failing**; the build job would have been red on every push. It runs
+  `auto_test.py --with-source` now, and all three harness scripts take
+  `--with-source` so a gate can only ever judge output of that same build.
+- **The vcpkg cache broke every run after the first.** It restored
+  `vcpkg/installed`, which creates `vcpkg/`; the next step tested for the
+  directory, skipped the clone, and called a bootstrap script that was never
+  checked out. Binary archives only now, gated on `vcpkg/vcpkg.exe`.
+- `verify_pe.py` counted unwind coverage **per section**, failing only at zero
+  entries — but CFF puts every relocated body in one `.0Cff`, so a single entry
+  marked the whole section covered. It recovers the old→new function mapping
+  from the trampolines and checks per function now.
+- `verify_pe.py` skipped `(0,0,0)` slots everywhere as padding. Only *leading*
+  zeros are harmless to `RtlLookupFunctionEntry`; a zero run after a live entry
+  breaks the ascending invariant — which is failure mode #1 in the file's own
+  docstring.
+- `verify_pe.py` matched `("jmp","call")` plus `bytes[0] in (0xE8,0xE9)`,
+  discarding every conditional branch — including the `jcc rel32` that
+  `shared_tail.cpp` was written to produce. Also: an unmapped branch target was
+  reported as fine, reads past `SizeOfRawData` returned the next section's bytes,
+  `.pdata` `End` was never bounds-checked, and relocated code was identified by
+  section **name**.
+- `verify_pe.py --suite` returned 0 when it discovered no pairs.
+- `build_tests.ps1` used `Get-ChildItem -Include` without a wildcard in `-Path`,
+  so `-Clean` and the `.obj`/`.ilk` cleanup matched nothing.
+- The three interactive selection loops spun forever on EOF — a hang, not a
+  failure, whenever stdin is a pipe, which is how the harness drives the tool.
+
+### Added
+
+- `binary_test/selftest_verify_pe.py` — eight synthetic PE cases with known
+  verdicts, so the oracle itself is checked. CI previously ran
+  `verify_pe.py --help`. Mutation-tested: reverting the interior-zero-slot check
+  makes it fail.
+- `--with-source` on `auto_test.py`, `match_check.py` and `verify_pe.py`.
+- `CFF_EXPANSION_FACTOR` in `constants.h`: the `.0Cff` reservation was
+  `size * 4 + 256` against a worst case near 19x, so branch-dense input hit
+  "flattened code exceeds reserved section size".
+- `component:common` label and scope option, missing since `common/` was created.
+
+### Fixed (benchmark numbers)
+
+- The branch set omitted every **unsigned** conditional (`JA/JAE/JB/JBE`), which
+  dominates MSVC `/O2` output, and counted `RET` as a branch.
+- `cyclomatic_complexity` was literally `branches + 1`, drawn as a second
+  independent figure (`-18.12%` vs `-18.11%` in the shipped data). It is
+  `E - N + 2P` over the recovered CFG now.
+- `time_disasm` timed `loader.memory.load()` with no disassembler in it, while
+  the plot was labelled "Disassembly Time Difference (%)" — 0.014 ms against
+  855 ms for `time_cfg`.
+- Each `time_*` was a single unreplicated sample; median of
+  `OBFUGUARD_TIMING_REPEATS` runs now.
+- **The committed `benchmark_*.csv` files predate all of this and must be
+  regenerated before any number from them is cited.**
+
+### Fixed (documentation that contradicted the code)
+
+Thirteen factual errors, each verified against the source: the junk-mode
+regeneration command, x86 support claims in three files, the entry-point flag
+(`false`, not `true`), the trampoline layout (JMP first since 4.2.0), the minimum
+function size (5, not 6, in both paths), the `max_injectable` formula, the
+`x64/Release/` tracking note, `heap_dbf`, the label count, the `common/` module
+list and pipeline diagram, the four undocumented public headers in
+`api-reference.md`, `SECURITY.md`'s section and entry-point claims, and a bug
+template still asking for "v3.0".
+
 ### Fixed (correctness)
 - **Junk: intra-function `rel32` branches were redirected into destroyed code.**
   `get_and_relocate_original_function_code` recomputed every `E8`/`E9`
@@ -54,8 +235,10 @@ Format follows [Semantic Versioning](https://semver.org/).
   PDBs ObfuGuard needs. The corpus previously shipped as `.exe` only.
 - Test programs with sources: `exception_throw`, `exception_nested` (unwinding
   and catch funclets) and `shared_tail` (ICF-folded tails, long local jumps).
-- `match_check.py` now compares **stderr** as well as stdout and exit code, runs
-  every input in a program's `inputs/` directory, and names Windows crash codes.
+- `match_check.py` now compares **stderr** as well as stdout and exit code and
+  names Windows crash codes. It will run every file in a program's `inputs/`
+  directory when one exists — **no such directory exists yet**, so every program
+  is currently tested with the single shared `input.txt`.
 - `.github/workflows/ci.yml` — Windows build + corpus build + behavioural and
   structural checks; a fast Linux job byte-compiles the harness.
 
@@ -87,14 +270,17 @@ Format follows [Semantic Versioning](https://semver.org/).
   data (~1% of a typical binary). This is inherent to the technique, not a bug.
 - The `.exe`/`.pdb` files committed under `binary_test/` were produced by a
   v4.0-era build and fail `verify_pe.py`. Regenerate them with
-  `build_tests.ps1` + `create_ObfuGuard_obfu.py`.
+  `build_tests.ps1` + `auto_test.py` (`create_ObfuGuard_obfu.py` is the
+  self-obfuscation smoke test and never touches `binary_test/`). Only three of
+  the 64 corpus folders ship a `.cpp`, so the rest cannot be rebuilt at all.
 
 ### Repository hygiene
 - Untracked MSBuild intermediates (`ObfuGuard/x64/**`: `.tlog`, `.obj`,
   `vc143.pdb`, 62 files), `ObfuGuard.vcxproj.user` and `binary_test/app.log`.
 - Removed `binary_exeption/heap_dbf`, a stray Linux ELF binary.
 - Rewrote `.gitignore`; it previously only listed an already-tracked path.
-  `x64/Release/` stays tracked on purpose (shipped tool + vcpkg DLLs).
+  `x64/` and `ObfuGuard/x64/` are now ignored: the shipped tool and its vcpkg
+  DLLs ship as release assets (`.github/workflows/release.yml`), not as commits.
 - Added SPDX/copyright headers to all 19 C++ sources (UTF-8 BOMs preserved).
 - Pinned `benchmark/requirements.txt` (was the single unversioned token `angr`).
 - Corrected stale `pushf`/`popf` references in `README.md`,
@@ -161,7 +347,7 @@ Format follows [Semantic Versioning](https://semver.org/).
 - `[[nodiscard]]` attributes on 12 error-returning functions
 - GitHub Issue Templates (bug report, feature request, refactor — YAML forms)
 - Pull Request template with testing checklist
-- 28 color-coded GitHub labels (priority, type, component, risk, status)
+- 26 color-coded GitHub labels (priority, type, component, risk, status)
 - Comprehensive `docs/` documentation (11 files)
 
 ### Changed
