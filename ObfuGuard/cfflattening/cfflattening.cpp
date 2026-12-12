@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "cfflattening.h"
+#include "../common/byte_access.h"
 #include <algorithm>
 #include <cstdint>
 #include <random>
@@ -169,7 +170,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	for (auto current_block = blocks.begin(); current_block != blocks.end(); current_block++) {
 
 		instruction_t cmp_eax{}; cmp_eax.load(func->func_id, x86_opcodes::CMP_EAX_IMM32);
-		*reinterpret_cast<uint32_t*>(&cmp_eax.raw_bytes.data()[1]) = static_cast<uint32_t>(current_block->block_id);
+		ObfuGuard::store_le<uint32_t>(&cmp_eax.raw_bytes.data()[1], static_cast<uint32_t>(current_block->block_id));
 
 		instruction_t jne{}; jne.load(func->func_id, x86_opcodes::JNE_REL8);
 
@@ -228,7 +229,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 
 		instruction_t load_state{};
 		load_state.load(func->func_id, x86_opcodes::MOV_EAX_IMM32);
-		*reinterpret_cast<uint32_t*>(&load_state.raw_bytes.data()[1]) = static_cast<uint32_t>(target_block_id);
+		ObfuGuard::store_le<uint32_t>(&load_state.raw_bytes.data()[1], static_cast<uint32_t>(target_block_id));
 
 		instruction_t return_to_dispatcher{};
 		return_to_dispatcher.load(func->func_id, x86_opcodes::JMP_REL32);

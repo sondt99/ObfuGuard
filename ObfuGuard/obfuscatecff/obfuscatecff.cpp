@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "obfuscatecff.h"
+#include "../common/byte_access.h"
 #include "../constants.h"
 #include <iostream>
 #include <bit>
@@ -262,7 +263,7 @@ void obfuscatecff::remove_jumptables() {
 			if (instr.has_relative && !instr.isjmpcall && instr.relative.size == 32) {
 
 				// Calculate the actual address that this instruction references
-				int32_t rel_offset = *reinterpret_cast<int32_t*>(&instr.raw_bytes[instr.relative.offset]);
+				int32_t rel_offset = ObfuGuard::load_le<int32_t>(&instr.raw_bytes[instr.relative.offset]);
 				uint64_t resolved_address = instr.runtime_address + rel_offset + instr.zyinstr.info.length;
 
 				// If address points to beginning of file buffer, mark this function as having jumptable
@@ -310,13 +311,13 @@ bool obfuscatecff::analyze_functions() {
 
 						switch (instruction->relative.size) {
 						case 8:
-							original_data += *reinterpret_cast<int8_t*>(&instruction->raw_bytes.data()[instruction->relative.offset]);
+							original_data += ObfuGuard::load_le<int8_t>(&instruction->raw_bytes.data()[instruction->relative.offset]);
 							break;
 						case 16:
-							original_data += *reinterpret_cast<int16_t*>(&instruction->raw_bytes.data()[instruction->relative.offset]);
+							original_data += ObfuGuard::load_le<int16_t>(&instruction->raw_bytes.data()[instruction->relative.offset]);
 							break;
 						case 32:
-							original_data += *reinterpret_cast<int32_t*>(&instruction->raw_bytes.data()[instruction->relative.offset]);
+							original_data += ObfuGuard::load_le<int32_t>(&instruction->raw_bytes.data()[instruction->relative.offset]);
 							break;
 						}
 						instruction->location_of_data = original_data;
@@ -447,8 +448,8 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, bool* out_widened) {
 
 
 						instruction_iter->raw_bytes.resize(5);
-						*reinterpret_cast<uint8_t*>(instruction_iter->raw_bytes.data()) = 0xE9;
-						*reinterpret_cast<int32_t*>(&instruction_iter->raw_bytes.data()[1]) = static_cast<int32_t>(inst.relocated_address - instruction_iter->relocated_address - instruction_iter->zyinstr.info.length);
+						ObfuGuard::store_le<uint8_t>(instruction_iter->raw_bytes.data(), 0xE9);
+						ObfuGuard::store_le<int32_t>(&instruction_iter->raw_bytes.data()[1], static_cast<int32_t>(inst.relocated_address - instruction_iter->relocated_address - instruction_iter->zyinstr.info.length));
 
 						instruction_iter->reload();
 
@@ -472,8 +473,8 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, bool* out_widened) {
 							return false;
 						}
 						instruction_iter->raw_bytes.resize(6);
-						*reinterpret_cast<uint16_t*>(instruction_iter->raw_bytes.data()) = new_opcode;
-						*reinterpret_cast<int32_t*>(&instruction_iter->raw_bytes.data()[2]) = static_cast<int32_t>(inst.relocated_address - instruction_iter->relocated_address - instruction_iter->zyinstr.info.length);
+						ObfuGuard::store_le<uint16_t>(instruction_iter->raw_bytes.data(), new_opcode);
+						ObfuGuard::store_le<int32_t>(&instruction_iter->raw_bytes.data()[2], static_cast<int32_t>(inst.relocated_address - instruction_iter->relocated_address - instruction_iter->zyinstr.info.length));
 
 						instruction_iter->reload();
 
@@ -573,24 +574,24 @@ bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
 
 						switch (instruction_ptr->relative.size) {
 						case 8: {
-							uint64_t dst = instruction_ptr->runtime_address + *reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
+							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::load_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
 							const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(instruction_ptr->relocated_address) - instruction_ptr->zyinstr.info.length;
 							if (!fits_int8(delta)) {
 								std::cerr << "Error [CFF]: rel8 branch displacement " << delta
 									<< " does not fit after relocation.\n";
 								return false;
 							}
-							*reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int8_t>(delta);
+							ObfuGuard::store_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int8_t>(delta));
 							break;
 						}
 						case 16: {
-							uint64_t dst = instruction_ptr->runtime_address + *reinterpret_cast<int16_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
-							*reinterpret_cast<int16_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int16_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::load_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
+							ObfuGuard::store_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int16_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 							break;
 						}
 						case 32: {
-							uint64_t dst = instruction_ptr->runtime_address + *reinterpret_cast<int32_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
-							*reinterpret_cast<int32_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int32_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::load_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
+							ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 							break;
 						}
 						default:
@@ -615,7 +616,7 @@ bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
 									<< " needs displacement " << delta << "; short form cannot encode it.\n";
 								return false;
 							}
-							*reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int8_t>(delta);
+							ObfuGuard::store_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int8_t>(delta));
 							break;
 						}
 						case 16: {
@@ -624,14 +625,14 @@ bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
 								std::cerr << "Error [CFF]: rel16 branch displacement " << delta << " does not fit.\n";
 								return false;
 							}
-							*reinterpret_cast<int16_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int16_t>(delta);
+							ObfuGuard::store_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int16_t>(delta));
 							break;
 						}
 						case 32: {
 							if (inst.is_first_instruction)
-								*reinterpret_cast<int32_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int32_t>(inst.runtime_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+								ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(inst.runtime_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 							else
-								*reinterpret_cast<int32_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int32_t>(inst.relocated_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+								ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(inst.relocated_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 							break;
 						}
 						default:
@@ -648,15 +649,15 @@ bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
 					uint64_t dst = instruction_ptr->location_of_data;
 					switch (instruction_ptr->relative.size) {
 					case 8: {
-						*reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int8_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+						ObfuGuard::store_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int8_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 						break;
 					}
 					case 16: {
-						*reinterpret_cast<int16_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int16_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+						ObfuGuard::store_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int16_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 						break;
 					}
 					case 32: {
-						*reinterpret_cast<int32_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int32_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+						ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 						break;
 					}
 					default:
@@ -733,8 +734,7 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 			if (static_cast<size_t>(src) + func->size > image_size)
 				throw std::runtime_error("compile: trampoline pad out of image bounds");
 
-			*reinterpret_cast<int32_t*>(&jmp_shell[1]) =
-				static_cast<int32_t>(static_cast<int64_t>(dst) - static_cast<int64_t>(src) - sizeof(jmp_shell));
+			ObfuGuard::store_le<int32_t>(&jmp_shell[1], static_cast<int32_t>(static_cast<int64_t>(dst) - static_cast<int64_t>(src) - sizeof(jmp_shell)));
 
 			for (uint32_t i = 5; i < func->size; ++i) {
 				base[src + i] = static_cast<uint8_t>(pad_dist(pad_rng));
@@ -772,9 +772,8 @@ void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_p
 		// with the same semantics for a 32-bit unsigned value.
 		const uint32_t entry = pe->get_nt()->OptionalHeader.AddressOfEntryPoint;
 		const int rot = static_cast<int>(pe->get_nt()->FileHeader.TimeDateStamp % 32u);
-		*reinterpret_cast<uint32_t*>(pe->get_buffer()->data() + new_section->VirtualAddress) =
-			std::rotl(entry, rot)
-			^ static_cast<uint32_t>(pe->get_nt()->OptionalHeader.SizeOfStackCommit);
+		ObfuGuard::store_le<uint32_t>(pe->get_buffer()->data() + new_section->VirtualAddress, std::rotl(entry, rot)
+			^ static_cast<uint32_t>(pe->get_nt()->OptionalHeader.SizeOfStackCommit));
 	}
 
 	code.init(rt.environment());
