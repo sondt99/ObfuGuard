@@ -835,7 +835,16 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     std::vector<PendingInject> pending;
     pending.reserve(function_rvas.size());
 
-    // Phase 1: disassemble/relocate with provisional VA (0) and create all sections
+    // Phase 1: size each body and create all sections.
+    //
+    // The provisional base must be *plausible*, not zero. Phase 3 is what produces
+    // the bytes that get written; Phase 1 only needs the encoded length, which does
+    // not depend on the displacement value. Passing 0 made every outbound rel32
+    // evaluate to ~image_base, which exceeds INT32 range and trips the fail-closed
+    // branch in get_and_relocate_original_function_code() -- aborting the whole run
+    // on the first function containing a call to anything outside itself.
+    // Using the function's own VA reproduces the original displacements exactly, so
+    // Phase 1 can never fail for a reason Phase 3 would not also hit.
     for (size_t i = 0; i < function_rvas.size(); ++i) {
         PendingInject item;
         item.rva = function_rvas[i];
@@ -844,8 +853,8 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         item.section_name = generate_unique_section_name(item.name, static_cast<int>(i + 1));
 
         uint64_t original_function_va = image_base + item.rva;
-        if (!get_and_relocate_original_function_code(original_function_va, 0, item.code_bytes,
-                item.original_processed_size, item.known_size)) {
+        if (!get_and_relocate_original_function_code(original_function_va, original_function_va,
+                item.code_bytes, item.original_processed_size, item.known_size)) {
             std::cerr << "Error processing original function code for " << item.name << std::endl;
             return false;
         }

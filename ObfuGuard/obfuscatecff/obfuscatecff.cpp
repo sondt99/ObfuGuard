@@ -17,6 +17,7 @@
 
 ZydisFormatter obfuscatecff::formatter;
 ZydisDecoder obfuscatecff::decoder;
+int obfuscatecff::instruction_id = 0;
 
 __forceinline int _strcmp(const char* s1, const char* s2)
 {
@@ -39,8 +40,11 @@ namespace {
 
 // Initialize obfuscatecff with pe64 object
 obfuscatecff::obfuscatecff(pe64* pe)
-    : instruction_id(0), function_iterator(0), total_size_used(0) // initialize members to 0
+    : function_iterator(0), total_size_used(0) // initialize members to 0
 {
+	// instruction_id is static (see obfuscatecff.h); reset it so ids restart at 0
+	// for every run rather than accumulating across instances.
+	instruction_id = 0;
 	this->pe = pe;
 	if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
 		throw std::runtime_error("failed to init decoder");
@@ -195,23 +199,58 @@ bool obfuscatecff::find_inst_at_dst(uint64_t target_addr, instruction_t** out_in
 	}
 
 	const auto& track_info = it->second;
-	*out_function = &functions[track_info.func_id];
+
+	// func_id is an allocation counter, NOT a position: create_functions() consumes
+	// an id and then drops the function when it cannot be fully decoded, so ids are
+	// unique but no longer dense. Indexing `functions` with one reads the wrong
+	// function -- or past the end of the vector.
+	auto func_it = std::find_if(functions.begin(), functions.end(),
+		[&](const function_t& f) { return f.func_id == track_info.func_id; });
+	if (func_it == functions.end())
+		return false;
+	*out_function = &(*func_it);
 
 	// If function uses jump tables then skip
 	if ((*out_function)->has_jumptables) {
 		return false;
 	}
 
+	if (track_info.inst_index < 0 ||
+		static_cast<std::size_t>(track_info.inst_index) >= (*out_function)->instructions.size())
+		return false;
+
 	// Return pointer to corresponding instruction
 	*out_instruction = &(*out_function)->instructions[track_info.inst_index];
 	return true;
 }
 
-// Mark functions that use jump tables to exclude from later processing
+// Mark functions whose control flow cannot survive relocation, so later passes skip them.
+//
+// Two gates, in order of reliability:
+//
+//  1. Indirect JMP (`jmp rax`, `jmp qword ptr [r9+rax*8]`). This is a *positive*
+//     test: the destination is computed at runtime from the original layout, and
+//     nothing in this pipeline can rewrite it. Recognising the table-setup idiom
+//     instead (gate 2) only catches MSVC's `lea rX,[__ImageBase]` lowering and
+//     misses absolute-address tables, `lea rX,[rip+table]`, tables reached through
+//     a register, and tail calls -- all of which would be flattened and destroyed.
+//     Indirect CALL is deliberately NOT rejected: it returns to the following
+//     instruction, so relocation does not invalidate it.
+//
+//  2. The original __ImageBase idiom, kept as a cheap extra signal for functions
+//     whose table setup is visible but whose indirect branch is not in this body.
 void obfuscatecff::remove_jumptables() {
 	for (auto& func : functions) {
 		for (auto& instr : func.instructions) {
-			// Check if instruction has 32-bit relative reference, not jump/call
+			// Gate 1: any JMP whose operand is not an immediate is indirect.
+			if (instr.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
+				instr.zyinstr.info.operand_count > 0 &&
+				instr.zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+				func.has_jumptables = true;
+				break;
+			}
+
+			// Gate 2: 32-bit relative reference that is not a jump/call
 			if (instr.has_relative && !instr.isjmpcall && instr.relative.size == 32) {
 
 				// Calculate the actual address that this instruction references
@@ -371,9 +410,9 @@ uint16_t rel8_to16(ZydisMnemonic mnemonic) {
 }
 
 // fix jump instructions by relative address
-bool obfuscatecff::fix_relative_jmps(function_t* func, int depth) {
+bool obfuscatecff::fix_relative_jmps(function_t* func, bool* out_widened) {
 
-	if (depth > 100) return false;
+	*out_widened = false;
 
 	for (auto instruction_iter = func->instructions.begin(); instruction_iter != func->instructions.end(); instruction_iter++) {
 
@@ -388,7 +427,12 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, int depth) {
 
 			switch (instruction_iter->relative.size) {
 			case 8: {
-				signed int distance = inst.relocated_address - instruction_iter->relocated_address - instruction_iter->zyinstr.info.length;
+				// 64-bit: the operands are uint64_t addresses, so narrowing to int here
+				// wrapped a multi-gigabyte difference back into rel8/rel16 range and
+				// skipped the widening that keeps the branch correct.
+				const int64_t distance = static_cast<int64_t>(inst.relocated_address)
+					- static_cast<int64_t>(instruction_iter->relocated_address)
+					- static_cast<int64_t>(instruction_iter->zyinstr.info.length);
 				if (distance > 127 || distance < -128) {
 
 					if (instruction_iter->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
@@ -406,7 +450,10 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, int depth) {
 							instruction_iter2->relocated_address += 3;
 						}
 
-						return this->fix_relative_jmps(func, depth + 1);
+						// Layout changed: every later instruction moved, so the scan
+						// must restart. The caller re-runs this pass.
+						*out_widened = true;
+						return true;
 
 					}
 					else {
@@ -427,7 +474,10 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, int depth) {
 							instruction2->relocated_address += 4;
 						}
 
-						return this->fix_relative_jmps(func, depth + 1);
+						// Layout changed: every later instruction moved, so the scan
+						// must restart. The caller re-runs this pass.
+						*out_widened = true;
+						return true;
 					}
 
 				}
@@ -435,7 +485,12 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, int depth) {
 			}
 
 			case 16: {
-				signed int distance = inst.relocated_address - instruction_iter->relocated_address - instruction_iter->zyinstr.info.length;
+				// 64-bit: the operands are uint64_t addresses, so narrowing to int here
+				// wrapped a multi-gigabyte difference back into rel8/rel16 range and
+				// skipped the widening that keeps the branch correct.
+				const int64_t distance = static_cast<int64_t>(inst.relocated_address)
+					- static_cast<int64_t>(instruction_iter->relocated_address)
+					- static_cast<int64_t>(instruction_iter->zyinstr.info.length);
 				if (distance > 32767 || distance < -32768)
 				{
 
@@ -469,8 +524,23 @@ bool obfuscatecff::convert_relative_jmps() {
 		if (func->has_jumptables)
 			continue;
 
-		if (!this->fix_relative_jmps(&(*func)))
-			return false;
+		// Drive the widening to a fixed point. This used to be recursion inside
+		// fix_relative_jmps with a hard cap of depth 100, which aborted the whole
+		// run for any function with more than 100 conditional branches -- routine
+		// after flattening, since the 12-byte transition inserted between every
+		// pair of blocks pushes nearly every original rel8 jcc out of range.
+		// An instruction widens at most once (rel8 -> rel32), so the number of
+		// passes is bounded by the instruction count.
+		const std::size_t max_passes = func->instructions.size() + 1;
+		bool widened = true;
+		std::size_t pass = 0;
+
+		while (widened) {
+			if (pass++ >= max_passes)
+				return false; // not converging; fail closed rather than emit a guess
+			if (!this->fix_relative_jmps(&(*func), &widened))
+				return false;
+		}
 	}
 	return true;
 }
@@ -745,7 +815,11 @@ bool is_jmpcall(const ZydisDecodedInstruction& instr) { // check if instruction 
 		ZYDIS_MNEMONIC_JNO,  ZYDIS_MNEMONIC_JNP,   ZYDIS_MNEMONIC_JNS,
 		ZYDIS_MNEMONIC_JNZ,  ZYDIS_MNEMONIC_JO,    ZYDIS_MNEMONIC_JP,
 		ZYDIS_MNEMONIC_JRCXZ,ZYDIS_MNEMONIC_JS,    ZYDIS_MNEMONIC_JZ,
-		ZYDIS_MNEMONIC_JMP,  ZYDIS_MNEMONIC_CALL
+		ZYDIS_MNEMONIC_JMP,  ZYDIS_MNEMONIC_CALL,
+		// LOOP/LOOPE/LOOPNE are rel8 branches. Omitting them sent their displacement
+		// down the non-branch "data reference" path, which re-encodes a section-sized
+		// delta into one signed byte -- a jump to a random instruction within +-127.
+		ZYDIS_MNEMONIC_LOOP, ZYDIS_MNEMONIC_LOOPE, ZYDIS_MNEMONIC_LOOPNE
 	};
 
 	return jmpcall_mnemonics.contains(instr.mnemonic);
