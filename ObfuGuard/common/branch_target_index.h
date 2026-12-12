@@ -36,6 +36,15 @@ public:
     [[nodiscard]] bool available() const noexcept { return available_; }
     [[nodiscard]] std::size_t reference_count() const noexcept { return refs_.size(); }
 
+    // True if this function body contains an indirect JMP (`jmp rax`,
+    // `jmp qword ptr [r9+rax*8]`). Its destination is computed at runtime from
+    // the ORIGINAL layout -- a switch jump table, or a tail call through a
+    // register -- and nothing in either pipeline can rewrite it. Moving such a
+    // function leaves the table entries pointing at the body that was just
+    // filled with junk. Indirect CALL is deliberately not reported: it returns
+    // to the following instruction, so relocation does not invalidate it.
+    [[nodiscard]] bool has_indirect_jump(uint32_t func_rva) const;
+
     // True if some instruction branches to an address strictly inside
     // (func_rva, func_rva + func_size) from *outside* this function.
     // Targets equal to func_rva are fine: the trampoline/stub sits there.
@@ -54,6 +63,7 @@ private:
     };
 
     std::vector<Ref> refs_;  // sorted by target, then source; duplicates removed
+    std::vector<uint32_t> indirect_jump_funcs_;  // sorted entry RVAs
     bool available_ = false;
 };
 

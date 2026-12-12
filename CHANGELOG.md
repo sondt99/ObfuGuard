@@ -71,6 +71,36 @@ Format follows [Semantic Versioning](https://semver.org/).
 - **One unrelocatable function killed a whole batch.** Per-function failures now
   skip and report; the run fails only when nothing was injected.
 
+### Added (two gates that did not exist)
+
+- **Junk mode had no jump-table guard at all.** `branch_target_index.h` said
+  indirect branches were "handled by the jump-table guard", but that guard is
+  `obfuscatecff::remove_jumptables()` — CFF-only. The MSVC x64 `switch` sequence
+  (`lea r9,[__ImageBase]` / `mov eax,[r9+rax*4+table]` / `add rax,r9` / `jmp rax`)
+  survives relocation intact, and the `lea` is correctly re-targeted, so `rax`
+  resolves to the **original** block address that `create_trampoline` just filled
+  with junk — a guaranteed crash the first time the switch is taken.
+  `BranchTargetIndex::has_indirect_jump()` now reports it and both engines reject
+  those functions. CFF's own gate was also made positive: it rejects any indirect
+  `JMP` rather than pattern-matching one compiler's table-setup idiom, which
+  missed absolute-address tables, `lea rX,[rip+table]`, tables reached through a
+  register, and tail calls. Indirect `CALL` stays allowed — it returns to the
+  following instruction, so relocation does not invalidate it.
+- **No base relocations were emitted for relocated bodies.** A moved body keeps
+  its preferred-base absolute addresses while the loader's `.reloc` entry still
+  points at the original site — which is now junk. Under ASLR, on by default for
+  every modern MSVC link, the junk gets fixed up and the live copy does not.
+  `common/reloc_index.*` parses `IMAGE_DIRECTORY_ENTRY_BASERELOC` and rejects any
+  function whose body contains a relocation site.
+
+  Measured across all 61 corpus binaries before choosing to reject rather than
+  clone: 2314 relocation sites, **1** inside executable code, **0 of 8781
+  functions rejected (0.00%)** — x64 code addresses data RIP-relatively, so the
+  sites live in `.rdata`/`.data`. The fail-closed gate costs nothing here and
+  closes a real corruption class. Cloning the entries to
+  `new_rva + (site - old_rva)` remains the complete fix, deferred until a
+  rebuilt `.reloc` can be tested on Windows.
+
 ### Fixed (gates that were not gating)
 
 - `UnwindIndex::classify()` returned `None` — "true leaf" — for any RVA interior

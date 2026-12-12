@@ -22,6 +22,8 @@ struct EligibilityReport {
     std::size_t input_count = 0;
     std::size_t rejected_unwind = 0;    // unwind data cannot be honored at the new RVA
     std::size_t rejected_inbound = 0;   // branched into at a non-entry address
+    std::size_t rejected_indirect = 0;  // contains an indirect JMP (jump table / tail call)
+    std::size_t rejected_reloc = 0;     // body contains a base-relocation site
 
     // Up to a handful of "<name>: <reason>" lines for the operator.
     std::vector<std::string> samples;
@@ -29,6 +31,7 @@ struct EligibilityReport {
     bool unwind_index_available = false;
     bool unwind_index_malformed = false;
     bool branch_index_available = false;
+    bool reloc_index_available = false;
 };
 
 // Reads the unwind policy from the OBFUGUARD_UNWIND_POLICY environment
