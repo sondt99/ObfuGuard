@@ -8,6 +8,8 @@
 
 #include <algorithm>
 
+#include <cstdint>
+#include <vector>
 namespace ObfuGuard {
 namespace {
 

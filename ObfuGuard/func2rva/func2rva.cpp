@@ -15,6 +15,8 @@
 #include <memory>    
 
 
+#include <cstdint>
+#include <string>
 namespace FuncToRVA { // Namespace for resolving functions to RVAs
 
     RVAResolver::RVAResolver(const std::string& pe_path) // Constructor of RVAResolver class, takes path to PE file (EXE/DLL)

@@ -19,6 +19,8 @@
 #include <LIEF/LIEF.hpp>
 #include <keystone/keystone.h>
 
+#include <cstdint>
+#include <cstring>
 #include "../common/function_info.h"
 #include "../common/function_filter.h"
 
