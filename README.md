@@ -13,7 +13,8 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 | **Version** | 4.2.0 |
 | **License** | MIT |
 | **Target** | Windows PE32+ (x64) |
-| **Build** | Windows: MSVC v143 / VS 2022. The PE machinery, safety gates and `.pdata` rebuild also compile on Linux with g++ (see [Installation](docs/installation.md)); the engines still need vcpkg libraries, and PDB reading still needs DbgHelp. |
+| **Build** | Windows (MSVC v143 / VS 2022) **and Linux** (g++/clang + CMake). See [Installation](docs/installation.md). |
+| **Linux caveat** | PDB reading needs DbgHelp, so off Windows function bounds come from the exception directory instead and names are synthetic — which makes the name blacklist inert there. The four structural gates do not use names and are unaffected. |
 | **Author** | [sondt99](https://github.com/sondt99) |
 
 ---
