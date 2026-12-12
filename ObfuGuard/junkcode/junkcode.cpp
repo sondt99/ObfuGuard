@@ -954,9 +954,15 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
 
     // Phase 2: one layout build for all new sections (assigns final VAs)
     {
-        LIEF::PE::Builder layout_builder(*binary_ptr);
-        layout_builder.build_imports(false);
-        layout_builder.patch_imports(false);
+        // LIEF 0.17 replaced the setter-style Builder with a config struct:
+        // there is no Builder(Binary&), build_imports() takes no argument, and
+        // patch_imports() does not exist at all. config_t::imports (default
+        // false) is the only import-related control, and false is what this call
+        // site always wanted -- we are only laying out new sections, not touching
+        // the import table.
+        LIEF::PE::Builder::config_t layout_config;
+        layout_config.imports = false;
+        LIEF::PE::Builder layout_builder(*binary_ptr, layout_config);
         try {
             layout_builder.build();
         }
@@ -1283,7 +1289,12 @@ bool TrampolineInjector::inject_trampoline_to_multiple_functions_smart(
 
 bool TrampolineInjector::save_pe(const std::string& output_path) {
     /*std::cout << "Building and writing modified PE..." << std::endl;*/
-    LIEF::PE::Builder builder(*binary_ptr);
+    // Same LIEF 0.17 config-struct API as the layout build above. Imports are
+    // left alone: junk mode relocates function bodies, it does not add or change
+    // any import.
+    LIEF::PE::Builder::config_t build_config;
+    build_config.imports = false;
+    LIEF::PE::Builder builder(*binary_ptr, build_config);
 
     try {
         builder.build();

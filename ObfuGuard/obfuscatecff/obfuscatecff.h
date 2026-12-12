@@ -36,57 +36,17 @@ private:
     asmjit::CodeHolder code;
     asmjit::x86::Assembler assm;
 
-    std::vector<function_t> functions;
-
-    uint32_t total_size_used;
-
-    bool find_inst_at_dst(uint64_t dst, instruction_t** instptr, function_t** funcptr);
-
-    void remove_jumptables();
-
-    bool analyze_functions();
-
-    void relocate(PIMAGE_SECTION_HEADER new_section);
-
-    bool find_instruction_by_id(int funcid, int instid, instruction_t* inst) const;
-
-    static void rebuild_inst_id_index(function_t& func);
-
-    // Single widening pass. Returns false on a hard error; sets *out_widened when
-    // it rewrote a branch, in which case the caller must run it again.
-    bool fix_relative_jmps(function_t* func, bool* out_widened);
-
-    bool convert_relative_jmps();
-
-    bool apply_relocations(PIMAGE_SECTION_HEADER new_section);
-
-    bool write_relocated_bytes(const instruction_t& instruction) const;
-
-    void compile(PIMAGE_SECTION_HEADER new_section);
-
-    // Reverse translate generated machine code to instruction_t for further processing
-    std::vector<instruction_t> instructions_from_jit(uint8_t* code, uint32_t size);
-
-    // Apply control flow flattening technique to a function
-    bool apply_control_flow_flattening(std::vector<obfuscatecff::function_t>::iterator& func_iter);
-
-#ifdef _MSC_VER
-    __declspec(safebuffers)
-#endif
-    int custom_main(int argc, char* argv[]);
-
+    // Declared before first use. A member function's parameter and return
+    // types are NOT in the class's complete-class context -- only function
+    // bodies, default arguments and member initializers are -- so
+    // `std::vector<function_t> functions;` and every declaration taking an
+    // instruction_t* below required these to be visible already. With them
+    // further down the class, MSVC reported
+    //   obfuscatecff.h(39,17): error C2065: 'function_t': undeclared identifier
+    // and then cascaded through both obfuscatecff.cpp and cfflattening.cpp.
+    // Kept public: cfflattening.cpp and obfuscatecff.cpp name them as
+    // obfuscatecff::instruction_t / obfuscatecff::function_t.
 public:
-    obfuscatecff(pe64* pe);
-
-    void create_functions(const std::vector<pdbparser::sym_func>& functions);
-
-    void run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point);
-
-    uint32_t get_added_size() const;
-
-    // Functions that were not skipped (no jumptable) after analysis
-    uint32_t get_flattened_function_count() const;
-
     struct instruction_t {
         int inst_id;
         int func_id;
@@ -143,4 +103,58 @@ public:
         bool has_jumptables = false;
         bool was_flattened = false;   // actually achieved, set by apply_control_flow_flattening
     };
+
+private:
+
+    std::vector<function_t> functions;
+
+    uint32_t total_size_used;
+
+    bool find_inst_at_dst(uint64_t dst, instruction_t** instptr, function_t** funcptr);
+
+    void remove_jumptables();
+
+    bool analyze_functions();
+
+    void relocate(PIMAGE_SECTION_HEADER new_section);
+
+    bool find_instruction_by_id(int funcid, int instid, instruction_t* inst) const;
+
+    static void rebuild_inst_id_index(function_t& func);
+
+    // Single widening pass. Returns false on a hard error; sets *out_widened when
+    // it rewrote a branch, in which case the caller must run it again.
+    bool fix_relative_jmps(function_t* func, bool* out_widened);
+
+    bool convert_relative_jmps();
+
+    bool apply_relocations(PIMAGE_SECTION_HEADER new_section);
+
+    bool write_relocated_bytes(const instruction_t& instruction) const;
+
+    void compile(PIMAGE_SECTION_HEADER new_section);
+
+    // Reverse translate generated machine code to instruction_t for further processing
+    std::vector<instruction_t> instructions_from_jit(uint8_t* code, uint32_t size);
+
+    // Apply control flow flattening technique to a function
+    bool apply_control_flow_flattening(std::vector<obfuscatecff::function_t>::iterator& func_iter);
+
+#ifdef _MSC_VER
+    __declspec(safebuffers)
+#endif
+    int custom_main(int argc, char* argv[]);
+
+public:
+    obfuscatecff(pe64* pe);
+
+    void create_functions(const std::vector<pdbparser::sym_func>& functions);
+
+    void run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point);
+
+    uint32_t get_added_size() const;
+
+    // Functions that were not skipped (no jumptable) after analysis
+    uint32_t get_flattened_function_count() const;
+
 };
