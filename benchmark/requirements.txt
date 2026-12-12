@@ -1,1 +1,16 @@
-angr
+# Pinned so benchmark numbers and the structural verifier are reproducible.
+# Regenerate with: pip install -U <pkg> && pip freeze | grep -i <pkg>
+
+# Static analysis: CFG metrics and the reverse-engineering-cost proxy
+angr==9.2.166
+
+# Disassembly: benchmark.py instruction/branch counts, and
+# binary_test/verify_pe.py branch-target checking
+capstone==5.0.7
+
+# Runtime benchmark: process timing and outlier statistics
+psutil==7.1.1
+
+# Reporting and plots
+pandas==2.3.3
+matplotlib==3.10.7

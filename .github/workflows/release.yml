@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Thai Son Dinh (sondt)
+#
+# Prebuilt binaries ship as release assets instead of being committed.
+# Committing them made every build output a permanent blob in the repository
+# history; a release asset can be replaced or deleted and never bloats a clone.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to attach the build to (must already exist)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build and attach binaries
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg/installed
+            ~/AppData/Local/vcpkg/archives
+          key: vcpkg-release-${{ runner.os }}-${{ hashFiles('.github/workflows/release.yml') }}
+          restore-keys: vcpkg-release-${{ runner.os }}-
+
+      - name: Set up vcpkg and dependencies
+        run: |
+          if (-not (Test-Path vcpkg)) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git
+          }
+          ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          ./vcpkg/vcpkg.exe install `
+            capstone:x64-windows `
+            keystone:x64-windows `
+            lief:x64-windows `
+            asmjit:x64-windows `
+            zydis:x64-windows
+          ./vcpkg/vcpkg.exe integrate install
+        shell: pwsh
+
+      - name: Build Release x64
+        run: msbuild ObfuGuard.sln /p:Configuration=Release /p:Platform=x64 /m
+        shell: pwsh
+
+      - name: Stage the distributable
+        id: stage
+        run: |
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $env:GITHUB_REF -replace '^refs/tags/', ''
+          } else {
+            '${{ inputs.tag }}'
+          }
+          $dist = "dist/ObfuGuard-$tag-win-x64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          # The tool plus the vcpkg DLLs it loads at runtime. The PDB is not
+          # shipped: it is a build artifact, not something users need.
+          Copy-Item "x64/Release/ObfuGuard.exe" $dist
+          Get-ChildItem "x64/Release/*.dll" | Copy-Item -Destination $dist
+          Copy-Item "ObfuGuard/blacklist_default.txt" $dist
+          Copy-Item "LICENSE", "README.md" $dist
+
+          Compress-Archive -Path "$dist/*" -DestinationPath "dist/ObfuGuard-$tag-win-x64.zip" -Force
+          "archive=dist/ObfuGuard-$tag-win-x64.zip" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+        shell: pwsh
+
+      - name: Publish checksum
+        run: |
+          $hash = (Get-FileHash '${{ steps.stage.outputs.archive }}' -Algorithm SHA256).Hash
+          "$hash  $(Split-Path -Leaf '${{ steps.stage.outputs.archive }}')" |
+            Out-File -Encoding ascii 'dist/SHA256SUMS.txt'
+          Get-Content 'dist/SHA256SUMS.txt'
+        shell: pwsh
+
+      - name: Attach to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.stage.outputs.tag }}
+          files: |
+            ${{ steps.stage.outputs.archive }}
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true

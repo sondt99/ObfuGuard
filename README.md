@@ -71,6 +71,15 @@ Output: `x64\Release\ObfuGuard.exe` (plus dependency DLLs from vcpkg app-local c
 
 Full steps: [docs/installation.md](docs/installation.md).
 
+### Prebuilt binaries
+
+Build output is **not committed**. Each tagged release carries a
+`ObfuGuard-<tag>-win-x64.zip` (tool + runtime DLLs + `blacklist_default.txt`)
+and a `SHA256SUMS.txt`, produced by
+[`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+> **Releases** → pick a tag → download the zip → verify the checksum.
+
 ---
 
 ## Quick start
@@ -129,7 +138,7 @@ Detailed walkthrough: [docs/user-guide.md](docs/user-guide.md).
 
 1. Discover and filter functions.  
 2. Disassemble with Zydis; split basic blocks.  
-3. Shuffle blocks; build a **dispatcher** using a state in `eax`/`rax` and `pushf`/`popf`.  
+3. Shuffle the dispatcher compare order; build a **dispatcher** using a state in `eax`/`rax` and `pushfq`/`popfq`.  
 4. Relocate flattened code into a new **`.0Cff`** section; leave `jmp` stubs in `.text`.  
 5. Optionally encode entry-point metadata for research entry-point tricks.
 
@@ -142,6 +151,36 @@ Detailed walkthrough: [docs/user-guide.md](docs/user-guide.md).
 5. **One** LIEF layout build for the batch (performance).
 
 Technical detail: [docs/control-flow-flattening.md](docs/control-flow-flattening.md), [docs/junk-code-injection.md](docs/junk-code-injection.md).
+
+---
+
+## Safety gates
+
+Moving compiled code is only sound when nothing else still points at where it
+used to be. Before either engine touches the image, two structural gates run:
+
+| Gate | Rejects | Why |
+|------|---------|-----|
+| **Unwind** | functions whose `UNWIND_INFO` cannot be honored at the new address | the x64 unwinder resolves RIP through `.pdata`; code with no entry is treated as a *leaf*, so any exception or stack walk crossing it unwinds a frame that is not one |
+| **Inbound branch** | functions branched into at a **non-entry** address | only the entry keeps a trampoline/stub; MSVC `/OPT:ICF` folds identical tails, so a sibling function can jump into the middle of a body that is about to be overwritten |
+
+Consequences differ per mode, because they move code differently:
+
+- **Junk/trampoline** copies the body verbatim, so prolog-only unwind data stays
+  valid for the copy — those functions are still eligible.
+- **CFF** rewrites the instruction stream, so prolog unwind codes describe code
+  that no longer exists — those functions are skipped.
+
+The CLI prints what was skipped and why. To disable the gates for research:
+
+```powershell
+$env:OBFUGUARD_UNWIND_POLICY = "permissive"
+```
+
+This restores the pre-gate behaviour and produces binaries that crash on any
+exception crossing a moved frame. See [CHANGELOG.md](CHANGELOG.md) for the
+measured coverage impact and the remaining gap (relocated code still carries no
+`RUNTIME_FUNCTION` entries of its own).
 
 ---
 
@@ -212,9 +251,14 @@ Architecture: [docs/architecture.md](docs/architecture.md).
 ```powershell
 cd binary_test
 # Optional: $env:OBFUGUARD_EXE = "D:\path\to\ObfuGuard.exe"
-python auto_test.py      # run CFF + junk on suite
-python match_check.py    # compare stdout vs original
+powershell -File build_tests.ps1   # rebuild corpus from source (needs MSVC)
+python auto_test.py                # run CFF + junk on suite
+python match_check.py              # exit code + stdout + stderr vs original
+python verify_pe.py --suite        # unwind coverage + branch-target safety
 ```
+
+`match_check.py` proves behaviour on the paths it executes; `verify_pe.py`
+proves structure the behavioural check cannot see. Run both.
 
 Paths are repo-relative; override with `OBFUGUARD_EXE`. Details: [docs/testing.md](docs/testing.md).
 
