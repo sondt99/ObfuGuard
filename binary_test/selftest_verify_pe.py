@@ -240,7 +240,52 @@ def main() -> int:
     run("replacement entry of wrong length rejected",
         prolog_relocated_wrong_length, failures)
 
-    # 9. A handler (UNW_FLAG_EHANDLER) is never relocatable: its scope table holds
+    # 9. A RIP-relative displacement that was NOT adjusted when the body moved.
+    #    This is what made a junk binary pass every other structural check and
+    #    still die with an access violation: the copy reads `delta` bytes away
+    #    from its operand. Capstone reports disp_size 2 for several SSE forms
+    #    whose encoded width is really 4, and gating the fixup on that skipped it.
+    def rip_relative(adjust: bool):
+        import struct as _s
+        fn, copy, data = 0x1000, 0x5000, 0x3000
+        orig_disp = data - (fn + 7)
+        copy_disp = data - (copy + 7) if adjust else orig_disp
+        body = lambda d: b"\x48\x8b\x05" + _s.pack("<i", d) + b"\xC3"
+        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 3
+        orig = [(".text", fn, body(orig_disp), CODE)]
+        obf = [(".text", fn, tramp, CODE), (".cp1", copy, body(copy_disp), CODE)]
+        return pair(orig, obf, [(fn, fn + 8, 0)], [(fn, fn + 8, 0)])
+
+    def rip_unadjusted():
+        res = rip_relative(adjust=False)
+        assert not res.ok, "an unadjusted RIP-relative displacement was accepted"
+        assert any("was not adjusted" in f for f in res.failures), res.failures
+    run("unadjusted RIP-relative displacement rejected", rip_unadjusted, failures)
+
+    def rip_adjusted():
+        res = rip_relative(adjust=True)
+        assert res.ok, f"a correctly adjusted copy was rejected: {res.failures}"
+    run("adjusted RIP-relative displacement accepted", rip_adjusted, failures)
+
+    # 11. A branch to a stub that has no RUNTIME_FUNCTION of its own but WAS
+    #    relocated: a jmp rel32 sits at its old entry and that is the correct
+    #    redirect. Must pass. Real junk output has three of these per binary.
+    def branch_to_trampoline():
+        import struct as _s
+        stub_rva = 0x1800
+        reloc_rva = 0x5000
+        rel = reloc_rva - (stub_rva + 5)
+        orig_text = bytearray(text) + bytearray(0x7C0) + bytearray(b"\x90" * 16)
+        obf_text = bytearray(orig_text)
+        obf_text[stub_rva - 0x1000: stub_rva - 0x1000 + 5] = b"\xE9" + _s.pack("<i", rel)
+        caller = b"\xE8" + _s.pack("<i", stub_rva - (reloc_rva + 5)) + b"\xC3"
+        orig = [(".text", 0x1000, bytes(orig_text), CODE)]
+        obf = [(".text", 0x1000, bytes(obf_text), CODE), (".stub1", reloc_rva, caller, CODE)]
+        res = pair(orig, obf, [(0x1000, 0x1041, 0)], [(0x1000, 0x1041, 0)])
+        assert res.ok, f"valid trampoline reported as destroyed: {res.failures}"
+    run("branch to a relocated stub's trampoline accepted", branch_to_trampoline, failures)
+
+    # 10. A handler (UNW_FLAG_EHANDLER) is never relocatable: its scope table holds
     #    RVAs of the original body.
     def handler_body_overwritten():
         xd, (rva,) = xdata_section([unwind_info(code_count=1, flags=0x1)])

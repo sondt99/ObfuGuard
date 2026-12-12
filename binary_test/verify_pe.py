@@ -332,10 +332,18 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
     # every relocated body into a single .0Cff, so one entry anywhere inside it made
     # the whole section look covered while dozens of frames were still bare.
     moves = recover_moves(orig, obf, entries, new_code) if new_code else {}
+    orig_class = {b: classify_unwind(orig, u) for b, _e, u in orig.runtime_functions()}
+
     missing = []
     wrong_size = []
     for old_rva, new_rva in sorted(moves.items()):
         if new_rva not in by_begin:
+            # A function that needed no unwind data at its old address needs none
+            # at its new one: for a leaf, the ABSENCE of an entry is the correct
+            # description of the frame. Demanding one for every relocated function
+            # flagged correctly relocated leaves.
+            if orig_class.get(old_rva) in ("none", "trivial"):
+                continue
             missing.append((old_rva, new_rva))
             continue
         old_b, old_e, _ = by_begin[old_rva] if old_rva in by_begin else (0, 0, 0)
@@ -445,6 +453,17 @@ def check_branch_targets(orig: PE, obf: PE, entries, res: Result) -> None:
     def classify(rva: int):
         """None if the target is fine, else a reason string."""
         a = obf.read_rva(rva, 1)
+        if a is not None and a[0] == 0xE9:
+            # A relocated function whose original body had NO RUNTIME_FUNCTION --
+            # an import thunk or any other leaf stub -- still gets a jmp rel32 at
+            # its old entry, and that IS the correct redirect. Skipping only
+            # targets that appear as a .pdata Begin missed exactly those, and
+            # reported three valid trampolines per binary as branches into junk.
+            tramp = obf.read_rva(rva, 5)
+            if tramp is not None:
+                rel = struct.unpack_from("<i", tramp, 1)[0]
+                if in_relocated(rva + 5 + rel):
+                    return None
         if a is None:
             # Not backed by raw data in the OBFUSCATED image at all: the branch
             # points into nothing. Previously this returned "fine".
@@ -496,6 +515,74 @@ def check_branch_targets(orig: PE, obf: PE, entries, res: Result) -> None:
         res.fail(f"... and {len(bad) - 10} more branches into destroyed or unmapped code")
 
 
+def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
+    """A relocated instruction must still reach the SAME absolute address.
+
+    Nothing else here covers this. The branch check verifies where control goes;
+    this verifies where *data* references go. A RIP-relative displacement that
+    was copied without adjustment points `new_rva - old_rva` bytes away from its
+    operand, which is an access violation at runtime and completely invisible to
+    a .pdata or branch-target audit -- exactly how a junk binary passed every
+    structural check and still crashed.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - RIP-relative check skipped")
+        return
+
+    new_code = relocated_sections(orig, obf)
+    if not new_code:
+        return
+    bases = {s["va"] for s in new_code}
+
+    # old entry RVA -> new RVA, read off the trampoline left behind.
+    moves = {}
+    for begin, _end, _u in orig.runtime_functions():
+        t = obf.read_rva(begin, 5)
+        if t and t[0] == 0xE9:
+            target = begin + 5 + struct.unpack_from("<i", t, 1)[0]
+            if target in bases:
+                moves[begin] = target
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+
+    def decode(pe: PE, rva: int, length: int):
+        buf = pe.read_rva(rva, length)
+        return list(md.disasm(buf, pe.image_base + rva)) if buf else []
+
+    sizes = {b: e - b for b, e, _u in orig.runtime_functions()}
+    checked = 0
+    bad = []
+    for old_rva, new_rva in sorted(moves.items()):
+        length = sizes.get(old_rva, 0)
+        if not length:
+            continue
+        before = decode(orig, old_rva, length)
+        after = decode(obf, new_rva, length)
+        if len(before) != len(after):
+            continue  # lengths must be preserved; a mismatch is reported elsewhere
+        for a, c in zip(before, after):
+            if a.mnemonic != c.mnemonic or a.size != c.size:
+                continue
+            for ao, co in zip(a.operands, c.operands):
+                if ao.type != capstone.CS_OP_MEM or ao.mem.base != capstone.x86.X86_REG_RIP:
+                    continue
+                checked += 1
+                want = a.address + a.size + ao.mem.disp - orig.image_base
+                got = c.address + c.size + co.mem.disp - obf.image_base
+                if want != got:
+                    bad.append((old_rva, new_rva, a.address - orig.image_base,
+                                a.mnemonic, want, got))
+
+    res.note(f"RIP-relative operands re-checked in relocated code: {checked}")
+    for old_rva, new_rva, src, mn, want, got in bad[:10]:
+        res.fail(f"function {old_rva:#x} moved to {new_rva:#x}: `{mn}` at original RVA "
+                 f"{src:#x} referenced {want:#x} but its copy references {got:#x} "
+                 f"(off by {got - want:+#x}); the displacement was not adjusted")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more unadjusted RIP-relative displacements")
+
+
 def verify_pair(original: Path, obfuscated: Path) -> Result:
     res = Result()
     try:
@@ -509,6 +596,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     entries = check_pdata(obf, res)
     check_unwind_coverage(orig, obf, entries, res)
     check_branch_targets(orig, obf, entries, res)
+    check_rip_targets(orig, obf, entries, res)
     return res
 
 
