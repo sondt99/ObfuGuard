@@ -31,11 +31,17 @@ IMAGE_SCN_MEM_READ = 0x40000000
 IMAGE_SCN_CNT_CODE = 0x00000020
 
 
-def build_pe(sections, pdata_entries, tmp: Path) -> Path:
-    """Write a minimal PE32+ whose EXCEPTION directory holds `pdata_entries`.
+def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None) -> Path:
+    """Write a minimal PE32+ whose EXCEPTION directory holds a RUNTIME_FUNCTION table.
 
-    `sections` is a list of (name, rva, bytes, characteristics). A `.pdata`
-    section holding the table is appended automatically.
+    `sections` is a list of (name, rva, bytes, characteristics).
+
+    `pdata_entries` goes into `.pdata`. When `rebuilt_entries` is given it goes
+    into an additional `.0Pdata` section and the directory points THERE, with
+    `.pdata` left holding its original bytes -- which is exactly what
+    pdata_builder does to a real binary. Writing the new table over `.pdata`
+    instead would be a fiction, and one that check_untouched_sections would
+    rightly flag.
     """
     def align(v, a):
         return (v + a - 1) // a * a
@@ -44,6 +50,13 @@ def build_pe(sections, pdata_entries, tmp: Path) -> Path:
     table = b"".join(struct.pack("<III", *e) for e in pdata_entries)
     pdata_rva = align(max(r + max(len(b), 1) for _n, r, b, _c in secs), SECTION_ALIGNMENT)
     secs.append((".pdata", pdata_rva, table, IMAGE_SCN_MEM_READ))
+
+    directory_rva, directory_len = pdata_rva, len(table)
+    if rebuilt_entries is not None:
+        rebuilt = b"".join(struct.pack("<III", *e) for e in rebuilt_entries)
+        rebuilt_rva = align(pdata_rva + max(len(table), 1), SECTION_ALIGNMENT)
+        secs.append((".0Pdata", rebuilt_rva, rebuilt, IMAGE_SCN_MEM_READ))
+        directory_rva, directory_len = rebuilt_rva, len(rebuilt)
 
     headers_size = align(0x40 + 0x18 + 0xF0 + 40 * len(secs), FILE_ALIGNMENT)
     raw = headers_size
@@ -70,8 +83,8 @@ def build_pe(sections, pdata_entries, tmp: Path) -> Path:
     struct.pack_into("<I", data, opt + 56, size_of_image)
     struct.pack_into("<I", data, opt + 60, headers_size)
     struct.pack_into("<I", data, opt + 108, 16)                        # NumberOfRvaAndSizes
-    if table:
-        struct.pack_into("<II", data, opt + 112 + 3 * 8, pdata_rva, len(table))
+    if directory_len:
+        struct.pack_into("<II", data, opt + 112 + 3 * 8, directory_rva, directory_len)
 
     table_off = opt + 0xF0
     for i, (name, rva, body, chars, praw, rsize) in enumerate(laid):
@@ -132,7 +145,13 @@ def main() -> int:
 
     def pair(orig_secs, obf_secs, orig_pdata, obf_pdata):
         a = build_pe(orig_secs, orig_pdata, tmp)
-        b = build_pe(obf_secs, obf_pdata, tmp)
+        # When the obfuscated table differs it lives in .0Pdata, with .pdata
+        # untouched -- the real layout. Overwriting .pdata would model something
+        # the tool never does.
+        if obf_pdata == orig_pdata:
+            b = build_pe(obf_secs, obf_pdata, tmp)
+        else:
+            b = build_pe(obf_secs, orig_pdata, tmp, rebuilt_entries=obf_pdata)
         return verify_pe.verify_pair(a, b)
 
     print("verify_pe.py self-test")
@@ -240,7 +259,37 @@ def main() -> int:
     run("replacement entry of wrong length rejected",
         prolog_relocated_wrong_length, failures)
 
-    # 9. A RIP-relative displacement that was NOT adjusted when the body moved.
+    # 9. A byte changed in a section that is not .text. This is what made a junk
+    #    binary pass every code-level invariant and still die: the PE writer
+    #    rewrote the CodeView record and the replacement ran past the old one,
+    #    over live .rdata including the CRT's power-of-ten table.
+    rodata = bytes(range(256)) * 2
+
+    def section_damage(touch_rdata: bool):
+        ro_orig = rodata
+        ro_obf = (bytearray(rodata))
+        if touch_rdata:
+            ro_obf[0x40:0x50] = b"RSDS" + b"D:\\a\\path" + b"\x00\x00"
+        obf_text = bytearray(text)
+        obf_text[0] = 0xCC           # .text is always allowed to differ
+        orig = [(".text", 0x1000, text, CODE),
+                (".rdata", 0x3000, ro_orig, IMAGE_SCN_MEM_READ)]
+        obf = [(".text", 0x1000, bytes(obf_text), CODE),
+               (".rdata", 0x3000, bytes(ro_obf), IMAGE_SCN_MEM_READ)]
+        return pair(orig, obf, [(0x1000, 0x1041, 0)], [(0x1000, 0x1041, 0)])
+
+    def rdata_damaged():
+        res = section_damage(touch_rdata=True)
+        assert not res.ok, "a modified .rdata was accepted"
+        assert any("bytes were modified" in f for f in res.failures), res.failures
+    run("modified .rdata rejected", rdata_damaged, failures)
+
+    def only_text_changed():
+        res = section_damage(touch_rdata=False)
+        assert res.ok, f"changing only .text was rejected: {res.failures}"
+    run("changing only .text accepted", only_text_changed, failures)
+
+    # 11. A RIP-relative displacement that was NOT adjusted when the body moved.
     #    This is what made a junk binary pass every other structural check and
     #    still die with an access violation: the copy reads `delta` bytes away
     #    from its operand. Capstone reports disp_size 2 for several SSE forms

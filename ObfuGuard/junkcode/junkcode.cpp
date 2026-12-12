@@ -1003,8 +1003,30 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         // false) is the only import-related control, and false is what this call
         // site always wanted -- we are only laying out new sections, not touching
         // the import table.
+        // Every one of these flags means "RECONSTRUCT this table". ObfuGuard adds
+        // sections and patches bytes; it never changes an import, an export, a
+        // resource, a relocation, the load config or the TLS directory, so
+        // asking LIEF to rebuild any of them is pure risk.
+        //
+        // `debug` in particular is how junk output was corrupting itself: with
+        // the default (true) LIEF rewrote the CodeView record, and on a build
+        // whose PDB path is longer than the original's -- D:\a\ObfuGuard\... on
+        // a CI runner, say -- the replacement spilled past the old record and
+        // over 771 bytes of live .rdata. Among the casualties was the CRT's
+        // power-of-ten table (10000, 100000, 1000000, ...) used to format
+        // integers, which is an access violation the moment anything prints a
+        // number. Nothing structural could see it: the relocated bodies were
+        // byte-perfect, every RIP target resolved correctly, every branch landed
+        // where it should, and the exception directory was sound. The damage was
+        // in a section the tool has no business writing to at all.
         LIEF::PE::Builder::config_t layout_config;
         layout_config.imports = false;
+        layout_config.exports = false;
+        layout_config.resources = false;
+        layout_config.relocations = false;
+        layout_config.load_configuration = false;
+        layout_config.tls = false;
+        layout_config.debug = false;
         LIEF::PE::Builder layout_builder(*binary_ptr, layout_config);
         try {
             layout_builder.build();
@@ -1335,8 +1357,17 @@ bool TrampolineInjector::save_pe(const std::string& output_path) {
     // Same LIEF 0.17 config-struct API as the layout build above. Imports are
     // left alone: junk mode relocates function bodies, it does not add or change
     // any import.
+    // Same reasoning as the layout build above: reconstruct nothing. In
+    // particular debug=false, or LIEF rewrites the CodeView record and can
+    // overrun live .rdata with the replacement PDB path.
     LIEF::PE::Builder::config_t build_config;
     build_config.imports = false;
+    build_config.exports = false;
+    build_config.resources = false;
+    build_config.relocations = false;
+    build_config.load_configuration = false;
+    build_config.tls = false;
+    build_config.debug = false;
     LIEF::PE::Builder builder(*binary_ptr, build_config);
 
     try {
