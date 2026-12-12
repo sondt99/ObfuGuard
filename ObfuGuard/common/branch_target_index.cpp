@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "branch_target_index.h"
+#include "../constants.h"
+
+#include "Zydis/Zydis.h"
+
+#include <algorithm>
+
+namespace ObfuGuard {
+namespace {
+
+// A branch we can resolve statically: direct, relative, immediate operand.
+[[nodiscard]] bool is_direct_relative_branch(const ZydisDecodedInstruction& info,
+                                             const ZydisDecodedOperand& op) {
+    if (info.meta.category != ZYDIS_CATEGORY_COND_BR &&
+        info.meta.category != ZYDIS_CATEGORY_UNCOND_BR &&
+        info.meta.category != ZYDIS_CATEGORY_CALL) {
+        return false;
+    }
+    // Indirect forms (`jmp rax`, `call [rip+x]`) have register/memory operands
+    // and cannot be resolved here -- they are handled by the jump-table guard.
+    return op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative;
+}
+
+} // namespace
+
+BranchTargetIndex::BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& functions) {
+    PIMAGE_NT_HEADERS nt = pe.get_nt();
+    if (!nt)
+        return;
+
+    std::vector<uint8_t>* buffer = pe.get_buffer();
+    if (!buffer)
+        return;
+
+    const uint8_t* image = buffer->data();
+    const std::size_t image_size = buffer->size();
+
+    PIMAGE_SECTION_HEADER text = pe.get_section(".text");
+    if (!text)
+        return;
+
+    const uint64_t text_start = text->VirtualAddress;
+    const uint64_t text_end =
+        text_start + (std::max)(text->Misc.VirtualSize, text->SizeOfRawData);
+
+    available_ = true;
+
+    for (const auto& fn : functions) {
+        if (fn.size < ObfuGuard::MIN_FUNCTION_SIZE)
+            continue;
+
+        const uint64_t begin = fn.rva;
+        const uint64_t end = begin + fn.size;
+
+        // Fail closed on anything that is not fully inside mapped .text.
+        if (end <= begin || begin < text_start || end > text_end || end > image_size)
+            continue;
+
+        uint32_t offset = 0;
+        while (offset < fn.size) {
+            ZydisDisassembledInstruction insn{};
+            // The instruction address is passed as an RVA, so Zydis resolves
+            // relative branch targets directly into RVA space.
+            if (!ZYAN_SUCCESS(ZydisDisassembleIntel(
+                    ZYDIS_MACHINE_MODE_LONG_64,
+                    static_cast<ZyanU64>(begin + offset),
+                    reinterpret_cast<const void*>(image + begin + offset),
+                    fn.size - offset,
+                    &insn))) {
+                // Undecodable byte (padding, data in code): stop scanning this
+                // function. Missing a few targets only costs coverage later,
+                // because every consumer of this index fails closed.
+                break;
+            }
+
+            if (insn.info.operand_count > 0 &&
+                is_direct_relative_branch(insn.info, insn.operands[0])) {
+                ZyanU64 absolute = 0;
+                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(
+                        &insn.info, &insn.operands[0],
+                        static_cast<ZyanU64>(begin + offset), &absolute))) {
+                    refs_.push_back(Ref{static_cast<uint32_t>(absolute), fn.rva});
+                }
+            }
+
+            if (insn.info.length == 0)
+                break;
+            offset += insn.info.length;
+        }
+    }
+
+    std::sort(refs_.begin(), refs_.end(), [](const Ref& a, const Ref& b) {
+        return a.target != b.target ? a.target < b.target : a.source < b.source;
+    });
+    refs_.erase(std::unique(refs_.begin(), refs_.end(),
+                            [](const Ref& a, const Ref& b) {
+                                return a.target == b.target && a.source == b.source;
+                            }),
+                refs_.end());
+}
+
+uint32_t BranchTargetIndex::first_external_source(uint32_t func_rva,
+                                                  uint32_t func_size) const {
+    if (func_size <= 1 || refs_.empty())
+        return 0;
+
+    const uint64_t limit = static_cast<uint64_t>(func_rva) + func_size;
+
+    // Entry targets are safe (the trampoline/stub lives there), so the range of
+    // interest is (func_rva, func_rva + func_size).
+    auto it = std::upper_bound(refs_.begin(), refs_.end(), func_rva,
+                               [](uint32_t value, const Ref& r) { return value < r.target; });
+
+    for (; it != refs_.end() && static_cast<uint64_t>(it->target) < limit; ++it) {
+        if (it->source != func_rva)
+            return it->source;
+    }
+    return 0;
+}
+
+bool BranchTargetIndex::has_external_inbound_target(uint32_t func_rva,
+                                                    uint32_t func_size) const {
+    return first_external_source(func_rva, func_size) != 0;
+}
+
+} // namespace ObfuGuard

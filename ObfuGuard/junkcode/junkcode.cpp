@@ -1,4 +1,7 @@
-﻿#include "junkcode.h"
+﻿// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "junkcode.h"
 #include "../constants.h"
 
 #include <iostream>
@@ -244,6 +247,21 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                             uint64_t old_instr_va = insn[0].address;
                             uint64_t old_target_va = old_instr_va + insn[0].size + original_relative_offset;
                             uint64_t new_instr_va = new_func_base_va + current_copied_offset;
+
+                            // Intra-function branch: the whole body is copied with
+                            // instruction lengths preserved, so source and target move
+                            // by the same delta and the displacement stays valid.
+                            // Rewriting it to the old absolute target would point back
+                            // into the original site, which create_trampoline fills with
+                            // junk -- that is a guaranteed crash on any long local jump.
+                            if (old_target_va >= original_func_va &&
+                                old_target_va < original_func_va + scan_limit) {
+                                relocated_code_buffer.insert(relocated_code_buffer.end(),
+                                                             instr_bytes.begin(), instr_bytes.end());
+                                current_copied_offset += insn[0].size;
+                                cs_free(insn, count);
+                                continue;
+                            }
 
                             int64_t new_relative_offset_64 = static_cast<int64_t>(old_target_va) - static_cast<int64_t>(new_instr_va + insn[0].size);
 
