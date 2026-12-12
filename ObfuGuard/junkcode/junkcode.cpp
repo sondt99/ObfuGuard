@@ -33,8 +33,27 @@ TrampolineInjector::~TrampolineInjector() {
 bool TrampolineInjector::ensure_disasm_engines() {
     if (!cs_ready_) {
         cs_mode mode = is_64_bit ? CS_MODE_64 : CS_MODE_32;
-        if (cs_open(CS_ARCH_X86, mode, &cs_handle_) != CS_ERR_OK) {
-            std::cerr << "Error: Failed to initialize Capstone." << std::endl;
+        const char* mode_name = is_64_bit ? "CS_MODE_64" : "CS_MODE_32";
+
+        const cs_err cs_status = cs_open(CS_ARCH_X86, mode, &cs_handle_);
+        if (cs_status != CS_ERR_OK) {
+            // The old message was the bare string "Failed to initialize Capstone",
+            // which distinguishes none of cs_open's failure modes -- CS_ERR_ARCH
+            // (this build has no x86), CS_ERR_MODE (mode rejected for the arch),
+            // CS_ERR_MEMSETUP (built with CAPSTONE_USE_SYS_DYN_MEM=OFF, so the
+            // caller must supply allocators first) and CS_ERR_MEM are four
+            // different problems with four different fixes. Report enough to tell
+            // them apart on the first failure rather than the third.
+            int major = 0, minor = 0;
+            cs_version(&major, &minor);
+            std::cerr << "Error: Failed to initialize Capstone: "
+                      << cs_strerror(cs_status) << " (code " << static_cast<int>(cs_status)
+                      << ", arch CS_ARCH_X86, mode " << mode_name
+                      << "; runtime library " << major << "." << minor
+                      << ", x86 support " << (cs_support(CS_ARCH_X86) ? "yes" : "NO")
+                      << ", diet build " << (cs_support(CS_SUPPORT_DIET) ? "yes" : "no")
+                      << ")." << std::endl;
+            cs_handle_ = 0;
             return false;
         }
         // Without detail, Capstone leaves insn[0].detail == nullptr and the
@@ -50,8 +69,13 @@ bool TrampolineInjector::ensure_disasm_engines() {
     }
     if (!ks_engine_) {
         ks_mode mode = is_64_bit ? KS_MODE_64 : KS_MODE_32;
-        if (ks_open(KS_ARCH_X86, mode, &ks_engine_) != KS_ERR_OK) {
-            std::cerr << "Error: Failed to initialize Keystone." << std::endl;
+        const ks_err ks_status = ks_open(KS_ARCH_X86, mode, &ks_engine_);
+        if (ks_status != KS_ERR_OK) {
+            std::cerr << "Error: Failed to initialize Keystone: "
+                      << ks_strerror(ks_status) << " (code " << static_cast<int>(ks_status)
+                      << ", arch KS_ARCH_X86, mode "
+                      << (is_64_bit ? "KS_MODE_64" : "KS_MODE_32") << ")." << std::endl;
+            ks_engine_ = nullptr;
             return false;
         }
     }
@@ -1142,7 +1166,7 @@ int JunkCodeManager::run_auto_injection_mode(const std::string& input_pe_path,
     std::cout << "Running auto-injection mode..." << std::endl;
 
     try {
-        // Filter functions: remove blacklisted and those with size < 6 (i.e. size > 5)
+        // Filter functions: remove blacklisted and those below MIN_FUNCTION_SIZE (5)
         std::vector<ObfuGuard::FunctionInfo> filtered = ObfuGuard::filter_functions(
             discovered_functions, input_pe_path, ObfuGuard::MIN_FUNCTION_SIZE);
 
