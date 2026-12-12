@@ -1,4 +1,7 @@
-﻿#include "func2rva.h" 
+﻿// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "func2rva.h" 
 #include "../pe/pe.h" 
 #include "../pdbparser/pdbparser.h" 
 

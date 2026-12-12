@@ -1,4 +1,7 @@
-﻿#pragma once
+﻿// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#pragma once
 #include "../pe/pe.h"
 #include "Zydis/Zydis.h"
 #include "../pdbparser/pdbparser.h"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #include "function_discovery.h"
 #include <stdexcept>
 #include <iostream>
