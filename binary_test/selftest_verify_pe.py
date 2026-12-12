@@ -213,7 +213,34 @@ def main() -> int:
         assert res.ok, f"leaf function relocation reported failures: {res.failures}"
     run("overwritten body with trivial unwind accepted", trivial_body_overwritten, failures)
 
-    # 7. A handler (UNW_FLAG_EHANDLER) is never relocatable: its scope table holds
+    # 7. The junk-mode SUCCESS case, which had no coverage at all: a prolog-unwind
+    #    function whose body was relocated and which got a replacement entry
+    #    {new_rva, new_rva + size, same UnwindInfoAddress}. Must pass. Without this
+    #    the exemption that recognises such an entry could be deleted outright and
+    #    every test still passed.
+    def prolog_body_relocated_with_entry():
+        xd, (rva,) = xdata_section([unwind_info(code_count=1)])
+        orig = [(".text", 0x1000, text, CODE), xd]
+        obf = [(".text", 0x1000, changed, CODE), (".main1", 0x5000, text, CODE), xd]
+        res = pair(orig, obf, [(0x1000, 0x1041, rva)],
+                   [(0x1000, 0x1041, rva), (0x5000, 0x5041, rva)])
+        assert res.ok, f"relocated-with-entry reported failures: {res.failures}"
+    run("relocated body WITH replacement entry accepted",
+        prolog_body_relocated_with_entry, failures)
+
+    # 8. The same shape but the replacement entry has the WRONG length, so it does
+    #    not describe the copy. Must fail.
+    def prolog_relocated_wrong_length():
+        xd, (rva,) = xdata_section([unwind_info(code_count=1)])
+        orig = [(".text", 0x1000, text, CODE), xd]
+        obf = [(".text", 0x1000, changed, CODE), (".main1", 0x5000, text, CODE), xd]
+        res = pair(orig, obf, [(0x1000, 0x1041, rva)],
+                   [(0x1000, 0x1041, rva), (0x5000, 0x5020, rva)])
+        assert not res.ok, "a replacement entry of the wrong length was accepted"
+    run("replacement entry of wrong length rejected",
+        prolog_relocated_wrong_length, failures)
+
+    # 9. A handler (UNW_FLAG_EHANDLER) is never relocatable: its scope table holds
     #    RVAs of the original body.
     def handler_body_overwritten():
         xd, (rva,) = xdata_section([unwind_info(code_count=1, flags=0x1)])

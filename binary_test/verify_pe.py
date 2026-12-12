@@ -370,6 +370,17 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
     # to functions that need no unwind data, and for a true leaf the ABSENCE of
     # an entry is the correct description. That rule failed every correctly
     # gated CFF binary.
+    # Identify a relocated copy by its ENTRY, not by finding its trampoline.
+    # pdata_builder emits exactly {new_rva, new_rva + size, original
+    # UnwindInfoAddress}, so an entry that is absent from the original table but
+    # carries this function's UnwindInfoAddress and its exact length IS the copy.
+    # recover_moves() only sees functions whose trampoline target is a section
+    # base, which under-counted by 10 of 68 on the first real junk output and
+    # reported all ten as damaged.
+    orig_entry_keys = {(b, e, u) for b, e, u in orig.runtime_functions()}
+    relocated_copies = {(u, e - b) for b, e, u in entries
+                        if (b, e, u) not in orig_entry_keys and u}
+
     damaged = []
     classes: dict[str, int] = {}
     for begin, end, unwind in orig.runtime_functions():
@@ -378,7 +389,9 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
         if cls in ("none", "trivial"):
             continue
         if begin in moves and moves[begin] in by_begin:
-            continue  # relocated with its own entry
+            continue  # relocated with its own entry (found via trampoline)
+        if (unwind, end - begin) in relocated_copies:
+            continue  # relocated with its own entry (found via unwind + length)
         probe = min(max(end - begin, 1), 64)
         a = obf.read_rva(begin, probe)
         b = orig.read_rva(begin, probe)
