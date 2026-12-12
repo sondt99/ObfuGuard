@@ -16,6 +16,7 @@
 #include <capstone/capstone.h>
 
 #include "../common/function_info.h"
+#include "../common/pdata_builder.h"
 #include "../constants.h"
 
 // Forward declaration
@@ -36,6 +37,9 @@ private:
     bool cs_ready_ = false;
     ks_engine* ks_engine_ = nullptr;
     bool verbose_ = false;
+    // old -> new RVA for every body this injector relocated; consumed by
+    // save_pe() to give the copies their own RUNTIME_FUNCTION entries.
+    std::vector<ObfuGuard::MovedFunction> moved_;
 
     void print_bytes(const std::string& prefix, const std::vector<uint8_t>& bytes);
     bool ensure_disasm_engines();

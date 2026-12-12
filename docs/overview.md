@@ -60,6 +60,11 @@ The safety gates reject functions that cannot be moved soundly regardless of
 their name or size — see [Safety gates](../README.md#safety-gates). They are the
 reason obfuscated coverage is lower than the filtered function count.
 
+Junk mode additionally rebuilds the exception directory after writing the
+output, so relocated bodies carry their own `RUNTIME_FUNCTION` entries. CFF
+cannot do this — flattening invalidates the prolog unwind codes — so it only
+accepts functions that need no unwind data at all.
+
 | Filter rule | Behavior |
 |-------------|----------|
 | Min size | Below ~5–6 bytes → skip (no room for `jmp rel32`) |

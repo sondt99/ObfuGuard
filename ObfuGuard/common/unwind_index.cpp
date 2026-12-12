@@ -230,8 +230,8 @@ bool junk_unwind_allows(const UnwindIndex& idx,
     case UnwindClass::Trivial:
     case UnwindClass::PrologOnly:
         // The body is copied byte-for-byte, so prolog codes stay valid for the
-        // copy. The caller must emit a RUNTIME_FUNCTION for the new range --
-        // see TrampolineInjector::rebuild_exception_directory().
+        // copy; ObfuGuard::rebuild_exception_directory() emits a matching
+        // RUNTIME_FUNCTION for the new range (see common/pdata_builder.h).
         return true;
     default:
         reason = to_string(cls);
