@@ -122,6 +122,9 @@
     <ClInclude Include="common\reloc_index.h">
       <Filter>Header Files\common</Filter>
     </ClInclude>
+    <ClInclude Include="common\pe_format.h">
+      <Filter>Header Files\common</Filter>
+    </ClInclude>
     <ClInclude Include="common\eligibility.h">
       <Filter>Header Files\common</Filter>
     </ClInclude>
