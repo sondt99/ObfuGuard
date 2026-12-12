@@ -83,7 +83,7 @@ After inserts, **`rebuild_inst_id_index`** runs so later fixups stay correct.
 When `run(section, obfuscate_entry_point=true)`:
 
 - Stores a transformed `AddressOfEntryPoint` at the start of the new section (XOR + rotate with PE header fields)  
-- Intended for research with a custom entry stub (`custom_main`); the default CLI still passes `true`  
+- Intended for research with a custom entry stub (`custom_main`). The CLI passes **`false`**: entry-point encoding stays off until that stub is wired (`main.cpp`, `obf.run(new_section, false)`)  
 
 ### 8. Save
 

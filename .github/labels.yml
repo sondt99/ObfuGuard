@@ -61,6 +61,10 @@
   color: "fef2c0"
   description: "Function-to-RVA resolver"
 
+- name: "component:common"
+  color: "b5e3d8"
+  description: "Shared modules: discovery, filtering, safety gates, .pdata rebuild"
+
 - name: "component:cli"
   color: "e6e6e6"
   description: "CLI / main entry point"

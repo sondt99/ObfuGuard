@@ -46,7 +46,7 @@ Shared filter: `ObfuGuard::filter_functions` / blacklist helpers.
 
 | Rule | Auto mode | Manual mode |
 |------|-----------|-------------|
-| Min size | ≥ 6 bytes | ≥ 5 bytes |
+| Min size | ≥ `MIN_FUNCTION_SIZE` (5) | ≥ `MIN_FUNCTION_SIZE` (5) |
 | Blacklist | Yes | Yes |
 | Sort | Size descending | User order (after filter) |
 
@@ -82,8 +82,13 @@ PE practically allows **96** sections. ObfuGuard keeps a safety margin:
 
 ```
 max_injectable = PE_MAX_SECTIONS - PE_SECTION_SAFETY_MARGIN
-                 - PE_RESERVED_SYSTEM_SECTIONS - current_sections
+                 - PE_RESERVED_SYSTEM_SECTIONS - PE_RESERVED_PDATA_SECTIONS
+                 - current_sections
 ```
+
+`PE_RESERVED_PDATA_SECTIONS` keeps one slot free for `.0Pdata`, the rebuilt
+exception directory appended after injection (`common/pdata_builder.h`). The
+budget is therefore `96 - 10 - 5 - 1 = 80` minus the sections already present.
 
 Auto/smart inject takes the top N functions that fit.
 
@@ -114,9 +119,11 @@ Capstone and Keystone engines are **reused** for the whole injector lifetime.
 
 At original VA (length = processed original size, capped by `MAX_TRAMPOLINE_PATCH_SIZE`):
 
-1. Random-length junk region (before)  
-2. **`E9` + rel32** to new body  
-3. Remaining space: junk / multi-byte NOPs  
+1. **`E9` + rel32** to the new body, at the function entry itself  
+2. Remaining bytes of the original body: junk / multi-byte NOPs  
+
+No junk is emitted *before* the jump: the entry has to stay flag-safe, so the
+trampoline is the first thing a caller executes (`junk_before_size = 0`).
 
 Junk patterns are self-canceling (e.g. `add r8, imm; sub r8, imm`, `rol`/`ror` pairs, `push`/`pop` pairs). Pool differs for 32-bit vs 64-bit.
 

@@ -87,7 +87,7 @@ body:
       value: |
         - OS: Windows 11 x64
         - Visual Studio: 2022 (v17.x)
-        - ObfuGuard version: v3.0
+        - ObfuGuard version: v4.2.0
         - Target binary arch: x64
         - Target binary compiler: MSVC
     validations:

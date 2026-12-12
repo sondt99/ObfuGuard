@@ -30,9 +30,10 @@ reaches, so a green `match_check.py` alone is not evidence of correctness.
 ```
 binary_test/
 ├── auto_test.py                # drive ObfuGuard over the corpus
-├── create_ObfuGuard_obfu.py    # produce .cff.exe / .junk.exe
+├── create_ObfuGuard_obfu.py    # self-obfuscation smoke test (the tool only)
 ├── match_check.py              # behavioural oracle
 ├── verify_pe.py                # structural verifier
+├── selftest_verify_pe.py       # self-test for the verifier (synthetic PEs)
 ├── build_tests.ps1             # rebuild the corpus from source (MSVC)
 ├── input.txt                   # shared stdin, used when a program has no inputs/
 ├── exception_throw/
@@ -119,7 +120,6 @@ python create_ObfuGuard_obfu.py
 | File | Purpose |
 |------|---------|
 | `test_no_pdb.exe` / `.cpp` | PE without usable PDB |
-| `heap_dbf` | Edge binary sample |
 
 ## Manual single-target test
 
@@ -199,11 +199,21 @@ Exit code is 0 only when every check passes.
 
 > The `.exe` files currently committed to the repository were produced by a
 > v4.0-era build and **fail** checks 3 and 4. Regenerate them with
-> `build_tests.ps1` + `create_ObfuGuard_obfu.py` before treating them as
-> reference output.
+> `build_tests.ps1` + `auto_test.py` before treating them as reference output.
+> `create_ObfuGuard_obfu.py` will not do it: that script obfuscates
+> `x64/Release/ObfuGuard.exe` itself and never walks `binary_test/`.
+>
+> Only `exception_throw`, `exception_nested` and `shared_tail` ship a `.cpp`, so
+> `build_tests.ps1` can rebuild just those three; the other 61 folders hold
+> `.exe` + `.pdb` with no source and cannot be regenerated from this repository.
+> Pass `--with-source` to `auto_test.py`, `match_check.py` and `verify_pe.py` to
+> restrict a run to the folders that can be rebuilt.
 
 ## Continuous integration
 
 `.github/workflows/ci.yml` builds the tool on `windows-latest` with vcpkg,
-rebuilds the corpus, obfuscates it, then runs `match_check.py` and
-`verify_pe.py`. A fast Linux job byte-compiles the harness on every push.
+rebuilds the test programs that have sources, obfuscates **those** with
+`auto_test.py --with-source`, then runs `match_check.py` and `verify_pe.py` over
+the same selection — so a gate can only ever judge output of that build, never
+the committed artifacts. A fast Linux job byte-compiles the harness and runs
+`selftest_verify_pe.py` on every push.
