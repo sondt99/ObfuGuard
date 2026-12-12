@@ -158,6 +158,9 @@
     <ClCompile Include="cfflattening\cfflattening.cpp" />
     <ClCompile Include="common\function_discovery.cpp" />
     <ClCompile Include="common\function_filter.cpp" />
+    <ClCompile Include="common\unwind_index.cpp" />
+    <ClCompile Include="common\branch_target_index.cpp" />
+    <ClCompile Include="common\eligibility.cpp" />
     <ClCompile Include="func2rva\func2rva.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="obfuscatecff\obfuscatecff.cpp" />
@@ -170,6 +173,9 @@
     <ClInclude Include="common\function_info.h" />
     <ClInclude Include="common\function_discovery.h" />
     <ClInclude Include="common\function_filter.h" />
+    <ClInclude Include="common\unwind_index.h" />
+    <ClInclude Include="common\branch_target_index.h" />
+    <ClInclude Include="common\eligibility.h" />
     <ClInclude Include="cfflattening\cfflattening.h" />
     <ClInclude Include="func2rva\func2rva.h" />
     <ClInclude Include="obfuscatecff\obfuscatecff.h" />

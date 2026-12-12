@@ -1,4 +1,7 @@
-﻿#include "obfuscatecff.h"
+﻿// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "obfuscatecff.h"
 #include "../constants.h"
 #include <iostream>
 #include <bit>
@@ -23,6 +26,15 @@ __forceinline int _strcmp(const char* s1, const char* s2)
 		s2++;
 	}
 	return *reinterpret_cast<const unsigned char*>(s1) - *reinterpret_cast<const unsigned char*>(s2);
+}
+
+namespace {
+	// Narrowing a branch displacement that does not fit the encoded field would
+	// silently redirect control flow to a wrong address. Flattening inserts
+	// dispatcher transitions between blocks, so originally-short jumps routinely
+	// outgrow rel8 -- these must fail, not truncate.
+	[[nodiscard]] inline bool fits_int8(int64_t v) noexcept { return v >= INT8_MIN && v <= INT8_MAX; }
+	[[nodiscard]] inline bool fits_int16(int64_t v) noexcept { return v >= INT16_MIN && v <= INT16_MAX; }
 }
 
 // Initialize obfuscatecff with pe64 object
@@ -98,6 +110,24 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& func
 			runtime_addresses.push_back(new_instruction.runtime_address);
 
 			new_function.inst_id_index[new_instruction.inst_id] = inst_index;
+		}
+
+		// Fail closed on partial decode. Zydis stops at the first undecodable
+		// byte (data in code, inline jump table, padding). Accepting a partial
+		// instruction list would flatten only the prefix while compile() still
+		// overwrites the *whole* PDB-reported body with padding, destroying the
+		// tail of the function.
+		if (offset != function.size) {
+			std::cerr << "Warning: skipping function '" << function.name
+				<< "' — decoded only " << offset << " of " << function.size
+				<< " bytes (undecodable byte at offset " << offset << ").\n";
+			// Drop the partial tracking entries: they carry this function's
+			// inst_index values but no func_id, so leaving them behind would
+			// let another function's branch resolve to a bogus target.
+			for (uint64_t addr : runtime_addresses)
+				this->runtime_addr_track.erase(addr);
+			// func_id is intentionally not reused; ids only have to be unique.
+			continue;
 		}
 
 		visited_rvas.insert(function.offset);
@@ -466,7 +496,13 @@ bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
 						switch (instruction_ptr->relative.size) {
 						case 8: {
 							uint64_t dst = instruction_ptr->runtime_address + *reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
-							*reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int8_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+							const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(instruction_ptr->relocated_address) - instruction_ptr->zyinstr.info.length;
+							if (!fits_int8(delta)) {
+								std::cerr << "Error [CFF]: rel8 branch displacement " << delta
+									<< " does not fit after relocation.\n";
+								return false;
+							}
+							*reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int8_t>(delta);
 							break;
 						}
 						case 16: {
@@ -495,12 +531,24 @@ bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
 
 						switch (instruction_ptr->relative.size) {
 						case 8: {
-							*reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int8_t>(inst.relocated_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+							const int64_t delta = static_cast<int64_t>(inst.relocated_address) - static_cast<int64_t>(instruction_ptr->relocated_address) - instruction_ptr->zyinstr.info.length;
+							if (!fits_int8(delta)) {
+								std::cerr << "Error [CFF]: rel8 branch to instruction " << instruction_ptr->relative.target_inst_id
+									<< " needs displacement " << delta << "; short form cannot encode it.\n";
+								return false;
+							}
+							*reinterpret_cast<int8_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int8_t>(delta);
 							break;
 						}
-						case 16:
-							*reinterpret_cast<int16_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int16_t>(inst.relocated_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);
+						case 16: {
+							const int64_t delta = static_cast<int64_t>(inst.relocated_address) - static_cast<int64_t>(instruction_ptr->relocated_address) - instruction_ptr->zyinstr.info.length;
+							if (!fits_int16(delta)) {
+								std::cerr << "Error [CFF]: rel16 branch displacement " << delta << " does not fit.\n";
+								return false;
+							}
+							*reinterpret_cast<int16_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int16_t>(delta);
 							break;
+						}
 						case 32: {
 							if (inst.is_first_instruction)
 								*reinterpret_cast<int32_t*>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) = static_cast<int32_t>(inst.runtime_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length);

@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #include <iostream>
 #include <string>
 #include <filesystem>
 #include <vector>
+#include <utility>
 #include <limits>
 #include <iomanip>
 #include <chrono>
@@ -20,6 +24,7 @@
 #include "common/function_discovery.h"
 #include "common/function_filter.h"
 #include "common/function_info.h"
+#include "common/eligibility.h"
 
 void print_banner() {
     std::cout << "========================================\n";
@@ -175,6 +180,17 @@ int mode_control_flow_flattening() {
             auto eligible = ObfuGuard::filter_functions(functions, binary_path, ObfuGuard::MIN_FUNCTION_SIZE);
             std::cout << "Eligible for CFF after filtering: " << eligible.size() << " function(s).\n";
 
+            // Structural safety gates: x64 unwind data and inbound non-entry branches.
+            // CFF rewrites the instruction stream, so prolog unwind codes cannot be
+            // carried over -- only frames that need no unwind data may be flattened.
+            {
+                auto gated = ObfuGuard::apply_safety_gates(
+                    eligible, binary_path, ObfuGuard::EngineMode::ControlFlowFlattening,
+                    ObfuGuard::unwind_policy_from_env());
+                ObfuGuard::print_eligibility_report(gated, ObfuGuard::EngineMode::ControlFlowFlattening);
+                eligible = std::move(gated.eligible);
+            }
+
             for (const auto& f : eligible) {
                 pdbparser::sym_func sf;
                 sf.offset = f.pdb_offset;
@@ -279,6 +295,22 @@ int mode_trampoline_junkcode() {
         }
 
         std::cout << "Discovered " << all_functions.size() << " functions from PDB.\n";
+
+        // Structural safety gates. Junk mode copies the body verbatim, so functions
+        // whose unwind info is prolog-only can still move; handler/chained data and
+        // inbound non-entry branches cannot be relocated and are rejected here.
+        {
+            auto gated = ObfuGuard::apply_safety_gates(
+                all_functions, input_pe_path, ObfuGuard::EngineMode::JunkTrampoline,
+                ObfuGuard::unwind_policy_from_env());
+            ObfuGuard::print_eligibility_report(gated, ObfuGuard::EngineMode::JunkTrampoline);
+            all_functions = std::move(gated.eligible);
+        }
+
+        if (all_functions.empty()) {
+            std::cerr << "Error: no functions remain after safety gates.\n";
+            return 1;
+        }
 
         // 3. Choose mode
         std::string mode_choice;

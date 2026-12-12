@@ -84,6 +84,15 @@
     <ClCompile Include="common\function_filter.cpp">
       <Filter>Source Files\common</Filter>
     </ClCompile>
+    <ClCompile Include="common\unwind_index.cpp">
+      <Filter>Source Files\common</Filter>
+    </ClCompile>
+    <ClCompile Include="common\branch_target_index.cpp">
+      <Filter>Source Files\common</Filter>
+    </ClCompile>
+    <ClCompile Include="common\eligibility.cpp">
+      <Filter>Source Files\common</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="constants.h">
@@ -96,6 +105,15 @@
       <Filter>Header Files\common</Filter>
     </ClInclude>
     <ClInclude Include="common\function_filter.h">
+      <Filter>Header Files\common</Filter>
+    </ClInclude>
+    <ClInclude Include="common\unwind_index.h">
+      <Filter>Header Files\common</Filter>
+    </ClInclude>
+    <ClInclude Include="common\branch_target_index.h">
+      <Filter>Header Files\common</Filter>
+    </ClInclude>
+    <ClInclude Include="common\eligibility.h">
       <Filter>Header Files\common</Filter>
     </ClInclude>
     <ClInclude Include="pe\pe.h">
