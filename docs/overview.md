@@ -51,7 +51,8 @@ Both modes share the same discovery path:
 PE path
   → ObfuGuard::FunctionDiscovery   (pe64 + pdbparser)
   → ObfuGuard::FunctionFilter      (min size, blacklist, optional file)
-  → ObfuGuard::apply_safety_gates  (unwind data, inbound branch targets)
+  → ObfuGuard::apply_safety_gates  (unwind data, inbound branches,
+                                    indirect jumps, base relocations)
   → mode-specific engine
   → output PE
 ```

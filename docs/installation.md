@@ -4,13 +4,38 @@
 
 | Requirement | Notes |
 |-------------|--------|
-| OS | Windows 10/11 **x64** |
+| OS | Windows 10/11 **x64** to build the full tool |
 | IDE / toolchain | **Visual Studio 2022** with *Desktop development with C++* |
 | Toolset | MSVC **v143**, C++20 |
 | Package manager | **[vcpkg](https://github.com/microsoft/vcpkg)** with VS integration |
 | SDK | Windows 10/11 SDK (DbgHelp) |
 
 Linux can host the repo and scripts, but **building and running `ObfuGuard.exe` requires Windows** (or a full Windows PE environment). Wine is not supported as a primary target.
+
+### Building the portable modules on Linux
+
+The whole tool is Windows-only, because the obfuscation engines link vcpkg
+libraries and PDB reading goes through DbgHelp. The PE machinery and the safety
+gates are not: PE structures are a *file format*, not an API, so
+`common/pe_format.h` supplies them off Windows and these compile with plain g++:
+
+```bash
+g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. \
+    ObfuGuard/pe/pe.cpp \
+    ObfuGuard/common/reloc_index.cpp \
+    ObfuGuard/common/unwind_index.cpp \
+    ObfuGuard/common/pdata_builder.cpp \
+    ObfuGuard/common/function_filter.cpp \
+    ObfuGuard/common/pdata_functions.cpp \
+    ObfuGuard/common/function_discovery.cpp
+```
+
+This is what the `portable-compile` CI job runs, and it finishes in seconds
+rather than the ten-plus minutes a Windows build with vcpkg takes. Use it for
+fast feedback while changing anything under `pe/` or `common/`.
+
+`pe_format.h` carries `static_assert`s on every PE structure size and offset it
+declares, so a layout mistake fails the build instead of mis-parsing binaries.
 
 ### Visual Studio 2022
 

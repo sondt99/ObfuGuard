@@ -2,13 +2,18 @@
 
 **Windows PE binary obfuscation tool** for research and software protection.
 
-ObfuGuard transforms compiled **64-bit** Portable Executable files at the machine-code level. It increases reverse-engineering cost while aiming to preserve program behavior. It needs a matching **PDB** for function discovery.
+ObfuGuard transforms compiled **64-bit** Portable Executable files at the machine-code level. It increases reverse-engineering cost while aiming to preserve program behavior.
+
+What separates it from a plain code mover is that it refuses to produce a binary it cannot keep **exception-safe**. Relocating compiled code silently invalidates the x64 unwind data that `.pdata` describes; ObfuGuard classifies every function's `UNWIND_INFO` first, skips what cannot be honoured at a new address, and rebuilds the exception directory so each relocated body keeps its own `RUNTIME_FUNCTION`.
+
+A matching **PDB** is preferred — it supplies function names, which the blacklist matches on. Without one, function boundaries are read from the exception directory instead, so a binary that ships no PDB can still be processed.
 
 | | |
 |---|---|
 | **Version** | 4.2.0 |
 | **License** | MIT |
-| **Platform** | Windows x64 (MSVC v143 / VS 2022) |
+| **Target** | Windows PE32+ (x64) |
+| **Build** | Windows: MSVC v143 / VS 2022. The PE machinery, safety gates and `.pdata` rebuild also compile on Linux with g++ (see [Installation](docs/installation.md)); the engines still need vcpkg libraries, and PDB reading still needs DbgHelp. |
 | **Author** | [sondt99](https://github.com/sondt99) |
 
 ---
@@ -157,12 +162,16 @@ Technical detail: [docs/control-flow-flattening.md](docs/control-flow-flattening
 ## Safety gates
 
 Moving compiled code is only sound when nothing else still points at where it
-used to be. Before either engine touches the image, two structural gates run:
+used to be. Before either engine touches the image, four structural gates run.
+None of them look at a function's name, so they work whether or not a PDB was
+available:
 
 | Gate | Rejects | Why |
 |------|---------|-----|
 | **Unwind** | functions whose `UNWIND_INFO` cannot be honored at the new address | the x64 unwinder resolves RIP through `.pdata`; code with no entry is treated as a *leaf*, so any exception or stack walk crossing it unwinds a frame that is not one |
 | **Inbound branch** | functions branched into at a **non-entry** address | only the entry keeps a trampoline/stub; MSVC `/OPT:ICF` folds identical tails, so a sibling function can jump into the middle of a body that is about to be overwritten |
+| **Indirect jump** | functions containing `jmp rax`, `jmp [table]` or a register tail call | the destination is computed at runtime from the original layout, and a `switch` table in `.rdata` still holds RVAs of blocks that are about to be filled with junk. Indirect `call` is allowed: it returns to the following instruction |
+| **Base relocation** | functions whose body contains a relocation site | the copy would keep preferred-base absolute addresses while the loader fixes up the original site, which is now junk. Measured across the test corpus: 2314 relocation sites, 1 inside executable code, **0 of 8781 functions rejected** — the gate is close to free |
 
 Consequences differ per mode, because they move code differently:
 

@@ -109,14 +109,25 @@ class BranchTargetIndex {
 public:
     BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& functions);
     bool available() const noexcept;   // false when nothing could be scanned
+    std::size_t reference_count() const noexcept;
     bool has_external_inbound_target(uint32_t func_rva, uint32_t func_size) const;
     uint32_t first_external_source(uint32_t func_rva, uint32_t func_size) const;
+    bool has_indirect_jump(uint32_t func_rva) const;
 };
 ```
 
-Catches functions branched into at a **non-entry** address — MSVC `/OPT:ICF` tail
-folding produces these. Indirect branches are out of scope and are handled by the
-jump-table gate in `obfuscatecff::remove_jumptables()`.
+Two gates from one scan of each function body.
+
+`has_external_inbound_target` catches functions branched into at a **non-entry**
+address — MSVC `/OPT:ICF` tail folding produces these.
+
+`has_indirect_jump` catches `jmp rax`, `jmp qword ptr [r9+rax*8]` and register
+tail calls, whose destination is computed at runtime from the original layout.
+Junk mode previously had no such gate at all — `obfuscatecff::remove_jumptables()`
+is CFF-only — so any function containing an MSVC x64 `switch` was relocated while
+its `.rdata` table still pointed at the junk-filled original blocks. Indirect
+`call` is deliberately **not** reported: it returns to the following instruction,
+so relocation does not invalidate it.
 
 #### `common/eligibility.h`
 
@@ -125,8 +136,10 @@ enum class EngineMode { ControlFlowFlattening, JunkTrampoline };
 
 struct EligibilityReport {
     std::vector<FunctionInfo> eligible;
-    std::size_t input_count, rejected_unwind, rejected_inbound;
-    bool unwind_index_available, unwind_index_malformed, branch_index_available;
+    std::size_t input_count;
+    std::size_t rejected_unwind, rejected_inbound, rejected_indirect, rejected_reloc;
+    bool unwind_index_available, unwind_index_malformed;
+    bool branch_index_available, reloc_index_available;
     std::vector<std::string> samples;
 };
 
@@ -136,6 +149,47 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>&,
                                      EngineMode, UnwindPolicy);
 void              print_eligibility_report(const EligibilityReport&, EngineMode);
 ```
+
+#### `common/reloc_index.h`
+
+```cpp
+class RelocIndex {
+public:
+    explicit RelocIndex(pe64& pe);
+    bool available() const noexcept;   // a base relocation table was parsed
+    bool malformed() const noexcept;   // present but unreadable -> reject under Safe
+    std::size_t size() const noexcept;
+    bool covers(uint32_t rva, uint32_t size) const;
+    uint32_t first_site(uint32_t rva, uint32_t size) const;
+};
+```
+
+Rejects any function whose body contains a relocation site: the copy would keep
+preferred-base absolute addresses while the loader fixes up the original, now
+junk-filled, site. Cloning the entries to `new_rva + (site - old_rva)` is the
+complete fix and is deferred; across the test corpus the gate rejects 0 of 8781
+functions, because x64 code addresses data RIP-relatively.
+
+#### `common/pdata_functions.h`
+
+```cpp
+std::vector<FunctionInfo> functions_from_pdata(pe64& pe);
+```
+
+Function discovery without a PDB. Every non-leaf x64 function has a
+`RUNTIME_FUNCTION` carrying `Begin` and `End`, which is address and size.
+Entries are deduped by start address keeping the largest range, so a
+catch/finally funclet never shadows its parent, and names are synthesised as
+`sub_<rva>` — which means name-based blacklisting is inert on this path.
+`FunctionDiscovery::names_are_real()` reports which source was used.
+
+#### `common/pe_format.h`
+
+PE32+ structures for compiling off Windows. Includes `<Windows.h>` on Windows;
+elsewhere declares `IMAGE_DOS_HEADER`, `IMAGE_NT_HEADERS64`,
+`IMAGE_SECTION_HEADER`, `IMAGE_BASE_RELOCATION` and friends from the PE/COFF
+specification, with `static_assert`s on every size and offset. Not an API
+shim — these are file-format layouts, identical whatever host parses them.
 
 #### `common/pdata_builder.h`
 
