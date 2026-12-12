@@ -99,9 +99,13 @@ jobs:
 
       - name: Install dependencies
         # LIEF dominates this step; the cache above is what keeps it tolerable.
+        # capstone[x86]: the vcpkg port declares NO default-features, so every
+        # architecture is opt-in. A plain capstone:x64-windows builds a library
+        # with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH --
+        # which is exactly how junk mode failed. keystone has no features at all.
         run: |
           ./vcpkg/vcpkg.exe install `
-            capstone:x64-windows `
+            capstone[x86]:x64-windows `
             keystone:x64-windows `
             lief:x64-windows `
             asmjit:x64-windows `

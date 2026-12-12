@@ -81,12 +81,37 @@ def build_pe(sections, pdata_entries, tmp: Path) -> Path:
         struct.pack_into("<I", data, off + 36, chars)
         data[praw:praw + len(body)] = body
 
-    out = tmp / f"synthetic_{abs(hash((tuple(pdata_entries), len(laid)))) & 0xFFFF:04x}.exe"
+    # A monotonic counter, NOT a hash of the inputs: two PEs that differ only in
+    # SECTION CONTENT hash the same, so the second write silently overwrote the
+    # first and the verifier was handed one file twice. That made every case
+    # whose original and obfuscated .pdata match -- exactly the cases that test
+    # body damage -- compare a binary against itself and pass for free.
+    build_pe.counter = getattr(build_pe, "counter", 0) + 1
+    out = tmp / f"synthetic_{build_pe.counter:03d}.exe"
     out.write_bytes(bytes(data))
     return out
 
 
 CODE = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+
+XDATA_RVA = 0x8000
+
+
+def unwind_info(code_count: int = 0, flags: int = 0) -> bytes:
+    """A minimal UNWIND_INFO: version 1, `code_count` unwind codes, `flags`."""
+    header = bytes([0x01 | (flags << 3), 0x04, code_count, 0x00])
+    padded = (code_count + 1) & ~1          # codes are padded to an even count
+    return header + b"\x00\x00" * padded
+
+
+def xdata_section(blocks):
+    """Lay `blocks` out at XDATA_RVA; returns (section_tuple, [rva per block])."""
+    body = b""
+    rvas = []
+    for b in blocks:
+        rvas.append(XDATA_RVA + len(body))
+        body += b
+    return (".xdata", XDATA_RVA, body, IMAGE_SCN_MEM_READ), rvas
 
 
 def run(name, fn, failures):
@@ -162,23 +187,41 @@ def main() -> int:
         assert not res.ok, "End past the section was accepted"
     run("End outside the section rejected", end_out_of_section, failures)
 
-    # 5. The headline case: a new executable section carrying code, with no entry.
-    def uncovered_section():
-        orig = [(".text", 0x1000, text, CODE)]
-        obf = [(".text", 0x1000, text, CODE), (".0Cff", 0x5000, text, CODE)]
-        res = pair(orig, obf, [(0x1000, 0x1041, 0)], [(0x1000, 0x1041, 0)])
-        assert not res.ok, "relocated section with no unwind entry was accepted"
-        assert any("RUNTIME_FUNCTION entries" in f for f in res.failures), res.failures
-    run("uncovered relocated section rejected", uncovered_section, failures)
+    # 5. The headline case: a function carrying PROLOG unwind codes whose body was
+    #    overwritten in place, with no replacement entry. Its UNWIND_INFO now
+    #    describes instructions that are gone -- this is what CFF must never do.
+    changed = bytes([0xCC]) * 0x40 + bytes([0xC3])
 
-    # 6. A relocated section that IS covered must not be flagged.
-    def covered_section():
-        orig = [(".text", 0x1000, text, CODE)]
-        obf = [(".text", 0x1000, text, CODE), (".0Cff", 0x5000, text, CODE)]
-        res = pair(orig, obf, [(0x1000, 0x1041, 0)],
-                   [(0x1000, 0x1041, 0), (0x5000, 0x5041, 0)])
-        assert res.ok, f"covered relocated section reported failures: {res.failures}"
-    run("covered relocated section accepted", covered_section, failures)
+    def prolog_body_overwritten():
+        xd, (rva,) = xdata_section([unwind_info(code_count=1)])
+        orig = [(".text", 0x1000, text, CODE), xd]
+        obf = [(".text", 0x1000, changed, CODE), (".0Cff", 0x5000, text, CODE), xd]
+        res = pair(orig, obf, [(0x1000, 0x1041, rva)], [(0x1000, 0x1041, rva)])
+        assert not res.ok, "overwritten body with prolog unwind codes was accepted"
+        assert any("no longer there" in f for f in res.failures), res.failures
+    run("overwritten body with prolog unwind rejected", prolog_body_overwritten, failures)
+
+    # 6. The same shape with TRIVIAL unwind data must pass. A true leaf needs no
+    #    entry at its new address, so the absence of one is correct, not a defect.
+    #    The old blanket "new section with zero entries fails" rule failed this --
+    #    i.e. it failed every correctly gated CFF binary.
+    def trivial_body_overwritten():
+        xd, (rva,) = xdata_section([unwind_info(code_count=0)])
+        orig = [(".text", 0x1000, text, CODE), xd]
+        obf = [(".text", 0x1000, changed, CODE), (".0Cff", 0x5000, text, CODE), xd]
+        res = pair(orig, obf, [(0x1000, 0x1041, rva)], [(0x1000, 0x1041, rva)])
+        assert res.ok, f"leaf function relocation reported failures: {res.failures}"
+    run("overwritten body with trivial unwind accepted", trivial_body_overwritten, failures)
+
+    # 7. A handler (UNW_FLAG_EHANDLER) is never relocatable: its scope table holds
+    #    RVAs of the original body.
+    def handler_body_overwritten():
+        xd, (rva,) = xdata_section([unwind_info(code_count=1, flags=0x1)])
+        orig = [(".text", 0x1000, text, CODE), xd]
+        obf = [(".text", 0x1000, changed, CODE), xd]
+        res = pair(orig, obf, [(0x1000, 0x1041, rva)], [(0x1000, 0x1041, rva)])
+        assert not res.ok, "overwritten body with an exception handler was accepted"
+    run("overwritten body with handler rejected", handler_body_overwritten, failures)
 
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
