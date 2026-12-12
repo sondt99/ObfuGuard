@@ -130,13 +130,22 @@ jobs:
           OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
         run: python auto_test.py --with-source
         shell: pwsh
+        # Keep going when one engine fails. The gates below are the only way to
+        # learn anything about the output that WAS produced, and a run that stops
+        # here throws that away -- when junk mode failed while CFF produced three
+        # valid binaries, neither gate ran and the whole 18-minute cycle taught us
+        # one line. The job still fails, at the end, via "Obfuscation result".
+        id: obfuscate
+        continue-on-error: true
 
       - name: Behavioural check (exit code + stdout + stderr)
+        if: always()
         working-directory: binary_test
         run: python match_check.py --verbose --with-source
         shell: pwsh
 
       - name: Structural check (unwind data + branch targets)
+        if: always()
         # This is the gate for the two defects a stdout comparison cannot see:
         # relocated code with no RUNTIME_FUNCTION entry, and branches into
         # bytes the obfuscator overwrote. No --allow-empty: a suite that discovers
@@ -152,6 +161,14 @@ jobs:
           OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
         run: python create_ObfuGuard_obfu.py
         shell: pwsh
+
+      - name: Obfuscation result
+        # Placed after the gates so their output is in the log either way.
+        if: always() && steps.obfuscate.outcome == 'failure'
+        run: |
+          echo "auto_test.py failed; see the 'Obfuscate' step above."
+          exit 1
+        shell: bash
 
       - name: Upload obfuscated artifacts on failure
         if: failure()
