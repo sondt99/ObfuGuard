@@ -3,6 +3,82 @@
 All notable changes to ObfuGuard are documented in this file.
 Format follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+> **Build status:** the C++ changes below were written and reviewed statically.
+> No MSVC/Windows SDK/vcpkg toolchain was available in the environment they were
+> authored in, so they have **not been compiled or run**. Build and run
+> `binary_test/match_check.py` plus `binary_test/verify_pe.py` before release.
+
+### Fixed (correctness)
+- **Junk: intra-function `rel32` branches were redirected into destroyed code.**
+  `get_and_relocate_original_function_code` recomputed every `E8`/`E9`
+  displacement to the *old* absolute target, including branches whose target is
+  inside the function being moved. Since `create_trampoline` fills the whole
+  original body with junk, every long local jump landed in junk. The body is
+  copied with instruction lengths preserved, so these displacements are now left
+  untouched (source and target move by the same delta).
+  Verified on the committed `ObfuGuard.junk.exe`: 2 of 73 direct branches in
+  relocated code pointed at overwritten bytes (`0xf5f9`, `0x42664`).
+- **CFF: partial decode no longer silently truncates a function.**
+  `create_functions` stopped at the first undecodable byte but `compile()` still
+  overwrote the whole PDB-reported body, destroying the tail. The function is now
+  skipped and its stale `runtime_addr_track` entries are removed.
+- **CFF: `rel8`/`rel16` displacements are range-checked.** They were narrowed with
+  `static_cast`, silently redirecting control flow when flattening pushed a
+  short jump out of range.
+
+### Added (safety gates)
+- `common/unwind_index.*` — parses `IMAGE_DIRECTORY_ENTRY_EXCEPTION` and
+  classifies each function's `UNWIND_INFO` (trivial / prolog-only / handler /
+  chained / malformed).
+- `common/branch_target_index.*` — records every direct branch target in known
+  code, so functions that are branched into at a **non-entry** address can be
+  rejected instead of corrupted (MSVC `/OPT:ICF` tail folding produces these).
+- `common/eligibility.*` — composes both gates per engine and reports what was
+  skipped and why.
+- Both modes now run the gates before touching the image. Measured impact on
+  `ObfuGuard.exe` (1357 unwind entries): only **1%** of functions are trivially
+  safe, while **58%** are prolog-only. CFF therefore rejects prolog-only
+  functions (flattening cannot carry prolog codes); junk mode accepts them
+  because the body is copied verbatim.
+- `OBFUGUARD_UNWIND_POLICY=permissive` restores the previous unchecked behaviour
+  for research use, with a warning.
+
+### Added (verification)
+- `binary_test/verify_pe.py` — structural verifier for produced binaries:
+  `.pdata` ordering/bounds, unwind coverage of relocated code, and direct
+  branches that land on overwritten bytes. This is the regression gate for the
+  two defects a stdout comparison cannot see.
+- `binary_test/build_tests.ps1` — rebuilds the test corpus from source with the
+  PDBs ObfuGuard needs. The corpus previously shipped as `.exe` only.
+- Test programs with sources: `exception_throw`, `exception_nested` (unwinding
+  and catch funclets) and `shared_tail` (ICF-folded tails, long local jumps).
+- `match_check.py` now compares **stderr** as well as stdout and exit code, runs
+  every input in a program's `inputs/` directory, and names Windows crash codes.
+- `.github/workflows/ci.yml` — Windows build + corpus build + behavioural and
+  structural checks; a fast Linux job byte-compiles the harness.
+
+### Known gaps
+- Relocated code still carries **no `RUNTIME_FUNCTION` entries**. The gates stop
+  unsafe functions from moving; they do not yet emit unwind data for the ones
+  that do. Emitting `{new_begin, new_end, original UnwindInfoAddress}` for
+  prolog-only functions is the follow-up that would restore junk-mode coverage.
+- The `.exe`/`.pdb` files committed under `binary_test/` and `x64/Release/` were
+  produced by a v4.0-era build and fail `verify_pe.py`. Regenerate them.
+
+### Repository hygiene
+- Untracked MSBuild intermediates (`ObfuGuard/x64/**`: `.tlog`, `.obj`,
+  `vc143.pdb`, 62 files), `ObfuGuard.vcxproj.user` and `binary_test/app.log`.
+- Removed `binary_exeption/heap_dbf`, a stray Linux ELF binary.
+- Rewrote `.gitignore`; it previously only listed an already-tracked path.
+  `x64/Release/` stays tracked on purpose (shipped tool + vcpkg DLLs).
+- Added SPDX/copyright headers to all 19 C++ sources (UTF-8 BOMs preserved).
+- Pinned `benchmark/requirements.txt` (was the single unversioned token `angr`).
+- Corrected stale `pushf`/`popf` references in `README.md`,
+  `docs/overview.md` and `docs/control-flow-flattening.md`; the engine has used
+  `PUSHFQ`/`POPFQ` since 4.2.0.
+
 ## [4.2.0] - 2026-08-10
 
 ### Fixed (multi-agent review follow-up)

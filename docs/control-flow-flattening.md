@@ -64,10 +64,10 @@ Per function (when `cff_flattening` is true and not jump-table):
 4. **Shuffle** blocks with a seeded RNG  
 5. Prepend dispatcher prologue:
    - `push rax`  
-   - `pushf` (16-bit form used in constants)  
+   - `pushfq` (opcode `0x9C`; full RFLAGS in long mode, not the 16-bit `pushf` form)  
    - `mov eax, 0` (initial state)  
-6. Emit per-block compare cascade: `cmp eax, block_id` / `jne` / `popf` / `pop rax` / `jmp body`  
-7. At block ends, emit transitions: `push rax` / `pushf` / `mov eax, next` / `jmp dispatcher`  
+6. Emit per-block compare cascade: `cmp eax, block_id` / `jne` / `popfq` / `pop rax` / `jmp body`  
+7. At block ends, emit transitions: `push rax` / `pushfq` / `mov eax, next` / `jmp dispatcher`  
 
 After inserts, **`rebuild_inst_id_index`** runs so later fixups stay correct.
 

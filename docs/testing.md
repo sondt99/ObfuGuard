@@ -8,18 +8,36 @@ ObfuGuard ships ~**60** small C++ programs under `binary_test/`, each with:
 - Matching `name.pdb`  
 - Prebuilt `name.cff.exe` / `name.junk.exe` (optional; regenerate with scripts)  
 
-Scripts automate obfuscation and **behavioral** comparison of stdout.
+Two independent checks run over the corpus:
 
-**Platform:** full runs need Windows + a built `ObfuGuard.exe`. Scripts themselves are plain Python 3.
+| Script | What it proves | What it cannot see |
+|--------|----------------|--------------------|
+| `match_check.py` | **Behaviour**: exit code + stdout + stderr match the original, on every input | Anything the executed path does not touch |
+| `verify_pe.py` | **Structure**: `.pdata` validity, unwind coverage of relocated code, branches into overwritten bytes | Whether the program computes the right answer |
+
+The structural check exists because the behavioural one is blind to the two
+defects that actually break obfuscated binaries in the field: relocated code
+with no `RUNTIME_FUNCTION` entry (fatal only when an exception or stack walk
+crosses it), and a branch that lands on a byte the obfuscator filled with junk
+(fatal only when that branch is taken). Both hide in code a smoke test never
+reaches, so a green `match_check.py` alone is not evidence of correctness.
+
+**Platform:** `match_check.py` needs Windows + a built `ObfuGuard.exe`.
+`verify_pe.py` is pure file analysis and runs anywhere (needs `capstone`).
 
 ## Layout
 
 ```
 binary_test/
-├── auto_test.py
-├── match_check.py
-├── create_ObfuGuard_obfu.py
-├── input.txt
+├── auto_test.py                # drive ObfuGuard over the corpus
+├── create_ObfuGuard_obfu.py    # produce .cff.exe / .junk.exe
+├── match_check.py              # behavioural oracle
+├── verify_pe.py                # structural verifier
+├── build_tests.ps1             # rebuild the corpus from source (MSVC)
+├── input.txt                   # shared stdin, used when a program has no inputs/
+├── exception_throw/
+│   ├── exception_throw.cpp     # source is committed for new programs
+│   └── exception_throw.exe     # produced by build_tests.ps1
 ├── helloworld/
 │   ├── helloworld.exe
 │   ├── helloworld.pdb
@@ -28,6 +46,10 @@ binary_test/
 ├── factorial/
 └── ... (~60 directories)
 ```
+
+> Older corpus directories ship `.exe` + `.pdb` only -- no source. Programs added
+> from now on commit their `.cpp` so the corpus can be rebuilt; run
+> `build_tests.ps1` to produce the `.exe`/`.pdb` pairs.
 
 ## Sample programs (real directories)
 
@@ -40,6 +62,18 @@ binary_test/
 | Patterns | `pyramid`, `draw_diamond`, `draw_rec`, `right_triangle` |
 | Control | `condition`, `switch_case`, `loop`, `functions`, `compare` |
 | Misc | `flip_coin`, `roll_dice`, `traffic_light`, `simple_struct`, `binary_CFF`, `binary_normal` |
+| **Regression targets** | `exception_throw`, `exception_nested`, `shared_tail` |
+
+### Regression targets
+
+These three exist to fail when the obfuscator breaks something a trivial console
+program would never notice:
+
+| Program | Exercises | Breaks when |
+|---------|-----------|-------------|
+| `exception_throw` | `throw` across three RAII frames | a moved function has no `RUNTIME_FUNCTION`, so unwinding treats it as a leaf |
+| `exception_nested` | nested handlers, rethrow, catch funclets | a catch funclet inside the parent's range is stranded by the move |
+| `shared_tail` | `/OPT:ICF`-folded tails, long local `jmp rel32` | a branch targets a non-entry address that was overwritten with junk |
 
 Full list: every subdirectory of `binary_test/` that contains a `.pdb`.
 
@@ -118,3 +152,58 @@ fc o.txt c.txt
 
 - [user-guide.md](user-guide.md)  
 - [benchmarking.md](benchmarking.md)  
+
+
+## Multiple inputs per program
+
+`match_check.py` runs each program once per input file:
+
+```
+binary_test/my_program/
+├── my_program.cpp
+├── my_program.exe
+└── inputs/
+    ├── 01_typical.txt
+    ├── 02_empty.txt
+    └── 03_error_path.txt
+```
+
+When a program has no `inputs/` directory the shared `binary_test/input.txt` is
+used. Adding an input that drives the *error* path is usually worth more than
+another happy-path case: that is where obfuscation damage hides.
+
+## Structural verification
+
+```powershell
+# one pair
+python verify_pe.py loop\loop.exe loop\loop.cff.exe
+
+# the whole corpus
+python verify_pe.py --suite
+```
+
+Checks performed:
+
+1. **PE structure** - section raw data within the file, `SizeOfImage` covers the
+   last section and is `SectionAlignment`-aligned.
+2. **`.pdata` validity** - entries sorted ascending by `Begin` (the unwinder
+   binary-searches the table), `End > Begin`, and both the entry and its
+   `UNWIND_INFO` mapped.
+3. **Unwind coverage** - every new executable section holding relocated code has
+   at least one `RUNTIME_FUNCTION` entry.
+4. **Branch targets** - no direct `E8`/`E9` branch in relocated code lands on a
+   byte that differs from the original image unless that address is a function
+   entry (where the trampoline/stub lives).
+
+Exit code is 0 only when every check passes.
+
+> The `.exe` files currently committed to the repository were produced by a
+> v4.0-era build and **fail** checks 3 and 4. Regenerate them with
+> `build_tests.ps1` + `create_ObfuGuard_obfu.py` before treating them as
+> reference output.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` builds the tool on `windows-latest` with vcpkg,
+rebuilds the corpus, obfuscates it, then runs `match_check.py` and
+`verify_pe.py`. A fast Linux job byte-compiles the harness on every push.
