@@ -29,6 +29,34 @@ Format follows [Semantic Versioning](https://semver.org/).
   The declaration is `static` again, defined beside `formatter`/`decoder` and
   reset per instance in the constructor body.
 
+- **`obfuscatecff.h` used `function_t` and `instruction_t` before declaring
+  them.** `std::vector<function_t> functions;` and every member declaration
+  taking an `instruction_t*` sat above the nested struct definitions. A member
+  function's parameter and return types are not in the class's complete-class
+  context — only bodies, default arguments and member initializers are — so this
+  is ill-formed, and it cascaded into roughly forty follow-on errors across
+  `obfuscatecff.cpp` and `cfflattening.cpp` (`C2511`, `C2671`, `C7732` …).
+  Confirmed pre-existing: CI run 48960636687, from before any of this work,
+  reports the identical `C2065: 'function_t': undeclared identifier` four lines
+  higher. The structs now sit above their first use.
+
+- **The LIEF `Builder` API in `junkcode.cpp` was two major versions stale.**
+  vcpkg installs 0.17.6, where there is no `Builder(Binary&)`, `build_imports()`
+  takes no argument, and `patch_imports()` does not exist at all. Replaced with
+  the 0.17 config struct at both call sites:
+
+  ```cpp
+  LIEF::PE::Builder::config_t cfg;
+  cfg.imports = false;                 // the only import-related control there is
+  LIEF::PE::Builder builder(*binary_ptr, cfg);
+  ```
+
+  `imports = false` is both the default and what both sites always wanted: junk
+  mode lays out new sections and never touches the import table.
+
+  Three independent compile blockers so far, each hiding the next. This is what
+  four months without a build looks like.
+
 ### Fixed (each mode was unusable in its own way)
 
 - **Junk mode aborted on the first function containing an outbound `call`.**
