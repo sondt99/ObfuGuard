@@ -211,9 +211,22 @@ Exit code is 0 only when every check passes.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` builds the tool on `windows-latest` with vcpkg,
-rebuilds the test programs that have sources, obfuscates **those** with
-`auto_test.py --with-source`, then runs `match_check.py` and `verify_pe.py` over
-the same selection — so a gate can only ever judge output of that build, never
-the committed artifacts. A fast Linux job byte-compiles the harness and runs
-`selftest_verify_pe.py` on every push.
+`.github/workflows/ci.yml` has three jobs that run on every push, fastest first.
+
+| Job | Runner | Time | What it proves |
+|-----|--------|------|----------------|
+| `harness` | Linux | ~15 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **14** cases, and the empty-suite gate really fails |
+| `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
+| `build` | Windows | ~13 min | the full tool builds with MSVC + vcpkg, the test programs build, both engines run, and both gates judge that output |
+
+The two Linux jobs exist because a 13-minute feedback loop is the wrong tool for
+a type error. Four of the five compile blockers found while this branch was
+being developed would have been caught by `portable-compile` in seconds.
+
+In the `build` job the obfuscation step is `continue-on-error` with a final
+"Obfuscation result" step that fails the job. That is deliberate: when one engine
+fails, the gates still run against whatever the other produced, so a red run
+still reports something about the output instead of stopping at the first error.
+
+Only folders holding `<name>/<name>.cpp` take part (`--with-source`), so a gate
+can only ever judge output of that same build, never the committed artifacts.

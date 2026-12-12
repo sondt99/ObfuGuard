@@ -10,15 +10,18 @@ ObfuGuard/
 │   ├── constants.h                 # Named limits and section names
 │   ├── blacklist_default.txt       # Optional blacklist seed file
 │   ├── common/
+│   │   ├── pe_format.h             # PE32+ layouts off Windows (+ size asserts)
 │   │   ├── function_info.h         # FunctionInfo { name, pdb_offset, rva, size }
-│   │   ├── function_discovery.*    # pe64 + pdbparser → FunctionInfo list
+│   │   ├── function_discovery.*    # PDB when available, else .pdata
+│   │   ├── pdata_functions.*       # function bounds from the exception directory
 │   │   ├── function_filter.*       # blacklist, size filter, interactive select
 │   │   ├── unwind_index.*          # .pdata/UNWIND_INFO classification + gates
-│   │   ├── branch_target_index.*   # who branches into a non-entry address
-│   │   ├── eligibility.*           # composes both gates per engine, reports why
+│   │   ├── branch_target_index.*   # inbound non-entry branches, indirect jumps
+│   │   ├── reloc_index.*           # base relocation sites inside function bodies
+│   │   ├── eligibility.*           # composes all four gates, reports what/why
 │   │   └── pdata_builder.*         # rebuilds the exception directory after junk
 │   ├── pe/                         # pe64: VA-mapped PE, create_section, save
-│   ├── pdbparser/                  # DbgHelp Sym* API
+│   ├── pdbparser/                  # DbgHelp Sym* API (Windows only)
 │   ├── obfuscatecff/               # CFF engine
 │   ├── cfflattening/               # Flatten algorithm + x86_opcodes
 │   ├── junkcode/                   # TrampolineInjector, JunkCodeManager

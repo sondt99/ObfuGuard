@@ -272,6 +272,38 @@ Format follows [Semantic Versioning](https://semver.org/).
   `g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=undefined,address`: clean, with
   each fixture producing a distinct deterministic result.
 
+### Changed (how the project describes itself)
+
+The GitHub About was the thesis title — "Research and Development of Software
+Protection Tool Based on Control Flow Obfuscation Techniques for PE Binary
+Files" — which no longer says what the tool does or what distinguishes it. It
+now reads:
+
+> Post-link obfuscator for Windows x64 PE binaries. Control-flow flattening and
+> junk/trampoline relocation, gated so relocated code stays exception-safe:
+> UNWIND_INFO is classified before anything moves, and .pdata is rebuilt for
+> every body that does.
+
+Topics gained `control-flow-flattening`, `software-protection`, `pe-file`,
+`x86-64`, `cpp20` and `exception-handling`.
+
+The docs were brought in line with the same three facts:
+- **Exception safety is the headline**, not a footnote. README and FAQ now lead
+  with it.
+- **A PDB is preferred, not required.** Both files previously stated flatly that
+  one is needed; boundaries now come from the exception directory otherwise.
+- **Four gates, not two.** The README table gains the indirect-jump and
+  base-relocation gates, each with why it exists, and notes that none of the
+  four look at a function's name — so they work on the no-PDB path too.
+
+Also: `installation.md` documents the Linux `portable-compile` route and what it
+does and does not cover; `testing.md` describes all three CI jobs with their
+runtimes and says why two of them are Linux; `architecture.md` lists all ten
+`common/` modules; and `api-reference.md` documents `reloc_index.h`,
+`pdata_functions.h`, `pe_format.h`, the new `BranchTargetIndex::has_indirect_jump`
+and the widened `EligibilityReport`. Every path and filename quoted across
+README, docs/ and SECURITY.md was checked to exist.
+
 ### Fixed (documentation that contradicted the code)
 
 Thirteen factual errors, each verified against the source: the junk-mode
