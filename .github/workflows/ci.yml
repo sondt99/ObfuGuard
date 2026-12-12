@@ -79,7 +79,8 @@ jobs:
                    ObfuGuard/common/pdata_builder.cpp \
                    ObfuGuard/common/function_filter.cpp \
                    ObfuGuard/common/pdata_functions.cpp \
-                   ObfuGuard/common/function_discovery.cpp; do
+                   ObfuGuard/common/function_discovery.cpp \
+                   ObfuGuard/func2rva/func2rva.cpp; do
             printf '%-46s' "$f"
             if g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. "$f"; then
               echo ok
