@@ -583,6 +583,58 @@ def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
         res.fail(f"... and {len(bad) - 10} more unadjusted RIP-relative displacements")
 
 
+# .text is where trampolines and overwritten bodies go, so it is expected to
+# differ. Nothing else is: ObfuGuard adds sections and patches code, it never
+# edits data.
+WRITABLE_SECTIONS = {".text"}
+
+
+def check_untouched_sections(orig: PE, obf: PE, res: Result) -> None:
+    """No original section except .text may have its bytes changed.
+
+    This exists because a junk binary once passed every other check here --
+    relocated bodies byte-identical to their originals, every RIP-relative
+    operand resolving correctly, every branch target intact, the exception
+    directory sound -- and still died with an access violation, because the PE
+    writer had rewritten the CodeView debug record and the replacement, built
+    from a longer PDB path, ran 771 bytes past the old one and over live
+    .rdata. One of the casualties was the CRT's power-of-ten table. Every
+    invariant about *code* held; the damage was in data the tool never meant to
+    write at all, and nothing was looking there.
+    """
+    by_name = {s["name"]: s for s in orig.sections}
+    damaged = []
+    for s in obf.sections:
+        t = by_name.get(s["name"])
+        if t is None or s["name"] in WRITABLE_SECTIONS:
+            continue
+        if t["rsize"] != s["rsize"]:
+            damaged.append((s["name"], -1, t["rsize"], s["rsize"]))
+            continue
+        n = t["rsize"]
+        if n == 0:
+            continue
+        a = orig.data[t["praw"]: t["praw"] + n]
+        b = obf.data[s["praw"]: s["praw"] + n]
+        if len(a) != n or len(b) != n or a == b:
+            continue
+        changed = sum(1 for x, y in zip(a, b) if x != y)
+        first = next(k for k in range(n) if a[k] != b[k])
+        damaged.append((s["name"], t["va"] + first, changed, n))
+
+    res.note(f"original sections compared: "
+             f"{sum(1 for s in obf.sections if s['name'] in by_name)}")
+
+    for name, rva, changed, total in damaged:
+        if rva < 0:
+            res.fail(f"section {name}: SizeOfRawData changed {changed:#x} -> {total:#x}; "
+                     f"the tool does not resize sections it did not create")
+        else:
+            res.fail(f"section {name}: {changed} of {total:#x} bytes were modified, "
+                     f"first at RVA {rva:#x}. Only .text may change -- anything else "
+                     f"means data the tool never meant to write was overwritten")
+
+
 def verify_pair(original: Path, obfuscated: Path) -> Result:
     res = Result()
     try:
@@ -597,6 +649,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_unwind_coverage(orig, obf, entries, res)
     check_branch_targets(orig, obf, entries, res)
     check_rip_targets(orig, obf, entries, res)
+    check_untouched_sections(orig, obf, res)
     return res
 
 
