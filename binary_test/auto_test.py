@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Automated ObfuGuard runner for all binaries under binary_test/."""
 
+import argparse
 import os
 import re
 import subprocess
@@ -72,6 +73,16 @@ def process_binary(binary_path: Path):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--only", nargs="+", metavar="NAME",
+                    help="obfuscate only these test folders")
+    ap.add_argument("--with-source", action="store_true",
+                    help="obfuscate only folders holding <name>/<name>.cpp, i.e. the "
+                         "ones build_tests.ps1 can rebuild. Use this in CI so the "
+                         "gates never run against committed artifacts from an older "
+                         "build, which they cannot reproduce and which always fail.")
+    args = ap.parse_args()
+
     print(f"ObfuGuard: {obfuguard_path}")
     print(f"Test root: {root_dir}")
 
@@ -80,9 +91,15 @@ def main():
         print("    Set OBFUGUARD_EXE or build x64/Release/ObfuGuard.exe")
         return 1
 
+    selected = 0
     for folder in sorted(root_dir.iterdir()):
         if not folder.is_dir():
             continue
+        if args.only and folder.name not in args.only:
+            continue
+        if args.with_source and not (folder / f"{folder.name}.cpp").is_file():
+            continue
+        selected += 1
 
         pdb_files = list(folder.glob("*.pdb"))
         if not pdb_files:
@@ -96,6 +113,10 @@ def main():
                 process_binary(exe_path)
             else:
                 print(f"[!] .exe not found for {pdb_file.name} in {folder.name}, skipping.")
+
+    if selected == 0:
+        print("\n[!] No test folder matched the selection; nothing was obfuscated.")
+        return 1
 
     print("\n========== SUMMARY ==========")
     print(f"[+] Success count : {success_count}")

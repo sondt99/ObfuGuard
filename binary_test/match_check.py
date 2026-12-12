@@ -192,6 +192,7 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="show the differing output on a mismatch")
+    ap.add_argument("--with-source", action="store_true", help="only test folders holding <name>/<name>.cpp, i.e. the ones build_tests.ps1 can rebuild. Use this in CI so the gate never runs against committed artifacts from an older build.")
     args = ap.parse_args()
 
     print(f"Test root: {SCRIPT_DIR}")
@@ -201,6 +202,8 @@ def main() -> int:
     same, diff, skipped, nd_ok = [], [], [], []
 
     for folder in sorted(p for p in SCRIPT_DIR.iterdir() if p.is_dir()):
+        if args.with_source and not (folder / f"{folder.name}.cpp").is_file():
+            continue
         candidates = [
             p for p in folder.glob("*.exe")
             if not p.name.endswith((".cff.exe", ".junk.exe"))
@@ -227,6 +230,10 @@ def main() -> int:
             same.append(original.name)
             if verdict == "nd":
                 nd_ok.append(original.name)
+
+    if not (same or diff or skipped):
+        print("\n[!] No test folder matched the selection; nothing was compared.")
+        return 1
 
     print("\n========== SUMMARY ==========")
     print(f"[+] Match    : {len(same)}")

@@ -31,18 +31,23 @@ jobs:
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ github.workspace }}/vcpkg/installed
-            ~/AppData/Local/vcpkg/archives
+          # Binary cache only -- see the matching comment in ci.yml. Caching
+          # vcpkg/installed recreated vcpkg/ on restore, which skipped the clone
+          # and then ran a bootstrap script that was not there.
+          path: ~/AppData/Local/vcpkg/archives
           key: vcpkg-release-${{ runner.os }}-${{ hashFiles('.github/workflows/release.yml') }}
           restore-keys: vcpkg-release-${{ runner.os }}-
 
       - name: Set up vcpkg and dependencies
         run: |
-          if (-not (Test-Path vcpkg)) {
-            git clone --depth 1 https://github.com/microsoft/vcpkg.git
+          # Gate on the bootstrap product, not the directory: whatever the cache
+          # restores must never be mistaken for a bootstrapped checkout.
+          if (-not (Test-Path vcpkg/vcpkg.exe)) {
+            if (-not (Test-Path vcpkg)) {
+              git clone --depth 1 https://github.com/microsoft/vcpkg.git
+            }
+            ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
           }
-          ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
           ./vcpkg/vcpkg.exe install `
             capstone:x64-windows `
             keystone:x64-windows `
