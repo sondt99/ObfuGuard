@@ -10,9 +10,17 @@ namespace ObfuGuard {
 namespace {
 
 // UNWIND_INFO is not declared in winnt.h; layout per the x64 ABI.
-constexpr uint8_t UNW_FLAG_EHANDLER = 0x1;
-constexpr uint8_t UNW_FLAG_UHANDLER = 0x2;
-constexpr uint8_t UNW_FLAG_CHAININFO = 0x4;
+//
+// The flag values, unlike the struct, *are* in winnt.h -- as the object-like
+// macros UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER and UNW_FLAG_CHAININFO, which
+// reach this translation unit through pe.h. Those spellings are therefore
+// unusable as declarators: the preprocessor rewrites them to their values
+// before the compiler sees them. Hence the distinct names below. Keeping our
+// own definitions rather than using the macros also keeps this file building
+// where winnt.h does not define them, since they sit behind an _AMD64_ guard.
+constexpr uint8_t UNWIND_FLAG_EHANDLER = 0x1;
+constexpr uint8_t UNWIND_FLAG_UHANDLER = 0x2;
+constexpr uint8_t UNWIND_FLAG_CHAININFO = 0x4;
 
 constexpr uint8_t UNWIND_INFO_HEADER_SIZE = 4;  // VersionFlags, SizeOfProlog, CountOfCodes, FrameRegisterOffset
 constexpr uint8_t UNWIND_CODE_SIZE = 2;
@@ -103,9 +111,9 @@ UnwindIndex::UnwindIndex(pe64& pe) {
                 e.cls = UnwindClass::Malformed;
             } else if (static_cast<std::size_t>(raw.unwind) + body_size > image_size) {
                 e.cls = UnwindClass::Malformed;
-            } else if (flags & UNW_FLAG_CHAININFO) {
+            } else if (flags & UNWIND_FLAG_CHAININFO) {
                 e.cls = UnwindClass::Chained;
-            } else if (flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) {
+            } else if (flags & (UNWIND_FLAG_EHANDLER | UNWIND_FLAG_UHANDLER)) {
                 e.cls = UnwindClass::Handler;
             } else if (code_count > 0) {
                 e.cls = UnwindClass::PrologOnly;
