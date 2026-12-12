@@ -70,6 +70,7 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
         BranchTargetIndex branches(analysis_pe, candidates);
 
         report.unwind_index_available = unwind.available();
+        report.unwind_index_malformed = unwind.malformed();
         report.branch_index_available = branches.available();
 
         report.eligible.reserve(candidates.size());
@@ -119,8 +120,19 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
               << report.eligible.size() << " of " << report.input_count
               << " function(s) remain.\n";
 
-    if (!report.unwind_index_available)
+    if (report.unwind_index_malformed) {
+        std::cout << "  note: exception directory is present but unreadable; "
+                     "every function is rejected under the Safe policy.\n";
+    } else if (!report.unwind_index_available) {
         std::cout << "  note: image has no exception directory; unwind gate inactive.\n";
+    }
+
+    if (!report.branch_index_available) {
+        // An index that scanned nothing passes every function. Say so rather than
+        // letting an empty rejection list read as "nothing to reject".
+        std::cout << "  note: no function bodies could be scanned for inbound "
+                     "branches; that gate is inactive.\n";
+    }
 
     if (report.rejected_unwind > 0) {
         std::cout << "  - " << report.rejected_unwind

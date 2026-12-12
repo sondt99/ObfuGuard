@@ -122,13 +122,30 @@ bool load_blacklist_file(const std::string& path) {
         g_file_loaded = true;
         std::cout << "Loaded " << loaded << " blacklist entries from: " << path << std::endl;
     }
-    return loaded > 0 || in.eof();
+    // Was `loaded > 0 || in.eof()`: a readable but empty or comment-only file
+    // returned true, so ensure_blacklist_loaded() stopped at that candidate and
+    // never tried the later, valid ones -- dropping an empty blacklist_default.txt
+    // into the CWD silently disabled the whole big-binary blacklist.
+    return loaded > 0;
 }
 
 void ensure_blacklist_loaded(const std::string& binary_path) {
     std::call_once(g_blacklist_init_flag, init_defaults);
 
-    if (g_file_loaded) return;
+    // g_file_loaded is only set when a file actually contributed entries, so in the
+    // common "no blacklist file anywhere" case this guard never fired and the whole
+    // candidate scan -- up to five exists() + is_regular_file() pairs plus a
+    // GetModuleFileNameA -- re-ran on every is_function_blacklisted() call, i.e.
+    // once per discovered function.
+    // Two flags, because the candidate list depends on whether a binary path was
+    // supplied: filter_functions() passes one, is_function_blacklisted() does not.
+    // Collapsing them into a single flag would let whichever call happened first
+    // suppress the other's candidates. At most two scans per run either way.
+    static bool g_scanned_with_path = false;
+    static bool g_scanned_without_path = false;
+    bool& scanned = binary_path.empty() ? g_scanned_without_path : g_scanned_with_path;
+    if (g_file_loaded || scanned) return;
+    scanned = true;
 
     // Candidate paths: CWD, next to target binary, and common relative locations
     std::vector<std::filesystem::path> candidates = {
@@ -253,7 +270,15 @@ bool select_functions_interactive(
     std::string input_str;
     while (true) {
         std::cout << "Select functions by No. (comma-separated, e.g., '1,3,5' or enter 0 to cancel): ";
-        if (!std::getline(std::cin, input_str) || input_str.empty()) {
+        if (!std::getline(std::cin, input_str)) {
+            // EOF (or a hard stream error) is not a retryable mistake: the stream
+            // cannot be reopened, so "ask again" spins forever. This is reachable
+            // whenever stdin is a pipe or a redirected file whose lines run out,
+            // which is exactly how the test harness and CI drive the tool.
+            std::cerr << "\nInput stream closed; aborting selection." << std::endl;
+            return false;
+        }
+        if (input_str.empty()) {
             std::cout << "Invalid input." << std::endl;
             continue;
         }

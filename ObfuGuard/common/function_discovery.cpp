@@ -17,11 +17,17 @@ FunctionDiscovery::FunctionDiscovery(const std::string& pe_path) {
     image_base_ = nt->OptionalHeader.ImageBase;
 
     PIMAGE_SECTION_HEADER text_section = pe_->get_section(".text");
-    if (text_section) {
-        text_section_rva_ = text_section->VirtualAddress;
-    } else {
-        std::cerr << "Warning: .text section not found in " << pe_path << std::endl;
+    if (!text_section) {
+        // Continuing left text_section_rva_ at 0, so every FunctionInfo.rva became
+        // the raw PDB offset -- values that land in the PE headers or .rdata, which
+        // filter_functions does not screen (it only looks at size and name) and
+        // which the engines then write trampolines into. Reachable for binaries
+        // linked with /MERGE:.text=.code or already packed.
+        throw std::runtime_error(
+            ".text section not found in " + pe_path +
+            "; function RVAs cannot be reconstructed from PDB offsets");
     }
+    text_section_rva_ = text_section->VirtualAddress;
 
     pdb_ = std::make_unique<pdbparser>(pe_.get());
     auto sym_functions = pdb_->parse_functions();
