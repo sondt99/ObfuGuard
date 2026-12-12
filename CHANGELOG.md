@@ -392,11 +392,11 @@ template still asking for "v3.0".
   stream, so prolog unwind codes describe code that no longer exists and no
   rewrite is possible. CFF therefore only accepts functions that need no unwind
   data (~1% of a typical binary). This is inherent to the technique, not a bug.
-- The `.exe`/`.pdb` files committed under `binary_test/` were produced by a
-  v4.0-era build and fail `verify_pe.py`. Regenerate them with
-  `build_tests.ps1` + `auto_test.py` (`create_ObfuGuard_obfu.py` is the
-  self-obfuscation smoke test and never touches `binary_test/`). Only three of
-  the 64 corpus folders ship a `.cpp`, so the rest cannot be rebuilt at all.
+- ~~The `.exe`/`.pdb` files committed under `binary_test/` cannot be rebuilt.~~
+  **Fixed.** All 63 corpus programs now ship a `.cpp`; the 240 committed
+  binaries (81 MB) are gone, and `build_tests.ps1` + `auto_test.py` reproduce
+  the whole corpus. (`create_ObfuGuard_obfu.py` is the self-obfuscation smoke
+  test and never touches `binary_test/`.)
 
 ### Repository hygiene
 - Untracked MSBuild intermediates (`ObfuGuard/x64/**`: `.tlog`, `.obj`,
