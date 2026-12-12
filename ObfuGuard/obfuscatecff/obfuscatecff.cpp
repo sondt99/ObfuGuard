@@ -739,9 +739,13 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 }
 
 uint32_t obfuscatecff::get_flattened_function_count() const {
+	// Counts functions that were actually flattened. The old version counted
+	// everything that was merely relocated (!has_jumptables && !instructions.empty()),
+	// so main.cpp's "no functions were flattened" guard passed, and the success
+	// line reported a number, for a run in which nothing was flattened at all.
 	uint32_t n = 0;
 	for (const auto& f : functions) {
-		if (!f.has_jumptables && !f.instructions.empty())
+		if (f.was_flattened)
 			++n;
 	}
 	return n;
@@ -767,7 +771,15 @@ void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_p
 			continue;
 
 		if (func->cff_flattening) {
-			this->apply_control_flow_flattening(func);
+			// The return value used to be discarded. apply_control_flow_flattening
+			// returns false for an empty instruction list and for an empty block
+			// list, so a function could silently fall through to verbatim
+			// relocation while still being counted as flattened.
+			func->was_flattened = this->apply_control_flow_flattening(func);
+			if (!func->was_flattened) {
+				std::cerr << "Warning: could not flatten '" << func->name
+					<< "'; it was relocated unchanged.\n";
+			}
 			// Inserts shift instruction indices — rebuild map before jump fixups
 			rebuild_inst_id_index(*func);
 		}

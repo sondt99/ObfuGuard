@@ -139,7 +139,8 @@ public:
             : func_id(func_id), name(name), offset(offset), size(size) {
         };
 
-        bool cff_flattening = true;
+        bool cff_flattening = true;   // requested
         bool has_jumptables = false;
+        bool was_flattened = false;   // actually achieved, set by apply_control_flow_flattening
     };
 };

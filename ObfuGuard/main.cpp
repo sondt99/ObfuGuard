@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <cstdint>
+#include <system_error>
 
 #include <windows.h>
 
@@ -199,8 +200,20 @@ int mode_control_flow_flattening() {
                 sf.obfuscate = true;
                 sf.cff_flattening = true;
                 sym_functions.push_back(sf);
-                // Checked accumulation (avoid uint32 wrap)
-                const uint64_t add = static_cast<uint64_t>(f.size) * 4ull + 256ull;
+                // Checked accumulation (avoid uint32 wrap).
+                //
+                // Flattening adds a 14-byte dispatcher entry per basic block plus a
+                // 12-byte transition per outgoing edge, and widens each rel8 jcc by
+                // 4. A function built from 2-byte conditional branches yields about
+                // size/2 blocks with up to two edges each, i.e. roughly 19x the
+                // original -- so the old 4x + 256 reservation tripped "flattened
+                // code exceeds reserved .0Cff section size" on realistic
+                // branch-dense input. The real block and edge counts are not known
+                // until analyze_functions() has run, which is after the section has
+                // to exist, so reserve for the worst case: unused reservation costs
+                // only file size, while under-reserving aborts the whole run.
+                const uint64_t add = static_cast<uint64_t>(f.size) *
+                    ObfuGuard::CFF_EXPANSION_FACTOR + 256ull;
                 if (estimated_section_bytes > UINT64_MAX - add)
                     throw std::runtime_error("CFF section size estimate overflow");
                 estimated_section_bytes += add;
@@ -239,8 +252,23 @@ int mode_control_flow_flattening() {
             return 1;
         }
 
+        // Write to a temporary first. save_to_disk() opens the final path directly
+        // and throws from a short write, which left a truncated but plausibly
+        // executable .cff.exe behind; and a failure earlier in the run left any
+        // .cff.exe from a previous run in place, one `return 1` away from being
+        // executed as if it were current. Junk mode is already atomic.
         std::string output = build_output_path(binary_path, ".cff");
-        pe.save_to_disk(output, new_section, obf.get_added_size());
+        const std::string staging = output + ".tmp";
+        std::error_code rm_ec;
+        std::filesystem::remove(staging, rm_ec);
+        try {
+            pe.save_to_disk(staging, new_section, obf.get_added_size());
+            std::filesystem::rename(staging, output);
+        }
+        catch (...) {
+            std::filesystem::remove(staging, rm_ec);
+            throw;
+        }
         std::cout << "\nSuccessfully control-flow-flattened "
             << obf.get_flattened_function_count() << " function(s)"
             << " (of " << sym_functions.size() << " eligible; jumptable funcs skipped).\n";
