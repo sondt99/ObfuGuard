@@ -52,6 +52,25 @@ function Initialize-MsvcEnvironment {
 
 Initialize-MsvcEnvironment
 
+# crash_addr.exe is a diagnostic, not a test target: it runs a binary as a
+# debuggee and prints where it faulted. An exit code says a binary crashed;
+# this says at which RVA, which is the difference between "it is broken" and
+# "it is broken here". Built with the toolchain already set up above.
+$crashSrc = Join-Path $root 'crash_addr.cpp'
+if (Test-Path $crashSrc) {
+    Push-Location $root
+    try {
+        & cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /Fe:crash_addr.exe /Fo:crash_addr.obj `
+            $crashSrc /link /SUBSYSTEM:CONSOLE | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "cl.exe exited with $LASTEXITCODE building crash_addr.cpp" }
+        Write-Host '[build] crash_addr (fault locator)'
+    }
+    finally {
+        Remove-Item -Path (Join-Path $root 'crash_addr.obj') -Force -ErrorAction SilentlyContinue
+        Pop-Location
+    }
+}
+
 $sources = Get-ChildItem -Path $root -Directory | ForEach-Object {
     $cpp = Join-Path $_.FullName ("{0}.cpp" -f $_.Name)
     if (Test-Path $cpp) { [pscustomobject]@{ Name = $_.Name; Dir = $_.FullName; Source = $cpp } }

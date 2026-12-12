@@ -33,6 +33,11 @@ __pycache__/
 .venv/
 venv/
 
+# Diagnostic built by build_tests.ps1, not a test fixture
+binary_test/crash_addr.exe
+binary_test/crash_addr.obj
+binary_test/crash_addr.pdb
+
 # ---- Runtime / scratch ----
 binary_test/app.log
 *.tmp
