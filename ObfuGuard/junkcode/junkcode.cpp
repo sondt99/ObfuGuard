@@ -371,9 +371,24 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                             }
                             int32_t new_disp = static_cast<int32_t>(new_disp64);
 
-                            if (insn[0].detail->x86.encoding.disp_offset > 0 && insn[0].detail->x86.encoding.disp_size == sizeof(int32_t)) {
-                                memcpy(instr_bytes.data() + insn[0].detail->x86.encoding.disp_offset, &new_disp, sizeof(int32_t));
+                            // x86-64 RIP-relative addressing is ModRM mod=00 r/m=101,
+                            // which ALWAYS encodes the displacement as disp32. Capstone's
+                            // encoding.disp_size reports the number of SIGNIFICANT bytes of
+                            // the value, not the encoded width: for `movdqa xmm, [rip+0x3e475]`
+                            // it says 2 while the instruction really carries four. Gating the
+                            // fixup on `disp_size == 4` therefore skipped it in silence --
+                            // 35 such operands in one test binary, 28 of them inside functions
+                            // that were relocated, each left pointing `delta` bytes away from
+                            // its data. That was the access violation junk output crashed with.
+                            const uint8_t disp_off = insn[0].detail->x86.encoding.disp_offset;
+                            if (disp_off == 0 ||
+                                static_cast<std::size_t>(disp_off) + sizeof(int32_t) > instr_bytes.size()) {
+                                std::cerr << "Error: cannot locate the RIP-relative displacement of the "
+                                    << "CALL/JMP at VA 0x" << std::hex << old_instr_va << std::dec << std::endl;
+                                cs_free(insn, count);
+                                return false;
                             }
+                            memcpy(instr_bytes.data() + disp_off, &new_disp, sizeof(int32_t));
                         }
                     }
                 }
@@ -398,13 +413,17 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                         }
                         int32_t new_disp = static_cast<int32_t>(new_disp64);
 
-                        if (insn[0].detail->x86.encoding.disp_offset > 0 && insn[0].detail->x86.encoding.disp_size > 0) {
-                            if ((insn[0].detail->x86.encoding.disp_offset + insn[0].detail->x86.encoding.disp_size) <= instr_bytes.size()) {
-                                if (insn[0].detail->x86.encoding.disp_size == sizeof(int32_t)) {
-                                    memcpy(instr_bytes.data() + insn[0].detail->x86.encoding.disp_offset, &new_disp, sizeof(int32_t));
-                                }
-                            }
+                        // Same disp32 rule as above; see the comment on the CALL/JMP path.
+                        const uint8_t disp_off = insn[0].detail->x86.encoding.disp_offset;
+                        if (disp_off == 0 ||
+                            static_cast<std::size_t>(disp_off) + sizeof(int32_t) > instr_bytes.size()) {
+                            std::cerr << "Error: cannot locate the RIP-relative displacement of "
+                                << insn[0].mnemonic << " at VA 0x" << std::hex << old_instr_va
+                                << std::dec << std::endl;
+                            cs_free(insn, count);
+                            return false;
                         }
+                        memcpy(instr_bytes.data() + disp_off, &new_disp, sizeof(int32_t));
                     }
                 }
             }
