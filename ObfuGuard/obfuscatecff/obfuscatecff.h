@@ -67,17 +67,22 @@ public:
 
         uint64_t location_of_data;
 
+        // Initialiser order follows DECLARATION order. It did not, and g++
+        // warned (-Wreorder) where MSVC said nothing: members are always
+        // initialised in declaration order regardless of how the list is
+        // written, so a list in a different order documents something the
+        // compiler is not doing.
         instruction_t()
             : inst_id(0),
             func_id(0),
             is_first_instruction(false),
             runtime_address(0),
             relocated_address(0),
+            zyinstr{},
             has_relative(false),
             isjmpcall(false),
-            location_of_data(0),
             relative{ 0, 0, 0, 0 },
-            zyinstr{} {
+            location_of_data(0) {
         }
 
         void load_relative_info(); // Get relative jump information from Zydis instruction
