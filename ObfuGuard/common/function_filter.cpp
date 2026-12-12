@@ -18,7 +18,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#if defined(_WIN32)
 #include <Windows.h>
+#else
+#include <unistd.h>
+#endif
 #endif
 
 namespace ObfuGuard {
@@ -160,13 +164,20 @@ void ensure_blacklist_loaded(const std::string& binary_path) {
         candidates.push_back(bp.parent_path() / "ObfuGuard" / "blacklist_default.txt");
     }
 
-#ifdef _WIN32
-    // Also try next to ObfuGuard.exe
+    // Also try next to the ObfuGuard executable itself.
+#if defined(_WIN32)
     {
         char mod[MAX_PATH] = {};
         if (GetModuleFileNameA(nullptr, mod, MAX_PATH) > 0) {
             candidates.push_back(std::filesystem::path(mod).parent_path() / "blacklist_default.txt");
         }
+    }
+#else
+    {
+        std::error_code ec;
+        auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec)
+            candidates.push_back(self.parent_path() / "blacklist_default.txt");
     }
 #endif
 

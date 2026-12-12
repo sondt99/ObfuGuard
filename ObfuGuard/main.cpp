@@ -14,7 +14,8 @@
 #include <cstdint>
 #include <system_error>
 
-#include <windows.h>
+// Only DWORD is needed here, and that is a PE/COFF type, not an API.
+#include "common/pe_format.h"
 
 #include "pe/pe.h"
 #include "pdbparser/pdbparser.h"

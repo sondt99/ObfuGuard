@@ -140,10 +140,14 @@ private:
     // Apply control flow flattening technique to a function
     bool apply_control_flow_flattening(std::vector<obfuscatecff::function_t>::iterator& func_iter);
 
-#ifdef _MSC_VER
+    // Entry-point stub for the (unwired) custom-entry research path. It reads
+    // the PEB through GS and uses MSVC intrinsics, because it is meant to run
+    // INSIDE a patched Windows x64 process rather than as part of ObfuGuard.
+    // MSVC-only by nature; it has no callers today.
+#if defined(_MSC_VER)
     __declspec(safebuffers)
-#endif
     int custom_main(int argc, char* argv[]);
+#endif
 
 public:
     obfuscatecff(pe64* pe);

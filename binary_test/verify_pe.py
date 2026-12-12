@@ -300,12 +300,22 @@ def recover_moves(orig: PE, obf: PE, entries, new_code):
         return {}
 
     claims: dict[int, list[int]] = {}
-    for begin, _end, _unwind in entries:
-        a = obf.read_rva(begin, 64)
-        b = orig.read_rva(begin, 64)
+    for begin, end, _unwind in entries:
+        # Scan this function and NOTHING ELSE. A fixed 59-byte window reads past
+        # the end of any function shorter than that and can pick up the next
+        # one's trampoline: a 0x11-byte function was credited with the jump that
+        # belonged to its neighbour 0x20 bytes later, and then reported as
+        # relocated-without-an-entry. A jmp rel32 needs five bytes, so the last
+        # offset worth testing is span - 5.
+        span = max(end - begin, 0)
+        if span < 5:
+            continue
+        probe = min(span, 64)
+        a = obf.read_rva(begin, probe)
+        b = orig.read_rva(begin, probe)
         if a is None or b is None or a == b:
             continue  # untouched function
-        for off in range(0, min(len(a), 59)):
+        for off in range(0, len(a) - 4):
             if a[off] != 0xE9:
                 continue
             (rel,) = struct.unpack_from("<i", a, off + 1)
