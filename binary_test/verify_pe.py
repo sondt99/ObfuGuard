@@ -240,6 +240,35 @@ def check_pdata(pe: PE, res: Result) -> list[tuple[int, int, int]]:
     return entries
 
 
+UNWIND_FLAG_EHANDLER = 0x1
+UNWIND_FLAG_UHANDLER = 0x2
+UNWIND_FLAG_CHAININFO = 0x4
+
+
+def classify_unwind(pe: PE, unwind_rva: int) -> str:
+    """Class of an UNWIND_INFO block; mirrors ObfuGuard/common/unwind_index.cpp.
+
+    'none'/'trivial' describe a frame the unwinder can handle with no help: no
+    entry at all, or an entry with no prolog codes and no handler. Everything
+    else encodes something about a specific instruction stream.
+    """
+    if not unwind_rva:
+        return "none"
+    hdr = pe.read_rva(unwind_rva, 4)
+    if hdr is None:
+        return "malformed"
+    version = hdr[0] & 0x07
+    flags = hdr[0] >> 3
+    code_count = hdr[2]
+    if version not in (1, 2):
+        return "malformed"
+    if flags & UNWIND_FLAG_CHAININFO:
+        return "chained"
+    if flags & (UNWIND_FLAG_EHANDLER | UNWIND_FLAG_UHANDLER):
+        return "handler"
+    return "prolog" if code_count > 0 else "trivial"
+
+
 def relocated_sections(orig: PE, obf: PE):
     """Executable regions of `obf` that are not present in the original image.
 
@@ -292,15 +321,17 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
     """Every function body that moved needs its own RUNTIME_FUNCTION entry."""
     new_code = relocated_sections(orig, obf)
     if not new_code:
+        # NOT a reason to stop: a body can be damaged in place without any new
+        # section at all, and returning here skipped the unwind-damage check
+        # entirely for that case. (Caught by selftest case 7.)
         res.note("no new executable sections")
-        return
 
     by_begin = {b: (b, e, u) for b, e, u in entries}
 
     # Per-function check. Counting entries per SECTION is not an oracle: CFF puts
     # every relocated body into a single .0Cff, so one entry anywhere inside it made
     # the whole section look covered while dozens of frames were still bare.
-    moves = recover_moves(orig, obf, entries, new_code)
+    moves = recover_moves(orig, obf, entries, new_code) if new_code else {}
     missing = []
     wrong_size = []
     for old_rva, new_rva in sorted(moves.items()):
@@ -327,8 +358,47 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
         res.fail(f"RUNTIME_FUNCTION at {new_rva:#x} covers {got:#x} bytes but the "
                  f"original body was {want:#x}")
 
-    # Section-level backstop for relocated code the trampoline scan cannot attribute
-    # (CFF rewrites the body instead of leaving a jump, so nothing is recovered there).
+    # The real invariant, and the one that does not need to know where anything
+    # went: a function carrying NON-TRIVIAL unwind data must not have been
+    # touched. Its UNWIND_INFO describes one specific instruction stream --
+    # flattening rewrites that stream in place, and no mode can rewrite prolog
+    # codes -- so the only safe outcomes are "left alone" or "moved with a new
+    # entry covering the copy", which is the junk-mode case handled above.
+    #
+    # This replaces a blanket "any new executable section with zero entries
+    # fails" rule, which was wrong: CFF's gate deliberately restricts flattening
+    # to functions that need no unwind data, and for a true leaf the ABSENCE of
+    # an entry is the correct description. That rule failed every correctly
+    # gated CFF binary.
+    damaged = []
+    classes: dict[str, int] = {}
+    for begin, end, unwind in orig.runtime_functions():
+        cls = classify_unwind(orig, unwind)
+        classes[cls] = classes.get(cls, 0) + 1
+        if cls in ("none", "trivial"):
+            continue
+        if begin in moves and moves[begin] in by_begin:
+            continue  # relocated with its own entry
+        probe = min(max(end - begin, 1), 64)
+        a = obf.read_rva(begin, probe)
+        b = orig.read_rva(begin, probe)
+        if a is None or b is None or a == b:
+            continue
+        damaged.append((begin, cls))
+
+    res.note("original unwind classes: " +
+             ", ".join(f"{k}={v}" for k, v in sorted(classes.items())))
+
+    for begin, cls in damaged[:10]:
+        res.fail(f"function at RVA {begin:#x} has {cls} unwind data but its body was "
+                 f"modified with no replacement RUNTIME_FUNCTION; its UNWIND_INFO now "
+                 f"describes instructions that are no longer there")
+    if len(damaged) > 10:
+        res.fail(f"... and {len(damaged) - 10} more functions with stale unwind data")
+
+    if not new_code:
+        return
+
     covered = 0
     uncovered = []
     for s in new_code:
@@ -338,15 +408,8 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
         if n == 0:
             uncovered.append(s)
 
-    res.note(f"relocated code sections: {len(new_code)}, unwind entries inside them: {covered}")
-
-    if uncovered and not missing:
-        sample = ", ".join(f"{s['name']}@{s['va']:#x}" for s in uncovered[:6])
-        more = f" (+{len(uncovered) - 6} more)" if len(uncovered) > 6 else ""
-        res.fail(
-            f"{len(uncovered)} of {len(new_code)} relocated code section(s) have 0 "
-            f"RUNTIME_FUNCTION entries: {sample}{more}. Any exception or stack walk "
-            f"through them unwinds a frame the OS believes is a leaf.")
+    res.note(f"relocated code sections: {len(new_code)}, unwind entries inside them: "
+             f"{covered}, sections with none: {len(uncovered)}")
 
 
 def check_branch_targets(orig: PE, obf: PE, entries, res: Result) -> None:
