@@ -84,7 +84,12 @@ pe64::pe64(std::string binary_path) {
 	if (section_table_end > temp_buffer.data() + temp_buffer.size())
 		throw std::runtime_error("PE section table is out of bounds!");
 
-	uint32_t headers_size = (std::min)(static_cast<uint32_t>(temp_buffer.size()), nt->OptionalHeader.SizeOfHeaders);
+	// Both arguments must be the SAME type: uint32_t is `unsigned int` on MSVC
+	// while SizeOfHeaders is DWORD (`unsigned long`), so template deduction for
+	// std::min fails outright (C2672). Every other min/max call in the codebase
+	// already compares like with like.
+	uint32_t headers_size = (std::min)(static_cast<uint32_t>(temp_buffer.size()),
+		static_cast<uint32_t>(nt->OptionalHeader.SizeOfHeaders));
 	if (headers_size > this->buffer.size())
 		headers_size = static_cast<uint32_t>(this->buffer.size());
 	memcpy(this->buffer.data(), temp_buffer.data(), headers_size);
@@ -240,7 +245,7 @@ PIMAGE_SECTION_HEADER pe64::create_section(std::string name, uint32_t size, uint
 	return &IMAGE_FIRST_SECTION(this->get_nt())[file_header_index];
 }
 
-void pe64::save_to_disk(std::string path, PIMAGE_SECTION_HEADER new_section, uint32_t total_size) {
+void pe64::save_to_disk(std::string output_path, PIMAGE_SECTION_HEADER new_section, uint32_t total_size) {
 
 	PIMAGE_NT_HEADERS nt = this->get_nt();
 	const uint32_t section_align = nt->OptionalHeader.SectionAlignment
@@ -284,7 +289,12 @@ void pe64::save_to_disk(std::string path, PIMAGE_SECTION_HEADER new_section, uin
 	// output file length. new_image_size holds the same value.
 	uint32_t write_size = (std::min)(static_cast<uint32_t>(this->buffer.size()), new_image_size);
 
-	std::ofstream file_stream(path.c_str(), std::ios_base::out | std::ios_base::binary);
+	// output_path, NOT the `path` member: that member holds the INPUT file this
+	// pe64 was loaded from. The parameter used to be called `path` and shadowed
+	// it (C4458), so this line happened to resolve to the parameter; renaming the
+	// parameter without fixing it here would have made the tool overwrite the
+	// user's original binary in place.
+	std::ofstream file_stream(output_path.c_str(), std::ios_base::out | std::ios_base::binary);
 	if (!file_stream)
 		throw std::runtime_error("couldn't open output binary!");
 
