@@ -1063,8 +1063,26 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         item.code_bytes.clear();
         if (!get_and_relocate_original_function_code(original_function_va, new_function_base_va,
                 item.code_bytes, item.original_processed_size, item.known_size)) {
-            // The section stays in the image but empty, and no trampoline is
-            // installed, so the original body is left untouched and still correct.
+            // No trampoline is installed, so the original body is left untouched
+            // and the program still behaves correctly.
+            //
+            // The section is NOT left as it was, though. Phase 1 filled it with a
+            // copy relocated against the function's OWN address -- byte-identical
+            // to the original, because that makes every displacement a no-op --
+            // purely so the section had a realistic size for the layout build.
+            // Leaving that copy behind strands a body whose every outbound branch
+            // still carries the original displacement, so each one resolves one
+            // relocation delta away from its target. Nothing reaches it (there is
+            // no trampoline), but it is a function-shaped blob of code that
+            // branches into the middle of unrelated sections, and the structural
+            // verifier is right to call that out. Blank it.
+            // item.code_bytes was cleared before the call and holds only whatever
+            // the failed attempt managed to append, so size it from what Phase 1
+            // actually wrote. 0xCC, not zeros: if anything ever does reach this
+            // section it should trap immediately instead of executing whatever
+            // `add [rax], al` leads to.
+            new_section_ptr->content(
+                std::vector<uint8_t>(item.original_processed_size, 0xCC));
             std::cerr << "  skip " << item.name << ": cannot relocate at its final address"
                 << std::endl;
             ++skipped;
