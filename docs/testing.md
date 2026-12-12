@@ -197,17 +197,23 @@ Checks performed:
 
 Exit code is 0 only when every check passes.
 
-> The `.exe` files currently committed to the repository were produced by a
-> v4.0-era build and **fail** checks 3 and 4. Regenerate them with
-> `build_tests.ps1` + `auto_test.py` before treating them as reference output.
-> `create_ObfuGuard_obfu.py` will not do it: that script obfuscates
+> **The corpus is built, not committed.** Every `binary_test/<name>/` holds
+> `<name>.cpp`; run `build_tests.ps1` to produce the `.exe` + `.pdb` pairs, then
+> `auto_test.py` to obfuscate them. No binary under `binary_test/` is tracked,
+> so what the gates judge is always output of the build in front of you.
+>
+> It was not always so: the repository used to ship 240 `.exe`/`.pdb` files
+> (81 MB) from a 2025 build, of which only three had sources. They failed the
+> structural checks, could not be regenerated, and nobody could say what they
+> were supposed to test. They are gone; the sources that replace them are
+> deterministic by construction, because `match_check.py` compares stdout.
+>
+> `create_ObfuGuard_obfu.py` does *not* build the corpus: it obfuscates
 > `x64/Release/ObfuGuard.exe` itself and never walks `binary_test/`.
 >
-> Only `exception_throw`, `exception_nested` and `shared_tail` ship a `.cpp`, so
-> `build_tests.ps1` can rebuild just those three; the other 61 folders hold
-> `.exe` + `.pdb` with no source and cannot be regenerated from this repository.
-> Pass `--with-source` to `auto_test.py`, `match_check.py` and `verify_pe.py` to
-> restrict a run to the folders that can be rebuilt.
+> `--with-source` on `auto_test.py`, `match_check.py` and `verify_pe.py`
+> restricts a run to folders that carry a source. It now matches everything,
+> and stays as the guard that keeps a gate from judging a stray binary.
 
 ## Continuous integration
 

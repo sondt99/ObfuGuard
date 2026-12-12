@@ -33,6 +33,16 @@ __pycache__/
 .venv/
 venv/
 
+# The regression corpus is BUILT, not committed. Every binary_test/<name>/
+# holds <name>.cpp and build_tests.ps1 produces the .exe + .pdb from it, so the
+# binaries are reproducible from this repository rather than being 85 MB of
+# artifacts nobody can regenerate. binary_exeption/ is deliberately exempt: its
+# binary exists precisely to be a PE with no usable PDB.
+binary_test/*/*.exe
+binary_test/*/*.pdb
+binary_test/*/*.ilk
+binary_test/*/*.obj
+
 # Diagnostic built by build_tests.ps1, not a test fixture
 binary_test/crash_addr.exe
 binary_test/crash_addr.obj
