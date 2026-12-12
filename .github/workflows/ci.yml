@@ -102,8 +102,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # restore + save rather than actions/cache, because that only writes the
+      # cache when the whole job succeeds. Building LIEF takes about five
+      # minutes, and a job that fails at the compile step after it would throw
+      # that away and pay it again on the next push -- which is exactly what
+      # happened while this job was being brought up.
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
@@ -119,6 +125,14 @@ jobs:
           ./vcpkg/vcpkg install --triplet x64-linux \
             'capstone[core,x86]' keystone lief asmjit zydis
         shell: bash
+
+      - name: Save vcpkg binary cache
+        # Deliberately not conditional on the build succeeding.
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
 
       - name: Configure and build
         run: |
