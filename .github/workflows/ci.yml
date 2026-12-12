@@ -175,13 +175,17 @@ jobs:
         continue-on-error: true
 
       - name: Behavioural check (exit code + stdout + stderr)
-        if: always()
+        # NOT always(): that also fires when the job is being CANCELLED, and the
+        # gates then run against a tree where nothing was built, reporting
+        # "nothing was compared" as if it were a finding. Run when obfuscation
+        # actually ran, pass or fail.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         working-directory: binary_test
         run: python match_check.py --verbose --with-source
         shell: pwsh
 
       - name: Structural check (unwind data + branch targets)
-        if: always()
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         # This is the gate for the two defects a stdout comparison cannot see:
         # relocated code with no RUNTIME_FUNCTION entry, and branches into
         # bytes the obfuscator overwrote. No --allow-empty: a suite that discovers
@@ -198,9 +202,36 @@ jobs:
         run: python create_ObfuGuard_obfu.py
         shell: pwsh
 
+      - name: Locate the fault when an obfuscated binary crashes
+        # Everything structural can pass on a binary that still dies: bodies
+        # byte-identical to their originals, every RIP-relative operand
+        # resolving to the same address, every branch target intact, every moved
+        # function carrying its RUNTIME_FUNCTION. At that point the only thing
+        # left to ask is where it faulted, so ask it.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        working-directory: binary_test
+        run: |
+          if (-not (Test-Path ./crash_addr.exe)) {
+            Write-Host 'crash_addr.exe was not built; skipping.'
+            exit 0
+          }
+          Get-ChildItem -Path (Join-Path . '*') -Directory | ForEach-Object {
+            if (-not (Test-Path (Join-Path $_.FullName ($_.Name + '.cpp')))) { return }
+            foreach ($suffix in '.cff.exe', '.junk.exe') {
+              $target = Join-Path $_.FullName ($_.Name + $suffix)
+              if (Test-Path $target) {
+                Write-Host "--- $($_.Name)$suffix"
+                Get-Content ../binary_test/input.txt -ErrorAction SilentlyContinue |
+                  & ./crash_addr.exe $target
+              }
+            }
+          }
+          exit 0
+        shell: pwsh
+
       - name: Obfuscation result
         # Placed after the gates so their output is in the log either way.
-        if: always() && steps.obfuscate.outcome == 'failure'
+        if: ${{ !cancelled() && steps.obfuscate.outcome == 'failure' }}
         run: |
           echo "auto_test.py failed; see the 'Obfuscate' step above."
           exit 1
