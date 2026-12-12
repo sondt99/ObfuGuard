@@ -78,6 +78,7 @@ jobs:
                    ObfuGuard/common/unwind_index.cpp \
                    ObfuGuard/common/pdata_builder.cpp \
                    ObfuGuard/common/function_filter.cpp \
+                   ObfuGuard/common/pdata_functions.cpp \
                    ObfuGuard/common/function_discovery.cpp; do
             printf '%-46s' "$f"
             if g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. "$f"; then

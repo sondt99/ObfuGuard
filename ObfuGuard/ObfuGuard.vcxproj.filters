@@ -93,6 +93,9 @@
     <ClCompile Include="common\reloc_index.cpp">
       <Filter>Source Files\common</Filter>
     </ClCompile>
+    <ClCompile Include="common\pdata_functions.cpp">
+      <Filter>Source Files\common</Filter>
+    </ClCompile>
     <ClCompile Include="common\eligibility.cpp">
       <Filter>Source Files\common</Filter>
     </ClCompile>
@@ -123,6 +126,9 @@
       <Filter>Header Files\common</Filter>
     </ClInclude>
     <ClInclude Include="common\pe_format.h">
+      <Filter>Header Files\common</Filter>
+    </ClInclude>
+    <ClInclude Include="common\pdata_functions.h">
       <Filter>Header Files\common</Filter>
     </ClInclude>
     <ClInclude Include="common\eligibility.h">
