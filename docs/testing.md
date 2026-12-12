@@ -221,13 +221,20 @@ Exit code is 0 only when every check passes.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
-| `harness` | Linux | ~15 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **14** cases, and the empty-suite gate really fails |
+| `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **17** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
-| `build` | Windows | ~13 min | the full tool builds with MSVC + vcpkg, the test programs build, both engines run, and both gates judge that output |
+| `linux-build` | Linux | ~10 min | the **whole tool** builds with CMake + vcpkg off Windows, runs, and produces structurally sound output for a PE that ships no PDB |
+| `build` | Windows | ~15 min | the full tool builds with MSVC, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
 
-The two Linux jobs exist because a 13-minute feedback loop is the wrong tool for
-a type error. Four of the five compile blockers found while this branch was
-being developed would have been caught by `portable-compile` in seconds.
+The split between the last two is deliberate. Linux can build the tool and
+check the *structure* of what it emits, but it cannot run a Windows PE, so it
+cannot answer whether the output still behaves like the original. Windows
+answers that. Neither job alone is sufficient and together they cover both
+questions.
+
+The two fast Linux jobs exist because a 15-minute feedback loop is the wrong
+tool for a type error. Four of the five compile blockers found while this branch
+was developed would have been caught by `portable-compile` in seconds.
 
 In the `build` job the obfuscation step is `continue-on-error` with a final
 "Obfuscation result" step that fails the job. That is deliberate: when one engine
