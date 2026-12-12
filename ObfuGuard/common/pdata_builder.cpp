@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <string>
 #include <system_error>
 
 namespace ObfuGuard {
@@ -302,15 +303,32 @@ bool rebuild_exception_directory(const std::string& pe_path,
     }
     const auto header_end_offset =
         static_cast<uint32_t>(header_end - reinterpret_cast<const uint8_t*>(img.bytes.data()));
-    if (header_end_offset > img.nt->OptionalHeader.SizeOfHeaders) {
-        error = "not enough PE header space for another section header";
-        return false;
-    }
 
     const uint32_t section_alignment = img.nt->OptionalHeader.SectionAlignment
         ? img.nt->OptionalHeader.SectionAlignment : ObfuGuard::PE_SECTION_ALIGNMENT;
     const uint32_t file_alignment = img.nt->OptionalHeader.FileAlignment
         ? img.nt->OptionalHeader.FileAlignment : ObfuGuard::PE_FILE_ALIGNMENT;
+
+    // Header space for one more IMAGE_SECTION_HEADER. Failing outright here threw
+    // away a fully built binary -- save_pe() deletes the output when this returns
+    // false -- even when the first section's raw data left plenty of room.
+    // MSVC's default SizeOfHeaders is 0x400 while junk mode can add up to 80
+    // section headers (~3.2 KB), so this was reachable, not theoretical.
+    if (header_end_offset > img.nt->OptionalHeader.SizeOfHeaders) {
+        const uint32_t grown = align_up(header_end_offset, file_alignment);
+        uint32_t ceiling = 0;
+        for (uint16_t i = 0; i < img.section_count; ++i) {
+            const uint32_t praw = img.sections[i].PointerToRawData;
+            if (praw != 0 && (ceiling == 0 || praw < ceiling))
+                ceiling = praw;
+        }
+        if (grown == 0 || (ceiling != 0 && grown > ceiling)) {
+            error = "not enough PE header space for another section header "
+                    "(first section's raw data begins at " + std::to_string(ceiling) + ")";
+            return false;
+        }
+        img.nt->OptionalHeader.SizeOfHeaders = grown;
+    }
 
     uint32_t highest_rva_end = 0;
     uint32_t highest_raw_end = 0;

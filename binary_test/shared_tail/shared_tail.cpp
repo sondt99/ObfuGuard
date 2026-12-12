@@ -9,22 +9,29 @@
 // function. An obfuscator that keeps a trampoline only at the entry and fills
 // the rest with junk will send control flow into that junk.
 
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
 
 static int classify(int v) {
-    int acc = 0;
+    // Unsigned on purpose: `acc << 3` and `acc += v` would both overflow a signed
+    // int here, which is undefined behaviour -- and a regression target whose
+    // baseline is undefined cannot be an oracle for anything. Unsigned arithmetic
+    // wraps by definition, so the original and the obfuscated build are required
+    // to agree on an answer that is actually specified.
+    std::uint32_t acc = 0;
+    const std::uint32_t uv = static_cast<std::uint32_t>(v);
     // Long enough to push the loop-back edge past rel8 range.
-    for (int i = 0; i < 64; ++i) {
-        acc += (v ^ i) & 0x3F;
+    for (std::uint32_t i = 0; i < 64; ++i) {
+        acc += (uv ^ i) & 0x3Fu;
         acc ^= (acc << 3) | (acc >> 5);
-        acc &= 0x7FFFFFFF;
-        if (acc % 7 == 0) acc += v;
-        if (acc % 11 == 0) acc -= i;
-        if (acc % 13 == 0) acc ^= 0x5A5A;
+        acc &= 0x7FFFFFFFu;
+        if (acc % 7u == 0) acc += uv;
+        if (acc % 11u == 0) acc -= i;
+        if (acc % 13u == 0) acc ^= 0x5A5Au;
     }
-    return acc & 0xFFFF;
+    return static_cast<int>(acc & 0xFFFFu);
 }
 
 static int summarize_a(const std::vector<int>& xs) {
@@ -49,9 +56,17 @@ static const char* bucket(int v) {
     }
 }
 
+// Seeds come from stdin when there are any, so different inputs take different
+// paths through classify()'s branch soup and through the jump table in bucket().
+// A stdout comparison on one canned input cannot distinguish an obfuscator that
+// corrupted a rarely-taken branch from one that did not; this is what
+// match_check.py's inputs/ directory exists to vary.
 int main() {
     std::vector<int> xs;
-    for (int i = 1; i <= 40; ++i) xs.push_back(i * 37);
+    int seed = 0;
+    while (std::cin >> seed) xs.push_back(seed);
+    if (xs.empty())
+        for (int i = 1; i <= 40; ++i) xs.push_back(i * 37);
 
     const int a = summarize_a(xs);
     const int b = summarize_b(xs);

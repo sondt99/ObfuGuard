@@ -210,6 +210,40 @@ Format follows [Semantic Versioning](https://semver.org/).
 - **The committed `benchmark_*.csv` files predate all of this and must be
   regenerated before any number from them is cited.**
 
+### Fixed (robustness)
+
+- `pe64`'s constructor bounded the header layout against the **file** while every
+  later accessor reads through the `SizeOfImage`-sized VA buffer, so `get_nt()`
+  could return a pointer past the end of the allocation. Both bounds checked now.
+- `save_to_disk` narrowed the deliberately-64-bit `max_end` to `uint32_t`
+  **before** sanity-checking it, so a section end past 4 GiB wrapped into a small
+  valid-looking `SizeOfImage` and the tool wrote a few-KiB file for a multi-MiB
+  image and reported success.
+- `save_to_disk` never flushed or closed explicitly, so a disk-full error on the
+  final buffer surfaced at destructor time where it could not be reported.
+- `pdata_builder` failed outright when the section table needed more room than
+  `SizeOfHeaders`, and `save_pe()` then deleted a fully built binary. It grows
+  `SizeOfHeaders` when the first section's raw data leaves room, and names that
+  offset in the error when it does not. MSVC's default is 0x400 against up to 80
+  appended section headers, so this was reachable.
+- `FunctionInfo` has default member initializers.
+- Dropped `PE_HEADER_SIZE`, referenced nowhere.
+
+### Fixed (the regression targets themselves)
+
+- `shared_tail.cpp` accumulated into a signed `int` and did `acc << 3` with
+  `acc` up to `0x7FFFFFFF`, plus `acc += v` on top of that: signed overflow, i.e.
+  undefined behaviour. A regression target whose baseline is undefined cannot be
+  an oracle for anything. The accumulator is `std::uint32_t` now, so original and
+  obfuscated builds are required to agree on a specified answer.
+- It also reads its seeds from stdin, with `binary_test/shared_tail/inputs/`
+  supplying five fixtures — the first anywhere in the tree, so `match_check.py`'s
+  per-input path is finally exercised. The fixtures are deliberately kept well
+  inside `int` range, and that is checked rather than assumed.
+- All three test programs were compiled and run under
+  `g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=undefined,address`: clean, with
+  each fixture producing a distinct deterministic result.
+
 ### Fixed (documentation that contradicted the code)
 
 Thirteen factual errors, each verified against the source: the junk-mode

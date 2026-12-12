@@ -10,9 +10,9 @@ namespace ObfuGuard {
 
 struct FunctionInfo {
     std::string name;
-    uint32_t pdb_offset;
-    uint32_t rva;
-    uint32_t size;
+    uint32_t pdb_offset = 0;
+    uint32_t rva = 0;
+    uint32_t size = 0;
 };
 
 } // namespace ObfuGuard
