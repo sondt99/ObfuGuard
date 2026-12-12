@@ -14,6 +14,7 @@ Two independent checks run over the corpus:
 |--------|----------------|--------------------|
 | `match_check.py` | **Behaviour**: exit code + stdout + stderr match the original, on every input | Anything the executed path does not touch |
 | `verify_pe.py` | **Structure**: `.pdata` validity, unwind coverage of relocated code, branches into overwritten bytes | Whether the program computes the right answer |
+| `selftest_pe_reject.py` | **Robustness**: a structurally broken PE is refused, not crashed on | Whether a *valid* PE is handled correctly |
 
 The structural check exists because the behavioural one is blind to the two
 defects that actually break obfuscated binaries in the field: relocated code
@@ -34,6 +35,7 @@ binary_test/
 ├── match_check.py              # behavioural oracle
 ├── verify_pe.py                # structural verifier
 ├── selftest_verify_pe.py       # self-test for the verifier (synthetic PEs)
+├── selftest_pe_reject.py       # malformed PEs must be refused, not crash
 ├── build_tests.ps1             # rebuild the corpus from source (MSVC)
 ├── input.txt                   # shared stdin, used when a program has no inputs/
 ├── exception_throw/
@@ -104,6 +106,25 @@ Compares stdout of original vs `.cff.exe` vs `.junk.exe` (feeds `input.txt` if p
 ```powershell
 python match_check.py
 ```
+
+### `selftest_pe_reject.py`
+
+Twelve PE32+ files that are each wrong in one specific way -- truncated, bad
+signature, `e_lfanew` past EOF or negative, `SizeOfImage` of zero, raw data
+past EOF, a section whose `VirtualAddress` lands inside the headers. The tool
+may reject any of them, but it may not die on a signal, hang, or trip a
+sanitizer.
+
+```bash
+python3 selftest_pe_reject.py ./build/ObfuGuard
+```
+
+`section_va_one` is a regression test for a crash found by fuzzing: the image
+mapper's bounds checks only asked whether a section's bytes would *fit* in the
+buffer, and a `VirtualAddress` of 1 fits -- it just lands in the middle of the
+DOS header. The copy destroyed `e_lfanew` and the next `get_nt()` followed the
+wreckage off the end of the buffer. Build with
+`-fsanitize=address,undefined` to get the most out of this script.
 
 ### `create_ObfuGuard_obfu.py`
 
@@ -223,8 +244,8 @@ Exit code is 0 only when every check passes.
 |-----|--------|------|----------------|
 | `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **17** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
-| `linux-build` | Linux | ~10 min | the **whole tool** builds with CMake + vcpkg off Windows, runs, and produces structurally sound output for a PE that ships no PDB |
-| `build` | Windows | ~15 min | the full tool builds with MSVC, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
+| `linux-build` | Linux | ~25 s warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses twelve malformed PEs without crashing, runs, and produces structurally sound output for a PE that ships no PDB |
+| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same twelve malformed PEs, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
 
 The split between the last two is deliberate. Linux can build the tool and
 check the *structure* of what it emits, but it cannot run a Windows PE, so it
