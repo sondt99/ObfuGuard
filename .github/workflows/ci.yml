@@ -142,6 +142,9 @@ jobs:
           cmake --build build -j"$(nproc)"
         shell: bash
 
+      - name: Malformed PEs must be refused, not crash
+        run: python3 binary_test/selftest_pe_reject.py ./build/ObfuGuard
+
       - name: Obfuscate a real PE from Linux
         # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this
         # exercises exactly the path Linux depends on: function bounds read from
@@ -254,6 +257,9 @@ jobs:
         working-directory: binary_test
         run: python match_check.py --verbose --with-source
         shell: pwsh
+
+      - name: Malformed PEs must be refused, not crash
+        run: python binary_test/selftest_pe_reject.py x64/Release/ObfuGuard.exe
 
       - name: Structural check (unwind data + branch targets)
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}

@@ -104,6 +104,18 @@ pe64::pe64(std::string binary_path) {
 			static_cast<size_t>(curr_section->VirtualAddress) + curr_section->SizeOfRawData > this->buffer.size()) {
 			throw std::runtime_error("PE section raw data is out of bounds — refusing to load incomplete image");
 		}
+		// A section may not start inside the headers. Nothing above rejected it:
+		// the bounds checks only ask whether the copy fits in the buffer, and a
+		// VirtualAddress of 1 fits perfectly -- it just lands in the middle of
+		// the DOS header. The memcpy below then overwrites e_lfanew, and the
+		// very next get_nt() walks to wherever the section's own bytes happen to
+		// point. Found by fuzzing: flipping the first section's VirtualAddress
+		// from 0x1000 to 0x0001 segfaults the tool in both engines.
+		if (curr_section->VirtualAddress < nt->OptionalHeader.SizeOfHeaders) {
+			throw std::runtime_error(
+				"PE section starts inside the headers — refusing to load an image "
+				"whose sections would overwrite its own PE header");
+		}
 
 		memcpy(this->buffer.data() + curr_section->VirtualAddress, temp_buffer.data() + curr_section->PointerToRawData, curr_section->SizeOfRawData);
 
@@ -120,7 +132,18 @@ std::vector<uint8_t>* pe64::get_buffer_not_relocated() {
 }
 
 PIMAGE_NT_HEADERS pe64::get_nt() {
-	return reinterpret_cast<PIMAGE_NT_HEADERS>(this->buffer.data() + reinterpret_cast<PIMAGE_DOS_HEADER>(this->buffer.data())->e_lfanew);
+	// Callers all the way up to main.cpp test this for null, and until now it
+	// could not return one: it followed e_lfanew wherever it pointed and handed
+	// back the result. Every `if (!nt)` in the codebase was dead code guarding
+	// a pointer that was already wild.
+	if (this->buffer.size() < sizeof(IMAGE_DOS_HEADER))
+		return nullptr;
+	const LONG e_lfanew = reinterpret_cast<PIMAGE_DOS_HEADER>(this->buffer.data())->e_lfanew;
+	if (e_lfanew < 0)
+		return nullptr;
+	if (static_cast<uint64_t>(e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > this->buffer.size())
+		return nullptr;
+	return reinterpret_cast<PIMAGE_NT_HEADERS>(this->buffer.data() + e_lfanew);
 }
 
 PIMAGE_SECTION_HEADER pe64::get_section(std::string sectionname) {
