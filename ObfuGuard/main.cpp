@@ -175,9 +175,16 @@ int mode_control_flow_flattening() {
             ObfuGuard::FunctionDiscovery discovery(binary_path);
             const auto& functions = discovery.get_functions();
             if (functions.empty()) {
-                std::cout << "Warning: No functions found through PDB.\n";
+                std::cout << "Warning: no functions could be discovered.\n";
             } else {
-                std::cout << "Successfully analyzed " << functions.size() << " functions.\n";
+                std::cout << "Successfully analyzed " << functions.size() << " function(s) from "
+                          << (discovery.names_are_real() ? "the PDB" : "the exception directory")
+                          << ".\n";
+                if (!discovery.names_are_real()) {
+                    std::cout << "  Names are synthetic (sub_<rva>), so the name blacklist "
+                                 "matches nothing.\n"
+                                 "  The structural gates below do not use names and still apply.\n";
+                }
             }
 
             auto eligible = ObfuGuard::filter_functions(functions, binary_path, ObfuGuard::MIN_FUNCTION_SIZE);
@@ -314,17 +321,28 @@ int mode_trampoline_junkcode() {
     try {
         // 2. Discover functions (shared step -- same as CFF)
         std::vector<ObfuGuard::FunctionInfo> all_functions;
+        bool names_are_real = false;
         {
             ObfuGuard::FunctionDiscovery discovery(input_pe_path);
             all_functions = discovery.get_functions(); // copy, since discovery will be destroyed
+            names_are_real = discovery.names_are_real();
         }
 
         if (all_functions.empty()) {
-            std::cerr << "Error: No functions found through PDB.\n";
+            std::cerr << "Error: no functions could be discovered.\n";
             return 1;
         }
 
-        std::cout << "Discovered " << all_functions.size() << " functions from PDB.\n";
+        // Say which source was used. "from PDB" was printed unconditionally, and
+        // is simply false on the exception-directory path -- which is the only
+        // path off Windows, and the path for any binary that ships no PDB.
+        std::cout << "Discovered " << all_functions.size() << " function(s) from "
+                  << (names_are_real ? "the PDB" : "the exception directory") << ".\n";
+        if (!names_are_real) {
+            std::cout << "  Names are synthetic (sub_<rva>), so the name blacklist "
+                         "matches nothing.\n"
+                         "  The structural gates below do not use names and still apply.\n";
+        }
 
         // Structural safety gates. Junk mode copies the body verbatim, so functions
         // whose unwind info is prolog-only can still move; handler/chained data and
