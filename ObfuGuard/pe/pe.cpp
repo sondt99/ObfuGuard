@@ -123,7 +123,13 @@ uint32_t pe64::align(uint32_t address, uint32_t alignment) const {
 	uint32_t remainder = address % alignment;
 	if (remainder == 0)
 		return address;
-	return address + (alignment - remainder);
+	// alignment comes from SectionAlignment/FileAlignment, i.e. from the file.
+	// Wrapping here would hand the caller a VirtualAddress of 0, overlapping the
+	// PE headers, instead of reporting a malformed image.
+	const uint32_t pad = alignment - remainder;
+	if (address > UINT32_MAX - pad)
+		throw std::runtime_error("align: alignment would overflow 32 bits");
+	return address + pad;
 }
 
 PIMAGE_SECTION_HEADER pe64::create_section(std::string name, uint32_t size, uint32_t characteristic) {
@@ -140,6 +146,14 @@ PIMAGE_SECTION_HEADER pe64::create_section(std::string name, uint32_t size, uint
 
 	if (file_header->NumberOfSections >= ObfuGuard::PE_MAX_SECTIONS)
 		throw std::runtime_error("PE section count would exceed PE_MAX_SECTIONS limit!");
+
+	// get_section() returns the FIRST name match, so appending a second section with
+	// an existing name would hand the caller the OLD header: the payload would be
+	// written over the previous section while the freshly appended one stayed empty.
+	// This is reachable by running the tool on its own output.
+	if (this->get_section(name) != nullptr)
+		throw std::runtime_error("a section named '" + name + "' already exists; "
+			"the input appears to be already obfuscated");
 
 	PIMAGE_SECTION_HEADER section_header = IMAGE_FIRST_SECTION(nt);
 	PIMAGE_SECTION_HEADER last_section = &section_header[file_header->NumberOfSections - 1];
@@ -159,8 +173,22 @@ PIMAGE_SECTION_HEADER pe64::create_section(std::string name, uint32_t size, uint
 
 	memset(new_section_header->Name, 0, IMAGE_SIZEOF_SHORT_NAME);
 	memcpy(new_section_header->Name, name.c_str(), name.length());
-	const uint64_t vs = static_cast<uint64_t>(last_section->VirtualAddress) + last_section->Misc.VirtualSize;
-	const uint64_t raw_end = static_cast<uint64_t>(last_section->PointerToRawData) + last_section->SizeOfRawData;
+	// Place the new section after the highest end of ANY section, not after the last
+	// header in the table: the table is not required to be sorted by VirtualAddress.
+	// Use max(VirtualSize, SizeOfRawData) because the loader maps SizeOfRawData bytes
+	// when VirtualSize is 0 (legal, and produced by some linkers) -- deriving the VA
+	// from VirtualSize alone handed the new section the same VirtualAddress as the
+	// previous one. save_to_disk() and pdata_builder already use the max form.
+	uint64_t vs = 0;
+	uint64_t raw_end = static_cast<uint64_t>(optional_header->SizeOfHeaders);
+	for (int i = 0; i < file_header->NumberOfSections; ++i) {
+		const IMAGE_SECTION_HEADER& s = section_header[i];
+		const uint32_t v_span = (std::max)(s.Misc.VirtualSize, s.SizeOfRawData);
+		vs = (std::max)(vs, static_cast<uint64_t>(s.VirtualAddress) + v_span);
+		if (s.SizeOfRawData != 0)
+			raw_end = (std::max)(raw_end,
+				static_cast<uint64_t>(s.PointerToRawData) + s.SizeOfRawData);
+	}
 	if (vs > UINT32_MAX || raw_end > UINT32_MAX)
 		throw std::runtime_error("section layout arithmetic would overflow");
 
@@ -174,6 +202,7 @@ PIMAGE_SECTION_HEADER pe64::create_section(std::string name, uint32_t size, uint
 	new_section_header->NumberOfRelocations = 0x0;
 	new_section_header->NumberOfLinenumbers = 0x0;
 
+	const int file_header_index = file_header->NumberOfSections;
 	file_header->NumberOfSections += 1;
 	uint32_t old_size = optional_header->SizeOfImage;
 	const uint64_t new_soi = static_cast<uint64_t>(optional_header->SizeOfImage) + size +
@@ -191,7 +220,9 @@ PIMAGE_SECTION_HEADER pe64::create_section(std::string name, uint32_t size, uint
 	memcpy(new_buffer.data(), this->buffer.data(), copy_n);
 	this->buffer = std::move(new_buffer);
 
-	return this->get_section(name);
+	// Return the header just appended. A name lookup would re-scan from the start
+	// and could resolve to a different section with the same name.
+	return &IMAGE_FIRST_SECTION(this->get_nt())[file_header_index];
 }
 
 void pe64::save_to_disk(std::string path, PIMAGE_SECTION_HEADER new_section, uint32_t total_size) {
@@ -226,7 +257,10 @@ void pe64::save_to_disk(std::string path, PIMAGE_SECTION_HEADER new_section, uin
 		this->buffer = std::move(grown);
 	}
 
-	uint32_t write_size = (std::min)(static_cast<uint32_t>(this->buffer.size()), nt->OptionalHeader.SizeOfImage);
+	// `nt` points into this->buffer and the move above freed the old allocation, so
+	// reading nt->OptionalHeader.SizeOfImage here was a use-after-free deciding the
+	// output file length. new_image_size holds the same value.
+	uint32_t write_size = (std::min)(static_cast<uint32_t>(this->buffer.size()), new_image_size);
 
 	std::ofstream file_stream(path.c_str(), std::ios_base::out | std::ios_base::binary);
 	if (!file_stream)

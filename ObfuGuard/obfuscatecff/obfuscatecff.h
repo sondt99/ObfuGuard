@@ -22,7 +22,11 @@ private:
     // runtime address -> instruction (unordered for O(1) average lookup)
     std::unordered_map<uint64_t, func_id_instr_id> runtime_addr_track;
 
-    int instruction_id = 0;
+    // Static: instruction_t is a nested class, so its member functions have no
+    // enclosing obfuscatecff object. Reading a non-static member of the enclosing
+    // class from instruction_t::load() is ill-formed ([class.nest]) -- MSVC C2597.
+    // Reset per instance in the constructor body.
+    static int instruction_id;
     int function_iterator = 0;
 
     static std::unordered_map<ZydisRegister_, asmjit::x86::Gp> lookupmap;
@@ -48,7 +52,9 @@ private:
 
     static void rebuild_inst_id_index(function_t& func);
 
-    bool fix_relative_jmps(function_t* func, int depth = 0);
+    // Single widening pass. Returns false on a hard error; sets *out_widened when
+    // it rewrote a branch, in which case the caller must run it again.
+    bool fix_relative_jmps(function_t* func, bool* out_widened);
 
     bool convert_relative_jmps();
 

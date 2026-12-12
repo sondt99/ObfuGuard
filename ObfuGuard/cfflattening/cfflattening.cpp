@@ -154,6 +154,12 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	instruction_t push_rax{}; push_rax.load(func->func_id, x86_opcodes::PUSH_RAX);
 	push_rax.inst_id = first_inst_id;
 	push_rax.is_first_instruction = true;
+	// instruction_t::load() does not set runtime_address, and this instruction takes
+	// over the entry's inst_id -- so every `call`/`jmp` another function resolved to
+	// this function's entry now encodes against it. Left at 0 the displacement is
+	// computed as (0 - relocated_address - length), i.e. a wild branch. Inherit the
+	// entry's address so entry-targeted branches land on the compile() trampoline.
+	push_rax.runtime_address = func->instructions.begin()->runtime_address;
 	auto it = func->instructions.insert(func->instructions.begin(), push_rax);
 	instruction_t push_f{}; push_f.load(func->func_id, x86_opcodes::PUSHF);
 	it = func->instructions.insert(it + 1, push_f);
@@ -184,12 +190,26 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	auto configure_dispatcher_jumps = [&](auto dispatcher_end_iterator) {
 		constexpr int DISPATCHER_BLOCK_SIZE = 4;
 
+		// The first dispatcher comparison; every jne in the chain targets the next
+		// one, and the last one has no successor.
+		const int dispatcher_head_id = (func->instructions.begin() + 3)->inst_id;
+
 		for (auto inst_iter = func->instructions.begin(); inst_iter <= dispatcher_end_iterator; ++inst_iter) {
 			if (inst_iter->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JNZ) {
+				inst_iter->relative.target_func_id = func->func_id;
 				auto jump_target_iter = inst_iter + DISPATCHER_BLOCK_SIZE;
 				if (jump_target_iter <= dispatcher_end_iterator) {
-					inst_iter->relative.target_func_id = func->func_id;
 					inst_iter->relative.target_inst_id = jump_target_iter->inst_id;
+				}
+				else {
+					// Last comparison in the chain: by elimination eax must already
+					// equal this block's id, so this branch is unreachable in correct
+					// operation. Leaving the zero-initialised relative{0,0} here made
+					// fix_relative_jmps resolve it against function 0 / instruction 0
+					// -- an arbitrary branch, or a hard throw when neither exists.
+					// Point it back at the dispatcher head: a corrupted state spins
+					// instead of transferring control somewhere unintended.
+					inst_iter->relative.target_inst_id = dispatcher_head_id;
 				}
 			}
 		}
@@ -219,6 +239,11 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		return transition_sequence;
 	};
 
+	// The dispatcher occupies a fixed prefix: 3 prologue instructions plus 5 per
+	// block (cmp/jne/popf/pop/jmp). Inserts below only ever grow the region after it,
+	// so this index stays valid for the whole loop.
+	const std::size_t dispatcher_size = 3 + 5 * blocks.size();
+
 	// Reconfigure EVERY block that needs a dispatcher successor (not "all but last shuffled")
 	for (auto block_iter = blocks.begin(); block_iter != blocks.end(); ++block_iter) {
 
@@ -234,7 +259,15 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		if (block_iter->next_block < 0 && block_iter->dst_block < 0)
 			continue;
 
-		auto last_inst = std::find_if(func->instructions.begin(), func->instructions.end(),
+		// Search the ORIGINAL body only, never the dispatcher. The synthesized
+		// `push rax` carries the entry instruction's old inst_id, so a search from
+		// begin() matches it whenever the entry block is a single instruction --
+		// splicing a transition into the middle of the dispatcher prologue and
+		// leaving RSP permanently 8 bytes low for the rest of the function.
+		if (func->instructions.size() <= dispatcher_size)
+			continue;
+		auto last_inst = std::find_if(func->instructions.begin() + dispatcher_size,
+			func->instructions.end(),
 			[&](const obfuscatecff::instruction_t& inst) {
 				return inst.inst_id == last_orig.inst_id;
 			});
