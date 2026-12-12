@@ -1,3 +1,0 @@
-E:\CyberSec\ObfuGuard\ObfuGuard\ObfuGuard\x64\Debug\ObfuGuard.vcxproj.Up2Date
-E:\ObfuGuard\ObfuGuard\x64\Debug\ObfuGuard.vcxproj.Up2Date
-D:\OBFU_alcatraz\ObfuGuard\ObfuGuard\x64\Debug\ObfuGuard.vcxproj.Up2Date
