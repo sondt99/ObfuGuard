@@ -270,8 +270,13 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
         return TRUE;
         };
 
+    // `+callback` applies the captureless lambda's conversion to a plain function
+    // pointer, so the compiler checks the signature against
+    // PSYM_ENUMERATESYMBOLS_CALLBACK. The reinterpret_cast that used to be here
+    // is ill-formed on a closure type (MSVC accepts it as an extension, GCC does
+    // not) and silenced any future signature mismatch.
     if (!SymEnumSymbols(GetCurrentProcess(), collector_ctx.base_address, nullptr,
-        reinterpret_cast<PSYM_ENUMERATESYMBOLS_CALLBACK>(callback), &collector_ctx)) {
+        +callback, &collector_ctx)) {
         throw std::runtime_error("Failed to enumerate symbols from PDB.");
     }
 
