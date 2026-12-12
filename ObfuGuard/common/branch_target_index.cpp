@@ -82,6 +82,14 @@ BranchTargetIndex::BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& 
                 break;
             }
 
+            // Indirect JMP: the destination is computed from the original
+            // layout, so this function cannot be relocated at all.
+            if (insn.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
+                insn.info.operand_count > 0 &&
+                insn.operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                indirect_jump_funcs_.push_back(fn.rva);
+            }
+
             if (insn.info.operand_count > 0 &&
                 is_direct_relative_branch(insn.info, insn.operands[0])) {
                 ZyanU64 absolute = 0;
@@ -100,6 +108,11 @@ BranchTargetIndex::BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& 
 
     // An index that scanned nothing is not a gate, and must not claim to be one.
     available_ = scanned > 0;
+
+    std::sort(indirect_jump_funcs_.begin(), indirect_jump_funcs_.end());
+    indirect_jump_funcs_.erase(
+        std::unique(indirect_jump_funcs_.begin(), indirect_jump_funcs_.end()),
+        indirect_jump_funcs_.end());
 
     std::sort(refs_.begin(), refs_.end(), [](const Ref& a, const Ref& b) {
         return a.target != b.target ? a.target < b.target : a.source < b.source;
@@ -133,6 +146,11 @@ uint32_t BranchTargetIndex::first_external_source(uint32_t func_rva,
 bool BranchTargetIndex::has_external_inbound_target(uint32_t func_rva,
                                                     uint32_t func_size) const {
     return first_external_source(func_rva, func_size) != 0;
+}
+
+bool BranchTargetIndex::has_indirect_jump(uint32_t func_rva) const {
+    return std::binary_search(indirect_jump_funcs_.begin(),
+                              indirect_jump_funcs_.end(), func_rva);
 }
 
 } // namespace ObfuGuard

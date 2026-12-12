@@ -3,6 +3,7 @@
 
 #include "eligibility.h"
 #include "branch_target_index.h"
+#include "reloc_index.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -68,10 +69,20 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
 
         UnwindIndex unwind(analysis_pe);
         BranchTargetIndex branches(analysis_pe, candidates);
+        RelocIndex relocs(analysis_pe);
 
         report.unwind_index_available = unwind.available();
         report.unwind_index_malformed = unwind.malformed();
         report.branch_index_available = branches.available();
+        report.reloc_index_available = relocs.available();
+
+        if (relocs.malformed() && policy == UnwindPolicy::Safe) {
+            std::cerr << "Error: base relocation table is present but unreadable; "
+                         "refusing to move code. Set OBFUGUARD_UNWIND_POLICY=permissive "
+                         "to override at your own risk.\n";
+            report.eligible.clear();
+            return report;
+        }
 
         report.eligible.reserve(candidates.size());
 
@@ -86,6 +97,41 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
             if (!unwind_ok) {
                 ++report.rejected_unwind;
                 add_sample(report, fn.name, reason);
+                continue;
+            }
+
+            // An indirect JMP resolves through the ORIGINAL layout: a switch
+            // jump table in .rdata still holds RVAs of the blocks about to be
+            // filled with junk, and a register tail call lands wherever the old
+            // code computed. CFF catches these later in remove_jumptables();
+            // junk mode had no equivalent guard at all, so any function with an
+            // MSVC x64 `switch` was relocated and crashed the first time the
+            // switch was taken.
+            // A body carrying an absolute address needs its .reloc entries moved
+            // with it. Nothing clones them, so the loader would fix up the
+            // ORIGINAL site -- which is about to be filled with junk -- while the
+            // live copy keeps a stale preferred-base value. ASLR is on for every
+            // modern MSVC link, so this is the normal case, not an edge case.
+            // Rejecting is the fail-closed answer until a rebuilt .reloc can be
+            // tested on Windows.
+            if (policy == UnwindPolicy::Safe && relocs.available() &&
+                relocs.covers(fn.rva, fn.size)) {
+                const uint32_t site = relocs.first_site(fn.rva, fn.size);
+                ++report.rejected_reloc;
+                char buf[112];
+                std::snprintf(buf, sizeof(buf),
+                              "body contains a base relocation at RVA 0x%X; moving it "
+                              "would leave the fixup pointing at the original site",
+                              site);
+                add_sample(report, fn.name, buf);
+                continue;
+            }
+
+            if (branches.available() && branches.has_indirect_jump(fn.rva)) {
+                ++report.rejected_indirect;
+                add_sample(report, fn.name,
+                           "contains an indirect jmp (jump table or register tail "
+                           "call); its destination cannot be rewritten");
                 continue;
             }
 
@@ -142,12 +188,23 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "  - " << report.rejected_inbound
                   << " skipped: branched into at a non-entry address\n";
     }
+    if (report.rejected_indirect > 0) {
+        std::cout << "  - " << report.rejected_indirect
+                  << " skipped: indirect jmp (jump table / register tail call)\n";
+    }
+    if (report.rejected_reloc > 0) {
+        std::cout << "  - " << report.rejected_reloc
+                  << " skipped: body contains a base relocation (absolute address)\n";
+    }
 
     for (const auto& sample : report.samples)
         std::cout << "      " << sample << "\n";
 
-    if (report.rejected_unwind + report.rejected_inbound > report.samples.size()) {
-        std::cout << "      ... (" << (report.rejected_unwind + report.rejected_inbound - report.samples.size())
+    const std::size_t rejected_total =
+        report.rejected_unwind + report.rejected_inbound +
+        report.rejected_indirect + report.rejected_reloc;
+    if (rejected_total > report.samples.size()) {
+        std::cout << "      ... (" << (rejected_total - report.samples.size())
                   << " more)\n";
     }
 }
