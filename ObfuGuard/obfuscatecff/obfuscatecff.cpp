@@ -19,7 +19,9 @@ ZydisFormatter obfuscatecff::formatter;
 ZydisDecoder obfuscatecff::decoder;
 int obfuscatecff::instruction_id = 0;
 
-__forceinline int _strcmp(const char* s1, const char* s2)
+// `inline`, not `__forceinline`: the latter is an MSVC keyword and this
+// function is ordinary C++ with no reason to be host-specific.
+inline int _strcmp(const char* s1, const char* s2)
 {
 	while (*s1 && (*s1 == *s2))
 	{
@@ -144,10 +146,12 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& func
 
 }
 
-// Use safebuffers to ensure buffer safety when jumping to the patched entrypoint
-#ifdef _MSC_VER
+// Use safebuffers to ensure buffer safety when jumping to the patched entrypoint.
+// Guarded whole: __readgsqword and _rotr are MSVC intrinsics and the body reads
+// the PEB of the running process, so this only makes sense when built as part of
+// a Windows x64 target.
+#if defined(_MSC_VER)
 __declspec(safebuffers)
-#endif
 int obfuscatecff::custom_main(int argc, char* argv[]) {
 	// Get PEB address through GS register
 	uint64_t peb_address = __readgsqword(0x60);
@@ -181,13 +185,15 @@ int obfuscatecff::custom_main(int argc, char* argv[]) {
 
 	// Decode entrypoint
 	encoded_entry ^= nt_headers->OptionalHeader.SizeOfStackCommit;
-	encoded_entry = _rotr(encoded_entry, nt_headers->FileHeader.TimeDateStamp);
+	encoded_entry = std::rotr(encoded_entry,
+		static_cast<int>(nt_headers->FileHeader.TimeDateStamp % 32u));
 
 	// Call the actual main function at the decoded address
 	using MainFunc = int(*)(int, char**);
 	MainFunc real_main = reinterpret_cast<MainFunc>(module_base + encoded_entry);
 	return real_main(argc, argv);
 }
+#endif // _MSC_VER
 
 
 // Find instruction at specific runtime address
@@ -758,9 +764,15 @@ void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_p
 
 	// Optionally encode original AddressOfEntryPoint into the new section for custom_main decoding
 	if (obfuscate_entry_point) {
+		// std::rotl from <bit>, not MSVC's _rotl: this line is compiled on every
+		// host (custom_main, which decodes it, is MSVC-only by nature, but the
+		// encoding side is not). C++20 gives the rotate as a standard function
+		// with the same semantics for a 32-bit unsigned value.
+		const uint32_t entry = pe->get_nt()->OptionalHeader.AddressOfEntryPoint;
+		const int rot = static_cast<int>(pe->get_nt()->FileHeader.TimeDateStamp % 32u);
 		*reinterpret_cast<uint32_t*>(pe->get_buffer()->data() + new_section->VirtualAddress) =
-			_rotl(pe->get_nt()->OptionalHeader.AddressOfEntryPoint, pe->get_nt()->FileHeader.TimeDateStamp)
-			^ pe->get_nt()->OptionalHeader.SizeOfStackCommit;
+			std::rotl(entry, rot)
+			^ static_cast<uint32_t>(pe->get_nt()->OptionalHeader.SizeOfStackCommit);
 	}
 
 	code.init(rt.environment());

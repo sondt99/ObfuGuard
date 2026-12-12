@@ -289,7 +289,39 @@ def main() -> int:
         assert res.ok, f"changing only .text was rejected: {res.failures}"
     run("changing only .text accepted", only_text_changed, failures)
 
-    # 11. A RIP-relative displacement that was NOT adjusted when the body moved.
+    # 11. A SHORT function that was not moved, immediately followed by one that
+    #     was. Scanning a fixed window past the short function's end picks up the
+    #     neighbour's trampoline and credits it to the wrong function, which then
+    #     looks relocated-without-an-entry. Real output had exactly this: a
+    #     0x11-byte function blamed for a jump 0x20 bytes past its end.
+    def short_function_not_overscanned():
+        import struct as _s
+        short_rva, short_len = 0x1000, 0x11
+        next_rva = 0x1020
+        copy_rva = 0x5000
+        body = bytearray(b"\x90" * 0x80)
+        obf_body = bytearray(body)
+        # the NEXT function (not the short one) gets the trampoline
+        rel = copy_rva - (next_rva + 5)
+        obf_body[next_rva - 0x1000: next_rva - 0x1000 + 5] = b"\xE9" + _s.pack("<i", rel)
+        # Prolog-class unwind, like the real case: a leaf would be exempt from the
+        # missing-entry rule and the over-scan would stay invisible.
+        xd, (urva,) = xdata_section([unwind_info(code_count=1)])
+        orig = [(".text", 0x1000, bytes(body), CODE), xd]
+        obf = [(".text", 0x1000, bytes(obf_body), CODE),
+               (".cp1", copy_rva, bytes(body[:0x20]), CODE), xd]
+        # Only the SHORT function has a .pdata entry. The relocated neighbour has
+        # none -- a leaf the PDB knows and .pdata does not -- so it never claims
+        # the trampoline itself, and an over-wide scan leaves the short function
+        # as the sole claimant instead of producing a harmless tie.
+        pd = [(short_rva, short_rva + short_len, urva)]
+        res = pair(orig, obf, pd, pd)
+        blamed = [f for f in res.failures if hex(short_rva)[2:] in f.lower()]
+        assert not blamed, f"the short function was blamed for its neighbour: {blamed}"
+    run("short function not blamed for a neighbour's trampoline",
+        short_function_not_overscanned, failures)
+
+    # 12. A RIP-relative displacement that was NOT adjusted when the body moved.
     #    This is what made a junk binary pass every other structural check and
     #    still die with an access violation: the copy reads `delta` bytes away
     #    from its operand. Capstone reports disp_size 2 for several SSE forms

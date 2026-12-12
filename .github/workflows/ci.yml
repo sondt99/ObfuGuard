@@ -91,6 +91,62 @@ jobs:
           exit $fail
         shell: bash
 
+  linux-build:
+    name: Build and run the full tool (Linux)
+    # Proves the claim that ObfuGuard runs on Linux, rather than asserting it.
+    # The target is still a Windows PE -- that is a file format, not a host --
+    # and the only Windows-only dependency is DbgHelp, which CMakeLists.txt
+    # excludes off Windows so discovery falls back to the exception directory.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: vcpkg-linux-
+
+      - name: Set up vcpkg and dependencies
+        run: |
+          set -euo pipefail
+          if [ ! -x vcpkg/vcpkg ]; then
+            [ -d vcpkg ] || git clone --depth 1 https://github.com/microsoft/vcpkg.git
+            ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          fi
+          ./vcpkg/vcpkg install --triplet x64-linux \
+            'capstone[core,x86]' keystone lief asmjit zydis
+        shell: bash
+
+      - name: Configure and build
+        run: |
+          set -euo pipefail
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build -j"$(nproc)"
+        shell: bash
+
+      - name: Obfuscate a real PE from Linux
+        # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this
+        # exercises exactly the path Linux depends on: function bounds read from
+        # .pdata instead of DbgHelp. Then the same structural verifier the
+        # Windows job uses judges the result.
+        run: |
+          set -uo pipefail
+          cp binary_exeption/test_no_pdb.exe /tmp/target.exe
+          printf '2\n/tmp/target.exe\n1\n' | ./build/ObfuGuard || true
+          echo "--- produced:"
+          ls -la /tmp/*.exe
+          if [ -f /tmp/target.junk.exe ]; then
+            python3 -m pip install --quiet capstone
+            python3 binary_test/verify_pe.py /tmp/target.exe /tmp/target.junk.exe
+          else
+            echo "no junk output was produced; the tool ran but obfuscated nothing"
+            exit 1
+          fi
+        shell: bash
+
   build:
     name: Build and verify (Windows)
     runs-on: windows-latest
