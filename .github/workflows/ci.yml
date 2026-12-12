@@ -59,6 +59,37 @@ jobs:
           python "$RUNNER_TEMP/empty/verify_pe.py" --suite --allow-empty
         shell: bash
 
+  portable-compile:
+    name: Compile portable modules (Linux)
+    # A real compiler in ~20 seconds instead of ~13 minutes. Everything that does
+    # not need MSVC, DbgHelp or a vcpkg library builds here, so a type error in
+    # the PE writer or in common/ is caught before the Windows job even starts.
+    # It also keeps common/pe_format.h honest: its static_asserts on every PE
+    # structure size and offset only run when something compiles it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: g++ -Wall -Wextra -Werror
+        run: |
+          set -uo pipefail
+          fail=0
+          for f in ObfuGuard/pe/pe.cpp \
+                   ObfuGuard/common/reloc_index.cpp \
+                   ObfuGuard/common/unwind_index.cpp \
+                   ObfuGuard/common/pdata_builder.cpp \
+                   ObfuGuard/common/function_filter.cpp \
+                   ObfuGuard/common/function_discovery.cpp; do
+            printf '%-46s' "$f"
+            if g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. "$f"; then
+              echo ok
+            else
+              echo FAILED
+              fail=1
+            fi
+          done
+          exit $fail
+        shell: bash
+
   build:
     name: Build and verify (Windows)
     runs-on: windows-latest

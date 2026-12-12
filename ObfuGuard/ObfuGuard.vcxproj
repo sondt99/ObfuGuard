@@ -178,6 +178,7 @@
     <ClInclude Include="common\unwind_index.h" />
     <ClInclude Include="common\branch_target_index.h" />
     <ClInclude Include="common\reloc_index.h" />
+    <ClInclude Include="common\pe_format.h" />
     <ClInclude Include="common\eligibility.h" />
     <ClInclude Include="common\pdata_builder.h" />
     <ClInclude Include="cfflattening\cfflattening.h" />

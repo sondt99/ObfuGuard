@@ -4,7 +4,11 @@
 #pragma once
 #include <string>
 #include <vector>
-#include <Windows.h>
+
+// PE32+ layouts. On Windows this pulls in <Windows.h>; elsewhere it supplies the
+// same structures from the PE/COFF spec, so pe64 and everything built on it can
+// be compiled and tested with a non-MSVC toolchain.
+#include "../common/pe_format.h"
 
 class pe64 {
 private:

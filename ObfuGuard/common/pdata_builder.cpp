@@ -4,7 +4,7 @@
 #include "pdata_builder.h"
 #include "../constants.h"
 
-#include <Windows.h>
+#include "pe_format.h"
 
 #include <algorithm>
 #include <cstring>
