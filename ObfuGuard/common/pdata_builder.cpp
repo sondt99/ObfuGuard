@@ -16,9 +16,12 @@
 namespace ObfuGuard {
 namespace {
 
-constexpr uint8_t UNW_FLAG_EHANDLER = 0x1;
-constexpr uint8_t UNW_FLAG_UHANDLER = 0x2;
-constexpr uint8_t UNW_FLAG_CHAININFO = 0x4;
+// Named apart from winnt.h's UNW_FLAG_* macros on purpose: <Windows.h> is
+// included above, so those spellings are already macros here and cannot be
+// redeclared. See the longer note in unwind_index.cpp.
+constexpr uint8_t UNWIND_FLAG_EHANDLER = 0x1;
+constexpr uint8_t UNWIND_FLAG_UHANDLER = 0x2;
+constexpr uint8_t UNWIND_FLAG_CHAININFO = 0x4;
 constexpr uint32_t RUNTIME_FUNCTION_SIZE = 12;
 constexpr const char* PDATA_SECTION_NAME = ".0Pdata";
 
@@ -226,7 +229,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
             continue;
         }
         const uint8_t flags = static_cast<uint8_t>(unwind_header[0] >> 3);
-        if (flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO)) {
+        if (flags & (UNWIND_FLAG_EHANDLER | UNWIND_FLAG_UHANDLER | UNWIND_FLAG_CHAININFO)) {
             // Handler scope tables and chained entries hold RVAs of the old
             // body; copying the entry would point them at destroyed code.
             ++stats.skipped_handler;
