@@ -9,9 +9,15 @@
 namespace ObfuGuard {
 namespace {
 
-constexpr uint16_t RELOC_TYPE_SHIFT = 12;
-constexpr uint16_t RELOC_OFFSET_MASK = 0x0FFF;
-constexpr std::size_t RELOC_BLOCK_HEADER_SIZE = sizeof(IMAGE_BASE_RELOCATION); // 8
+// Lower-case-k naming, not ALL_CAPS: <Windows.h> reaches this translation unit
+// through pe.h, and an ALL_CAPS constant that happens to match a winnt.h
+// object-like macro expands to nonsense before the compiler sees it. That is
+// exactly how UNW_FLAG_EHANDLER broke the first CI build of this branch
+// (`constexpr uint8_t 0x1 = 0x1;`, C2059). Macros ignore namespaces, so the
+// spelling is the only defence.
+constexpr uint16_t kRelocTypeShift = 12;
+constexpr uint16_t kRelocOffsetMask = 0x0FFF;
+constexpr std::size_t kRelocBlockHeaderSize = sizeof(IMAGE_BASE_RELOCATION); // 8
 
 } // namespace
 
@@ -47,30 +53,30 @@ RelocIndex::RelocIndex(pe64& pe) {
     available_ = true;
 
     std::size_t offset = 0;
-    while (offset + RELOC_BLOCK_HEADER_SIZE <= dir.Size) {
+    while (offset + kRelocBlockHeaderSize <= dir.Size) {
         IMAGE_BASE_RELOCATION block{};
         std::memcpy(&block, image + dir.VirtualAddress + offset, sizeof(block));
 
         // A zero or under-sized SizeOfBlock would loop forever; an over-sized one
         // would read past the directory.
-        if (block.SizeOfBlock < RELOC_BLOCK_HEADER_SIZE ||
+        if (block.SizeOfBlock < kRelocBlockHeaderSize ||
             offset + block.SizeOfBlock > dir.Size) {
             malformed_ = true;
             break;
         }
 
         const std::size_t entry_count =
-            (block.SizeOfBlock - RELOC_BLOCK_HEADER_SIZE) / sizeof(uint16_t);
+            (block.SizeOfBlock - kRelocBlockHeaderSize) / sizeof(uint16_t);
         const uint8_t* entries =
-            image + dir.VirtualAddress + offset + RELOC_BLOCK_HEADER_SIZE;
+            image + dir.VirtualAddress + offset + kRelocBlockHeaderSize;
 
         for (std::size_t i = 0; i < entry_count; ++i) {
             uint16_t raw = 0;
             std::memcpy(&raw, entries + i * sizeof(uint16_t), sizeof(raw));
-            const uint16_t type = static_cast<uint16_t>(raw >> RELOC_TYPE_SHIFT);
+            const uint16_t type = static_cast<uint16_t>(raw >> kRelocTypeShift);
             if (type == IMAGE_REL_BASED_ABSOLUTE)
                 continue;  // padding to keep blocks DWORD-aligned
-            sites_.push_back(block.VirtualAddress + (raw & RELOC_OFFSET_MASK));
+            sites_.push_back(block.VirtualAddress + (raw & kRelocOffsetMask));
         }
 
         offset += block.SizeOfBlock;
