@@ -58,6 +58,21 @@ pe64::pe64(std::string binary_path) {
 	if (nt->FileHeader.NumberOfSections > ObfuGuard::PE_MAX_SECTIONS)
 		throw std::runtime_error("PE has too many sections!");
 
+	// Every later accessor (get_nt, create_section, save_to_disk) reads through
+	// `this->buffer`, which is sized by SizeOfImage -- but the checks above bound
+	// the headers against the FILE. An image whose SizeOfImage is smaller than its
+	// own header layout therefore passed, and get_nt() returned a pointer past the
+	// end of the allocation.
+	{
+		const uint64_t header_end =
+			static_cast<uint64_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) +
+			static_cast<uint64_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+		if (header_end > nt->OptionalHeader.SizeOfImage)
+			throw std::runtime_error("PE header layout does not fit within SizeOfImage!");
+		if (nt->OptionalHeader.SizeOfHeaders != 0 && header_end > nt->OptionalHeader.SizeOfHeaders)
+			throw std::runtime_error("PE section table runs past SizeOfHeaders!");
+	}
+
 	// Value-initialized (zeroed) VA-mapped image buffer — no separate memset
 	this->buffer.assign(nt->OptionalHeader.SizeOfImage, 0);
 
@@ -245,6 +260,13 @@ void pe64::save_to_disk(std::string path, PIMAGE_SECTION_HEADER new_section, uin
 		if (end > max_end)
 			max_end = end;
 	}
+	// Check BEFORE narrowing. max_end is widened to 64 bits on purpose, but
+	// casting it to uint32_t first threw that away: a section end past 4 GiB
+	// wrapped into a small, valid-looking SizeOfImage, and the tool then wrote a
+	// few-KiB file for a multi-MiB image and reported success.
+	if (max_end == 0 || max_end > ObfuGuard::MAX_PE_IMAGE_SIZE)
+		throw std::runtime_error("save_to_disk: invalid recomputed SizeOfImage");
+
 	uint32_t new_image_size = this->align(static_cast<uint32_t>(max_end), section_align);
 	if (new_image_size == 0 || new_image_size > ObfuGuard::MAX_PE_IMAGE_SIZE)
 		throw std::runtime_error("save_to_disk: invalid recomputed SizeOfImage");
@@ -269,6 +291,16 @@ void pe64::save_to_disk(std::string path, PIMAGE_SECTION_HEADER new_section, uin
 	if (!file_stream.write(reinterpret_cast<const char*>(this->buffer.data()), write_size)) {
 		throw std::runtime_error("couldn't write output binary!");
 	}
+
+	// Flush and close explicitly. A disk-full or quota error on the final buffer
+	// otherwise surfaces when the stream destructs, where it cannot be reported --
+	// leaving a truncated file behind while the caller prints success.
+	file_stream.flush();
+	if (!file_stream)
+		throw std::runtime_error("couldn't flush output binary!");
+	file_stream.close();
+	if (file_stream.fail())
+		throw std::runtime_error("couldn't close output binary!");
 }
 
 std::string pe64::get_path() const {
