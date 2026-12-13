@@ -28,22 +28,24 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
-def obfuscate(tool: Path, src: Path, workdir: Path) -> tuple[Path | None, str]:
+def obfuscate(tool: Path, src: Path, workdir: Path, engine: str) -> tuple[Path | None, str]:
     staged = workdir / src.name
     shutil.copy2(src, staged)
     staged.chmod(0o755)
-    proc = subprocess.run([str(tool)], input=f"2\n{staged}\n",
+    menu = "2" if engine == "junk" else "1"
+    proc = subprocess.run([str(tool)], input=f"{menu}\n{staged}\n",
                           capture_output=True, text=True, timeout=600,
                           cwd=str(tool.parent))
-    out = staged.with_name(staged.stem + "_junk" + staged.suffix)
+    out = staged.with_name(staged.stem + f"_{engine}" + staged.suffix)
     if not out.is_file():
         line = next((l for l in proc.stdout.splitlines() + proc.stderr.splitlines()
                      if "failed" in l.lower() or "error" in l.lower()), "no output written")
         return None, line.strip()
     # The prompt is written without a newline, so the count shares a line
     # with it rather than starting one.
-    moved = next((l[l.index("Relocated"):] for l in proc.stdout.splitlines()
-                  if "Relocated" in l), "")
+    word = "Relocated" if engine == "junk" else "Flattened"
+    moved = next((l[l.index(word):] for l in proc.stdout.splitlines()
+                  if word in l), "")
     return out, moved.strip()
 
 
@@ -79,6 +81,7 @@ def main() -> int:
     ap.add_argument("--tool", required=True)
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--keep", default="")
+    ap.add_argument("--engine", choices=("junk", "cff"), default="junk")
     args = ap.parse_args()
 
     tool = Path(args.tool).resolve()
@@ -99,12 +102,12 @@ def main() -> int:
         for src in inputs:
             workdir = workroot / src.name if workroot else Path(tmp) / src.name
             workdir.mkdir(parents=True, exist_ok=True)
-            out, note = obfuscate(tool, src, workdir)
+            out, note = obfuscate(tool, src, workdir, args.engine)
             if out is None:
                 skipped += 1
                 print(f"{src.name:<22} {'-':>7}  {note[:40]}")
                 continue
-            moved = note.split()[1] if note.startswith("Relocated") else "?"
+            moved = note.split()[1] if note[:9] in ("Relocated", "Flattened") else "?"
 
             ok_run, how = behaves_the_same(workdir / src.name, out, args.timeout)
             v = subprocess.run([sys.executable, str(verifier), str(workdir / src.name),

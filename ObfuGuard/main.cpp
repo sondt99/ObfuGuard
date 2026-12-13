@@ -23,6 +23,7 @@
 #include "obfuscatecff/obfuscatecff.h"
 #include "elf/elf_index.h"
 #include "elf/elf_junk.h"
+#include "elf/elf_cff.h"
 #include "common/pdata_builder.h"
 #include "junkcode/junkcode.h"
 #include "func2rva/func2rva.h"
@@ -200,6 +201,26 @@ std::string build_output_path(const std::string& input_path, const std::string& 
 // Runs the ELF engine on a Linux target. The PE path below needs a PE; this
 // one is reached before any of it, because a different executable format is
 // not a malformed PE.
+[[nodiscard]] int run_elf_cff(const std::string& path) {
+    const std::string out = build_output_path(path, "_cff");
+    const ObfuGuard::ElfCffReport r = ObfuGuard::elf_flatten(path, out, {});
+    if (r.flattened == 0) {
+        std::cerr << "No function could be flattened"
+                  << (r.error.empty() ? "" : ": " + r.error) << "\n";
+        std::cerr << "  left alone: " << r.rejected_handler << " with an exception handler, "
+                  << r.rejected_indirect << " reached through an indirect jump, "
+                  << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+                  << r.rejected_prologue_branch << " branching out of the prologue, "
+                  << r.rejected_blocks << " with too few blocks, "
+                  << r.rejected_interior_entry << " entered below the top, "
+                  << r.rejected_shape + r.rejected_rel8 << " of a shape this does not emit.\n";
+        return 1;
+    }
+    std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    std::cout << "Wrote " << out << "\n";
+    return 0;
+}
+
 [[nodiscard]] int run_elf_junk(const std::string& path) {
     const std::string out = build_output_path(path, "_junk");
     ObfuGuard::ElfJunkOptions opts;
@@ -237,8 +258,15 @@ int mode_control_flow_flattening() {
     std::string binary_path;
     bool is_64_bit = false;
 
-    if (!get_valid_pe_file_path("Enter PE file path for CFF: ", binary_path, is_64_bit)) {
-        return 1;
+    {
+        std::string probe;
+        if (!get_file_input("Enter PE or ELF file path for CFF: ", probe)) return 1;
+        if (ObfuGuard::looks_like_elf64(probe)) return run_elf_cff(probe);
+        binary_path = probe;
+        if (!detect_pe_architecture(binary_path, is_64_bit)) {
+            std::cerr << "Failed to determine PE architecture for " << binary_path << ".\n";
+            return 1;
+        }
     }
     if (!is_64_bit) {
         std::cerr << "Error: Control Flow Flattening only supports 64-bit PE files.\n";

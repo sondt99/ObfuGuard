@@ -48,6 +48,7 @@ set(OBFUGUARD_SOURCES
     ObfuGuard/elf/elf_index.cpp
     ObfuGuard/elf/elf_writer.cpp
     ObfuGuard/elf/elf_junk.cpp
+    ObfuGuard/elf/elf_cff.cpp
 )
 
 if(WIN32)

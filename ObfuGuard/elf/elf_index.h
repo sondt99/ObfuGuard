@@ -61,6 +61,9 @@ struct FdeEntry {
     uint32_t lsda_at = 0;          // offset, within the FDE, of the LSDA pointer
     uint8_t lsda_enc = 0;
     uint64_t lsda_addr = 0;
+    // Where the rules themselves start, within the FDE. Flattening has to
+    // know how far into the body the last of them applies.
+    uint32_t cfi_at = 0;
     uint32_t personality_at = 0;   // offset, within the CIE, of its pointer
     uint8_t personality_enc = 0;
     uint64_t personality_addr = 0;

@@ -308,6 +308,14 @@ ElfIndex::ElfIndex(const std::string& path) {
             const uint8_t enc = info.fde_enc;
             const bool got = r.encoded(enc, vbase + ehframe.offset, start) &&
                              r.encoded(static_cast<uint8_t>(enc & 0x0F), 0, range);
+            if (info.ok && got && !info.has_lsda) {
+                // No LSDA: the augmentation data is a single zero length.
+                uint64_t aug_len = 0;
+                if (r.uleb(aug_len)) {
+                    r.seek(r.at() + static_cast<std::size_t>(aug_len));
+                    e.cfi_at = static_cast<uint32_t>(r.at() - entry_at);
+                }
+            }
             if (info.ok && got && info.has_lsda) {
                 // The FDE's own augmentation data follows address_range, and
                 // the LSDA pointer is the first thing in it.
@@ -320,6 +328,7 @@ ElfIndex::ElfIndex(const std::string& path) {
                         e.lsda_addr = resolved;
                     else
                         e.lsda_at = 0;
+                    e.cfi_at = static_cast<uint32_t>(r.at() - entry_at);
                 }
             }
             if (!info.ok || !got) {
