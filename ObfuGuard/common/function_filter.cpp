@@ -241,8 +241,21 @@ std::vector<FunctionInfo> filter_functions(
 }
 
 void sort_functions_by_size_desc(std::vector<FunctionInfo>& functions) {
+    // Size alone is not a total order, and std::sort is not stable, so two
+    // functions of equal size came out in whichever order the implementation's
+    // introsort happened to leave them -- and MSVC and libstdc++ do not leave
+    // them the same way. Junk mode takes the first N off this list, so the SET
+    // of functions it relocated depended on which standard library built the
+    // tool. Measured: the same input and the same OBFUGUARD_SEED produced
+    // junk output differing in 432 bytes between the two CI hosts, one
+    // relocated function apart, while CFF output was byte-identical.
+    //
+    // RVA is unique after discovery's dedup, so breaking ties on it makes this
+    // a total order and the result the same everywhere.
     std::sort(functions.begin(), functions.end(),
-        [](const FunctionInfo& a, const FunctionInfo& b) { return a.size > b.size; });
+        [](const FunctionInfo& a, const FunctionInfo& b) {
+            return a.size != b.size ? a.size > b.size : a.rva < b.rva;
+        });
 }
 
 static void display_function_table(const std::vector<FunctionInfo>& functions) {
