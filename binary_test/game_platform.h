@@ -29,6 +29,18 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+// Every Windows call below is the explicit -W form, but the RESOURCE macros
+// are not spelled that way: IDC_ARROW expands through MAKEINTRESOURCE, which
+// is the -A form unless UNICODE is defined, so LoadCursorW(nullptr, IDC_ARROW)
+// is a type error rather than a cursor. Defining it here, before windows.h and
+// before anything else can include it, makes the generic macros agree with the
+// functions they are passed to.
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
 #include <windows.h>
 #include <io.h>
 // build_tests.ps1 links with no explicit libraries, and neither user32 nor
