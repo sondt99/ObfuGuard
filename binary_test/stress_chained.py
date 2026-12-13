@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Thai Son Dinh (sondt)
+"""Obfuscate output the tool itself produced.
+
+Every other suite hands the tool a PE a compiler made. This one hands it a PE
+*it* made -- an image with seventy-odd one-function sections, a rebuilt
+exception directory living in `.0Pdata` rather than `.pdata`, trampolines
+where function entries used to be, and a section budget already mostly spent.
+Nothing in the corpus looks like that, and it is the one input shape the tool
+is guaranteed to meet in the field, because people chain passes.
+
+Two of the four orders are supposed to work and two are supposed to be
+refused, and the refusals are the interesting half:
+
+  cff -> cff    `.0Cff` already exists; the image is already flattened
+  junk -> junk  the section budget is spent, and on a small image the rebuilt
+                exception directory would hold duplicate Begin RVAs -- which
+                breaks RtlLookupFunctionEntry's binary search, so the output
+                is discarded rather than written
+
+A third pass is always refused, by one guard or the other.
+
+Every stage that does produce a file is judged against the file it was given,
+not against the original: the question at each step is whether that step was
+sound, and verify_pe.py's model -- trampolines, relocated sections, an
+untouched everything-but-.text -- is pairwise.
+
+Run:  python3 stress_chained.py [path/to/ObfuGuard]
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
+SEED = REPO / "binary_exeption" / "test_no_pdb.exe"
+TIMEOUT = 600
+
+sys.path.insert(0, str(HERE))
+
+MODE = {"cff": (1, ".cff.exe"), "junk": (2, ".junk.exe")}
+
+# (chain, expectation for the LAST stage, why)
+CHAINS = [
+    (("cff", "cff"), "refused",
+     "the second pass finds a .0Cff section and refuses rather than flatten "
+     "already-flattened code"),
+    (("cff", "junk"), "output",
+     "junk mode relocating bodies that control-flow flattening rewrote"),
+    (("junk", "cff"), "output",
+     "flattening bodies that junk mode moved into sections of their own"),
+    (("junk", "junk"), "refused",
+     "the first pass spent the section budget, and on a small image the "
+     "rebuilt exception directory would hold duplicate Begin RVAs"),
+    (("cff", "junk", "cff"), "refused", "a third pass hits the .0Cff guard"),
+    (("junk", "cff", "junk"), "refused", "a third pass hits the section cap"),
+]
+
+
+def tool_path() -> Path:
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        return Path(sys.argv[1])
+    env = os.environ.get("OBFUGUARD_EXE")
+    if env:
+        return Path(env)
+    for c in (REPO / "build" / "ObfuGuard", REPO / "x64" / "Release" / "ObfuGuard.exe"):
+        if c.exists():
+            return c
+    sys.exit("ObfuGuard not found; pass its path or set OBFUGUARD_EXE")
+
+
+def inputs():
+    """The seed, plus any corpus binaries that happen to be built.
+
+    On Linux CI the corpus does not exist -- it is MSVC output -- so the seed
+    carries the suite there. On a machine that has run build_tests.ps1 the same
+    script covers several shapes without being told about them.
+    """
+    found = [SEED] if SEED.exists() else []
+    for folder in sorted(p for p in HERE.iterdir() if p.is_dir()):
+        exe = folder / f"{folder.name}.exe"
+        if exe.is_file():
+            found.append(exe)
+        if len(found) >= 3:
+            break
+    return found
+
+
+def run_stage(tool: Path, mode_name: str, source: Path):
+    """(output path or None, problem or None)."""
+    mode, suffix = MODE[mode_name]
+    stdin = f"{mode}\n{source}\n1\n".encode()
+    try:
+        r = subprocess.run([str(tool)], input=stdin, capture_output=True,
+                           timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None, f"hung >{TIMEOUT}s"
+    out = (r.stdout + r.stderr).decode("utf-8", "replace")
+    if r.returncode < 0:
+        return None, f"died on signal {-r.returncode}"
+    if "AddressSanitizer" in out or "runtime error:" in out:
+        key = next((l for l in out.splitlines()
+                    if "runtime error:" in l or "AddressSanitizer" in l), "")
+        return None, f"sanitizer :: {key.strip()[:120]}"
+    produced = source.with_name(source.name[:-len(".exe")] + suffix)
+    return (produced if produced.exists() else None), None
+
+
+def check_chain(tool: Path, source: Path, chain, expect, why, workroot: Path):
+    import verify_pe
+    label = " -> ".join(chain)
+    d = workroot / f"{source.stem}_{'_'.join(chain)}"
+    d.mkdir(parents=True)
+    current = d / "t.exe"
+    current.write_bytes(source.read_bytes())
+
+    problems = []
+    for i, mode_name in enumerate(chain):
+        last = i == len(chain) - 1
+        produced, problem = run_stage(tool, mode_name, current)
+        if problem:
+            problems.append(f"{source.stem} [{label}] stage {i + 1} ({mode_name}): "
+                            f"{problem}")
+            return problems
+
+        if produced is None:
+            if last and expect == "refused":
+                return problems                      # the expected refusal
+            problems.append(f"{source.stem} [{label}] stage {i + 1} ({mode_name}): "
+                            f"produced nothing, but this stage has to work -- {why}")
+            return problems
+
+        res = verify_pe.verify_pair(current, produced)
+        for f in res.failures[:3]:
+            problems.append(f"{source.stem} [{label}] stage {i + 1} ({mode_name}): "
+                            f"output fails the structural gate against its own "
+                            f"input: {f}")
+        if problems:
+            return problems
+
+        if last and expect == "refused":
+            problems.append(f"{source.stem} [{label}]: wrote {produced.name}, but "
+                            f"this chain must be refused -- {why}")
+        current = produced
+    return problems
+
+
+def main() -> int:
+    tool = tool_path()
+    sources = inputs()
+    if not sources:
+        sys.exit("no input PE found; expected binary_exeption/test_no_pdb.exe")
+
+    failures = []
+    stages = 0
+    workroot = Path(tempfile.mkdtemp(prefix="obfuguard-chained-"))
+    try:
+        for source in sources:
+            for chain, expect, why in CHAINS:
+                stages += len(chain)
+                problems = check_chain(tool, source, chain, expect, why, workroot)
+                label = " -> ".join(chain)
+                if problems:
+                    failures.extend(problems)
+                    print(f"  FAIL {source.stem}: {label}")
+                else:
+                    print(f"  ok   {source.stem}: {label}  ({expect})")
+    finally:
+        import shutil
+        shutil.rmtree(workroot, ignore_errors=True)
+
+    print(f"\n{len(sources)} input(s) x {len(CHAINS)} chain(s), {stages} stages")
+    if failures:
+        print("\nFAILURES:")
+        for f in failures:
+            print(f"  {f}")
+        return 1
+    print("every chain either obfuscated soundly at each step or was refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -17,6 +17,7 @@ Two independent checks run over the corpus:
 | `selftest_pe_reject.py` | **Robustness**: a structurally broken PE is refused, not crashed on | Whether a *valid* PE is handled correctly |
 | `stress_linux.py` | **Environment**: hostile paths, read-only output, truncated stdin, memory caps, concurrent runs | Anything about the PE itself |
 | `stress_synthetic_pe.py` | **Limits**: legal images sitting on boundaries the corpus never reaches | Whether ordinary binaries work |
+| `stress_chained.py` | **Reentrancy**: obfuscating output the tool itself produced | A single pass over a compiler-made PE |
 
 The structural check exists because the behavioural one is blind to the two
 defects that actually break obfuscated binaries in the field: relocated code
@@ -40,6 +41,7 @@ binary_test/
 ├── selftest_pe_reject.py       # malformed PEs must be refused, not crash
 ├── stress_linux.py             # hostile paths, output dirs, stdin, limits, races
 ├── stress_synthetic_pe.py      # legal PEs built to sit on the tool's limits
+├── stress_chained.py           # obfuscate the tool's own output, both orders
 ├── build_tests.ps1             # rebuild the corpus from source (MSVC)
 ├── input.txt                   # shared stdin, used when a program has no inputs/
 ├── exception_throw/
@@ -208,6 +210,33 @@ size estimate rather than a structural limit. The cap is read out of
 `ObfuGuard/constants.h` rather than written here, so the test cannot drift
 from the tool.
 
+### `stress_chained.py`
+
+Every other suite hands the tool a PE a compiler made. This one hands it a PE
+*the tool* made: seventy-odd one-function sections, a rebuilt exception
+directory in `.0Pdata` rather than `.pdata`, trampolines where function
+entries used to be, and a section budget already mostly spent. Nothing in the
+corpus looks like that, and it is the one input shape the tool is guaranteed
+to meet in the field, because people chain passes.
+
+| Chain | Outcome | Why |
+|-------|---------|-----|
+| `cff -> cff` | refused | `.0Cff` already exists; the image is already flattened |
+| `cff -> junk` | output | junk mode relocating bodies that flattening rewrote |
+| `junk -> cff` | output | flattening bodies junk mode moved into sections of their own |
+| `junk -> junk` | refused | the section budget is spent, and on a small image the rebuilt exception directory would hold **duplicate Begin RVAs** -- which breaks `RtlLookupFunctionEntry`'s binary search, so the output is discarded rather than written |
+| any third pass | refused | one guard or the other |
+
+```bash
+python3 stress_chained.py ./build/ObfuGuard
+```
+
+Each stage is judged against the file it was *given*, not against the
+original: the question at each step is whether that step was sound, and
+`verify_pe.py`'s model is pairwise. The suite uses `binary_exeption/test_no_pdb.exe`
+plus up to two corpus binaries if they happen to be built, so it covers one
+shape on Linux CI and three on Windows.
+
 ### `create_ObfuGuard_obfu.py`
 
 Self-obfuscation smoke test: run the tool on `ObfuGuard.exe`, then check obfuscated copies still start and exit on menu `0`.
@@ -347,8 +376,8 @@ Exit code is 0 only when every check passes.
 |-----|--------|------|----------------|
 | `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **29** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
-| `linux-build` | Linux | ~40 s warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 13 boundary images, and produces structurally sound output for a PE that ships no PDB |
-| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 13 boundary images, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
+| `linux-build` | Linux | ~1 min warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 13 boundary images, chains both engines over its own output, and produces structurally sound output for a PE that ships no PDB |
+| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 13 boundary images, chains passes over three binaries, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
 
 The split between the last two is deliberate. Linux can build the tool and
 check the *structure* of what it emits, but it cannot run a Windows PE, so it
