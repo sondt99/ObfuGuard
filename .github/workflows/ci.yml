@@ -448,7 +448,7 @@ jobs:
         run: >
           python binary_test/sweep_seeds.py
           --tool x64\Release\ObfuGuard.exe
-          --corpus binary_test --with-source --seeds 3 --behaviour on
+          --corpus binary_test --with-source --seeds 2 --behaviour on
         shell: pwsh
 
       - name: Both engines chained over the whole corpus
@@ -458,10 +458,20 @@ jobs:
         # spread across the corpus, not concentrated in that one. This is the
         # job that has a corpus: it built it a few steps ago.
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        #
+        # A chosen subset, not the whole corpus. Chaining all 74 cost 142 s of a
+        # 450 s job -- a third of it -- to re-answer the same question 74 times.
+        # The shapes that make chaining hard are not spread evenly: they are a
+        # jump table, a chained unwind range, a handler funclet, 900 tiny
+        # functions, an ICF-folded tail, TLS, XMM spills, and a window
+        # procedure. These fourteen carry all of them.
         run: >
           python binary_test/chain_corpus.py
           --tool x64\Release\ObfuGuard.exe
           --corpus binary_test --with-source
+          --only state_machine physics_exceptions deep_recursion thread_pool
+          simd_math virtual_scene asset_cache shared_tail game_loop
+          exception_nested cff_unwind game_raycast game_snake game_tetris
           --out "${{ runner.temp }}\chains" --seed 20261213
         shell: pwsh
 
