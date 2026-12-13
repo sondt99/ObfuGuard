@@ -79,6 +79,25 @@ def link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def from_files(paths):
+    """Treat explicit files as a corpus of one program each.
+
+    Needed because the only PE committed to this repository is
+    binary_exeption/test_no_pdb.exe: binary_test/ holds 180 .exe files on a
+    developer's disk and none at all in a fresh checkout, so a CI step pointed
+    at that directory sweeps nothing and says so.
+    """
+    found = []
+    for raw in paths:
+        exe = Path(raw).resolve()
+        if not exe.is_file():
+            print(f"input not found: {exe}")
+            continue
+        pdb = exe.with_suffix(".pdb")
+        found.append((exe.stem, exe, pdb if pdb.is_file() else None))
+    return found
+
+
 def discover(corpus: Path, only, with_source: bool = False):
     """Yield (name, original_exe, pdb_or_None) for each program in the corpus."""
     found = []
@@ -209,6 +228,8 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", default=str(SCRIPT_DIR),
                     help="directory of <name>/<name>.exe (default: binary_test/)")
+    ap.add_argument("--inputs", nargs="+", metavar="EXE", default=[],
+                    help="sweep these PE files instead of a corpus directory")
     ap.add_argument("--tool", default=os.environ.get("OBFUGUARD_EXE", ""),
                     help="the obfuscator (default: $OBFUGUARD_EXE)")
     ap.add_argument("--seeds", type=int, default=8, help="how many seeds to sweep")
@@ -238,11 +259,18 @@ def main() -> int:
         print(f"Obfuscator not found: {tool}\n    pass --tool or set OBFUGUARD_EXE")
         return 2
 
-    corpus = Path(args.corpus).resolve()
-    programs = discover(corpus, set(args.only), args.with_source)
-    if not programs:
-        print(f"No <name>/<name>.exe found under {corpus}")
-        return 1
+    if args.inputs:
+        corpus = Path(args.inputs[0]).resolve().parent
+        programs = from_files(args.inputs)
+        if not programs:
+            print("none of the given inputs exist")
+            return 1
+    else:
+        corpus = Path(args.corpus).resolve()
+        programs = discover(corpus, set(args.only), args.with_source)
+        if not programs:
+            print(f"No <name>/<name>.exe found under {corpus}")
+            return 1
 
     if args.seed_list:
         seeds = [int(s, 0) for s in args.seed_list.split(",") if s.strip()]

@@ -104,6 +104,17 @@ def chain_one(tool: Path, name: str, original: Path, pdb, out_root: Path,
     return "ok", str(final)
 
 
+def from_files(paths):
+    """Explicit files, for hosts where the corpus directory holds no binaries."""
+    for raw in paths:
+        exe = Path(raw).resolve()
+        if not exe.is_file():
+            print(f"input not found: {exe}")
+            continue
+        pdb = exe.with_suffix(".pdb")
+        yield exe.stem, exe, (pdb if pdb.is_file() else None)
+
+
 def discover(corpus: Path, only, with_source: bool):
     for folder in sorted(p for p in corpus.iterdir() if p.is_dir()):
         if only and folder.name not in only:
@@ -121,6 +132,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", default=str(SCRIPT_DIR))
+    ap.add_argument("--inputs", nargs="+", metavar="EXE", default=[],
+                    help="chain these PE files instead of a corpus directory")
     ap.add_argument("--tool", default=os.environ.get("OBFUGUARD_EXE", ""))
     ap.add_argument("--out", required=True, help="where the chained corpus is written")
     ap.add_argument("--orders", nargs="+", default=list(ORDERS), choices=list(ORDERS))
@@ -138,9 +151,11 @@ def main() -> int:
         return 2
     corpus = Path(args.corpus).resolve()
     out_root = Path(args.out).resolve()
-    programs = list(discover(corpus, set(args.only), args.with_source))
+    programs = (list(from_files(args.inputs)) if args.inputs
+                else list(discover(corpus, set(args.only), args.with_source)))
     if not programs:
-        print(f"No <name>/<name>.exe found under {corpus}")
+        where = "the given inputs" if args.inputs else f"<name>/<name>.exe under {corpus}"
+        print(f"Nothing to chain: no {where}")
         return 1
 
     failures = []
