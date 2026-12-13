@@ -2,7 +2,7 @@
 
 ## Overview
 
-ObfuGuard ships **71** C++ programs under `binary_test/`, each with:
+ObfuGuard ships **74** C++ programs under `binary_test/`, each with:
 
 - Original `name.exe`  
 - Matching `name.pdb`  
@@ -76,6 +76,7 @@ binary_test/
 | Control | `condition`, `switch_case`, `loop`, `functions`, `compare` |
 | Misc | `flip_coin`, `roll_dice`, `traffic_light`, `simple_struct`, `binary_CFF`, `binary_normal` |
 | **Release-binary shapes** | `game_loop`, `simd_math`, `virtual_scene`, `state_machine`, `physics_exceptions`, `deep_recursion`, `thread_pool`, `asset_cache` |
+| **Playable games** | `game_raycast`, `game_snake`, `game_tetris` |
 | **Regression targets** | `exception_throw`, `exception_nested`, `shared_tail` |
 
 ### Regression targets
@@ -108,6 +109,40 @@ in under 0.1 s.
 | `deep_recursion` | an 8 KB frame, 150 live frames, a run-time-sized frame | `__chkstk` in the prologue, `UWOP_ALLOC_LARGE`, and a frame pointer (`UWOP_SET_FPREG`) |
 | `thread_pool` | `std::thread`, `thread_local`, atomics | a TLS directory full of absolute addresses the loader reads *before* `main` |
 | `asset_cache` | maps, sets, strings, sorting | ~900 functions, many under 16 bytes, several folded by ICF |
+
+### Playable games
+
+Everything else in the corpus is a batch job: it starts, computes, prints and exits. A game is a binary the operating system calls **back into** -- the window procedure is a function pointer handed to `user32`, and every keystroke and repaint arrives as a call from outside the image. That is the one control transfer an obfuscator cannot find in any call graph, and nothing else here produces it.
+
+| Program | What it is | What it brings |
+|---------|------------|----------------|
+| `game_raycast` | fixed-point raycaster, 24x24 map, per-column DDA into a 320x200 framebuffer | an inner loop run 320 times a frame, so damage is *executed* rather than merely present |
+| `game_snake` | ring buffer indexed modulo its capacity, direction state machine, wall and self collision | a computed-index write and a jump table every frame |
+| `game_tetris` | seven pieces x four rotations in 112 bytes of `.rdata`, wall kicks, hard drops | a line clear that rewrites the board in place, where damage leaves a plausible board rather than a crash |
+
+Each runs three ways, and the mode is chosen from whether stdin is a terminal because the harnesses pass no arguments:
+
+| | |
+|---|---|
+| stdin redirected | a scripted deterministic session, checksums on stdout, no window. This is what CI compares. |
+| a terminal | play it: a real window on Windows, a real ANSI UI on Linux with no X11 and no curses |
+| `--selftest` / `--play` | force either |
+
+The shared platform lives in `binary_test/game_platform.h` -- window, message pump, terminal renderer, self-test harness -- and is compiled into each game rather than linked, because what matters is the shape of the code inside each image.
+
+What the games cost the obfuscator beyond the callback itself:
+
+- **A throw inside the window procedure, caught inside it.** The OS unwinder walks `.pdata` for frames entered by a call from `user32`. It is deliberately not allowed to escape: on x64 that crosses a kernel callback boundary, which the OS may treat as fatal.
+- **The self-test drives the real window procedure**, through a message-only window that needs no desktop, by both `SendMessage` and the posted-then-pumped `DispatchMessage` path. Without that, CI would skip the interesting half. The `messages` line in the output is the checksum of what the procedure did, and `match_check` compares it like any other.
+- **Fixed point throughout the raycaster**: 16.16, 64-bit intermediates, a sine table built from integer terms rather than `libm`. Measured rather than hoped for -- all three games produce the same frame checksums under g++ on Linux and MSVC on Windows, and the same again after obfuscation by either engine:
+
+| | `rolling` | `messages` |
+|---|---|---|
+| `game_raycast` | `6512075c2427b443` | `cce51c0b7db8444e` |
+| `game_snake` | `cb858360026cbae6` | `cce51c0b7db8444e` |
+| `game_tetris` | `2b3f124a6c2b2ea5` | `cce51c0b7db8444e` |
+
+  Identical for the original, the `.cff` build and the `.junk` build, with the obfuscation done on Linux and the running done on Windows. The `messages` column is the same across games because the scripted message sequence is shared; what matters is that obfuscation did not change it.
 
 Full list: every subdirectory of `binary_test/` that contains a `.pdb`.
 
@@ -473,7 +508,7 @@ Exit code is 0 only when every check passes.
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
 | `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
 | `linux-build` | Linux | ~1 min warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, and produces structurally sound output for a PE that ships no PDB |
-| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 71 corpus programs build, both engines run over all of them, and both gates judge that output |
+| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 74 corpus programs build, both engines run over all of them, and both gates judge that output |
 
 Neither job can run a Windows PE that Linux produced. That is the one question
 CI does not answer, and `match_check.ps1` on a Windows VM is how it gets
