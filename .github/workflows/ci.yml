@@ -329,13 +329,17 @@ jobs:
 
       - name: Fingerprint a seeded run
         run: |
-          New-Item -ItemType Directory -Force C:\fp | Out-Null
-          Copy-Item binary_exeption\test_no_pdb.exe C:\fp\t.exe -Force
+          # Inside the workspace, not C:\fp: upload-artifact refuses a path set
+          # whose least common ancestor is outside the workspace, so the bytes
+          # and the fingerprint have to live under the same root.
+          $fp = Join-Path $env:GITHUB_WORKSPACE "fp"
+          New-Item -ItemType Directory -Force $fp | Out-Null
+          Copy-Item binary_exeption\test_no_pdb.exe "$fp\t.exe" -Force
           $env:OBFUGUARD_SEED = "20261213"
-          "1`nC:\fp\t.exe`n"       | & x64\Release\ObfuGuard.exe | Out-Null
-          "2`nC:\fp\t.exe`n1`n"    | & x64\Release\ObfuGuard.exe | Out-Null
+          "1`n$fp\t.exe`n"      | & x64\Release\ObfuGuard.exe | Out-Null
+          "2`n$fp\t.exe`n1`n"   | & x64\Release\ObfuGuard.exe | Out-Null
           $lines = foreach ($v in @("cff", "junk")) {
-            $f = "C:\fp\t.$v.exe"
+            $f = "$fp\t.$v.exe"
             if (Test-Path $f) {
               "{0,-4} {1}" -f $v, (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
             } else { "{0,-4} MISSING" -f $v }
@@ -352,7 +356,7 @@ jobs:
           name: fingerprint-windows
           path: |
             fingerprint.txt
-            C:\fp\t.*.exe
+            fp/t.*.exe
           if-no-files-found: warn
 
       - name: Chained passes, where the input is the tool's own output
