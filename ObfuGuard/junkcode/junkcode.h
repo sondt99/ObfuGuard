@@ -72,10 +72,15 @@ public:
     [[nodiscard]] bool inject_function_trampoline(uint32_t function_rva, uint32_t function_size = 0);
     [[nodiscard]] bool save_pe(const std::string& output_path);
 
+    // section_budget: how many new sections this may create (0 = no limit).
+    // A budget, not a pre-truncated candidate list: a function the injector
+    // cannot move must not spend a slot a later one could have used.
     bool inject_multiple_function_trampolines(const std::vector<uint32_t>& function_rvas,
         const std::vector<std::string>& function_names,
-        const std::vector<uint32_t>& function_sizes = {});
+        const std::vector<uint32_t>& function_sizes = {},
+        uint32_t section_budget = 0);
 
+    [[nodiscard]] bool has_section(const std::string& section_name) const;
     uint32_t get_current_section_count() const;
     uint32_t calculate_max_injectable_functions() const;
     bool check_section_limit_before_injection(uint32_t planned_injections) const;

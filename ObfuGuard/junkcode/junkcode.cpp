@@ -208,7 +208,6 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
     }
     /*std::cout << "Found section '" << original_section->name() << "' for VA 0x" << std::hex << original_func_va << std::dec << std::endl;*/
 
-
     uint64_t section_base_va = image_base + original_section->virtual_address(); // Calculate starting VA address of section
     uint64_t offset_in_section = original_func_va - section_base_va; // Calculate function offset within section
 
@@ -493,6 +492,16 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
 }
 
 // Create new section with name and initial size
+bool TrampolineInjector::has_section(const std::string& section_name) const {
+    if (!binary_ptr)
+        return false;
+    for (const LIEF::PE::Section& sec : binary_ptr->sections()) {
+        if (sec.name() == section_name)
+            return true;
+    }
+    return false;
+}
+
 bool TrampolineInjector::create_new_section(const std::string& section_name, uint32_t initial_size) {
     LIEF::PE::Section new_section_obj(section_name);
     new_section_obj.add_characteristic(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE);
@@ -899,7 +908,8 @@ std::string TrampolineInjector::generate_unique_section_name(const std::string& 
 // Inject multiple functions with a single LIEF layout build (major speedup vs per-function rebuild)
 bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<uint32_t>& function_rvas,
     const std::vector<std::string>& function_names,
-    const std::vector<uint32_t>& function_sizes) {
+    const std::vector<uint32_t>& function_sizes,
+    uint32_t section_budget) {
     if (function_rvas.empty()) {
         std::cerr << "Error: No functions provided for injection." << std::endl;
         return false;
@@ -926,11 +936,33 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         std::string section_name;
         size_t original_processed_size = 0;
         std::vector<uint8_t> code_bytes;
+        // Where this copy sits inside its section. One function per section is
+        // the special case where slot_offset is always 0.
+        size_t slot_offset = 0;
+        size_t slot_size = 0;
     };
+
+    // 16, the alignment MSVC gives function entries. Nothing requires it -- a
+    // RUNTIME_FUNCTION can begin anywhere -- but a packed section full of
+    // unaligned entries is needlessly unlike anything a linker emits.
+    constexpr size_t kSlotAlign = 16;
+    auto align_slot = [](size_t n) { return (n + kSlotAlign - 1) & ~(kSlotAlign - 1); };
 
     std::vector<PendingInject> pending;
     std::size_t skipped = 0;
     std::size_t injected = 0;
+    // Tallied by reason, because "it failed" is not a diagnosis. When nothing
+    // can be injected these are the only thing that tells an operator whether
+    // the binary is unsuitable, the budget is spent, or the tool is broken.
+    std::size_t skip_relocate = 0, skip_empty = 0, skip_section = 0,
+                skip_final = 0, skip_trampoline = 0;
+    std::size_t not_attempted = 0;
+    // A ceiling on how much code this will copy, so that an image with
+    // thousands of eligible functions cannot be grown without bound. 64 MB of
+    // relocated bodies is far past anything the corpus produces and far short
+    // of MAX_PE_IMAGE_SIZE.
+    constexpr std::size_t kMaxRelocatedBytes = 64u * 1024u * 1024u;
+    std::size_t relocated_bytes = 0;
     pending.reserve(function_rvas.size());
 
     // Phase 1: size each body and create all sections.
@@ -944,11 +976,22 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     // Using the function's own VA reproduces the original displacements exactly, so
     // Phase 1 can never fail for a reason Phase 3 would not also hit.
     for (size_t i = 0; i < function_rvas.size(); ++i) {
+        // No per-function cap here any more: the budget limits SECTIONS, and a
+        // section now holds several copies. Capping candidates by it was what
+        // pinned every binary at ~74 relocated functions regardless of size.
+        // The bound that remains is on bytes, so an image cannot be grown
+        // without limit by a corpus of large functions.
+        if (relocated_bytes > kMaxRelocatedBytes) {
+            not_attempted = function_rvas.size() - i;
+            std::cout << "Note: stopping after " << relocated_bytes
+                << " bytes of relocated code; " << not_attempted
+                << " candidate(s) not attempted.\n";
+            break;
+        }
         PendingInject item;
         item.rva = function_rvas[i];
         item.name = function_names[i];
         item.known_size = function_sizes.empty() ? 0 : function_sizes[i];
-        item.section_name = generate_unique_section_name(item.name, static_cast<int>(i + 1));
 
         uint64_t original_function_va = image_base + item.rva;
         if (!get_and_relocate_original_function_code(original_function_va, original_function_va,
@@ -958,43 +1001,95 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             // decode failure, a keystone error) used to kill a 70-function run over
             // one function. Dropping that function is the whole point of the gates.
             std::cerr << "  skip " << item.name << ": cannot relocate its body" << std::endl;
-            ++skipped;
+            ++skipped; ++skip_relocate;
             continue;
         }
         if (item.code_bytes.empty()) {
             std::cerr << "  skip " << item.name << ": relocated code is empty" << std::endl;
-            ++skipped;
+            ++skipped; ++skip_empty;
             continue;
         }
 
-        if (!create_new_section(item.section_name, ObfuGuard::DEFAULT_SECTION_SIZE)) {
-            std::cerr << "  skip " << item.name << ": could not create section "
-                << item.section_name << std::endl;
-            ++skipped;
-            continue;
-        }
-
-        LIEF::PE::Section* new_section_ptr = nullptr;
-        for (LIEF::PE::Section& sec : binary_ptr->sections()) {
-            if (sec.name() == item.section_name) {
-                new_section_ptr = &sec;
-                break;
-            }
-        }
-        if (!new_section_ptr) {
-            std::cerr << "  skip " << item.name << ": could not find created section "
-                << item.section_name << std::endl;
-            ++skipped;
-            continue;
-        }
-
-        uint32_t raw_size = 0, virt_size = 0;
-        compute_section_sizes(item.code_bytes.size(), raw_size, virt_size);
-        new_section_ptr->size(raw_size);
-        new_section_ptr->virtual_size(virt_size);
-        new_section_ptr->content(item.code_bytes);
-
+        relocated_bytes += item.code_bytes.size();
         pending.push_back(std::move(item));
+    }
+
+    // Phase 1b: decide how many sections there will be, and where each copy
+    // sits inside one.
+    //
+    // A section per function is the simplest layout and it is what this did,
+    // but the PE format stops the Windows loader at 96 sections, so it also
+    // capped the engine at about 74 relocated functions -- on every binary,
+    // whatever its size. A 500-function image got the same 74 as a 60-function
+    // one. Packing several copies into a section lifts the cap off the engine
+    // and leaves it where it belongs, on the image.
+    //
+    // When everything fits one-per-section, that is still what happens, so
+    // small inputs are laid out exactly as before.
+    std::vector<std::pair<std::string, std::vector<size_t>>> buckets;
+    if (!pending.empty()) {
+        const size_t budget = section_budget ? section_budget : pending.size();
+        // budget is never 0 here: it is either the caller's cap, which the
+        // caller already refused to let reach zero, or pending.size().
+        const size_t section_count = (std::min)(pending.size(), budget);
+        const size_t per_section = (pending.size() + section_count - 1) / section_count;
+
+        size_t idx = 0;
+        for (size_t b = 0; b < section_count && idx < pending.size(); ++b) {
+            std::vector<size_t> members;
+            size_t bytes = 0;
+            const std::string name =
+                generate_unique_section_name(pending[idx].name, static_cast<int>(b + 1));
+            for (size_t k = 0; k < per_section && idx < pending.size(); ++k, ++idx) {
+                pending[idx].section_name = name;
+                pending[idx].slot_offset = bytes;
+                pending[idx].slot_size = align_slot(pending[idx].code_bytes.size());
+                bytes += pending[idx].slot_size;
+                members.push_back(idx);
+            }
+
+            if (!create_new_section(name, ObfuGuard::DEFAULT_SECTION_SIZE)) {
+                std::cerr << "  skip " << members.size() << " function(s): could not create section "
+                    << name << std::endl;
+                skipped += members.size();
+                skip_section += members.size();
+                for (size_t m : members) pending[m].slot_size = 0;
+                continue;
+            }
+            LIEF::PE::Section* sec = nullptr;
+            for (LIEF::PE::Section& candidate : binary_ptr->sections()) {
+                if (candidate.name() == name) { sec = &candidate; break; }
+            }
+            if (!sec) {
+                std::cerr << "  skip " << members.size() << " function(s): could not find created section "
+                    << name << std::endl;
+                skipped += members.size();
+                skip_section += members.size();
+                for (size_t m : members) pending[m].slot_size = 0;
+                continue;
+            }
+
+            // Realistic contents for the layout build: the Phase 1 bodies,
+            // each in its slot. Phase 3 overwrites all of it.
+            std::vector<uint8_t> provisional(bytes, 0xCC);
+            for (size_t m : members) {
+                std::copy(pending[m].code_bytes.begin(), pending[m].code_bytes.end(),
+                          provisional.begin() + static_cast<std::ptrdiff_t>(pending[m].slot_offset));
+            }
+            uint32_t raw_size = 0, virt_size = 0;
+            compute_section_sizes(bytes, raw_size, virt_size);
+            sec->size(raw_size);
+            sec->virtual_size(virt_size);
+            sec->content(provisional);
+            buckets.emplace_back(name, std::move(members));
+        }
+
+        if (section_count < pending.size()) {
+            std::cout << "Packing " << pending.size() << " relocated function(s) into "
+                << buckets.size() << " section(s); one per section would need "
+                << pending.size() << " of the " << ObfuGuard::PE_MAX_SECTIONS
+                << " the PE format allows.\n";
+        }
     }
 
     // Phase 2: one layout build for all new sections (assigns final VAs)
@@ -1041,78 +1136,92 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
 
     std::cout << "Batch-injected layout for " << pending.size() << " function(s); applying relocations..." << std::endl;
 
-    // Phase 3: re-relocate with real VAs, update section content, install trampolines
-    for (auto& item : pending) {
-        LIEF::PE::Section* new_section_ptr = nullptr;
-        for (LIEF::PE::Section& sec : binary_ptr->sections()) {
-            if (sec.name() == item.section_name) {
-                new_section_ptr = &sec;
-                break;
+    // Phase 3: re-relocate against the final VAs, then write each section once.
+    for (auto& bucket : buckets) {
+        LIEF::PE::Section* sec = nullptr;
+        for (LIEF::PE::Section& candidate : binary_ptr->sections()) {
+            if (candidate.name() == bucket.first) { sec = &candidate; break; }
+        }
+        if (!sec) {
+            std::cerr << "  skip " << bucket.second.size() << " function(s): lost section "
+                << bucket.first << " after layout build" << std::endl;
+            skipped += bucket.second.size();
+            skip_final += bucket.second.size();
+            continue;
+        }
+
+        size_t bucket_bytes = 0;
+        for (size_t m : bucket.second)
+            bucket_bytes = (std::max)(bucket_bytes, pending[m].slot_offset + pending[m].slot_size);
+
+        // 0xCC, not zeros. A slot whose function could not be relocated is never
+        // reached -- no trampoline is installed and the original body is left
+        // alone -- but if anything ever does reach it, trapping beats executing
+        // `add [rax], al` into whatever follows.
+        std::vector<uint8_t> content(bucket_bytes, 0xCC);
+
+        for (size_t m : bucket.second) {
+            PendingInject& item = pending[m];
+            uint64_t original_function_va = image_base + item.rva;
+            uint64_t new_function_base_va =
+                image_base + sec->virtual_address() + item.slot_offset;
+
+            item.code_bytes.clear();
+            if (!get_and_relocate_original_function_code(original_function_va, new_function_base_va,
+                    item.code_bytes, item.original_processed_size, item.known_size)) {
+                // No trampoline is installed, so the original body is untouched
+                // and the program still behaves correctly. The slot keeps its
+                // 0xCC fill rather than the Phase 1 copy, which was relocated
+                // against the function's OWN address and would branch one
+                // relocation delta away from every target.
+                std::cerr << "  skip " << item.name << ": cannot relocate at its final address"
+                    << std::endl;
+                ++skipped; ++skip_final;
+                continue;
             }
-        }
-        if (!new_section_ptr) {
-            std::cerr << "  skip " << item.name << ": lost section "
-                << item.section_name << " after layout build" << std::endl;
-            ++skipped;
-            continue;
-        }
+            if (item.code_bytes.size() > item.slot_size) {
+                // Phase 1 measured this body at its own address, where every
+                // displacement is a no-op, on the premise that an encoded length
+                // does not depend on the displacement VALUE. If that is ever
+                // wrong the next function's slot would be overwritten, so refuse
+                // this one rather than find out in the field.
+                std::cerr << "  skip " << item.name << ": relocated body grew from "
+                    << item.slot_size << " to " << item.code_bytes.size() << " bytes" << std::endl;
+                ++skipped; ++skip_final;
+                continue;
+            }
+            std::copy(item.code_bytes.begin(), item.code_bytes.end(),
+                      content.begin() + static_cast<std::ptrdiff_t>(item.slot_offset));
 
-        uint64_t original_function_va = image_base + item.rva;
-        uint64_t new_function_base_va = image_base + new_section_ptr->virtual_address();
+            if (verbose_) {
+                print_bytes("Relocated " + item.name + " (" + std::to_string(item.code_bytes.size()) + " bytes): ",
+                    item.code_bytes);
+            } else {
+                std::cout << "  " << item.name << " -> " << bucket.first
+                    << "+0x" << std::hex << item.slot_offset
+                    << " @ 0x" << new_function_base_va << std::dec
+                    << " (" << item.code_bytes.size() << " bytes)" << std::endl;
+            }
 
-        item.code_bytes.clear();
-        if (!get_and_relocate_original_function_code(original_function_va, new_function_base_va,
-                item.code_bytes, item.original_processed_size, item.known_size)) {
-            // No trampoline is installed, so the original body is left untouched
-            // and the program still behaves correctly.
-            //
-            // The section is NOT left as it was, though. Phase 1 filled it with a
-            // copy relocated against the function's OWN address -- byte-identical
-            // to the original, because that makes every displacement a no-op --
-            // purely so the section had a realistic size for the layout build.
-            // Leaving that copy behind strands a body whose every outbound branch
-            // still carries the original displacement, so each one resolves one
-            // relocation delta away from its target. Nothing reaches it (there is
-            // no trampoline), but it is a function-shaped blob of code that
-            // branches into the middle of unrelated sections, and the structural
-            // verifier is right to call that out. Blank it.
-            // item.code_bytes was cleared before the call and holds only whatever
-            // the failed attempt managed to append, so size it from what Phase 1
-            // actually wrote. 0xCC, not zeros: if anything ever does reach this
-            // section it should trap immediately instead of executing whatever
-            // `add [rax], al` leads to.
-            new_section_ptr->content(
-                std::vector<uint8_t>(item.original_processed_size, 0xCC));
-            std::cerr << "  skip " << item.name << ": cannot relocate at its final address"
-                << std::endl;
-            ++skipped;
-            continue;
-        }
+            if (!create_trampoline(original_function_va, new_function_base_va, item.original_processed_size)) {
+                std::cerr << "  skip " << item.name << ": could not install trampoline" << std::endl;
+                ++skipped; ++skip_trampoline;
+                std::fill(content.begin() + static_cast<std::ptrdiff_t>(item.slot_offset),
+                          content.begin() + static_cast<std::ptrdiff_t>(item.slot_offset + item.slot_size),
+                          uint8_t{0xCC});
+                continue;
+            }
+            ++injected;
 
-        new_section_ptr->content(item.code_bytes);
-
-        if (verbose_) {
-            print_bytes("Relocated " + item.name + " (" + std::to_string(item.code_bytes.size()) + " bytes): ",
-                item.code_bytes);
-        } else {
-            std::cout << "  " << item.name << " -> " << item.section_name
-                << " @ 0x" << std::hex << new_function_base_va << std::dec
-                << " (" << item.code_bytes.size() << " bytes)" << std::endl;
+            ObfuGuard::MovedFunction record;
+            record.old_rva = item.rva;
+            record.new_rva = static_cast<uint32_t>(sec->virtual_address() + item.slot_offset);
+            record.size = static_cast<uint32_t>(item.original_processed_size);
+            record.name = item.name;
+            moved_.push_back(std::move(record));
         }
 
-        if (!create_trampoline(original_function_va, new_function_base_va, item.original_processed_size)) {
-            std::cerr << "  skip " << item.name << ": could not install trampoline" << std::endl;
-            ++skipped;
-            continue;
-        }
-        ++injected;
-
-        ObfuGuard::MovedFunction record;
-        record.old_rva = item.rva;
-        record.new_rva = new_section_ptr->virtual_address();
-        record.size = static_cast<uint32_t>(item.original_processed_size);
-        record.name = item.name;
-        moved_.push_back(std::move(record));
+        sec->content(content);
     }
 
     if (skipped > 0) {
@@ -1120,7 +1229,19 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
                   << std::endl;
     }
     if (injected == 0) {
-        std::cerr << "Error: no function could be injected." << std::endl;
+        std::cerr << "Error: no function could be injected. Of "
+                  << function_rvas.size() << " candidate(s):\n";
+        auto line = [](std::size_t n, const char* why) {
+            if (n > 0) std::cerr << "  - " << n << ' ' << why << '\n';
+        };
+        line(skip_relocate, "could not have their body relocated");
+        line(skip_empty, "disassembled to nothing");
+        line(skip_section, "could not be given a section (PE section budget)");
+        line(skip_final, "could not be relocated at their final address");
+        line(skip_trampoline, "could not have a trampoline installed");
+        line(not_attempted, "were never attempted: the section budget ran out first");
+        std::cerr << "  The input is unsuitable for this engine; the original "
+                     "is unchanged and no output was written.\n";
         return false;
     }
 
@@ -1163,27 +1284,19 @@ bool TrampolineInjector::inject_multiple_function_trampolines_with_limit(
         return false;
     }
 
-    // Limit number of functions to inject
-    uint32_t functions_to_inject = std::min(planned_injections, max_injectable);
-    if (functions_to_inject < planned_injections) {
-        std::cout << "Note: Auto-limiting inject count from " << planned_injections
-            << " to " << functions_to_inject << " due to PE section budget.\n";
+    if (max_injectable < planned_injections) {
+        std::cout << "Note: at most " << max_injectable << " of " << planned_injections
+            << " function(s) can be injected; the PE section budget is "
+            << ObfuGuard::PE_MAX_SECTIONS << " sections.\n";
     }
 
-    /*std::cout << "Proceeding with injection of " << functions_to_inject << " function(s) out of "
-        << planned_injections << " requested." << std::endl;*/
-
-        // Create limited vector
-    std::vector<uint32_t> limited_rvas(function_rvas.begin(), function_rvas.begin() + functions_to_inject);
-    std::vector<std::string> limited_names(function_names.begin(), function_names.begin() + functions_to_inject);
-    std::vector<uint32_t> limited_sizes;
-    if (!function_sizes.empty()) {
-        limited_sizes.assign(function_sizes.begin(), function_sizes.begin() + functions_to_inject);
-    }
-
-    // Perform injection of qualified functions
+    // The whole candidate list travels, with the budget as a budget. Handing
+    // down a truncated list instead meant every unmovable function still cost a
+    // slot -- and since the list arrives largest-first, the unmovable ones are
+    // over-represented at the front.
     const std::size_t moved_before = moved_.size();
-    bool result = inject_multiple_function_trampolines(limited_rvas, limited_names, limited_sizes);
+    bool result = inject_multiple_function_trampolines(function_rvas, function_names,
+                                                      function_sizes, max_injectable);
 
     if (result) {
         // Report what was actually injected, not what was planned: individual
@@ -1267,7 +1380,9 @@ int JunkCodeManager::run_auto_injection_mode(const std::string& input_pe_path,
             actual_injected_count, function_sizes);
 
         if (!result) {
-            std::cerr << "Smart Auto-injection failed!\n";
+            // No bare "failed!" here: whatever refused has already said why, in
+            // the only place that knows. A second, contentless line on top of a
+            // real diagnosis is how an operator learns to ignore the output.
             return 1;
         }
 
@@ -1370,6 +1485,27 @@ bool TrampolineInjector::inject_trampoline_to_multiple_functions_smart(
     TrampolineInjector injector;
 
     if (!injector.load_pe(input_pe_path)) {
+        return false;
+    }
+
+    // Already our own junk output? Refuse.
+    //
+    // Before relocated bodies were packed, a second junk pass was refused by
+    // accident: the first pass had spent the section budget, so there was no
+    // room left. Packing removed that accident and the second pass went ahead
+    // -- relocating bodies the FIRST pass had placed, writing trampolines into
+    // sections that are not .text, and leaving two rebuilt exception tables to
+    // reconcile. CI caught it on armstrong_number, where the Windows build
+    // discovers far more functions through the PDB than the Linux build finds
+    // in .pdata, so the budget had never run out there to begin with.
+    //
+    // .0Pdata is the signature: pdata_builder writes the rebuilt exception
+    // directory into a section of that name, and nothing else does.
+    if (injector.has_section(ObfuGuard::PDATA_REBUILD_SECTION_NAME)) {
+        std::cerr << "Error: this image already carries " << ObfuGuard::PDATA_REBUILD_SECTION_NAME
+                  << ", so it is already junk-mode output. A second junk pass would "
+                     "relocate bodies the first pass placed and rebuild an exception "
+                     "directory that is already rebuilt. Refusing.\n";
         return false;
     }
 

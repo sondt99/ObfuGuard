@@ -15,6 +15,9 @@ namespace ObfuGuard {
     // One slot kept free for the rebuilt exception directory (.0Pdata),
     // which is appended after injection; see common/pdata_builder.h.
     constexpr uint32_t PE_RESERVED_PDATA_SECTIONS = 1;
+    // Where pdata_builder writes the rebuilt exception directory. Also the
+    // marker that says an image is already this tool's output.
+    constexpr const char* PDATA_REBUILD_SECTION_NAME = ".0Pdata";
 
 // Worst-case growth of a function under Control Flow Flattening: a 14-byte
 // dispatcher entry per basic block, a 12-byte transition per outgoing edge, and
