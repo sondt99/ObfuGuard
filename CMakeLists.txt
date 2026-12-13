@@ -43,6 +43,7 @@ set(OBFUGUARD_SOURCES
     ObfuGuard/common/reloc_index.cpp
     ObfuGuard/common/eligibility.cpp
     ObfuGuard/common/pdata_builder.cpp
+    ObfuGuard/common/rng.cpp
 )
 
 if(WIN32)

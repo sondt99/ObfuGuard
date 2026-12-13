@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "../common/rng.h"
+
 #ifndef JUNKCODE_H
 #define JUNKCODE_H
 
@@ -32,7 +34,7 @@ private:
     std::unique_ptr<LIEF::PE::Binary> binary_ptr;
     uint64_t image_base;
     bool is_64_bit;
-    std::mt19937 rng_;
+    ObfuGuard::Rng rng_;
     csh cs_handle_ = 0;
     bool cs_ready_ = false;
     ks_engine* ks_engine_ = nullptr;
