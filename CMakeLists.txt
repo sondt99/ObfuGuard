@@ -45,6 +45,10 @@ set(OBFUGUARD_SOURCES
     ObfuGuard/common/pdata_builder.cpp
     ObfuGuard/common/rng.cpp
     ObfuGuard/common/frame_slot.cpp
+    ObfuGuard/elf/elf_index.cpp
+    ObfuGuard/elf/elf_writer.cpp
+    ObfuGuard/elf/elf_junk.cpp
+    ObfuGuard/elf/elf_cff.cpp
 )
 
 if(WIN32)

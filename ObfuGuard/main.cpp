@@ -21,6 +21,9 @@
 #include "pe/pe.h"
 #include "pdbparser/pdbparser.h"
 #include "obfuscatecff/obfuscatecff.h"
+#include "elf/elf_index.h"
+#include "elf/elf_junk.h"
+#include "elf/elf_cff.h"
 #include "common/pdata_builder.h"
 #include "junkcode/junkcode.h"
 #include "func2rva/func2rva.h"
@@ -95,6 +98,31 @@ void print_menu() {
     }
 
     if (dos_header.e_magic != IMAGE_DOS_SIGNATURE) {
+        if (ObfuGuard::looks_like_elf64(file_path)) {
+            // Saying "Missing MZ signature" at a Linux binary is true and
+            // useless. Report what it IS, and what this build can do with it.
+            std::cerr << "This is an ELF64 image, not a PE.\n";
+            ObfuGuard::ElfIndex idx(file_path);
+            if (!idx.ok()) {
+                std::cerr << "  could not be analysed: " << idx.error() << "\n";
+            } else {
+                const std::size_t plain = idx.count(ObfuGuard::CfiClass::PlainCfi);
+                const std::size_t lsda = idx.count(ObfuGuard::CfiClass::HasLsda);
+                const std::size_t bad = idx.count(ObfuGuard::CfiClass::Malformed);
+                std::cerr << "  " << (idx.is_pie() ? "position-independent" : "fixed-base")
+                          << ", entry 0x" << std::hex << idx.entry() << std::dec << "\n"
+                          << "  " << idx.entries().size() << " FDE(s) in .eh_frame: "
+                          << plain << " plain CFI, " << lsda << " with a personality routine, "
+                          << bad << " malformed\n";
+                std::size_t inner = 0;
+                for (const auto& e : idx.entries())
+                    if (e.size && idx.has_inner_entry(e.start, e.size)) ++inner;
+                std::cerr << "  " << inner << " contain another described range inside them\n";
+            }
+            std::cerr << "  No ELF engine is implemented yet: the analysis above is what "
+                         "exists so far. Nothing was written.\n";
+            return false;
+        }
         std::cerr << "Error [DetectPE]: Not a valid PE file (Missing MZ signature): " << file_path << std::endl;
         return false;
     }
@@ -150,7 +178,11 @@ void print_menu() {
 [[nodiscard]] bool get_valid_pe_file_path(const std::string& prompt, std::string& path, bool& is_64_bit) {
     if (!get_file_input(prompt, path)) return false;
     if (!detect_pe_architecture(path, is_64_bit)) {
-        std::cerr << "Failed to determine PE architecture for " << path << ".\n";
+        // The ELF path has already said what the file is and what this build
+        // can do with it; repeating "failed to determine PE architecture"
+        // after that reads as a second, unrelated failure.
+        if (!ObfuGuard::looks_like_elf64(path))
+            std::cerr << "Failed to determine PE architecture for " << path << ".\n";
         return false;
     }
     return true;
@@ -165,6 +197,57 @@ std::string build_output_path(const std::string& input_path, const std::string& 
         std::filesystem::path(stem + suffix + extension)).lexically_normal().string();
 }
 
+
+// Runs the ELF engine on a Linux target. The PE path below needs a PE; this
+// one is reached before any of it, because a different executable format is
+// not a malformed PE.
+[[nodiscard]] int run_elf_cff(const std::string& path) {
+    const std::string out = build_output_path(path, "_cff");
+    const ObfuGuard::ElfCffReport r = ObfuGuard::elf_flatten(path, out, {});
+    if (r.flattened == 0) {
+        std::cerr << "No function could be flattened"
+                  << (r.error.empty() ? "" : ": " + r.error) << "\n";
+        std::cerr << "  left alone: " << r.rejected_handler << " with an exception handler, "
+                  << r.rejected_indirect << " reached through an indirect jump, "
+                  << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+                  << r.rejected_prologue_branch << " branching out of the prologue, "
+                  << r.rejected_blocks << " with too few blocks, "
+                  << r.rejected_interior_entry << " entered below the top, "
+                  << r.rejected_shape + r.rejected_rel8 << " of a shape this does not emit.\n";
+        return 1;
+    }
+    std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    std::cout << "Wrote " << out << "\n";
+    return 0;
+}
+
+[[nodiscard]] int run_elf_junk(const std::string& path) {
+    const std::string out = build_output_path(path, "_junk");
+    ObfuGuard::ElfJunkOptions opts;
+    const ObfuGuard::ElfJunkReport r = ObfuGuard::elf_inject_junk(path, out, opts);
+    if (!r.error.empty()) {
+        std::cerr << "ELF junk injection failed: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << "Relocated " << r.moved << " of " << r.eligible << " eligible body/bodies.\n";
+    const std::size_t refused = r.rejected_handler + r.rejected_encoding +
+                                r.rejected_short_branch + r.rejected_displacement +
+                                r.rejected_size + r.rejected_not_code +
+                                r.rejected_indirect + r.rejected_not_pure_code;
+    if (refused) {
+        std::cout << "Left alone (" << refused << "): "
+                  << r.rejected_handler << " with a personality routine, "
+                  << r.rejected_indirect << " with an indirect jump, "
+                  << r.rejected_not_code << " outside the entry point's section, "
+                  << r.rejected_not_pure_code << " whose decode did not hold up, "
+                  << r.rejected_short_branch << " with a short branch leaving the body, "
+                  << r.rejected_displacement << " with a displacement that no longer fits, "
+                  << r.rejected_size << " too small or overlapping.\n";
+    }
+    std::cout << "Wrote " << out << "\n";
+    return r.moved ? 0 : 1;
+}
+
 void print_elapsed_time(std::chrono::steady_clock::time_point start_time, const std::string& mode_name) {
     auto elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - start_time).count();
     std::cout << mode_name << " completed in " << elapsed << " seconds." << std::endl;
@@ -175,8 +258,15 @@ int mode_control_flow_flattening() {
     std::string binary_path;
     bool is_64_bit = false;
 
-    if (!get_valid_pe_file_path("Enter PE file path for CFF: ", binary_path, is_64_bit)) {
-        return 1;
+    {
+        std::string probe;
+        if (!get_file_input("Enter PE or ELF file path for CFF: ", probe)) return 1;
+        if (ObfuGuard::looks_like_elf64(probe)) return run_elf_cff(probe);
+        binary_path = probe;
+        if (!detect_pe_architecture(binary_path, is_64_bit)) {
+            std::cerr << "Failed to determine PE architecture for " << binary_path << ".\n";
+            return 1;
+        }
     }
     if (!is_64_bit) {
         std::cerr << "Error: Control Flow Flattening only supports 64-bit PE files.\n";
@@ -345,8 +435,18 @@ int mode_trampoline_junkcode() {
     std::string input_pe_path;
     bool is_64_bit = false;
 
-    if (!get_valid_pe_file_path("Enter input PE file path: ", input_pe_path, is_64_bit)) {
-        return 1;
+    {
+        // An ELF input is handled by its own engine rather than refused: the
+        // tool now writes for both formats, and only the target has to be one
+        // or the other.
+        std::string probe;
+        if (!get_file_input("Enter input PE or ELF file path: ", probe)) return 1;
+        if (ObfuGuard::looks_like_elf64(probe)) return run_elf_junk(probe);
+        input_pe_path = probe;
+        if (!detect_pe_architecture(input_pe_path, is_64_bit)) {
+            std::cerr << "Failed to determine PE architecture for " << input_pe_path << ".\n";
+            return 1;
+        }
     }
 
     std::cout << "Junk Code Injection Mode: Detected: " << (is_64_bit ? "64-bit" : "32-bit") << " PE file\n";
