@@ -333,6 +333,16 @@ jobs:
           }
         shell: pwsh
 
+      - name: Upload the seeded Windows output
+        # So the Linux side can diff the actual bytes instead of comparing two
+        # hashes and guessing why they differ.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: seeded-windows-output
+          path: C:\fp\t.*.exe
+          if-no-files-found: warn
+
       - name: Chained passes, where the input is the tool's own output
         # Here the corpus is built, so this covers three real binaries rather
         # than the one PE the Linux job has to make do with.
