@@ -347,6 +347,21 @@ jobs:
           $lines | Tee-Object -FilePath fingerprint.txt
         shell: pwsh
 
+      - name: Upload the built corpus
+        # The corpus is MSVC output and Linux cannot produce it, so without
+        # this the Linux side can only ever test the one PE committed under
+        # binary_exeption/. Publishing it lets the structural gate and the
+        # Windows VM behavioural oracle be run against the same binaries CI
+        # judged.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-windows
+          path: |
+            binary_test/*/*.exe
+            binary_test/*/*.pdb
+          if-no-files-found: warn
+
       - name: Upload the Windows fingerprint and the bytes behind it
         # The bytes, not just the hash: when the two hosts disagree the only
         # useful next question is WHERE, and a hash cannot answer it.

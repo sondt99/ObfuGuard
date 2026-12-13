@@ -192,50 +192,6 @@ def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
     return path
 
 
-def chained_primary_untouched(source: Path, produced: Path):
-    """A function split across chained ranges must be left alone entirely.
-
-    A RUNTIME_FUNCTION is a range, not a function. MSVC gives one function
-    several: a primary entry for the first range, and an entry per further
-    range carrying UNW_FLAG_CHAININFO and pointing back at the primary. Read
-    one entry at a time, the primary looks like a short function and each
-    continuation looks like a function of its own.
-
-    Relocating the primary moves the first range and fills the original with
-    junk, and control flow re-entering the body past the copied range lands in
-    filler. That is a hang, and no structural check can see it: the copy is a
-    faithful copy of what was copied, its branches resolve, and the rebuilt
-    .pdata covers it. Six of the 63 corpus programs hung or fell silent this
-    way, and it took running them on Windows to find out.
-    """
-    import verify_pe
-    o = verify_pe.PE(source)
-    b = verify_pe.PE(produced)
-    problems = []
-    found = 0
-    for begin, _end, unwind in o.runtime_functions():
-        header = o.read_rva(unwind, 4)
-        if header is None or not (header[0] >> 3) & 0x4:
-            continue
-        found += 1
-        record = o.read_rva(unwind + 4, 12)
-        if record is None:
-            continue
-        primary = struct.unpack("<III", record)[0]
-        for rva, what in ((primary, "primary"), (begin, "continuation")):
-            after = b.read_rva(rva, 5)
-            before = o.read_rva(rva, 5)
-            if after is not None and before is not None and after != before:
-                problems.append(
-                    f"the {what} range at RVA {rva:#x} of a function split across "
-                    f"chained unwind entries was modified ({after.hex()} vs "
-                    f"{before.hex()}); only part of that function can have moved")
-    if not found:
-        problems.append("no chained continuation found in the source image; "
-                        "this case is not testing what it claims to")
-    return problems
-
-
 SLACK = {"header_slack": 4096}
 
 # (name, function sizes, build kwargs, {mode: expectation}, why)
@@ -284,13 +240,12 @@ CASES = [
      {1: "output", 2: "output"},
      "one function described by two RUNTIME_FUNCTIONs, the second chained to "
      "the first: neither range may be relocated, because the function cannot "
-     "move as one block and moving half of it hangs the program",
-     chained_primary_untouched),
+     "move as one block and moving half of it hangs the program. "
+     "verify_pe.check_chained_functions is the check that fails here"),
 ]
 
 
-def check(tool: Path, name, sizes, kwargs, expect, why, workroot: Path, cap: int,
-          extra=None):
+def check(tool: Path, name, sizes, kwargs, expect, why, workroot: Path, cap: int):
     problems = []
     import verify_pe
     for mode, suffix in ((1, ".cff.exe"), (2, ".junk.exe")):
@@ -341,9 +296,6 @@ def check(tool: Path, name, sizes, kwargs, expect, why, workroot: Path, cap: int
         for f in res.failures[:3]:
             problems.append(f"{name} mode{mode}: output fails the structural "
                             f"gate: {f}")
-        if extra is not None:
-            for f in extra(source, produced):
-                problems.append(f"{name} mode{mode}: {f}")
     return problems
 
 
@@ -353,11 +305,8 @@ def main() -> int:
     failures = []
     workroot = Path(tempfile.mkdtemp(prefix="obfuguard-synthetic-"))
     try:
-        for case in CASES:
-            name, sizes, kwargs, expect, why = case[:5]
-            extra = case[5] if len(case) > 5 else None
-            problems = check(tool, name, sizes, kwargs, expect, why, workroot,
-                             cap, extra)
+        for name, sizes, kwargs, expect, why in CASES:
+            problems = check(tool, name, sizes, kwargs, expect, why, workroot, cap)
             if problems:
                 failures.extend(problems)
                 print(f"  FAIL {name}")

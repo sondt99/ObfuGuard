@@ -582,6 +582,54 @@ def main() -> int:
         assert res.ok, f"a debug record that fits was rejected: {res.failures}"
     run("debug record inside its section accepted", debug_fits, failures)
 
+    # 21. A function described by several RUNTIME_FUNCTIONs: a primary entry for
+    #     the first range and a continuation whose UNWIND_INFO carries
+    #     UNW_FLAG_CHAININFO and points back at the primary. It cannot be
+    #     relocated -- the ranges need not be contiguous and the obfuscator moves
+    #     one block -- so moving the primary copies half a function and fills the
+    #     rest with junk. 52 of the 63 corpus programs were damaged this way, and
+    #     running them on Windows caught 6: the other 46 had the damage on a path
+    #     the test input never walked.
+    def chained_split(relocate_primary: bool):
+        import struct as _s
+        primary, cont, copy = 0x1000, 0x1020, 0x5000
+        normal_unwind_rva = XDATA_RVA
+        # unwind_info(code_count=1) is 8 bytes, not 4: the header is followed by
+        # unwind codes padded to an even count.
+        chained_unwind_rva = XDATA_RVA + len(unwind_info(code_count=1))
+        # version 1, UNW_FLAG_CHAININFO, no codes, then the RUNTIME_FUNCTION of
+        # the range it continues.
+        chained = bytes([0x01 | (0x4 << 3), 0x00, 0x00, 0x00]) + \
+            _s.pack("<III", primary, cont, normal_unwind_rva)
+        xd = (".xdata", XDATA_RVA, unwind_info(code_count=1) + chained,
+              IMAGE_SCN_MEM_READ)
+
+        body = bytes([0x90]) * 0x40
+        orig = [(".text", primary, body, CODE), xd]
+        if relocate_primary:
+            touched = bytearray(body)
+            touched[0:5] = b"\xE9" + _s.pack("<i", copy - (primary + 5))
+            obf = [(".text", primary, bytes(touched), CODE),
+                   (".cp1", copy, body[:0x20], CODE), xd]
+        else:
+            obf = [(".text", primary, body, CODE), xd]
+
+        pd = [(primary, cont, normal_unwind_rva),
+              (cont, cont + 0x20, chained_unwind_rva)]
+        return pair(orig, obf, pd, pd)
+
+    def chained_primary_moved():
+        res = chained_split(relocate_primary=True)
+        assert not res.ok, "relocating half a split function was accepted"
+        assert any("cannot move as one block" in f for f in res.failures), res.failures
+    run("relocated primary of a chained-split function rejected",
+        chained_primary_moved, failures)
+
+    def chained_left_alone():
+        res = chained_split(relocate_primary=False)
+        assert res.ok, f"an untouched split function was rejected: {res.failures}"
+    run("untouched chained-split function accepted", chained_left_alone, failures)
+
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
     try:

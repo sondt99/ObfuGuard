@@ -891,6 +891,96 @@ def check_debug_directory(pe: PE, res: Result) -> None:
                      f"section {s['name']} and into whatever follows it")
 
 
+UNWIND_FLAG_CHAININFO_MASK = 0x4
+
+
+def chained_functions(pe: PE):
+    """{primary Begin RVA: [(begin, end) of each continuation]}.
+
+    A RUNTIME_FUNCTION is a range, not a function. MSVC describes one function
+    with several when its code is not contiguous: a primary entry for the first
+    range, and an entry per further range whose UNWIND_INFO carries
+    UNW_FLAG_CHAININFO and, after its unwind codes, the RUNTIME_FUNCTION it
+    continues. Chains may nest, so the walk follows them to the primary.
+    """
+    out: dict = {}
+    for begin, end, unwind in pe.runtime_functions():
+        header = pe.read_rva(unwind, 4)
+        if header is None or not (header[0] >> 3) & UNWIND_FLAG_CHAININFO_MASK:
+            continue
+        primary = None
+        cursor = unwind
+        for _ in range(8):                      # bounded: a cyclic table must not spin
+            head = pe.read_rva(cursor, 4)
+            if head is None:
+                break
+            if not (head[0] >> 3) & UNWIND_FLAG_CHAININFO_MASK:
+                break
+            padded = (head[2] + 1) & ~1
+            record = pe.read_rva(cursor + 4 + 2 * padded, 12)
+            if record is None:
+                break
+            pb, _pe_end, pu = struct.unpack("<III", record)
+            primary, cursor = pb, pu
+        if primary is not None:
+            out.setdefault(primary, []).append((begin, end))
+    return out
+
+
+def check_chained_functions(orig: PE, obf: PE, res: Result) -> None:
+    """A function split across chained ranges must be left entirely alone.
+
+    It cannot be relocated: the ranges are not contiguous in general, and the
+    obfuscator moves one contiguous block. Moving the primary alone copies the
+    first range, fills the original with junk, and leaves every path that
+    re-enters the body past that range pointing into filler.
+
+    Nothing else here can see it. The copy is a faithful copy of what was
+    copied, its branches resolve, the rebuilt .pdata covers it, and the
+    continuation ranges left behind are untouched and still correct. The first
+    time this was measured, six of the 63 corpus programs hung or fell silent
+    on Windows while passing every other check in this file.
+    """
+    chains = chained_functions(orig)
+    if not chains:
+        res.note("no functions split across chained .pdata ranges")
+        return
+
+    spans = {b: (b, e) for b, e, _u in orig.runtime_functions()}
+    damaged = []
+    checked = 0
+    for primary, continuations in sorted(chains.items()):
+        ranges = list(continuations)
+        if primary in spans:
+            ranges.append(spans[primary])
+        for begin, end in ranges:
+            length = max(end - begin, 0)
+            if length <= 0:
+                continue
+            before = orig.read_rva(begin, length)
+            after = obf.read_rva(begin, length)
+            if before is None or after is None:
+                continue
+            checked += 1
+            if before != after:
+                first = next(i for i in range(length) if before[i] != after[i])
+                role = "primary" if (begin, end) == spans.get(primary) else "continuation"
+                damaged.append((primary, begin, role, begin + first))
+
+    res.note(f"functions split across chained .pdata ranges: {len(chains)} "
+             f"({checked} ranges compared, all required to be untouched)")
+
+    for primary, begin, role, at in damaged[:10]:
+        res.fail(f"the {role} range at RVA {begin:#x} of the function at "
+                 f"{primary:#x} was modified, first at {at:#x}. That function is "
+                 f"described by several RUNTIME_FUNCTIONs and cannot move as one "
+                 f"block; relocating part of it leaves every path back into the "
+                 f"rest pointing at junk")
+    if len(damaged) > 10:
+        res.fail(f"... and {len(damaged) - 10} more modified ranges of functions "
+                 f"split across chained unwind entries")
+
+
 # .text is where trampolines and overwritten bodies go, so it is expected to
 # differ. Nothing else is: ObfuGuard adds sections and patches code, it never
 # edits data.
@@ -958,6 +1048,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_branch_targets(orig, obf, entries, res)
     check_rip_targets(orig, obf, entries, res)
     check_relocated_equivalence(orig, obf, res)
+    check_chained_functions(orig, obf, res)
     check_base_relocations(orig, obf, res)
     check_data_directories(obf, res)
     check_untouched_sections(orig, obf, res)
