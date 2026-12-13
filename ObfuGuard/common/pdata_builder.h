@@ -12,8 +12,19 @@ namespace ObfuGuard {
 struct MovedFunction {
     uint32_t old_rva = 0;  // entry RVA in the original .text
     uint32_t new_rva = 0;  // entry RVA of the relocated copy
-    uint32_t size = 0;     // bytes copied
+    uint32_t size = 0;     // bytes of the COPY (not of the original, when they differ)
     std::string name;      // diagnostics only
+
+    // A replacement UNWIND_INFO block for the copy, when the original no
+    // longer describes it. Empty means the original is still correct, which is
+    // the case for any verbatim relocation.
+    //
+    // Flattening widens the prologue's allocation to make room for the
+    // dispatcher's state, so its UWOP_ALLOC_SMALL has to be widened with it.
+    // Pointing the copy at the original block instead describes every frame in
+    // the function 16 bytes from where it is -- which verifies clean and hangs
+    // the first time something unwinds through it.
+    std::vector<uint8_t> unwind_override;
 };
 
 struct PdataRebuildStats {

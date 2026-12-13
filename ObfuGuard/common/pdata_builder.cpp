@@ -235,6 +235,8 @@ bool rebuild_exception_directory(const std::string& pe_path,
     // ---- derive an entry for every relocated body --------------------------
     std::vector<RuntimeFunction> added;
     added.reserve(moved.size());
+    std::vector<std::size_t> override_index;        // into `added`
+    std::vector<std::vector<uint8_t>> overrides;    // the replacement blocks
 
     for (const auto& mv : moved) {
         auto it = by_begin.find(mv.old_rva);
@@ -273,28 +275,18 @@ bool rebuild_exception_directory(const std::string& pe_path,
         }
 
         // UNWIND_INFO is position independent: prolog codes are offsets inside
-        // the function, so the original block describes the copy as well.
+        // the function, so the original block describes the copy as well --
+        // unless the mover says otherwise, which it does when it changed the
+        // frame. Those get a block of their own, placed after the table.
         added.push_back(RuntimeFunction{mv.new_rva, mv.new_rva + length, src.unwind});
+        if (!mv.unwind_override.empty()) {
+            override_index.push_back(added.size() - 1);
+            overrides.push_back(mv.unwind_override);
+        }
     }
 
     if (added.empty())
         return true;
-
-    // ---- combine, sort, and enforce the invariants the unwinder relies on ---
-    std::vector<RuntimeFunction> combined = entries;
-    combined.insert(combined.end(), added.begin(), added.end());
-    std::sort(combined.begin(), combined.end(),
-              [](const RuntimeFunction& a, const RuntimeFunction& b) { return a.begin < b.begin; });
-
-    // RtlLookupFunctionEntry binary-searches this table. Two entries sharing a
-    // Begin RVA make the search result depend on probe order, so refuse rather
-    // than ship an ambiguous table.
-    for (std::size_t i = 1; i < combined.size(); ++i) {
-        if (combined[i].begin == combined[i - 1].begin) {
-            error = "duplicate RUNTIME_FUNCTION Begin RVA in the rebuilt table";
-            return false;
-        }
-    }
 
     // ---- place the table in a new read-only section -------------------------
     if (img.section_count >= ObfuGuard::PE_MAX_SECTIONS) {
@@ -352,8 +344,41 @@ bool rebuild_exception_directory(const std::string& pe_path,
         highest_raw_end = (std::max)(highest_raw_end, static_cast<uint32_t>(raw_end));
     }
 
-    const uint32_t payload_size = static_cast<uint32_t>(combined.size() * RUNTIME_FUNCTION_SIZE);
+    // Layout: the table first, then any replacement UNWIND_INFO blocks, each
+    // 4-byte aligned because that is what a RUNTIME_FUNCTION's UnwindInfoAddress
+    // requires.
+    const uint32_t table_size =
+        static_cast<uint32_t>((entries.size() + added.size()) * RUNTIME_FUNCTION_SIZE);
+    std::vector<uint32_t> override_offset(overrides.size(), 0);
+    uint32_t blob_cursor = align_up(table_size, 4u);
+    for (std::size_t i = 0; i < overrides.size(); ++i) {
+        override_offset[i] = blob_cursor;
+        blob_cursor = align_up(blob_cursor + static_cast<uint32_t>(overrides[i].size()), 4u);
+    }
+    const uint32_t payload_size = blob_cursor;
     const uint32_t new_rva = align_up(highest_rva_end, section_alignment);
+
+    // The blocks' RVAs are known only now, so the entries that point at them
+    // are patched here -- before the table is sorted, while `added` indices
+    // still mean something.
+    for (std::size_t i = 0; i < overrides.size(); ++i)
+        added[override_index[i]].unwind = new_rva + override_offset[i];
+
+    // ---- combine, sort, and enforce the invariants the unwinder relies on ---
+    std::vector<RuntimeFunction> combined = entries;
+    combined.insert(combined.end(), added.begin(), added.end());
+    std::sort(combined.begin(), combined.end(),
+              [](const RuntimeFunction& a, const RuntimeFunction& b) { return a.begin < b.begin; });
+
+    // RtlLookupFunctionEntry binary-searches this table. Two entries sharing a
+    // Begin RVA make the search result depend on probe order, so refuse rather
+    // than ship an ambiguous table.
+    for (std::size_t i = 1; i < combined.size(); ++i) {
+        if (combined[i].begin == combined[i - 1].begin) {
+            error = "duplicate RUNTIME_FUNCTION Begin RVA in the rebuilt table";
+            return false;
+        }
+    }
     const uint32_t new_raw = align_up((std::max)(highest_raw_end,
                                                  static_cast<uint32_t>(img.bytes.size())),
                                       file_alignment);
@@ -423,7 +448,9 @@ bool rebuild_exception_directory(const std::string& pe_path,
     img.nt->OptionalHeader.SizeOfImage = align_up(new_rva + payload_size, section_alignment);
 
     exception_dir.VirtualAddress = new_rva;
-    exception_dir.Size = payload_size;
+    // The directory covers the TABLE only. Sizing it to the whole payload would
+    // make the unwinder read the UNWIND_INFO blocks after it as more entries.
+    exception_dir.Size = table_size;
 
     // A section header, section data, NumberOfSections, SizeOfImage and a data
     // directory have all been rewritten since LIEF computed this. A stale checksum
@@ -433,7 +460,11 @@ bool rebuild_exception_directory(const std::string& pe_path,
     // loader accepts for ordinary user-mode executables.
     img.nt->OptionalHeader.CheckSum = 0;
 
-    std::memcpy(img.bytes.data() + new_raw, combined.data(), payload_size);
+    std::memcpy(img.bytes.data() + new_raw, combined.data(), table_size);
+    for (std::size_t i = 0; i < overrides.size(); ++i) {
+        std::memcpy(img.bytes.data() + new_raw + override_offset[i],
+                    overrides[i].data(), overrides[i].size());
+    }
 
     if (!write_atomically(pe_path, img.bytes, error))
         return false;

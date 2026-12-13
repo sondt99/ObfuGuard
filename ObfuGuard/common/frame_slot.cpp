@@ -52,6 +52,45 @@ uint8_t slots_for(uint8_t op, uint8_t info) {
 
 } // namespace
 
+std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva, uint32_t extra) {
+    std::vector<uint8_t>* buffer = pe.get_buffer();
+    if (!buffer || unwind_rva == 0)
+        return {};
+    const uint8_t* image = buffer->data();
+    const std::size_t image_size = buffer->size();
+    if (static_cast<std::size_t>(unwind_rva) + UNWIND_INFO_HEADER_SIZE > image_size)
+        return {};
+
+    const uint8_t code_count = image[unwind_rva + 2];
+    // The block is header + codes, and the codes array is padded to an even
+    // count so the whole thing stays 4-byte aligned.
+    const std::size_t padded = (static_cast<std::size_t>(code_count) + 1u) & ~std::size_t{1};
+    const std::size_t total = UNWIND_INFO_HEADER_SIZE + padded * UNWIND_CODE_SIZE;
+    if (static_cast<std::size_t>(unwind_rva) + total > image_size)
+        return {};
+
+    std::vector<uint8_t> block(image + unwind_rva, image + unwind_rva + total);
+    uint8_t* codes = block.data() + UNWIND_INFO_HEADER_SIZE;
+
+    int widened = 0;
+    for (uint8_t i = 0; i < code_count;) {
+        const uint8_t op = static_cast<uint8_t>(codes[i * 2 + 1] & 0x0F);
+        const uint8_t info = static_cast<uint8_t>(codes[i * 2 + 1] >> 4);
+        if (op == UWOP_ALLOC_SMALL) {
+            const uint32_t bytes = (static_cast<uint32_t>(info) + 1u) * 8u + extra;
+            if (bytes % 8u != 0u || bytes < 8u || bytes > 128u)
+                return {};
+            codes[i * 2 + 1] = static_cast<uint8_t>(
+                (((bytes / 8u) - 1u) << 4) | UWOP_ALLOC_SMALL);
+            ++widened;
+        }
+        i = static_cast<uint8_t>(i + slots_for(op, info));
+    }
+    if (widened != 1)
+        return {};
+    return block;
+}
+
 bool frame_slot_enabled() {
 #if defined(_MSC_VER)
     char* raw = nullptr;

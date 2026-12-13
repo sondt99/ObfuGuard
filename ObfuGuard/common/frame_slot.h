@@ -53,6 +53,14 @@ struct FrameSlotPlan {
 [[nodiscard]] FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
                                             uint32_t func_rva, uint32_t func_size);
 
+// The same UNWIND_INFO block with its UWOP_ALLOC_SMALL widened by `extra`
+// bytes, ready to be written beside the relocated copy. Empty on any problem,
+// and the caller must then refuse to ship the copy: an engine that widened the
+// allocation without widening the code has described every frame in that
+// function `extra` bytes from where it is.
+[[nodiscard]] std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva,
+                                                      uint32_t extra);
+
 // OBFUGUARD_CFF_FRAME: off unless set to 1, true, yes or on.
 //
 // Off by default because a wrong frame description does not show up as a
