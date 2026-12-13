@@ -192,16 +192,19 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="show the differing output on a mismatch")
+    ap.add_argument("--corpus", default="",
+                    help="directory of <name>/<name>.exe to scan instead of binary_test/")
     ap.add_argument("--with-source", action="store_true", help="only test folders holding <name>/<name>.cpp, i.e. the ones build_tests.ps1 can rebuild. Use this in CI so the gate never runs against committed artifacts from an older build.")
     args = ap.parse_args()
 
-    print(f"Test root: {SCRIPT_DIR}")
+    root = Path(args.corpus).resolve() if args.corpus else SCRIPT_DIR
+    print(f"Test root: {root}")
     print(f"Shared input: {SHARED_INPUT} "
           f"({'found' if SHARED_INPUT.is_file() else 'missing'})")
 
     same, diff, skipped, nd_ok = [], [], [], []
 
-    for folder in sorted(p for p in SCRIPT_DIR.iterdir() if p.is_dir()):
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()):
         if args.with_source and not (folder / f"{folder.name}.cpp").is_file():
             continue
         candidates = [

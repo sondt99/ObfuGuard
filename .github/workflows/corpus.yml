@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Thai Son Dinh (sondt)
+#
+# The generated corpus, on its own schedule.
+#
+# binary_test/generated/ holds two hundred programs: 60 to 1200 functions each,
+# frames from 8 bytes to 640, stack arguments past the fourth, jump tables,
+# funclets, vtables, recursion, bodies deliberately foldable by /OPT:ICF and
+# bodies deliberately past the 8 KB the junk engine will copy. Building them
+# with MSVC takes minutes, not seconds, which is why this is not part of CI:
+# a quarter-hour feedback loop is not a feedback loop.
+#
+# It runs weekly, and on demand when something deserves the wider net.
+name: Generated corpus
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"      # Mondays, early
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corpus-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  corpus:
+    name: Build and obfuscate the generated corpus (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip capstone
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-windows-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: vcpkg-windows-
+
+      - name: Set up vcpkg
+        run: |
+          if (-not (Test-Path vcpkg)) { git clone --depth 1 https://github.com/microsoft/vcpkg.git }
+          if (-not (Test-Path vcpkg\vcpkg.exe)) { .\vcpkg\bootstrap-vcpkg.bat -disableMetrics }
+        shell: pwsh
+
+      - name: Install dependencies
+        run: .\vcpkg\vcpkg.exe install --triplet x64-windows 'capstone[core,x86]' keystone lief asmjit zydis
+        shell: pwsh
+
+      - name: Build ObfuGuard
+        run: msbuild ObfuGuard.sln /p:Configuration=Release /p:Platform=x64 /m
+        shell: pwsh
+
+      - name: Build the generated corpus
+        # In parallel: two hundred programs at three to five seconds each is a
+        # quarter of an hour one at a time.
+        run: powershell -ExecutionPolicy Bypass -File binary_test/build_generated.ps1
+        shell: pwsh
+
+      - name: Obfuscate all of it, both engines
+        env:
+          OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
+          OBFUGUARD_SEED: "20261213"
+        run: python binary_test/auto_test.py --corpus binary_test/generated
+        shell: pwsh
+        id: obfuscate
+        continue-on-error: true
+
+      - name: Behavioural check
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        run: python binary_test/match_check.py --corpus binary_test/generated --verbose
+        shell: pwsh
+
+      - name: Structural check
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        run: python binary_test/verify_pe.py --suite --corpus binary_test/generated
+        shell: pwsh
+
+      - name: Obfuscation result
+        if: ${{ !cancelled() }}
+        run: if ('${{ steps.obfuscate.outcome }}' -ne 'success') { exit 1 }
+        shell: pwsh
