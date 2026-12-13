@@ -225,6 +225,19 @@ jobs:
             --inputs binary_exeption/test_no_pdb.exe --seeds 24
         shell: bash
 
+      - name: Flattening functions that have a frame (OBFUGUARD_CFF_FRAME=1)
+        # Structural half of the same question, on the one PE this repository
+        # ships. The Windows job runs the binaries; this checks that what comes
+        # out is describable -- including check_frame_allocation, which compares
+        # each prologue's `sub rsp, N` against its UWOP_ALLOC_SMALL.
+        env:
+          OBFUGUARD_CFF_FRAME: "1"
+        run: |
+          set -uo pipefail
+          python3 binary_test/sweep_seeds.py --tool ./build/ObfuGuard \
+            --inputs binary_exeption/test_no_pdb.exe --seeds 4
+        shell: bash
+
       - name: The games' terminal interface, through a real pty
         # The games pick their mode from isatty(stdin), so every gate that
         # redirects stdin takes the deterministic branch and play_terminal --
@@ -450,6 +463,26 @@ jobs:
           --tool x64\Release\ObfuGuard.exe
           --corpus binary_test --with-source
           --out "${{ runner.temp }}\chains" --seed 20261213
+        shell: pwsh
+
+      - name: Flattening functions that have a frame (OBFUGUARD_CFF_FRAME=1)
+        # The engine this flag turns on rewrites functions the default gate
+        # refuses: 165 of 416 on game_tetris rather than 4. It keeps the
+        # dispatcher's state inside the frame the prologue allocates, so RSP is
+        # never disturbed, and widens the UWOP_ALLOC_SMALL to match.
+        #
+        # Structure cannot judge it. The first version widened the instruction
+        # and not the unwind code, passed every structural check, and hung
+        # exception_nested on Windows -- which is why this step runs the
+        # binaries rather than verifying them.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        env:
+          OBFUGUARD_CFF_FRAME: "1"
+          OBFUGUARD_SEED: "20261213"
+        run: >
+          python binary_test/sweep_seeds.py
+          --tool x64\Release\ObfuGuard.exe
+          --corpus binary_test --with-source --seeds 1 --behaviour on
         shell: pwsh
 
       - name: The games' windows must still draw

@@ -58,7 +58,22 @@ function Invoke-Capture {
         -RedirectStandardError $err -NoNewWindow -PassThru
 
     if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+        # Kill it and make sure it is actually gone.
+        #
+        # This used to be `try { $proc.Kill() } catch { }` and nothing else. A
+        # binary that hung inside an exception unwind survived it, kept its own
+        # file open, and the NEXT run could not even unpack: "Cannot remove
+        # item exception_nested.cff.exe: Access to the path is denied". One
+        # timeout thus cost two runs, and the second failure looked like a
+        # packaging problem rather than the hang it actually was.
         try { $proc.Kill() } catch { }
+        if (-not $proc.WaitForExit(5000)) {
+            # /T as well: a child process holds the handle just as well as the
+            # parent does.
+            try { & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null } catch { }
+            [void]$proc.WaitForExit(5000)
+        }
+        Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
         return @{ TimedOut = $true; Code = $null; Out = @(); Err = @() }
     }
     # WaitForExit(ms) can return before the redirected handles are flushed;
