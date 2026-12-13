@@ -4,6 +4,7 @@
 #include "eligibility.h"
 
 #include "../constants.h"
+#include "frame_slot.h"
 #include "branch_target_index.h"
 #include "reloc_index.h"
 
@@ -101,6 +102,19 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
 
             if (!unwind_ok) {
                 ++report.rejected_unwind;
+                // Count what a frame slot would buy, for the functions this is
+                // about to drop. Measuring it on every run is how the claim
+                // stays honest as the corpus changes, instead of being a number
+                // somebody wrote down once.
+                if (mode == EngineMode::ControlFlowFlattening) {
+                    const FrameSlotPlan plan =
+                        plan_frame_slot(analysis_pe, unwind, fn.rva, fn.size);
+                    if (plan.usable) {
+                        ++report.frame_slot_usable;
+                        if (plan.fixup_offsets.empty())
+                            ++report.frame_slot_no_fixups;
+                    }
+                }
                 add_sample(report, fn.name, reason);
                 continue;
             }
@@ -222,6 +236,13 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "  - " << report.rejected_oversize
                   << " skipped: body larger than the " << MAX_FUNC_SCAN_SIZE
                   << "-byte relocation limit\n";
+    }
+
+    if (report.frame_slot_usable > 0) {
+        std::cout << "  note: " << report.frame_slot_usable
+                  << " of the rejected function(s) could carry the dispatcher's state "
+                     "in their own frame (" << report.frame_slot_no_fixups
+                  << " with no displacement to adjust); see frame_slot.h\n";
     }
 
     for (const auto& sample : report.samples)

@@ -44,6 +44,7 @@ set(OBFUGUARD_SOURCES
     ObfuGuard/common/eligibility.cpp
     ObfuGuard/common/pdata_builder.cpp
     ObfuGuard/common/rng.cpp
+    ObfuGuard/common/frame_slot.cpp
 )
 
 if(WIN32)
