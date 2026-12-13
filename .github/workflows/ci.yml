@@ -470,9 +470,13 @@ jobs:
             echo "a host produced no output for one of the engines"
             exit 1
           fi
-          # tr: the two hosts pad the engine column differently.
-          if diff <(tr -s ' ' < fp-linux/fingerprint.txt) \
-                  <(tr -s ' ' < fp-windows/fingerprint.txt); then
+          # Compare the parsed fields, not the text. The hosts disagree about
+          # column padding AND about line endings -- PowerShell writes CRLF --
+          # and a gate that fails on a carriage return while printing two
+          # identical hashes is worse than no gate.
+          norm() { tr -d '\r' < "$1" | awk 'NF {print $1, $2}'; }
+          if diff <(norm fp-linux/fingerprint.txt) \
+                  <(norm fp-windows/fingerprint.txt); then
             echo "the same seed produced the same bytes on both hosts"
           else
             echo
