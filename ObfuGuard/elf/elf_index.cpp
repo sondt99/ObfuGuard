@@ -209,8 +209,11 @@ ElfIndex::ElfIndex(const std::string& path) {
 
     Reader r(buf.data() + ehframe.offset, static_cast<std::size_t>(ehframe.size));
     // Per CIE: the FDE pointer encoding, and whether an LSDA travels with it.
-    struct CieInfo { uint8_t fde_enc = 0x00; bool has_lsda = false; bool ok = false;
-                     bool has_personality = false; uint64_t bytes = 0; };
+    struct CieInfo { uint8_t fde_enc = 0x00; uint8_t lsda_enc = 0x00;
+                     bool has_lsda = false; bool ok = false;
+                     bool has_personality = false; uint64_t bytes = 0;
+                     uint32_t personality_at = 0; uint8_t personality_enc = 0;
+                     uint64_t personality_addr = 0; };
     std::vector<std::pair<std::size_t, CieInfo>> cies;
 
     while (r.left(4)) {
@@ -248,14 +251,24 @@ ElfIndex::ElfIndex(const std::string& path) {
                         for (std::size_t k = 1; k < aug.size(); ++k) {
                             uint8_t enc = 0;
                             if (aug[k] == 'R') { if (!r.byte(enc)) break; info.fde_enc = enc; }
-                            else if (aug[k] == 'L') { if (!r.byte(enc)) break; info.has_lsda = true; }
+                            else if (aug[k] == 'L') {
+                                if (!r.byte(enc)) break;
+                                info.has_lsda = true;
+                                info.lsda_enc = enc;
+                            }
                             else if (aug[k] == 'P') {
-                                uint8_t penc = 0; uint64_t dummy = 0;
+                                uint8_t penc = 0; uint64_t resolved = 0;
                                 if (!r.byte(penc)) break;
-                                r.encoded(penc, ehframe.addr - ehframe.offset, dummy);
-                                // A personality pointer is usually pcrel, so a
-                                // CIE carrying one cannot simply be copied to
-                                // another address.
+                                // Remember where it is and what it means: a
+                                // personality pointer is pcrel, so copying the
+                                // CIE elsewhere changes what it points at
+                                // unless these bytes are rewritten.
+                                info.personality_at = static_cast<uint32_t>(r.at() - entry_at);
+                                info.personality_enc = penc;
+                                // The reader adds its own position, so the
+                                // base is where .eh_frame itself is mapped.
+                                r.encoded(penc, ehframe.addr, resolved);
+                                info.personality_addr = resolved;
                                 info.has_personality = true;
                             }
                         }
@@ -284,6 +297,9 @@ ElfIndex::ElfIndex(const std::string& path) {
             e.cie_bytes = info.bytes;
             e.cie_has_personality = info.has_personality;
             e.fde_enc = info.fde_enc;
+            e.personality_at = info.personality_at;
+            e.personality_enc = info.personality_enc;
+            e.personality_addr = info.personality_addr;
             e.initial_loc_at = static_cast<uint32_t>(r.at() - entry_at);
             // The virtual address of the byte we are about to read, which the
             // pcrel encodings are relative to.
@@ -292,6 +308,20 @@ ElfIndex::ElfIndex(const std::string& path) {
             const uint8_t enc = info.fde_enc;
             const bool got = r.encoded(enc, vbase + ehframe.offset, start) &&
                              r.encoded(static_cast<uint8_t>(enc & 0x0F), 0, range);
+            if (info.ok && got && info.has_lsda) {
+                // The FDE's own augmentation data follows address_range, and
+                // the LSDA pointer is the first thing in it.
+                uint64_t aug_len = 0;
+                if (r.uleb(aug_len) && aug_len > 0) {
+                    e.lsda_at = static_cast<uint32_t>(r.at() - entry_at);
+                    e.lsda_enc = info.lsda_enc;
+                    uint64_t resolved = 0;
+                    if (r.encoded(info.lsda_enc, vbase + ehframe.offset, resolved))
+                        e.lsda_addr = resolved;
+                    else
+                        e.lsda_at = 0;
+                }
+            }
             if (!info.ok || !got) {
                 e.cls = CfiClass::Malformed;
             } else {

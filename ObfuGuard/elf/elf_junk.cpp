@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <map>
 
 #include <capstone/capstone.h>
@@ -166,6 +167,49 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
     }
     cs_option(cs, CS_OPT_DETAIL, CS_OPT_ON);
 
+    // Every direct branch target in the primary code section, so a body that
+    // something enters below its first byte can be left alone.
+    //
+    // This is what a compiler's cold fragments need. Built with
+    // -freorder-blocks-and-partition, a function is split in two and the
+    // seldom-taken half -- `deep(int) [clone .cold]` -- gets an FDE of its
+    // own, which makes it look exactly like a small function. It is not one.
+    // Control arrives by a jump from the hot half, at whatever offset the
+    // branch names, and a trampoline at the top of it is reached only by the
+    // jumps that happen to target the top. The rest land in the fill bytes.
+    // (target, where the branch came from): a function's own loops and
+    // conditionals target its interior constantly, and only a branch from
+    // OUTSIDE the body says something enters it below the top.
+    std::vector<std::pair<uint64_t, uint64_t>> targets;
+    {
+        uint64_t code_addr = 0;
+        std::vector<uint8_t> code;
+        if (w.primary_code(code_addr, code)) {
+            cs_insn* all = nullptr;
+            const std::size_t count = cs_disasm(cs, code.data(), code.size(), code_addr, 0, &all);
+            for (std::size_t i = 0; i < count; ++i) {
+                const cs_x86& x = all[i].detail->x86;
+                const bool br = cs_insn_group(cs, &all[i], X86_GRP_JUMP) ||
+                                cs_insn_group(cs, &all[i], X86_GRP_CALL);
+                if (br && x.op_count == 1 && x.operands[0].type == X86_OP_IMM)
+                    targets.emplace_back(static_cast<uint64_t>(x.operands[0].imm),
+                                         all[i].address);
+            }
+            if (count) cs_free(all, count);
+        }
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+    }
+    auto entered_below_the_top = [&](uint64_t start, uint64_t size) {
+        auto it = std::upper_bound(targets.begin(), targets.end(),
+                                   std::make_pair(start, std::numeric_limits<uint64_t>::max()));
+        for (; it != targets.end() && it->first < start + size; ++it) {
+            const uint64_t from = it->second;
+            if (from < start || from >= start + size) return true;
+        }
+        return false;
+    };
+
     struct Move { const FdeEntry* fde; std::vector<uint8_t> body; uint64_t new_va = 0; };
     std::vector<Move> moves;
     std::vector<uint8_t> region;
@@ -175,12 +219,21 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
     const uint64_t code_va = w.next_section_vaddr(16);
     for (const FdeEntry& e : idx.entries()) {
         if (opts.max_functions && moves.size() >= opts.max_functions) break;
-        if (e.cls != CfiClass::PlainCfi) { ++rep.rejected_handler; continue; }
-        if (e.cie_has_personality) { ++rep.rejected_handler; continue; }
+        if (e.cls == CfiClass::Malformed) { ++rep.rejected_handler; continue; }
+        // A handler is no longer a refusal. What it costs is two more pcrel
+        // pointers to re-encode, and both are refused if they are not in the
+        // form this knows how to rewrite.
+        if (e.cie_has_personality &&
+            (e.personality_at == 0 || (e.personality_enc & 0x0F) != 0x0B))
+            { ++rep.rejected_handler; continue; }
+        if (e.cls == CfiClass::HasLsda &&
+            (e.lsda_at == 0 || (e.lsda_enc & 0x0F) != 0x0B))
+            { ++rep.rejected_handler; continue; }
         if (e.fde_enc != DW_EH_PE_pcrel_sdata4) { ++rep.rejected_encoding; continue; }
         if (e.size < opts.min_size || e.size < 5) { ++rep.rejected_size; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_size; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_not_code; continue; }
+        if (entered_below_the_top(e.start, e.size)) { ++rep.rejected_interior_entry; continue; }
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_size; continue; }
         ++rep.eligible;
@@ -204,7 +257,7 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
         rep.error = "no body was eligible";
         return rep;
     }
-    w.add_exec_section(".0junk", region);
+    w.add_section(".0junk", region, /*executable=*/true);
 
     // Then the unwind description, which has to name its own address too.
     const uint64_t eh_va = w.next_section_vaddr(16);
@@ -212,9 +265,18 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
     std::map<uint64_t, uint64_t> cie_at;        // original CIE vaddr -> offset in eh
     for (const Move& m : moves) {
         if (cie_at.count(m.fde->cie_vaddr)) continue;
-        const std::vector<uint8_t> cie = w.read(m.fde->cie_vaddr, m.fde->cie_bytes);
+        std::vector<uint8_t> cie = w.read(m.fde->cie_vaddr, m.fde->cie_bytes);
         if (cie.size() != m.fde->cie_bytes) continue;
-        cie_at[m.fde->cie_vaddr] = eh.size();
+        const uint64_t off = eh.size();
+        if (m.fde->cie_has_personality && m.fde->personality_at) {
+            // Same address, new bytes: the pointer is relative to where it
+            // sits, and it has just moved.
+            const int64_t rel = static_cast<int64_t>(m.fde->personality_addr) -
+                                static_cast<int64_t>(eh_va + off + m.fde->personality_at);
+            if (!fits_i32(rel)) continue;
+            put32(cie, m.fde->personality_at, static_cast<int32_t>(rel));
+        }
+        cie_at[m.fde->cie_vaddr] = off;
         eh.insert(eh.end(), cie.begin(), cie.end());
     }
 
@@ -233,10 +295,19 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
                             static_cast<int64_t>(eh_va + off + m.fde->initial_loc_at);
         if (!fits_i32(rel)) continue;
         put32(fde, m.fde->initial_loc_at, static_cast<int32_t>(rel));
+        if (m.fde->lsda_at && m.fde->lsda_addr) {
+            // The LSDA stays where it is -- its call-site table is written in
+            // offsets from the function's start and does not care that the
+            // function moved -- but the pointer to it is pcrel and does.
+            const int64_t lrel = static_cast<int64_t>(m.fde->lsda_addr) -
+                                 static_cast<int64_t>(eh_va + off + m.fde->lsda_at);
+            if (!fits_i32(lrel)) continue;
+            put32(fde, m.fde->lsda_at, static_cast<int32_t>(lrel));
+        }
         eh.insert(eh.end(), fde.begin(), fde.end());
         table.push_back({static_cast<int64_t>(m.new_va), static_cast<int64_t>(eh_va + off)});
     }
-    w.add_exec_section(".0ehfrm", eh);
+    w.add_section(".0ehfrm", eh, /*executable=*/false);
 
     // Every body the image already described stays described: the old FDE now
     // covers the trampoline, which is correct, and the table must still carry
@@ -267,7 +338,7 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
         put32(hdr, at, static_cast<int32_t>(pc));
         put32(hdr, at + 4, static_cast<int32_t>(fd));
     }
-    w.add_exec_section(".0ehhdr", hdr);
+    w.add_section(".0ehhdr", hdr, /*executable=*/false);
     w.retarget_eh_frame_hdr(hdr_va);
 
     // Only now the trampolines, so a failure above leaves the image whole.

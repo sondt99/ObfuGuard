@@ -52,6 +52,18 @@ struct FdeEntry {
     // the function's start and does not care where that start is.
     uint32_t initial_loc_at = 0;
     uint8_t fde_enc = 0;       // the DW_EH_PE encoding of that field
+    // A body with a handler can move too, as long as the two pointers that
+    // travel with it are re-encoded. Both are pcrel in practice, so both
+    // change meaning when their bytes land at a new address: the CIE's
+    // personality routine, and the FDE's pointer to its LSDA. What the LSDA
+    // itself holds does not move -- its call-site table is written in offsets
+    // from the function's start, exactly like the CFI rules.
+    uint32_t lsda_at = 0;          // offset, within the FDE, of the LSDA pointer
+    uint8_t lsda_enc = 0;
+    uint64_t lsda_addr = 0;
+    uint32_t personality_at = 0;   // offset, within the CIE, of its pointer
+    uint8_t personality_enc = 0;
+    uint64_t personality_addr = 0;
     bool cie_has_personality = false;
     CfiClass cls = CfiClass::Malformed;
 };

@@ -38,9 +38,16 @@ public:
     [[nodiscard]] bool ok() const noexcept { return ok_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
-    // Appends `content` as a new mapped, executable section and returns the
-    // virtual address it will live at, or 0 on failure.
-    uint64_t add_exec_section(const std::string& name, const std::vector<uint8_t>& content);
+    // Appends `content` as a new mapped section and returns the virtual
+    // address it will live at, or 0 on failure.
+    //
+    // All of it shares one segment and is therefore readable and executable
+    // whatever the section says, but the section header still has to say what
+    // the bytes are: a verifier that disassembles everything marked
+    // executable will otherwise read an unwind search table as code and
+    // report its contents as wild branches.
+    uint64_t add_section(const std::string& name, const std::vector<uint8_t>& content,
+                         bool executable);
 
     // Where the next section added would land. Content that has to name its
     // own address -- an FDE's pcrel initial_location, a search table whose
@@ -57,6 +64,9 @@ public:
     // first thing it keeps out is the PLT, whose single FDE covers a run of
     // 16-byte stubs that callers jump into at every offset but the first.
     [[nodiscard]] bool in_primary_code(uint64_t vaddr, uint64_t size) const;
+
+    // The section holding the entry point, as (address, bytes).
+    [[nodiscard]] bool primary_code(uint64_t& addr, std::vector<uint8_t>& bytes) const;
 
     // True when this address falls inside something the image maps.
     [[nodiscard]] bool is_mapped(uint64_t vaddr) const;
@@ -80,6 +90,7 @@ private:
         uint32_t type = 0;
         uint64_t flags = 0, addr = 0, offset = 0, size = 0, addralign = 0, entsize = 0;
         uint32_t link = 0, info = 0;
+        [[nodiscard]] bool nobits() const { return type == 8; }   // SHT_NOBITS
     };
 
     bool parse();

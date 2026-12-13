@@ -4,6 +4,7 @@
 #include "elf_writer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <fstream>
 
@@ -110,7 +111,8 @@ bool ElfWriter::file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) con
     return false;
 }
 
-uint64_t ElfWriter::add_exec_section(const std::string& name, const std::vector<uint8_t>& content) {
+uint64_t ElfWriter::add_section(const std::string& name,
+                               const std::vector<uint8_t>& content, bool executable) {
     if (!ok_ || content.empty()) return 0;
     if (append_vaddr_ == 0) {
         // The appended region starts on a page boundary in the file, and at a
@@ -127,7 +129,7 @@ uint64_t ElfWriter::add_exec_section(const std::string& name, const std::vector<
     SectionRec r;
     r.name = name;
     r.type = SHT_PROGBITS;
-    r.flags = SHF_ALLOC | SHF_EXEC;
+    r.flags = executable ? (SHF_ALLOC | SHF_EXEC) : SHF_ALLOC;
     r.addr = append_vaddr_ + off_in_region;
     r.offset = append_offset_ + off_in_region;
     r.size = content.size();
@@ -154,6 +156,20 @@ bool ElfWriter::in_primary_code(uint64_t vaddr, uint64_t size) const {
         if (!s.addr || s.type == SHT_NOBITS) continue;
         if (entry_ >= s.addr && entry_ < s.addr + s.size)
             return vaddr >= s.addr && vaddr + size <= s.addr + s.size;
+    }
+    return false;
+}
+
+bool ElfWriter::primary_code(uint64_t& addr, std::vector<uint8_t>& bytes) const {
+    for (const SectionRec& s : sections_) {
+        if (!s.addr || s.nobits()) continue;
+        if (entry_ >= s.addr && entry_ < s.addr + s.size) {
+            if (s.offset + s.size > data_.size()) return false;
+            addr = s.addr;
+            bytes.assign(data_.begin() + static_cast<std::ptrdiff_t>(s.offset),
+                         data_.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
+            return true;
+        }
     }
     return false;
 }
@@ -258,8 +274,13 @@ bool ElfWriter::save(const std::string& path) {
         sh.size = (i == shstrndx_) ? shstr.size() : s.size;
         sh.link = s.link; sh.info = s.info;
         sh.addralign = s.addralign; sh.entsize = s.entsize;
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(&sh);
-        out.insert(out.end(), p, p + sizeof(sh));
+        // Copied through a byte array rather than by walking a reinterpreted
+        // pointer: the arithmetic was correct, but "pointer + sizeof" is the
+        // shape of a real bug often enough that a scanner flags it, and the
+        // version that cannot be misread costs nothing.
+        std::array<uint8_t, sizeof(Shdr)> raw{};
+        std::memcpy(raw.data(), &sh, sizeof(sh));
+        out.insert(out.end(), raw.begin(), raw.end());
     }
 
     eh.shoff = sht_off;

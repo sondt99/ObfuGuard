@@ -24,6 +24,7 @@ struct ElfJunkReport {
     std::size_t rejected_not_code = 0;
     std::size_t rejected_indirect = 0;
     std::size_t rejected_not_pure_code = 0;
+    std::size_t rejected_interior_entry = 0;
     std::string error;
     // old -> new, for the gate and for diagnosing a move that goes wrong.
     std::vector<std::pair<uint64_t, uint64_t>> moves;
