@@ -1047,6 +1047,83 @@ def check_chained_functions(orig: PE, obf: PE, res: Result) -> None:
 WRITABLE_SECTIONS = {".text"}
 
 
+def check_frame_allocation(obf: PE, res: Result) -> None:
+    """The prologue's `sub rsp, N` and its UWOP_ALLOC_SMALL must agree.
+
+    UNWIND_INFO is a description of an instruction stream, and the one thing a
+    description must do is match. An engine that widens the allocation to make
+    room for itself -- as flattening does, to keep its dispatcher state off the
+    stack top -- has to widen the unwind code with it, or every frame it
+    touches is described 16 bytes from where it is.
+
+    Nothing here caught that. The copy verified clean: its entry existed, its
+    length was right, its branches landed, its RIP operands resolved. It took
+    running the binaries on Windows, where one program out of 74 hung, to find
+    that the unwinder was being lied to. This is the check that would have said
+    so in a second, and it is cheap: decode the prologue, read the code, compare
+    two numbers.
+    """
+    UWOP_ALLOC_LARGE, UWOP_ALLOC_SMALL, UWOP_SET_FPREG = 1, 2, 3
+    checked = 0
+    bad = []
+    for begin, end, unwind in obf.runtime_functions():
+        hdr = obf.read_rva(unwind, 4)
+        if not hdr:
+            continue
+        flags, prolog, count, frame = hdr[0] >> 3, hdr[1], hdr[2], hdr[3] & 0x0F
+        if flags & 0x4 or count == 0 or frame != 0 or prolog == 0:
+            continue
+        codes = obf.read_rva(unwind + 4, count * 2)
+        if not codes:
+            continue
+        alloc = None
+        i = 0
+        while i < count:
+            op, info = codes[i * 2 + 1] & 0xF, codes[i * 2 + 1] >> 4
+            if op == UWOP_SET_FPREG:
+                alloc = None
+                break
+            if op == UWOP_ALLOC_SMALL:
+                if alloc is not None:      # more than one: not our shape
+                    alloc = None
+                    break
+                alloc = (info + 1) * 8
+            i += 1 + (2 if op == UWOP_ALLOC_LARGE and info == 0 else
+                      (3 if op == UWOP_ALLOC_LARGE else 0)) + (1 if op in (4, 8) else 0)
+        if alloc is None:
+            continue
+
+        body = obf.read_rva(begin, min(prolog, 64))
+        if not body:
+            continue
+        # `sub rsp, imm8` is 48 83 EC NN; imm32 form is 48 81 EC NN NN NN NN.
+        found = None
+        off = 0
+        while off + 4 <= len(body):
+            if body[off:off + 3] == b"\x48\x83\xec":
+                found = body[off + 3]
+                break
+            if body[off:off + 3] == b"\x48\x81\xec" and off + 7 <= len(body):
+                found = struct.unpack_from("<I", body, off + 3)[0]
+                break
+            off += 1
+        if found is None:
+            continue
+        checked += 1
+        if found != alloc:
+            bad.append((begin, found, alloc))
+
+    if checked:
+        res.note(f"prologue allocations checked against their unwind codes: {checked}")
+    for begin, found, alloc in bad[:10]:
+        res.fail(f"function at RVA {begin:#x} allocates {found:#x} bytes but its "
+                 f"UWOP_ALLOC_SMALL describes {alloc:#x}; the unwinder would rebuild "
+                 f"every frame in it {found - alloc:+#x} bytes from where it is")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more functions whose allocation and unwind "
+                 f"code disagree")
+
+
 def check_untouched_sections(orig: PE, obf: PE, res: Result) -> None:
     """No original section except .text may have its bytes changed.
 
@@ -1111,6 +1188,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_chained_functions(orig, obf, res)
     check_base_relocations(orig, obf, res)
     check_data_directories(obf, res)
+    check_frame_allocation(obf, res)
     check_untouched_sections(orig, obf, res)
     return res
 
