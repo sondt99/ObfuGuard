@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <cstddef>
 #include <asmjit/asmjit.h>
+#include "../common/pdata_builder.h"
 class obfuscatecff {
 private:
     pe64* pe;
@@ -28,6 +29,7 @@ private:
     // Reset per instance in the constructor body.
     static int instruction_id;
     int function_iterator = 0;
+    std::vector<ObfuGuard::MovedFunction> moved_;
 
     static std::unordered_map<ZydisRegister_, asmjit::x86::Gp> lookupmap;
 
@@ -107,6 +109,14 @@ public:
         bool cff_flattening = true;   // requested
         bool has_jumptables = false;
         bool was_flattened = false;   // actually achieved, set by apply_control_flow_flattening
+
+        // Non-zero when this function was admitted because it can carry the
+        // dispatcher's state inside its own frame. The flattener then keeps
+        // the prologue byte-identical, widens the allocation by 16, and uses
+        // [rsp+frame_slot_alloc] instead of push/pushfq -- so RSP is never
+        // disturbed and the prolog unwind codes keep describing the frame.
+        uint32_t frame_slot_alloc = 0;
+        uint32_t frame_slot_prolog = 0;
     };
 
 private:
@@ -162,6 +172,9 @@ public:
     void run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point);
 
     uint32_t get_added_size() const;
+
+    // Every body this run relocated, for the exception-directory rebuild.
+    const std::vector<ObfuGuard::MovedFunction>& get_moved() const { return moved_; }
 
     // Functions that were not skipped (no jumptable) after analysis
     uint32_t get_flattened_function_count() const;

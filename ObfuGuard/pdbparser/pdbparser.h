@@ -31,6 +31,10 @@ public:
 		uint32_t size = 0;
 		bool obfuscate = true;
 		bool cff_flattening = true;
+
+		// Carried from the CFF eligibility gate; see common/frame_slot.h.
+		uint32_t frame_slot_alloc = 0;
+		uint32_t frame_slot_prolog = 0;
 	};
 
 	pdbparser(pe64* pe);

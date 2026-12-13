@@ -4,6 +4,7 @@
 #include "eligibility.h"
 
 #include "../constants.h"
+#include "frame_slot.h"
 #include "branch_target_index.h"
 #include "reloc_index.h"
 
@@ -91,6 +92,15 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
 
         report.eligible.reserve(candidates.size());
 
+        // Read once: the engine's behaviour must not change halfway through a run.
+        const bool frame_slot = (mode == EngineMode::ControlFlowFlattening) &&
+                                frame_slot_enabled();
+        if (frame_slot) {
+            std::cout << "  note: OBFUGUARD_CFF_FRAME=1 -- functions that can carry the "
+                         "dispatcher's state in their own frame are eligible for "
+                         "flattening.\n";
+        }
+
         for (const auto& fn : candidates) {
             std::string reason;
 
@@ -99,10 +109,49 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                     ? cff_unwind_allows(unwind, fn.rva, fn.size, policy, reason)
                     : junk_unwind_allows(unwind, fn.rva, fn.size, policy, reason);
 
+            uint32_t frame_alloc = 0;
+            uint32_t frame_prolog = 0;
             if (!unwind_ok) {
                 ++report.rejected_unwind;
-                add_sample(report, fn.name, reason);
-                continue;
+                // Count what a frame slot would buy, for the functions this is
+                // about to drop. Measuring it on every run is how the claim
+                // stays honest as the corpus changes, instead of being a number
+                // somebody wrote down once.
+                if (mode == EngineMode::ControlFlowFlattening) {
+                    const FrameSlotPlan plan =
+                        plan_frame_slot(analysis_pe, unwind, fn.rva, fn.size);
+                    if (plan.usable) {
+                        ++report.frame_slot_usable;
+                        if (plan.fixup_offsets.empty())
+                            ++report.frame_slot_no_fixups;
+
+                        // Admitted on the strength of the frame slot, but only
+                        // the subset that needs nothing adjusted. A function
+                        // with displacements reaching above the old frame needs
+                        // each of them moved with it, and that rewrite is not
+                        // written yet; letting those through would ship code
+                        // reading its own arguments 16 bytes off.
+                        if (frame_slot && plan.fixup_offsets.empty()) {
+                            // Admitted -- but NOT short-circuited. Everything
+                            // below (base relocations, indirect jumps, inbound
+                            // branches) applies to this function exactly as it
+                            // applies to any other, and jumping straight to
+                            // `eligible` skipped all of it. That is how a
+                            // function whose body a chained RUNTIME_FUNCTION
+                            // still describes came to be flattened: 64 of 75
+                            // programs, on Windows only, because PDB discovery
+                            // reports a function and its continuations as one
+                            // range while .pdata keeps them apart.
+                            --report.rejected_unwind;
+                            frame_alloc = plan.alloc_size;
+                            frame_prolog = plan.prolog_size;
+                        }
+                    }
+                }
+                if (frame_alloc == 0) {
+                    add_sample(report, fn.name, reason);
+                    continue;
+                }
             }
 
             // The junk engine copies a whole body or none of it, and its
@@ -168,7 +217,10 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
-            report.eligible.push_back(fn);
+            FunctionInfo admitted = fn;
+            admitted.frame_slot_alloc = frame_alloc;
+            admitted.frame_slot_prolog = frame_prolog;
+            report.eligible.push_back(std::move(admitted));
         }
     }
     catch (const std::exception& e) {
@@ -222,6 +274,13 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "  - " << report.rejected_oversize
                   << " skipped: body larger than the " << MAX_FUNC_SCAN_SIZE
                   << "-byte relocation limit\n";
+    }
+
+    if (report.frame_slot_usable > 0) {
+        std::cout << "  note: " << report.frame_slot_usable
+                  << " function(s) can carry the dispatcher's state in their own frame ("
+                  << report.frame_slot_no_fixups
+                  << " with no displacement to adjust); see frame_slot.h\n";
     }
 
     for (const auto& sample : report.samples)

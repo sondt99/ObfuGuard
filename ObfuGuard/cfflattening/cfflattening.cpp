@@ -19,6 +19,26 @@ namespace x86_opcodes {
     const std::vector<uint8_t> CMP_EAX_IMM32 = { 0x3D, 0x00, 0x00, 0x00, 0x00 };
     const std::vector<uint8_t> JNE_REL8 = { 0x75, 0x08 };
     const std::vector<uint8_t> JMP_REL32 = { 0xE9, 0x00, 0x00, 0x00, 0x00 };
+
+    // The RSP-neutral forms. The state and the flags go into 16 bytes the
+    // function's own prologue allocates, so RSP is exactly where the prolog
+    // unwind codes say it is at every instruction boundary.
+    //
+    // lahf carries SF ZF AF PF CF but NOT OF, which is why seto/add-al are
+    // here: `seto al` captures OF into bit 0 of AL, and `add al, 0x7F` sets OF
+    // again from it on the way back. Dropping OF would quietly break any block
+    // reached across a `jo`/`jno`.
+    const std::vector<uint8_t> MOV_SLOT_RAX = { 0x48, 0x89, 0x44, 0x24, 0x00 };  // mov [rsp+d8], rax
+    const std::vector<uint8_t> MOV_RAX_SLOT = { 0x48, 0x8B, 0x44, 0x24, 0x00 };  // mov rax, [rsp+d8]
+    const std::vector<uint8_t> LAHF = { 0x9F };
+    const std::vector<uint8_t> SAHF = { 0x9E };
+    const std::vector<uint8_t> SETO_AL = { 0x0F, 0x90, 0xC0 };
+    const std::vector<uint8_t> ADD_AL_7F = { 0x04, 0x7F };
+}
+
+namespace {
+// How many bytes the dispatcher borrows from the frame, and where in it.
+constexpr uint32_t kFrameSlotBytes = 16;
 }
 
 //detect conditional jump instructions
@@ -35,6 +55,52 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 
 	if (func->instructions.empty())
 		return false;
+
+	// A function with a frame keeps its prologue, and the dispatcher keeps its
+	// state inside the frame that prologue allocates rather than on the stack
+	// top. See common/frame_slot.h for why: `push rax; pushfq` moves RSP, and
+	// a stack walk arriving between two blocks would then rebuild a frame 16
+	// bytes off while the prolog unwind codes insist nothing moved.
+	const bool frame_slot = func->frame_slot_alloc != 0;
+	const uint32_t slot = func->frame_slot_alloc;          // [rsp+slot], [rsp+slot+8]
+	std::vector<instruction_t> kept_prologue;
+
+	if (frame_slot) {
+		// Split the prologue off. The algorithm below rewrites everything it is
+		// given, and the prologue is the one part that must survive byte for
+		// byte -- every unwind code is an offset into it.
+		uint32_t bytes = 0;
+		std::size_t count = 0;
+		for (const auto& inst : func->instructions) {
+			if (bytes >= func->frame_slot_prolog)
+				break;
+			bytes += static_cast<uint32_t>(inst.raw_bytes.size());
+			++count;
+		}
+		if (bytes != func->frame_slot_prolog || count == 0 || count >= func->instructions.size())
+			return false;
+
+		// Widen the allocation by 16 so the dispatcher has somewhere to live.
+		// `sub rsp, imm8` is 48 83 EC NN and `add rsp, imm8` is 48 83 C4 NN;
+		// plan_frame_slot() has already established that NN+16 still fits in
+		// imm8, so neither instruction changes length and no unwind-code offset
+		// moves.
+		bool widened_sub = false;
+		for (auto& inst : func->instructions) {
+			auto& b = inst.raw_bytes;
+			if (b.size() != 4 || b[0] != 0x48 || b[1] != 0x83 || b[3] != slot)
+				continue;
+			if (b[2] == 0xEC) { b[3] = static_cast<uint8_t>(slot + kFrameSlotBytes); inst.reload(); widened_sub = true; }
+			else if (b[2] == 0xC4) { b[3] = static_cast<uint8_t>(slot + kFrameSlotBytes); inst.reload(); }
+		}
+		if (!widened_sub)
+			return false;
+
+		kept_prologue.assign(func->instructions.begin(),
+		                     func->instructions.begin() + static_cast<std::ptrdiff_t>(count));
+		func->instructions.erase(func->instructions.begin(),
+		                         func->instructions.begin() + static_cast<std::ptrdiff_t>(count));
+	}
 
 	struct basic_block {
 		int block_id;
@@ -157,6 +223,52 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	static ObfuGuard::Rng rng(ObfuGuard::RNG_SITE_CFF_SHUFFLE);
 	rng.shuffle(blocks.begin(), blocks.end());
 
+	// Save and restore, in whichever form this function can afford.
+	//   stack form : push rax ; pushfq                 <-> popfq ; pop rax
+	//   frame form : mov [rsp+slot], rax ; lahf ;      <-> mov rax,[rsp+slot+8]
+	//                seto al ; mov [rsp+slot+8], rax       add al,0x7F ; sahf ;
+	//                                                      mov rax,[rsp+slot]
+	auto slot_insn = [&](const std::vector<uint8_t>& form, uint32_t disp) {
+		instruction_t i{}; i.load(func->func_id, form);
+		i.raw_bytes[4] = static_cast<uint8_t>(disp);
+		i.reload();
+		return i;
+	};
+	auto emit_save = [&]() {
+		std::vector<instruction_t> out;
+		if (!frame_slot) {
+			instruction_t a{}; a.load(func->func_id, x86_opcodes::PUSH_RAX);
+			instruction_t b{}; b.load(func->func_id, x86_opcodes::PUSHF);
+			out = { a, b };
+		} else {
+			instruction_t lahf{}; lahf.load(func->func_id, x86_opcodes::LAHF);
+			instruction_t seto{}; seto.load(func->func_id, x86_opcodes::SETO_AL);
+			out = { slot_insn(x86_opcodes::MOV_SLOT_RAX, slot), lahf, seto,
+			        slot_insn(x86_opcodes::MOV_SLOT_RAX, slot + 8) };
+		}
+		return out;
+	};
+	auto emit_restore = [&]() {
+		std::vector<instruction_t> out;
+		if (!frame_slot) {
+			instruction_t a{}; a.load(func->func_id, x86_opcodes::POPF);
+			instruction_t b{}; b.load(func->func_id, x86_opcodes::POP_RAX);
+			out = { a, b };
+		} else {
+			instruction_t add{}; add.load(func->func_id, x86_opcodes::ADD_AL_7F);
+			instruction_t sahf{}; sahf.load(func->func_id, x86_opcodes::SAHF);
+			out = { slot_insn(x86_opcodes::MOV_RAX_SLOT, slot + 8), add, sahf,
+			        slot_insn(x86_opcodes::MOV_RAX_SLOT, slot) };
+		}
+		return out;
+	};
+	const std::size_t save_len = frame_slot ? 4u : 2u;
+	const std::size_t restore_len = save_len;
+	// save + `mov eax, imm32`
+	const std::size_t dispatcher_head_len = save_len + 1;
+	// cmp + jne + restore + jmp
+	const std::size_t arm_len = 2 + restore_len + 1;
+
 	// Dispatcher prologue
 	instruction_t push_rax{}; push_rax.load(func->func_id, x86_opcodes::PUSH_RAX);
 	push_rax.inst_id = first_inst_id;
@@ -167,11 +279,16 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	// computed as (0 - relocated_address - length), i.e. a wild branch. Inherit the
 	// entry's address so entry-targeted branches land on the compile() trampoline.
 	push_rax.runtime_address = func->instructions.begin()->runtime_address;
-	auto it = func->instructions.insert(func->instructions.begin(), push_rax);
-	instruction_t push_f{}; push_f.load(func->func_id, x86_opcodes::PUSHF);
-	it = func->instructions.insert(it + 1, push_f);
+
+	std::vector<instruction_t> head = emit_save();
+	head.front().inst_id = push_rax.inst_id;
+	head.front().is_first_instruction = push_rax.is_first_instruction;
+	head.front().runtime_address = push_rax.runtime_address;
 	instruction_t mov_eax_0{}; mov_eax_0.load(func->func_id, x86_opcodes::MOV_EAX_IMM32);
-	it = func->instructions.insert(it + 1, mov_eax_0);
+	head.push_back(mov_eax_0);
+
+	auto it = func->instructions.insert(func->instructions.begin(), head.begin(), head.end());
+	it = it + static_cast<std::ptrdiff_t>(head.size()) - 1;
 
 	for (auto current_block = blocks.begin(); current_block != blocks.end(); current_block++) {
 
@@ -180,26 +297,28 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 
 		instruction_t jne{}; jne.load(func->func_id, x86_opcodes::JNE_REL8);
 
-		instruction_t pop_f{}; pop_f.load(func->func_id, x86_opcodes::POPF);
-
-		instruction_t pop_rax{}; pop_rax.load(func->func_id, x86_opcodes::POP_RAX);
-
 		instruction_t jmp{}; jmp.load(func->func_id, x86_opcodes::JMP_REL32);
 		jmp.relative.target_inst_id = current_block->block_id == 0
 			? new_id
 			: current_block->instructions.begin()->inst_id;
 		jmp.relative.target_func_id = func->func_id;
 
-		it = func->instructions.insert(it + 1, { cmp_eax , jne, pop_f, pop_rax, jmp });
-		it = it + 4;
+		std::vector<instruction_t> arm = { cmp_eax, jne };
+		for (auto& r : emit_restore())
+			arm.push_back(r);
+		arm.push_back(jmp);
+
+		it = func->instructions.insert(it + 1, arm.begin(), arm.end());
+		it = it + static_cast<std::ptrdiff_t>(arm.size()) - 1;
 	}
 
 	auto configure_dispatcher_jumps = [&](auto dispatcher_end_iterator) {
-		constexpr int DISPATCHER_BLOCK_SIZE = 4;
+		const int DISPATCHER_BLOCK_SIZE = static_cast<int>(arm_len) - 1;
 
 		// The first dispatcher comparison; every jne in the chain targets the next
 		// one, and the last one has no successor.
-		const int dispatcher_head_id = (func->instructions.begin() + 3)->inst_id;
+		const int dispatcher_head_id =
+			(func->instructions.begin() + static_cast<std::ptrdiff_t>(dispatcher_head_len))->inst_id;
 
 		for (auto inst_iter = func->instructions.begin(); inst_iter <= dispatcher_end_iterator; ++inst_iter) {
 			if (inst_iter->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JNZ) {
@@ -227,11 +346,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	auto create_dispatcher_transition = [&](int target_block_id) -> std::vector<instruction_t> {
 		std::vector<instruction_t> transition_sequence;
 
-		instruction_t preserve_rax{};
-		preserve_rax.load(func->func_id, x86_opcodes::PUSH_RAX);
-
-		instruction_t preserve_flags{};
-		preserve_flags.load(func->func_id, x86_opcodes::PUSHF);
+		std::vector<instruction_t> preserve = emit_save();
 
 		instruction_t load_state{};
 		load_state.load(func->func_id, x86_opcodes::MOV_EAX_IMM32);
@@ -240,16 +355,19 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		instruction_t return_to_dispatcher{};
 		return_to_dispatcher.load(func->func_id, x86_opcodes::JMP_REL32);
 		return_to_dispatcher.relative.target_func_id = func->func_id;
-		return_to_dispatcher.relative.target_inst_id = (func->instructions.begin() + 3)->inst_id;
+		return_to_dispatcher.relative.target_inst_id =
+			(func->instructions.begin() + static_cast<std::ptrdiff_t>(dispatcher_head_len))->inst_id;
 
-		transition_sequence = { preserve_rax, preserve_flags, load_state, return_to_dispatcher };
+		transition_sequence = preserve;
+		transition_sequence.push_back(load_state);
+		transition_sequence.push_back(return_to_dispatcher);
 		return transition_sequence;
 	};
 
 	// The dispatcher occupies a fixed prefix: 3 prologue instructions plus 5 per
 	// block (cmp/jne/popf/pop/jmp). Inserts below only ever grow the region after it,
 	// so this index stays valid for the whole loop.
-	const std::size_t dispatcher_size = 3 + 5 * blocks.size();
+	const std::size_t dispatcher_size = dispatcher_head_len + arm_len * blocks.size();
 
 	// Reconfigure EVERY block that needs a dispatcher successor (not "all but last shuffled")
 	for (auto block_iter = blocks.begin(); block_iter != blocks.end(); ++block_iter) {
@@ -362,5 +480,20 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 				transition_sequence.begin(), transition_sequence.end());
 		}
 	}
+
+	if (frame_slot) {
+		// Put the prologue back at the front, untouched apart from the widened
+		// allocation. It is the function's entry again: the dispatcher head
+		// inherited `is_first_instruction` while the prologue was detached, and
+		// leaving it there would make compile() aim the entry trampoline at the
+		// dispatcher -- skipping the prologue, so every unwind code would
+		// describe register saves that never happened.
+		for (auto& inst : func->instructions)
+			inst.is_first_instruction = false;
+		kept_prologue.front().is_first_instruction = true;
+		func->instructions.insert(func->instructions.begin(),
+		                          kept_prologue.begin(), kept_prologue.end());
+	}
+
 	return true;
 }

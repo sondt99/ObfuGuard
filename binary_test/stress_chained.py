@@ -10,8 +10,9 @@ where function entries used to be, and a section budget already mostly spent.
 Nothing in the corpus looks like that, and it is the one input shape the tool
 is guaranteed to meet in the field, because people chain passes.
 
-Two of the four orders are supposed to work and two are supposed to be
-refused, and the refusals are the interesting half:
+Some orders are supposed to work, some are supposed to be refused, and some
+may do either as long as what they produce is sound. The refusals are the
+interesting half:
 
   cff -> cff    `.0Cff` already exists; the image is already flattened
   junk -> junk  the section budget is spent, and on a small image the rebuilt
@@ -54,11 +55,23 @@ CHAINS = [
      "junk mode relocating bodies that control-flow flattening rewrote"),
     (("junk", "cff"), "output",
      "flattening bodies that junk mode moved into sections of their own"),
-    (("junk", "junk"), "refused",
-     "the first pass spent the section budget, and on a small image the "
-     "rebuilt exception directory would hold duplicate Begin RVAs"),
+    # These two used to be "refused", for a reason that no longer holds: the
+    # first pass spent the section budget, so a second had nowhere to put
+    # anything. Packing relocated bodies several to a section freed that
+    # budget, and a second junk pass now has room.
+    #
+    # Refusing anyway would be wrong. After one junk pass .text still holds
+    # every function the pass did not move, and those are real work -- it is
+    # only the already-relocated bodies that must be left alone, which is now
+    # enforced directly by refusing to relocate anything outside the primary
+    # code section. So the expectation is "either": produce sound output, or
+    # refuse, but never produce unsound output. Each stage is still verified
+    # against the file it was handed.
+    (("junk", "junk"), "either",
+     "the section budget no longer runs out; what the second pass may touch is "
+     "bounded by the primary-code-section rule instead"),
     (("cff", "junk", "cff"), "refused", "a third pass hits the .0Cff guard"),
-    (("junk", "cff", "junk"), "refused", "a third pass hits the section cap"),
+    (("junk", "cff", "junk"), "either", "same as junk -> junk, one pass later"),
 ]
 
 
@@ -137,7 +150,7 @@ def check_chain(tool: Path, source: Path, chain, expect, why, workroot: Path):
             return problems
 
         if produced is None:
-            if last and expect == "refused":
+            if last and expect in ("refused", "either"):
                 return problems                      # the expected refusal
             problems.append(f"{source.stem} [{label}] stage {i + 1} ({mode_name}): "
                             f"produced nothing, but this stage has to work -- {why}")

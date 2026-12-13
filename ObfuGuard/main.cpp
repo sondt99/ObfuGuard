@@ -21,6 +21,7 @@
 #include "pe/pe.h"
 #include "pdbparser/pdbparser.h"
 #include "obfuscatecff/obfuscatecff.h"
+#include "common/pdata_builder.h"
 #include "junkcode/junkcode.h"
 #include "func2rva/func2rva.h"
 #include "constants.h"
@@ -227,6 +228,8 @@ int mode_control_flow_flattening() {
                 sf.size = f.size;
                 sf.obfuscate = true;
                 sf.cff_flattening = true;
+                sf.frame_slot_alloc = f.frame_slot_alloc;
+                sf.frame_slot_prolog = f.frame_slot_prolog;
                 sym_functions.push_back(sf);
                 // Checked accumulation (avoid uint32 wrap).
                 //
@@ -297,6 +300,28 @@ int mode_control_flow_flattening() {
             std::filesystem::remove(staging, rm_ec);
             throw;
         }
+        // Same rebuild junk mode does, for the same reason: a relocated body
+        // with no RUNTIME_FUNCTION is a leaf frame to the unwinder, and every
+        // exception or stack walk crossing it pops a return address that was
+        // never pushed. CFF got away without this only because it exclusively
+        // moved functions that had no entry to preserve.
+        ObfuGuard::PdataRebuildStats cff_stats;
+        std::string cff_pdata_error;
+        if (!ObfuGuard::rebuild_exception_directory(output, obf.get_moved(),
+                                                    cff_stats, cff_pdata_error)) {
+            std::cerr << "Error: could not rebuild the exception directory: "
+                      << cff_pdata_error
+                      << "\nThe output would have relocated code with no unwind data, "
+                         "so it is being discarded.\n";
+            std::error_code ec;
+            std::filesystem::remove(output, ec);
+            return 1;
+        }
+        if (cff_stats.emitted > 0) {
+            std::cout << "Exception directory: +" << cff_stats.emitted
+                      << " entries for relocated code\n";
+        }
+
         std::cout << "\nSuccessfully control-flow-flattened "
             << obf.get_flattened_function_count() << " function(s)"
             << " (of " << sym_functions.size() << " eligible; jumptable funcs skipped).\n";

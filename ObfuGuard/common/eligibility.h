@@ -26,6 +26,12 @@ struct EligibilityReport {
     std::size_t rejected_reloc = 0;     // body contains a base-relocation site
     std::size_t rejected_oversize = 0;  // junk: body larger than MAX_FUNC_SCAN_SIZE
 
+    // CFF only: of the functions rejected for having prolog codes, how many
+    // could instead carry the dispatcher's state inside their own frame (see
+    // frame_slot.h), and how many of those need no displacement adjusted.
+    std::size_t frame_slot_usable = 0;
+    std::size_t frame_slot_no_fixups = 0;
+
     // Up to a handful of "<name>: <reason>" lines for the operator.
     std::vector<std::string> samples;
 

@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "frame_slot.h"
+
+#include "Zydis/Zydis.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace ObfuGuard {
+namespace {
+
+constexpr uint8_t UNWIND_FLAG_EHANDLER = 0x1;
+constexpr uint8_t UNWIND_FLAG_UHANDLER = 0x2;
+constexpr uint8_t UNWIND_FLAG_CHAININFO = 0x4;
+constexpr uint8_t UNWIND_INFO_HEADER_SIZE = 4;
+constexpr uint8_t UNWIND_CODE_SIZE = 2;
+constexpr uint8_t UNWIND_INFO_FLAGS_SHIFT = 3;
+
+constexpr uint8_t UWOP_PUSH_NONVOL = 0;
+constexpr uint8_t UWOP_ALLOC_LARGE = 1;
+constexpr uint8_t UWOP_ALLOC_SMALL = 2;
+constexpr uint8_t UWOP_SET_FPREG = 3;
+constexpr uint8_t UWOP_SAVE_NONVOL = 4;
+constexpr uint8_t UWOP_SAVE_XMM128 = 8;
+
+// The slot the dispatcher gets, and the amount every allocation grows by. 16
+// keeps the 16-byte stack alignment the ABI requires at every call.
+constexpr uint32_t kSlotBytes = 16;
+
+// `sub rsp, imm8` must stay `sub rsp, imm8`: a widened immediate lengthens the
+// prologue, and every unwind-code offset after it would then be wrong.
+constexpr uint32_t kMaxImm8 = 127;
+
+FrameSlotPlan refuse(const char* why) {
+    FrameSlotPlan plan;
+    plan.reason = why;
+    return plan;
+}
+
+// How many 2-byte slots this unwind operation occupies in the codes array.
+uint8_t slots_for(uint8_t op, uint8_t info) {
+    switch (op) {
+    case UWOP_ALLOC_LARGE: return info == 0 ? 2 : 3;
+    case UWOP_SAVE_NONVOL: return 2;
+    case UWOP_SAVE_XMM128: return 2;
+    default:               return 1;
+    }
+}
+
+} // namespace
+
+std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva, uint32_t extra) {
+    std::vector<uint8_t>* buffer = pe.get_buffer();
+    if (!buffer || unwind_rva == 0)
+        return {};
+    const uint8_t* image = buffer->data();
+    const std::size_t image_size = buffer->size();
+    if (static_cast<std::size_t>(unwind_rva) + UNWIND_INFO_HEADER_SIZE > image_size)
+        return {};
+
+    const uint8_t code_count = image[unwind_rva + 2];
+    // The block is header + codes, and the codes array is padded to an even
+    // count so the whole thing stays 4-byte aligned.
+    const std::size_t padded = (static_cast<std::size_t>(code_count) + 1u) & ~std::size_t{1};
+    const std::size_t total = UNWIND_INFO_HEADER_SIZE + padded * UNWIND_CODE_SIZE;
+    if (static_cast<std::size_t>(unwind_rva) + total > image_size)
+        return {};
+
+    std::vector<uint8_t> block(image + unwind_rva, image + unwind_rva + total);
+    uint8_t* codes = block.data() + UNWIND_INFO_HEADER_SIZE;
+
+    int widened = 0;
+    for (uint8_t i = 0; i < code_count;) {
+        const uint8_t op = static_cast<uint8_t>(codes[i * 2 + 1] & 0x0F);
+        const uint8_t info = static_cast<uint8_t>(codes[i * 2 + 1] >> 4);
+        if (op == UWOP_ALLOC_SMALL) {
+            const uint32_t bytes = (static_cast<uint32_t>(info) + 1u) * 8u + extra;
+            if (bytes % 8u != 0u || bytes < 8u || bytes > 128u)
+                return {};
+            codes[i * 2 + 1] = static_cast<uint8_t>(
+                (((bytes / 8u) - 1u) << 4) | UWOP_ALLOC_SMALL);
+            ++widened;
+        }
+        i = static_cast<uint8_t>(i + slots_for(op, info));
+    }
+    if (widened != 1)
+        return {};
+    return block;
+}
+
+bool frame_slot_enabled() {
+#if defined(_MSC_VER)
+    char* raw = nullptr;
+    size_t len = 0;
+    const bool present = _dupenv_s(&raw, &len, "OBFUGUARD_CFF_FRAME") == 0 && raw != nullptr;
+    const std::string text = present ? std::string(raw) : std::string();
+    std::free(raw);
+#else
+    const char* raw = std::getenv("OBFUGUARD_CFF_FRAME");
+    const std::string text = raw ? std::string(raw) : std::string();
+#endif
+    return text == "1" || text == "true" || text == "yes" || text == "on";
+}
+
+FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
+                              uint32_t func_rva, uint32_t func_size) {
+    const UnwindIndex::Entry* entry = idx.find(func_rva);
+    if (!entry)
+        return refuse("no RUNTIME_FUNCTION starts here");
+
+    // The rules that apply to any engine moving this function, checked here
+    // too rather than trusted to the caller. The admission path in
+    // eligibility.cpp reached this function only because the unwind gate had
+    // already said no, and it is far too easy -- it happened -- to let that
+    // path skip the gates that run after it.
+    //
+    // has_inner_entry is the one that bit: on Windows, function bounds come
+    // from the PDB, which reports a function and its chained continuations as
+    // ONE range, while .pdata keeps them separate. Flattening the whole range
+    // then rewrites bytes that a separate chained RUNTIME_FUNCTION still
+    // describes. 64 of 75 programs, and invisible on Linux, where discovery
+    // falls back to .pdata and never offers the merged range.
+    if (idx.has_inner_entry(func_rva, func_size))
+        return refuse("another RUNTIME_FUNCTION starts inside this function");
+    if (idx.is_inside_other_entry(func_rva))
+        return refuse("this address lies inside another function's range");
+    if (idx.classify(func_rva) == UnwindClass::Malformed)
+        return refuse("malformed unwind info");
+
+    std::vector<uint8_t>* buffer = pe.get_buffer();
+    if (!buffer)
+        return refuse("image buffer unavailable");
+    const uint8_t* image = buffer->data();
+    const std::size_t image_size = buffer->size();
+
+    if (static_cast<std::size_t>(entry->unwind_rva) + UNWIND_INFO_HEADER_SIZE > image_size)
+        return refuse("UNWIND_INFO header outside the image");
+
+    const uint8_t* ui = image + entry->unwind_rva;
+    const uint8_t flags = static_cast<uint8_t>(ui[0] >> UNWIND_INFO_FLAGS_SHIFT);
+    const uint8_t prolog_size = ui[1];
+    const uint8_t code_count = ui[2];
+    const uint8_t frame_reg = static_cast<uint8_t>(ui[3] & 0x0F);
+
+    if (flags & UNWIND_FLAG_CHAININFO)
+        return refuse("chained unwind info");
+    if (flags & (UNWIND_FLAG_EHANDLER | UNWIND_FLAG_UHANDLER))
+        return refuse("exception or termination handler");
+    if (code_count == 0)
+        return refuse("no prolog codes: already flattenable without a frame slot");
+    if (frame_reg != 0)
+        return refuse("frame pointer (UWOP_SET_FPREG)");
+
+    if (static_cast<std::size_t>(entry->unwind_rva) + UNWIND_INFO_HEADER_SIZE +
+            static_cast<std::size_t>(code_count) * UNWIND_CODE_SIZE > image_size)
+        return refuse("unwind codes outside the image");
+
+    const uint8_t* codes = ui + UNWIND_INFO_HEADER_SIZE;
+    uint32_t alloc_size = 0;
+    uint32_t alloc_index = 0;
+    int allocs = 0;
+    for (uint8_t i = 0; i < code_count;) {
+        const uint8_t op = static_cast<uint8_t>(codes[i * 2 + 1] & 0x0F);
+        const uint8_t info = static_cast<uint8_t>(codes[i * 2 + 1] >> 4);
+        if (op == UWOP_SET_FPREG)
+            return refuse("frame pointer (UWOP_SET_FPREG)");
+        if (op == UWOP_ALLOC_LARGE)
+            return refuse("alloc large (sub rsp, imm32)");
+        if (op == UWOP_ALLOC_SMALL) {
+            ++allocs;
+            alloc_size = (static_cast<uint32_t>(info) + 1u) * 8u;
+            alloc_index = i;
+        }
+        i = static_cast<uint8_t>(i + slots_for(op, info));
+    }
+    if (allocs != 1)
+        return refuse("not exactly one UWOP_ALLOC_SMALL");
+    if (alloc_size + kSlotBytes > kMaxImm8)
+        return refuse("the widened allocation no longer fits sub rsp, imm8");
+
+    if (func_size == 0 ||
+        static_cast<std::size_t>(func_rva) + func_size > image_size)
+        return refuse("function body outside the image");
+
+    FrameSlotPlan plan;
+    plan.prolog_size = prolog_size;
+    plan.alloc_size = alloc_size;
+    plan.unwind_rva = entry->unwind_rva;
+    plan.alloc_code_index = alloc_index;
+
+    bool prolog_boundary = (prolog_size == 0);
+    bool saw_sub = false;
+    uint32_t offset = 0;
+    while (offset < func_size) {
+        ZydisDisassembledInstruction insn{};
+        if (!ZYAN_SUCCESS(ZydisDisassembleIntel(ZYDIS_MACHINE_MODE_LONG_64,
+                                                func_rva + offset,
+                                                image + func_rva + offset,
+                                                func_size - offset, &insn)))
+            return refuse("body did not decode");
+
+        const ZydisDecodedInstruction& info = insn.info;
+        // Explicit operands only. Zydis also reports the implicit RSP of push,
+        // pop, call and ret, and counting those would reject every function
+        // that makes a call.
+        const uint8_t visible = info.operand_count_visible;
+
+        bool is_frame_adjust = false;
+        if ((info.mnemonic == ZYDIS_MNEMONIC_SUB || info.mnemonic == ZYDIS_MNEMONIC_ADD) &&
+            visible == 2 &&
+            insn.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            insn.operands[0].reg.value == ZYDIS_REGISTER_RSP &&
+            insn.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const uint64_t imm = insn.operands[1].imm.is_signed
+                ? static_cast<uint64_t>(insn.operands[1].imm.value.s < 0
+                                        ? -insn.operands[1].imm.value.s
+                                        : insn.operands[1].imm.value.s)
+                : insn.operands[1].imm.value.u;
+            if (imm != alloc_size)
+                return refuse("rsp adjusted by an amount other than the frame size");
+            is_frame_adjust = true;
+            if (info.mnemonic == ZYDIS_MNEMONIC_SUB) {
+                if (offset >= prolog_size)
+                    return refuse("the sub rsp is not inside the prologue");
+                saw_sub = true;
+                plan.sub_offset = offset;
+            } else {
+                plan.dealloc_offsets.push_back(offset);
+            }
+        }
+
+        // A direct call into this same function -- recursion -- is not rebased
+        // by the relocation, so the copy's call still lands on the ORIGINAL
+        // entry. That entry is a trampoline back to the copy, so it works, but
+        // it leaves the copy depending on bytes outside itself and the
+        // structural verifier is right to call it a copy that is not faithful.
+        // Refuse until the relocation rebases it. Found on `factorial`, the one
+        // self-recursive function among 74 programs' worth of candidates.
+        if (info.meta.category == ZYDIS_CATEGORY_CALL && visible >= 1 &&
+            insn.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            insn.operands[0].imm.is_relative) {
+            ZyanU64 target = 0;
+            if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&info, &insn.operands[0],
+                                                      func_rva + offset, &target)) &&
+                target >= func_rva && target < static_cast<ZyanU64>(func_rva) + func_size)
+                return refuse("contains a direct call into its own body, which the "
+                              "relocation does not rebase");
+        }
+
+        if (!is_frame_adjust) {
+            for (uint8_t i = 0; i < visible; ++i) {
+                const ZydisDecodedOperand& op = insn.operands[i];
+                if (op.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                    op.reg.value == ZYDIS_REGISTER_RSP)
+                    return refuse("rsp read as a value, which no displacement rewrite can follow");
+                if (op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                    op.mem.base == ZYDIS_REGISTER_RSP && op.mem.disp.has_displacement) {
+                    const int64_t disp = op.mem.disp.value;
+                    if (disp >= static_cast<int64_t>(alloc_size)) {
+                        // Reaches above the old frame -- a stack argument or the
+                        // return address -- so it moves with the frame.
+                        if (disp >= -128 && disp <= 127 &&
+                            !(disp + kSlotBytes >= -128 && disp + kSlotBytes <= 127))
+                            return refuse("a displacement would need a wider encoding");
+                        plan.fixup_offsets.push_back(offset);
+                    }
+                }
+            }
+        }
+
+        offset += info.length;
+        if (offset == prolog_size)
+            prolog_boundary = true;
+    }
+
+    if (!prolog_boundary)
+        return refuse("SizeOfProlog does not fall on an instruction boundary");
+    if (!saw_sub)
+        return refuse("no sub rsp in the prologue");
+
+    plan.usable = true;
+    return plan;
+}
+
+} // namespace ObfuGuard
