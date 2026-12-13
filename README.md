@@ -221,6 +221,35 @@ This restores the pre-gate behaviour and produces binaries that crash on any
 exception crossing a moved frame. See [CHANGELOG.md](CHANGELOG.md) for the
 measured coverage impact.
 
+### Flattening a function that has a frame
+
+Control-flow flattening used to refuse any function whose unwind data carries
+prolog codes, which is 98% of a real binary: on a 416-function image it
+flattened 4. The reason was narrower than it looked. The dispatcher kept its
+state with `push rax; pushfq`, which moves RSP, while the prolog unwind codes
+insist the frame is where the prologue left it -- so a stack walk arriving
+between two blocks would rebuild it 16 bytes off.
+
+The dispatcher now keeps that state inside the frame the function already
+allocates. `sub rsp, N` becomes `sub rsp, N+16`, the matching `add rsp, N`
+follows, `UWOP_ALLOC_SMALL` is widened to match, and the 16 new bytes sit at
+the top of the enlarged allocation -- which was below RSP before and therefore
+belonged to nobody. Every local keeps the displacement it had; only operands
+reaching *above* the frame, which are stack arguments and the return address,
+move with it.
+
+|  | flattened |
+|---|---|
+| `game_tetris`, 416 functions | 4 → **250** |
+| `big_objects`, 1998 functions | 15 → **1444** |
+
+On by default. `OBFUGUARD_CFF_FRAME=0` restores the old engine, which flattens
+only functions with no frame to describe:
+
+```powershell
+$env:OBFUGUARD_CFF_FRAME = "0"
+```
+
 ### Repeating a run
 
 Both engines are random by design, so obfuscating the same input twice gives

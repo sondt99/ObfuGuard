@@ -82,6 +82,7 @@ public:
 
     [[nodiscard]] bool has_section(const std::string& section_name) const;
     [[nodiscard]] bool in_primary_code_section(uint32_t rva) const;
+    [[nodiscard]] bool already_a_trampoline(uint32_t rva) const;
     uint32_t get_current_section_count() const;
     uint32_t calculate_max_injectable_functions() const;
     bool check_section_limit_before_injection(uint32_t planned_injections) const;

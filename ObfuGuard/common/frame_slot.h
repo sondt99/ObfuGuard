@@ -61,10 +61,12 @@ struct FrameSlotPlan {
 [[nodiscard]] std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva,
                                                       uint32_t extra);
 
-// OBFUGUARD_CFF_FRAME: off unless set to 1, true, yes or on.
+// OBFUGUARD_CFF_FRAME: on unless set to 0, false, no or off.
 //
-// Off by default because a wrong frame description does not show up as a
-// crash in a test run -- it shows up the first time a customer's binary throws.
+// The escape hatch stays because a wrong frame description does not show up as
+// a crash in a test run -- it shows up the first time a binary throws -- and
+// anyone who hits that needs a way to go back to the old engine in one step
+// rather than a rebuild.
 [[nodiscard]] bool frame_slot_enabled();
 
 } // namespace ObfuGuard
