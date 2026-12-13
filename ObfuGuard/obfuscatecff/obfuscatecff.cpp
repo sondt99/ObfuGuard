@@ -102,6 +102,8 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& func
 		function_t new_function(current_func_id, function.name, function.offset, function.size);
 
 		new_function.cff_flattening = function.cff_flattening;
+		new_function.frame_slot_alloc = function.frame_slot_alloc;
+		new_function.frame_slot_prolog = function.frame_slot_prolog;
 
 		std::vector <uint64_t> runtime_addresses;
 
@@ -804,7 +806,10 @@ void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_p
 			// list, so a function could silently fall through to verbatim
 			// relocation while still being counted as flattened.
 			func->was_flattened = this->apply_control_flow_flattening(func);
-			if (!func->was_flattened) {
+			if (!func->was_flattened && func->frame_slot_alloc == 0) {
+				// Not warned for frame-slot functions: declining those is the
+				// current design, not a failure, and 161 identical warnings
+				// would bury the ones that mean something.
 				std::cerr << "Warning: could not flatten '" << func->name
 					<< "'; it was relocated unchanged.\n";
 			}

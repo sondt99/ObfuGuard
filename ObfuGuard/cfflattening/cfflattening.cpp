@@ -36,6 +36,19 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	if (func->instructions.empty())
 		return false;
 
+	// A function admitted on the strength of a frame slot is NOT flattened yet.
+	//
+	// The gate can now let these through (OBFUGUARD_CFF_FRAME=1), and the
+	// exception directory can now describe them, but the dispatcher still
+	// keeps its state with `push rax; pushfq`. Flattening one of these with
+	// that dispatcher would move RSP between blocks while the prolog unwind
+	// codes insist the frame is where the prologue left it -- the exact
+	// breakage the gate exists to prevent. So it is relocated verbatim, which
+	// is sound and which its RUNTIME_FUNCTION already describes, until the
+	// RSP-neutral dispatcher lands.
+	if (func->frame_slot_alloc != 0)
+		return false;
+
 	struct basic_block {
 		int block_id;
 		std::vector<obfuscatecff::instruction_t> instructions;

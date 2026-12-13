@@ -228,6 +228,8 @@ int mode_control_flow_flattening() {
                 sf.size = f.size;
                 sf.obfuscate = true;
                 sf.cff_flattening = true;
+                sf.frame_slot_alloc = f.frame_slot_alloc;
+                sf.frame_slot_prolog = f.frame_slot_prolog;
                 sym_functions.push_back(sf);
                 // Checked accumulation (avoid uint32 wrap).
                 //
