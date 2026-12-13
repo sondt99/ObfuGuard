@@ -156,6 +156,15 @@ jobs:
         # equivalent in the Windows job.
         run: python3 binary_test/stress_linux.py ./build/ObfuGuard
 
+      - name: Boundary images both engines must handle or refuse
+        # Legal PE32+ images built to sit on limits the 63-program corpus never
+        # reaches: no functions, one, twenty thousand, a body too short for a
+        # five-byte trampoline, a megabyte-long one, a header with no room for
+        # another section header, and an image already at PE_MAX_SECTIONS. Each
+        # must be obfuscated soundly or refused cleanly -- never crashed on, and
+        # never shipped as output that fails the structural gate.
+        run: python3 binary_test/stress_synthetic_pe.py ./build/ObfuGuard
+
       - name: Obfuscate a real PE from Linux
         # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this
         # exercises exactly the path Linux depends on: function bounds read from
