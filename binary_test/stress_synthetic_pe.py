@@ -90,7 +90,7 @@ def align(value: int, to: int) -> int:
 
 
 def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
-             header_slack: int = 0) -> Path:
+             header_slack: int = 0, chained: tuple = ()) -> Path:
     """A PE32+ with one function per entry in `fn_sizes`, all `xor rax,rax; ret`.
 
     `.pdata` gets one RUNTIME_FUNCTION per function, all pointing at a single
@@ -99,6 +99,13 @@ def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
     `header_slack` pads SizeOfHeaders so the tool has room to append section
     headers. Without it an image with few sections has barely a header's worth
     of space left, which is itself one of the cases.
+
+    `chained` names function indices to split the way MSVC splits a function
+    across non-adjacent ranges: the primary entry covers the first half and a
+    second entry covers the rest, carrying UNW_FLAG_CHAININFO and pointing back
+    at the primary. Such a function is one function described by two entries,
+    and a tool that reads the table an entry at a time sees two functions, the
+    first of them half its real length.
     """
     count = 3 + filler_sections
     headers = align(0x40 + 0x18 + 0xF0 + 40 * count + header_slack, FILE_ALIGNMENT)
@@ -113,8 +120,29 @@ def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
 
     xdata_rva = align(text_rva + max(len(body), 1), SECTION_ALIGNMENT)
     unwind = bytes([0x01, 0x00, 0x00, 0x00])        # version 1, no codes, no handler
-    pdata_rva = align(xdata_rva + len(unwind), SECTION_ALIGNMENT)
-    table = b"".join(struct.pack("<III", b, e, xdata_rva) for b, e in spans)
+    pdata_rva = align(xdata_rva + len(unwind) + 16, SECTION_ALIGNMENT)
+
+    entries = []
+    chained_primaries = []
+    for i, (begin, end) in enumerate(spans):
+        if i in chained and end - begin >= 2:
+            middle = begin + (end - begin) // 2
+            entries.append((begin, middle, xdata_rva))
+            # The continuation's UNWIND_INFO: version 1, UNW_FLAG_CHAININFO in
+            # the flag nibble, no unwind codes, then the RUNTIME_FUNCTION of the
+            # range it continues.
+            entries.append((middle, end, xdata_rva + len(unwind)))
+            chained_primaries.append((begin, middle, xdata_rva))
+        else:
+            entries.append((begin, end, xdata_rva))
+
+    chain_block = b""
+    if chained_primaries:
+        primary = chained_primaries[0]
+        chain_block = bytes([0x01 | (0x4 << 3), 0x00, 0x00, 0x00]) + \
+            struct.pack("<III", *primary)
+    unwind = unwind + chain_block
+    table = b"".join(struct.pack("<III", b, e, u) for b, e, u in entries)
 
     secs = [(".text", text_rva, body, IMAGE_SCN_CODE),
             (".xdata", xdata_rva, unwind, IMAGE_SCN_RDATA),
@@ -164,6 +192,50 @@ def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
     return path
 
 
+def chained_primary_untouched(source: Path, produced: Path):
+    """A function split across chained ranges must be left alone entirely.
+
+    A RUNTIME_FUNCTION is a range, not a function. MSVC gives one function
+    several: a primary entry for the first range, and an entry per further
+    range carrying UNW_FLAG_CHAININFO and pointing back at the primary. Read
+    one entry at a time, the primary looks like a short function and each
+    continuation looks like a function of its own.
+
+    Relocating the primary moves the first range and fills the original with
+    junk, and control flow re-entering the body past the copied range lands in
+    filler. That is a hang, and no structural check can see it: the copy is a
+    faithful copy of what was copied, its branches resolve, and the rebuilt
+    .pdata covers it. Six of the 63 corpus programs hung or fell silent this
+    way, and it took running them on Windows to find out.
+    """
+    import verify_pe
+    o = verify_pe.PE(source)
+    b = verify_pe.PE(produced)
+    problems = []
+    found = 0
+    for begin, _end, unwind in o.runtime_functions():
+        header = o.read_rva(unwind, 4)
+        if header is None or not (header[0] >> 3) & 0x4:
+            continue
+        found += 1
+        record = o.read_rva(unwind + 4, 12)
+        if record is None:
+            continue
+        primary = struct.unpack("<III", record)[0]
+        for rva, what in ((primary, "primary"), (begin, "continuation")):
+            after = b.read_rva(rva, 5)
+            before = o.read_rva(rva, 5)
+            if after is not None and before is not None and after != before:
+                problems.append(
+                    f"the {what} range at RVA {rva:#x} of a function split across "
+                    f"chained unwind entries was modified ({after.hex()} vs "
+                    f"{before.hex()}); only part of that function can have moved")
+    if not found:
+        problems.append("no chained continuation found in the source image; "
+                        "this case is not testing what it claims to")
+    return problems
+
+
 SLACK = {"header_slack": 4096}
 
 # (name, function sizes, build kwargs, {mode: expectation}, why)
@@ -208,10 +280,17 @@ CASES = [
     ("function_fills_whole_section", [0x1000], SLACK, {1: "output", 2: "output"},
      "the body ends exactly on the section boundary, so any read past its end "
      "leaves the section"),
+    ("function_split_by_chained_unwind", [0x40] * 40, {"chained": (3,), **SLACK},
+     {1: "output", 2: "output"},
+     "one function described by two RUNTIME_FUNCTIONs, the second chained to "
+     "the first: neither range may be relocated, because the function cannot "
+     "move as one block and moving half of it hangs the program",
+     chained_primary_untouched),
 ]
 
 
-def check(tool: Path, name, sizes, kwargs, expect, why, workroot: Path, cap: int):
+def check(tool: Path, name, sizes, kwargs, expect, why, workroot: Path, cap: int,
+          extra=None):
     problems = []
     import verify_pe
     for mode, suffix in ((1, ".cff.exe"), (2, ".junk.exe")):
@@ -262,6 +341,9 @@ def check(tool: Path, name, sizes, kwargs, expect, why, workroot: Path, cap: int
         for f in res.failures[:3]:
             problems.append(f"{name} mode{mode}: output fails the structural "
                             f"gate: {f}")
+        if extra is not None:
+            for f in extra(source, produced):
+                problems.append(f"{name} mode{mode}: {f}")
     return problems
 
 
@@ -271,8 +353,11 @@ def main() -> int:
     failures = []
     workroot = Path(tempfile.mkdtemp(prefix="obfuguard-synthetic-"))
     try:
-        for name, sizes, kwargs, expect, why in CASES:
-            problems = check(tool, name, sizes, kwargs, expect, why, workroot, cap)
+        for case in CASES:
+            name, sizes, kwargs, expect, why = case[:5]
+            extra = case[5] if len(case) > 5 else None
+            problems = check(tool, name, sizes, kwargs, expect, why, workroot,
+                             cap, extra)
             if problems:
                 failures.extend(problems)
                 print(f"  FAIL {name}")
