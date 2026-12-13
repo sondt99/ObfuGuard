@@ -194,6 +194,28 @@ This restores the pre-gate behaviour and produces binaries that crash on any
 exception crossing a moved frame. See [CHANGELOG.md](CHANGELOG.md) for the
 measured coverage impact.
 
+### Repeating a run
+
+Both engines are random by design, so obfuscating the same input twice gives
+two different binaries. Every run prints the seed it used:
+
+```
+[seed] 17205349535359057394 (random; set OBFUGUARD_SEED to this value to repeat this run)
+```
+
+Setting that value back pins the output byte for byte:
+
+```powershell
+$env:OBFUGUARD_SEED = "17205349535359057394"   # or 0x... ; both parse
+```
+
+Useful for diffing two builds, for shipping a reproducible binary, and above
+all for turning "it crashed once" into a file somebody can open. The seed means
+the same thing on Linux and on Windows: the generator is `std::mt19937` with a
+bounded draw and a Fisher-Yates shuffle written out in `common/rng.h`, because
+`std::shuffle` and `std::uniform_int_distribution` are implementation-defined
+and give different answers under MSVC than under libstdc++.
+
 ---
 
 ## Proof of concept
