@@ -173,19 +173,28 @@ jobs:
         # and a seed that is not a number is reported rather than ignored.
         run: python3 binary_test/selftest_determinism.py ./build/ObfuGuard
 
-      - name: Fingerprint a seeded run (compared against the Windows job)
+      - name: Fingerprint a seeded run
         # Whether a seed means the same thing on both hosts is a claim, and a
-        # claim about output is settled by hashing the output. Same input from
-        # the repository, same seed, both engines; the Windows job prints the
-        # same four lines and the two are compared by eye.
+        # claim about output is settled by hashing the output. Same committed
+        # PE, same seed, both engines. The fingerprint-match job below compares
+        # this against the Windows job's and fails when they disagree.
         run: |
           set -uo pipefail
           mkdir -p /tmp/fp && cp binary_exeption/test_no_pdb.exe /tmp/fp/t.exe
           OBFUGUARD_SEED=20261213 ./build/ObfuGuard <<< $'1\n/tmp/fp/t.exe\n' > /dev/null
           OBFUGUARD_SEED=20261213 ./build/ObfuGuard <<< $'2\n/tmp/fp/t.exe\n1\n' > /dev/null
-          echo "FINGERPRINT linux cff  $(sha256sum /tmp/fp/t.cff.exe  | cut -c1-64)"
-          echo "FINGERPRINT linux junk $(sha256sum /tmp/fp/t.junk.exe | cut -c1-64)"
+          {
+            echo "cff  $(sha256sum /tmp/fp/t.cff.exe  | cut -c1-64)"
+            echo "junk $(sha256sum /tmp/fp/t.junk.exe | cut -c1-64)"
+          } | tee fingerprint.txt
         shell: bash
+
+      - name: Upload the Linux fingerprint
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fingerprint-linux
+          path: fingerprint.txt
 
       - name: Chained passes, where the input is the tool's own output
         # The one input shape the tool is guaranteed to meet in the field and
@@ -318,29 +327,32 @@ jobs:
         # different answers under MSVC than under libstdc++.
         run: python binary_test/selftest_determinism.py x64/Release/ObfuGuard.exe
 
-      - name: Fingerprint a seeded run (compared against the Linux job)
+      - name: Fingerprint a seeded run
         run: |
           New-Item -ItemType Directory -Force C:\fp | Out-Null
           Copy-Item binary_exeption\test_no_pdb.exe C:\fp\t.exe -Force
           $env:OBFUGUARD_SEED = "20261213"
           "1`nC:\fp\t.exe`n"       | & x64\Release\ObfuGuard.exe | Out-Null
           "2`nC:\fp\t.exe`n1`n"    | & x64\Release\ObfuGuard.exe | Out-Null
-          foreach ($v in @("cff", "junk")) {
+          $lines = foreach ($v in @("cff", "junk")) {
             $f = "C:\fp\t.$v.exe"
             if (Test-Path $f) {
-              "FINGERPRINT windows $v $((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())"
-            } else { "FINGERPRINT windows $v MISSING" }
+              "{0,-4} {1}" -f $v, (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            } else { "{0,-4} MISSING" -f $v }
           }
+          $lines | Tee-Object -FilePath fingerprint.txt
         shell: pwsh
 
-      - name: Upload the seeded Windows output
-        # So the Linux side can diff the actual bytes instead of comparing two
-        # hashes and guessing why they differ.
+      - name: Upload the Windows fingerprint and the bytes behind it
+        # The bytes, not just the hash: when the two hosts disagree the only
+        # useful next question is WHERE, and a hash cannot answer it.
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: seeded-windows-output
-          path: C:\fp\t.*.exe
+          name: fingerprint-windows
+          path: |
+            fingerprint.txt
+            C:\fp\t.*.exe
           if-no-files-found: warn
 
       - name: Chained passes, where the input is the tool's own output
@@ -422,6 +434,52 @@ jobs:
   # Opt-in: the .exe files committed to the repo were produced by an older
   # build and are known to fail the structural checks. Kept behind a manual
   # switch so it documents the gap without permanently reddening CI.
+  fingerprint-match:
+    name: The same seed must give the same bytes on both hosts
+    runs-on: ubuntu-latest
+    needs: [linux-build, build]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fingerprint-linux
+          path: fp-linux
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fingerprint-windows
+          path: fp-windows
+
+      - name: Compare
+        # OBFUGUARD_SEED is only worth having if a seed means the same thing
+        # everywhere. It did not, twice, for two unrelated reasons: cfflattening
+        # used std::default_random_engine, and functions were ordered by size
+        # with a std::sort that leaves equal elements wherever the
+        # implementation pleases. Both were invisible until the two hosts were
+        # made to hash the same thing, so the comparison is a gate rather than
+        # something read off two logs.
+        run: |
+          set -euo pipefail
+          echo "--- linux ---";   cat fp-linux/fingerprint.txt
+          echo "--- windows ---"; cat fp-windows/fingerprint.txt
+          if grep -q MISSING fp-linux/fingerprint.txt fp-windows/fingerprint.txt; then
+            echo "a host produced no output for one of the engines"
+            exit 1
+          fi
+          # tr: the two hosts pad the engine column differently.
+          if diff <(tr -s ' ' < fp-linux/fingerprint.txt) \
+                  <(tr -s ' ' < fp-windows/fingerprint.txt); then
+            echo "the same seed produced the same bytes on both hosts"
+          else
+            echo
+            echo "the same seed produced DIFFERENT bytes on Linux and Windows."
+            echo "Download the fingerprint-windows artifact, which carries the"
+            echo "binaries themselves, and diff against a local seeded run:"
+            echo "  OBFUGUARD_SEED=20261213 ./build/ObfuGuard  (menu 1, then 2)"
+            exit 1
+          fi
+        shell: bash
+
   audit-committed:
     name: Audit committed artifacts (manual)
     if: github.event_name == 'workflow_dispatch' && inputs.audit_committed_artifacts

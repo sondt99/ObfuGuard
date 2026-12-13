@@ -210,11 +210,17 @@ $env:OBFUGUARD_SEED = "17205349535359057394"   # or 0x... ; both parse
 ```
 
 Useful for diffing two builds, for shipping a reproducible binary, and above
-all for turning "it crashed once" into a file somebody can open. The seed means
-the same thing on Linux and on Windows: the generator is `std::mt19937` with a
-bounded draw and a Fisher-Yates shuffle written out in `common/rng.h`, because
-`std::shuffle` and `std::uniform_int_distribution` are implementation-defined
-and give different answers under MSVC than under libstdc++.
+all for turning "it crashed once" into a file somebody can open.
+
+The seed means the same thing on Linux and on Windows, and CI measures that
+rather than assuming it: both jobs obfuscate the same committed PE with the
+same seed and a third job fails the build if the hashes differ. Getting there
+took two fixes that nothing else would have found — `cfflattening` used
+`std::default_random_engine`, which is implementation-defined, and functions
+were ordered by size alone with an unstable `std::sort`, so the two toolchains
+relocated slightly different sets. `common/rng.h` is now `std::mt19937` with a
+bounded draw and a Fisher-Yates shuffle written out, because `std::shuffle` and
+`std::uniform_int_distribution` are not portable either.
 
 ---
 
