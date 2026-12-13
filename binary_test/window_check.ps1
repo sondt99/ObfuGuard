@@ -246,11 +246,22 @@ foreach ($game in $Games) {
 }
 if ($bad -eq 0) { Say "  ok    redirected stdin reaches the deterministic branch, no window" }
 
+# Phase two: the window must open, and must keep drawing.
+#
+# The UNOBFUSCATED binary is the control. A machine with no desktop to composite
+# on -- a headless VM with the monitor asleep, a CI runner in session 0 -- reads
+# every window back flat, and a flat window is exactly what a dead renderer
+# looks like. So the original goes first: if IT cannot be measured here, this
+# machine cannot answer the question for any of the three, and saying so is
+# honest where failing them is not. If the original draws and a variant does
+# not, that is the finding this gate exists for.
+$blind = @{}
 foreach ($game in $Games) {
     foreach ($variant in '', '.cff', '.junk') {
         $tag = "$($game.Name)$variant"
         $exe = Join-Path $Root ("{0}\{0}{1}.exe" -f $game.Name, $variant)
         if (-not (Test-Path $exe)) { $skipped++; continue }
+        if ($blind[$game.Name]) { $skipped++; continue }
 
         $proc = Start-Process -FilePath $exe -ArgumentList '--play' -PassThru
         $hwnd = [IntPtr]::Zero
@@ -309,16 +320,28 @@ foreach ($game in $Games) {
         $exited = $proc.WaitForExit(15000)
         $code = if ($exited) { $proc.ExitCode } else { $proc.Kill(); $null }
 
+        # Split the verdict: what the PICTURE says, which a machine with no
+        # desktop cannot be trusted on, and what the PROCESS did, which it can.
+        $picture = @()
+        if ($hashes.Count -lt 2) { $picture += "could not read the window DC" }
+        elseif (($colours | Measure-Object -Maximum).Maximum -lt $MinColours) {
+            $picture += ("flat window: at most {0} colour(s)" -f ($colours | Measure-Object -Maximum).Maximum)
+        }
+        if ($changing -lt $MinChangingFrames) { $picture += "every frame is identical to the first: the picture is frozen" }
+
         $why = @()
         if ($w -le 0 -or $h -le 0) { $why += "client area is ${w}x${h}" }
-        if ($hashes.Count -lt 2) { $why += "could not read the window DC" }
-        elseif (($colours | Measure-Object -Maximum).Maximum -lt $MinColours) {
-            $why += ("flat window: at most {0} colour(s)" -f ($colours | Measure-Object -Maximum).Maximum)
-        }
-        if ($changing -lt $MinChangingFrames) { $why += "every frame is identical to the first: the picture is frozen" }
         if ($null -eq $code) { $why += "did not exit within 15 s of WM_CLOSE" }
         elseif ($code -ne 0) { $why += "exit $code after WM_CLOSE" }
         if (-not $title) { $why += "the window has no title" }
+
+        if ($variant -eq '' -and $picture.Count -gt 0 -and $why.Count -eq 0) {
+            $blind[$game.Name] = $true
+            Say ("  skip  {0}: the UNOBFUSCATED window reads back as '{1}' here, so this machine cannot tell a dead renderer from a desktop that never composites. Drawing checks skipped for all three." -f $game.Name, ($picture -join "; "))
+            $skipped++
+            continue
+        }
+        $why += $picture
 
         if ($why.Count -gt 0) {
             Say ("  FAIL  {0}: {1}" -f $tag, ($why -join "; "))
