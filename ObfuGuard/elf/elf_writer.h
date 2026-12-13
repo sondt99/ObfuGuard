@@ -42,9 +42,24 @@ public:
     // virtual address it will live at, or 0 on failure.
     uint64_t add_exec_section(const std::string& name, const std::vector<uint8_t>& content);
 
+    // Where the next section added would land. Content that has to name its
+    // own address -- an FDE's pcrel initial_location, a search table whose
+    // entries are relative to the table itself -- has to be built before it
+    // can be handed over, so it needs this first.
+    [[nodiscard]] uint64_t next_section_vaddr(uint64_t align = 16) const;
+
     // Overwrites bytes already in the image, by virtual address. Used for the
     // trampoline that replaces a body that moved.
     bool patch(uint64_t vaddr, const std::vector<uint8_t>& bytes);
+
+    // True when [vaddr, vaddr+size) lies in the section holding the entry
+    // point. The PE engines learned to ask this the hard way; on ELF the
+    // first thing it keeps out is the PLT, whose single FDE covers a run of
+    // 16-byte stubs that callers jump into at every offset but the first.
+    [[nodiscard]] bool in_primary_code(uint64_t vaddr, uint64_t size) const;
+
+    // True when this address falls inside something the image maps.
+    [[nodiscard]] bool is_mapped(uint64_t vaddr) const;
 
     // Reads bytes back out of the image by virtual address.
     [[nodiscard]] std::vector<uint8_t> read(uint64_t vaddr, uint64_t size) const;

@@ -78,7 +78,12 @@ class Elf:
                 "size": s["sh_size"],
                 "offset": s["sh_offset"],
                 "flags": s["sh_flags"],
+                # pyelftools hands back the symbolic name for a known type,
+                # so comparing it to the numeric 8 silently never matched and
+                # .bss was read as if it held file bytes. It holds none: the
+                # offset points at whatever follows it in the file.
                 "type": s["sh_type"],
+                "nobits": s["sh_type"] in ("SHT_NOBITS", 8),
             }
         self.entry = self.file.header["e_entry"]
 
@@ -90,7 +95,7 @@ class Elf:
 
     def bytes_at(self, addr: int, n: int):
         name, s = self.section_of(addr)
-        if s is None or s["type"] == 8:          # SHT_NOBITS
+        if s is None or s["nobits"]:          # SHT_NOBITS
             return None
         off = s["offset"] + (addr - s["addr"])
         if off + n > len(self.data):
@@ -99,6 +104,44 @@ class Elf:
 
     def executable_sections(self):
         return {n: s for n, s in self.sections.items() if s["flags"] & 0x4 and s["addr"]}
+
+    def hdr_table(self):
+        """The addresses .eh_frame_hdr's search table actually offers.
+
+        Reading .eh_frame alone is not enough once the engine describes
+        relocated bodies in a section of its own: the unwinder does not scan
+        sections, it follows PT_GNU_EH_FRAME to this table and binary-searches
+        it. So this is the list that decides whether a body is described.
+        """
+        # PT_GNU_EH_FRAME first, and the section only as a fallback: the
+        # engine leaves the original .eh_frame_hdr where it is and points the
+        # segment at a rebuilt one, so the section still exists and is stale.
+        # Reading it would check a table nothing uses.
+        s = None
+        hdr_va = 0
+        for seg in self.file.iter_segments():
+            if seg["p_type"] == "PT_GNU_EH_FRAME":
+                hdr_va = seg["p_vaddr"]
+                s = {"offset": seg["p_offset"], "size": seg["p_filesz"], "addr": hdr_va}
+                break
+        if s is None:
+            s = self.sections.get(".eh_frame_hdr")
+            hdr_va = s["addr"] if s else 0
+        if not s:
+            return []
+        blob = self.data[s["offset"]:s["offset"] + s["size"]]
+        if len(blob) < 12 or blob[0] != 1 or blob[3] != 0x3B:
+            return []
+        (count,) = struct.unpack_from("<I", blob, 8)
+        out = []
+        for i in range(min(count, (len(blob) - 12) // 8)):
+            pc, fde = struct.unpack_from("<ii", blob, 12 + i * 8)
+            out.append((hdr_va + pc, hdr_va + fde))
+        return out
+
+    def described(self):
+        """Every address the image claims to have unwind rules for."""
+        return {pc for pc, _ in self.hdr_table()} | {a for a, _ in self.fdes()}
 
     def fdes(self):
         """(start, size) for every FDE, via pyelftools."""
@@ -159,7 +202,7 @@ def check_untouched(orig: Elf, obf: Elf, res: Result) -> None:
     primary = primary_code_section(orig)
     compared = 0
     for name, s in orig.sections.items():
-        if name in ("", primary) or s["type"] == 8 or not s["size"]:
+        if name in ("", primary) or s["nobits"] or not s["size"]:
             continue
         t = obf.sections.get(name)
         if t is None:
@@ -209,7 +252,7 @@ def check_unwind_coverage(orig: Elf, obf: Elf, res: Result) -> None:
         return
     res.note(f"bodies recovered from trampolines: {len(moves)}")
 
-    starts = {a for a, _ in obf.fdes()}
+    starts = obf.described()
     missing = [(o, n) for o, n in sorted(moves.items()) if n not in starts]
     for o, n in missing[:10]:
         res.fail(f"body moved from {o:#x} to {n:#x} has no FDE at its new address; "
@@ -219,32 +262,20 @@ def check_unwind_coverage(orig: Elf, obf: Elf, res: Result) -> None:
 
 
 def check_eh_frame_hdr(obf: Elf, res: Result) -> None:
-    s = obf.sections.get(".eh_frame_hdr")
-    if not s or not s["size"]:
-        res.warn("no .eh_frame_hdr: the unwinder falls back to a linear scan")
+    table = obf.hdr_table()
+    if not table:
+        res.warn("no readable .eh_frame_hdr table: the unwinder falls back to a linear scan")
         return
-    blob = obf.data[s["offset"]:s["offset"] + s["size"]]
-    if len(blob) < 12 or blob[0] != 1:
-        res.fail(".eh_frame_hdr has no version 1 header")
-        return
-    table_enc = blob[3]
-    if table_enc != 0x3B:          # DW_EH_PE_datarel | sdata4
-        res.note(f".eh_frame_hdr table encoding {table_enc:#x}; not checked")
-        return
-    (count,) = struct.unpack_from("<I", blob, 8)
-    need = 12 + count * 8
-    if need > len(blob):
-        res.fail(f".eh_frame_hdr says {count} entries but holds {len(blob)} bytes")
-        return
-    prev = None
-    for i in range(count):
-        (addr,) = struct.unpack_from("<i", blob, 12 + i * 8)
-        if prev is not None and addr < prev:
-            res.fail(f".eh_frame_hdr table is not sorted at entry {i}; "
-                     f"the unwinder binary-searches it and would return the wrong entry")
+    for i in range(1, len(table)):
+        if table[i][0] < table[i - 1][0]:
+            res.fail(f".eh_frame_hdr table is not sorted at entry {i}; the unwinder "
+                     f"binary-searches it and would return the wrong entry")
             return
-        prev = addr
-    res.note(f".eh_frame_hdr: {count} entries, sorted")
+    unmapped = [pc for pc, fde in table if not obf.section_of(fde)[0]]
+    if unmapped:
+        res.fail(f"{len(unmapped)} table entries point at an FDE address outside "
+                 f"anything the image maps")
+    res.note(f".eh_frame_hdr: {len(table)} entries, sorted")
 
 
 def check_relocations(orig: Elf, obf: Elf, res: Result) -> None:

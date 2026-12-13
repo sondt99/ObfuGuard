@@ -22,6 +22,7 @@
 #include "pdbparser/pdbparser.h"
 #include "obfuscatecff/obfuscatecff.h"
 #include "elf/elf_index.h"
+#include "elf/elf_junk.h"
 #include "common/pdata_builder.h"
 #include "junkcode/junkcode.h"
 #include "func2rva/func2rva.h"
@@ -193,6 +194,37 @@ std::string build_output_path(const std::string& input_path, const std::string& 
     return (p.has_parent_path() ?
         (p.parent_path() / (stem + suffix + extension)) :
         std::filesystem::path(stem + suffix + extension)).lexically_normal().string();
+}
+
+
+// Runs the ELF engine on a Linux target. The PE path below needs a PE; this
+// one is reached before any of it, because a different executable format is
+// not a malformed PE.
+[[nodiscard]] int run_elf_junk(const std::string& path) {
+    const std::string out = build_output_path(path, "_junk");
+    ObfuGuard::ElfJunkOptions opts;
+    const ObfuGuard::ElfJunkReport r = ObfuGuard::elf_inject_junk(path, out, opts);
+    if (!r.error.empty()) {
+        std::cerr << "ELF junk injection failed: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << "Relocated " << r.moved << " of " << r.eligible << " eligible body/bodies.\n";
+    const std::size_t refused = r.rejected_handler + r.rejected_encoding +
+                                r.rejected_short_branch + r.rejected_displacement +
+                                r.rejected_size + r.rejected_not_code +
+                                r.rejected_indirect + r.rejected_not_pure_code;
+    if (refused) {
+        std::cout << "Left alone (" << refused << "): "
+                  << r.rejected_handler << " with a personality routine, "
+                  << r.rejected_indirect << " with an indirect jump, "
+                  << r.rejected_not_code << " outside the entry point's section, "
+                  << r.rejected_not_pure_code << " whose decode did not hold up, "
+                  << r.rejected_short_branch << " with a short branch leaving the body, "
+                  << r.rejected_displacement << " with a displacement that no longer fits, "
+                  << r.rejected_size << " too small or overlapping.\n";
+    }
+    std::cout << "Wrote " << out << "\n";
+    return r.moved ? 0 : 1;
 }
 
 void print_elapsed_time(std::chrono::steady_clock::time_point start_time, const std::string& mode_name) {
@@ -375,8 +407,18 @@ int mode_trampoline_junkcode() {
     std::string input_pe_path;
     bool is_64_bit = false;
 
-    if (!get_valid_pe_file_path("Enter input PE file path: ", input_pe_path, is_64_bit)) {
-        return 1;
+    {
+        // An ELF input is handled by its own engine rather than refused: the
+        // tool now writes for both formats, and only the target has to be one
+        // or the other.
+        std::string probe;
+        if (!get_file_input("Enter input PE or ELF file path: ", probe)) return 1;
+        if (ObfuGuard::looks_like_elf64(probe)) return run_elf_junk(probe);
+        input_pe_path = probe;
+        if (!detect_pe_architecture(input_pe_path, is_64_bit)) {
+            std::cerr << "Failed to determine PE architecture for " << input_pe_path << ".\n";
+            return 1;
+        }
     }
 
     std::cout << "Junk Code Injection Mode: Detected: " << (is_64_bit ? "64-bit" : "32-bit") << " PE file\n";

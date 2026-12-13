@@ -209,7 +209,8 @@ ElfIndex::ElfIndex(const std::string& path) {
 
     Reader r(buf.data() + ehframe.offset, static_cast<std::size_t>(ehframe.size));
     // Per CIE: the FDE pointer encoding, and whether an LSDA travels with it.
-    struct CieInfo { uint8_t fde_enc = 0x00; bool has_lsda = false; bool ok = false; };
+    struct CieInfo { uint8_t fde_enc = 0x00; bool has_lsda = false; bool ok = false;
+                     bool has_personality = false; uint64_t bytes = 0; };
     std::vector<std::pair<std::size_t, CieInfo>> cies;
 
     while (r.left(4)) {
@@ -252,6 +253,10 @@ ElfIndex::ElfIndex(const std::string& path) {
                                 uint8_t penc = 0; uint64_t dummy = 0;
                                 if (!r.byte(penc)) break;
                                 r.encoded(penc, ehframe.addr - ehframe.offset, dummy);
+                                // A personality pointer is usually pcrel, so a
+                                // CIE carrying one cannot simply be copied to
+                                // another address.
+                                info.has_personality = true;
                             }
                         }
                         r.seek(aug_end);
@@ -261,6 +266,7 @@ ElfIndex::ElfIndex(const std::string& path) {
                     info.ok = true;
                 }
             }
+            info.bytes = next - entry_at;
             cies.emplace_back(entry_at, info);
         } else {
             // FDE: `id` is how far back the CIE sits from the id field itself.
@@ -271,7 +277,14 @@ ElfIndex::ElfIndex(const std::string& path) {
             }
             FdeEntry e;
             e.fde_offset = ehframe.offset + entry_at;
+            e.fde_vaddr = ehframe.addr + entry_at;
+            e.fde_bytes = next - entry_at;
             e.cie_offset = ehframe.offset + cie_at;
+            e.cie_vaddr = ehframe.addr + cie_at;
+            e.cie_bytes = info.bytes;
+            e.cie_has_personality = info.has_personality;
+            e.fde_enc = info.fde_enc;
+            e.initial_loc_at = static_cast<uint32_t>(r.at() - entry_at);
             // The virtual address of the byte we are about to read, which the
             // pcrel encodings are relative to.
             const uint64_t vbase = ehframe.addr - ehframe.offset;

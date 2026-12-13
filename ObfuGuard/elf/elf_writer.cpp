@@ -120,6 +120,7 @@ uint64_t ElfWriter::add_exec_section(const std::string& name, const std::vector<
         append_vaddr_ = align_up(max_vaddr_ + PAGE, PAGE);
     }
     const uint64_t off_in_region = align_up(appended_.size(), 16);
+    (void)0;
     appended_.resize(off_in_region);
     appended_.insert(appended_.end(), content.begin(), content.end());
 
@@ -135,12 +136,32 @@ uint64_t ElfWriter::add_exec_section(const std::string& name, const std::vector<
     return append_vaddr_ + off_in_region;
 }
 
+uint64_t ElfWriter::next_section_vaddr(uint64_t align) const {
+    const uint64_t base = append_vaddr_ ? append_vaddr_ : align_up(max_vaddr_ + PAGE, PAGE);
+    return base + align_up(appended_.size(), align);
+}
+
 bool ElfWriter::patch(uint64_t vaddr, const std::vector<uint8_t>& bytes) {
     if (!ok_ || bytes.empty()) return false;
     uint64_t off = 0;
     if (!file_offset_of(vaddr, bytes.size(), off)) return false;
     std::memcpy(data_.data() + off, bytes.data(), bytes.size());
     return true;
+}
+
+bool ElfWriter::in_primary_code(uint64_t vaddr, uint64_t size) const {
+    for (const SectionRec& s : sections_) {
+        if (!s.addr || s.type == SHT_NOBITS) continue;
+        if (entry_ >= s.addr && entry_ < s.addr + s.size)
+            return vaddr >= s.addr && vaddr + size <= s.addr + s.size;
+    }
+    return false;
+}
+
+bool ElfWriter::is_mapped(uint64_t vaddr) const {
+    for (const SectionRec& s : sections_)
+        if (s.addr && vaddr >= s.addr && vaddr < s.addr + s.size) return true;
+    return false;
 }
 
 std::vector<uint8_t> ElfWriter::read(uint64_t vaddr, uint64_t size) const {

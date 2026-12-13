@@ -41,7 +41,18 @@ struct FdeEntry {
     uint64_t start = 0;        // virtual address of the function
     uint64_t size = 0;         // address_range from the FDE
     uint64_t fde_offset = 0;   // file offset of the FDE itself
+    uint64_t fde_vaddr = 0;    // and where it is mapped
+    uint64_t fde_bytes = 0;    // its whole length, header included
     uint64_t cie_offset = 0;
+    uint64_t cie_vaddr = 0;
+    uint64_t cie_bytes = 0;
+    // Offset, within the FDE, of the encoded initial_location field. Copying
+    // an FDE to a new address and patching these four bytes is enough to
+    // describe a body that moved: every CFI rule after them is an offset from
+    // the function's start and does not care where that start is.
+    uint32_t initial_loc_at = 0;
+    uint8_t fde_enc = 0;       // the DW_EH_PE encoding of that field
+    bool cie_has_personality = false;
     CfiClass cls = CfiClass::Malformed;
 };
 
