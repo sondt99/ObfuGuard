@@ -63,14 +63,22 @@ CHAINS = [
 
 
 def tool_path() -> Path:
+    # Always absolute. A case that runs the tool from another working directory
+    # -- path_relative does, to test a "./t.exe" input -- turns a relative tool
+    # path into a FileNotFoundError, and CI invokes these scripts as
+    # `./build/ObfuGuard`. Resolving here keeps that from depending on which
+    # case happens to run first.
+    def resolved(value) -> Path:
+        return Path(value).expanduser().resolve()
+
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
-        return Path(sys.argv[1])
+        return resolved(sys.argv[1])
     env = os.environ.get("OBFUGUARD_EXE")
     if env:
-        return Path(env)
+        return resolved(env)
     for c in (REPO / "build" / "ObfuGuard", REPO / "x64" / "Release" / "ObfuGuard.exe"):
         if c.exists():
-            return c
+            return c.resolve()
     sys.exit("ObfuGuard not found; pass its path or set OBFUGUARD_EXE")
 
 
