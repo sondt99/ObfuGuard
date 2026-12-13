@@ -173,6 +173,20 @@ jobs:
         # and a seed that is not a number is reported rather than ignored.
         run: python3 binary_test/selftest_determinism.py ./build/ObfuGuard
 
+      - name: Fingerprint a seeded run (compared against the Windows job)
+        # Whether a seed means the same thing on both hosts is a claim, and a
+        # claim about output is settled by hashing the output. Same input from
+        # the repository, same seed, both engines; the Windows job prints the
+        # same four lines and the two are compared by eye.
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/fp && cp binary_exeption/test_no_pdb.exe /tmp/fp/t.exe
+          OBFUGUARD_SEED=20261213 ./build/ObfuGuard <<< $'1\n/tmp/fp/t.exe\n' > /dev/null
+          OBFUGUARD_SEED=20261213 ./build/ObfuGuard <<< $'2\n/tmp/fp/t.exe\n1\n' > /dev/null
+          echo "FINGERPRINT linux cff  $(sha256sum /tmp/fp/t.cff.exe  | cut -c1-64)"
+          echo "FINGERPRINT linux junk $(sha256sum /tmp/fp/t.junk.exe | cut -c1-64)"
+        shell: bash
+
       - name: Chained passes, where the input is the tool's own output
         # The one input shape the tool is guaranteed to meet in the field and
         # the corpus can never provide: seventy one-function sections, a
@@ -303,6 +317,21 @@ jobs:
         # Fisher-Yates: std::shuffle and std::uniform_int_distribution give
         # different answers under MSVC than under libstdc++.
         run: python binary_test/selftest_determinism.py x64/Release/ObfuGuard.exe
+
+      - name: Fingerprint a seeded run (compared against the Linux job)
+        run: |
+          New-Item -ItemType Directory -Force C:\fp | Out-Null
+          Copy-Item binary_exeption\test_no_pdb.exe C:\fp\t.exe -Force
+          $env:OBFUGUARD_SEED = "20261213"
+          "1`nC:\fp\t.exe`n"       | & x64\Release\ObfuGuard.exe | Out-Null
+          "2`nC:\fp\t.exe`n1`n"    | & x64\Release\ObfuGuard.exe | Out-Null
+          foreach ($v in @("cff", "junk")) {
+            $f = "C:\fp\t.$v.exe"
+            if (Test-Path $f) {
+              "FINGERPRINT windows $v $((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())"
+            } else { "FINGERPRINT windows $v MISSING" }
+          }
+        shell: pwsh
 
       - name: Chained passes, where the input is the tool's own output
         # Here the corpus is built, so this covers three real binaries rather
