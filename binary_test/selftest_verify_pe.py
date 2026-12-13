@@ -31,7 +31,8 @@ IMAGE_SCN_MEM_READ = 0x40000000
 IMAGE_SCN_CNT_CODE = 0x00000020
 
 
-def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None) -> Path:
+def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None,
+             extra_dirs=None, entry_point=0) -> Path:
     """Write a minimal PE32+ whose EXCEPTION directory holds a RUNTIME_FUNCTION table.
 
     `sections` is a list of (name, rva, bytes, characteristics).
@@ -85,6 +86,9 @@ def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None) -> Path:
     struct.pack_into("<I", data, opt + 108, 16)                        # NumberOfRvaAndSizes
     if directory_len:
         struct.pack_into("<II", data, opt + 112 + 3 * 8, directory_rva, directory_len)
+    for index, (dir_rva, dir_size) in (extra_dirs or {}).items():
+        struct.pack_into("<II", data, opt + 112 + index * 8, dir_rva, dir_size)
+    struct.pack_into("<I", data, opt + 16, entry_point)
 
     table_off = opt + 0xF0
     for i, (name, rva, body, chars, praw, rsize) in enumerate(laid):
@@ -375,6 +379,208 @@ def main() -> int:
         res = pair(orig, obf, [(0x1000, 0x1041, rva)], [(0x1000, 0x1041, rva)])
         assert not res.ok, "overwritten body with an exception handler was accepted"
     run("overwritten body with handler rejected", handler_body_overwritten, failures)
+
+    # 15. A verbatim-relocated body must be the SAME program, not merely a body
+    #     whose branch targets happen to be legal addresses. An intra-function
+    #     rel32 copied without adjustment lands delta bytes from the instruction
+    #     it meant to reach -- still inside the copy, so check_branch_targets()
+    #     calls it fine -- and the function then runs the wrong code.
+    def internal_branch(adjust: bool):
+        import struct as _s
+        fn, copy = 0x1000, 0x5000
+        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
+        # `jmp +2` over an int3, then ret. A SHORT jmp would be the natural
+        # encoding and is useless here: its displacement is relative, so a
+        # verbatim byte copy is already correct and there is no way to express
+        # the defect. rel32 is the form that carries a wrong displacement.
+        want = 2 if adjust else 2 - (copy - fn)
+        body = b"\xE9" + _s.pack("<i", 2) + b"\xCC\xC3" + b"\x90" * 9
+        cbody = b"\xE9" + _s.pack("<i", want) + b"\xCC\xC3" + b"\x90" * 9
+        orig = [(".text", fn, body, CODE)]
+        obf = [(".text", fn, tramp, CODE), (".cp1", copy, cbody, CODE)]
+        return pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
+
+    def internal_branch_unadjusted():
+        res = internal_branch(adjust=False)
+        assert not res.ok, "an internal branch pointing outside the copy was accepted"
+        assert any("not a faithful copy" in f for f in res.failures), res.failures
+    run("relocated body with a mis-aimed internal branch rejected",
+        internal_branch_unadjusted, failures)
+
+    def internal_branch_adjusted():
+        res = internal_branch(adjust=True)
+        assert res.ok, f"a faithful copy was rejected: {res.failures}"
+    run("relocated body with a correct internal branch accepted",
+        internal_branch_adjusted, failures)
+
+    # 16. The mirror image: an EXTERNAL call must still reach the same absolute
+    #     address. Rebasing it the way an internal branch is rebased sends it
+    #     `new - old` bytes past the callee.
+    def external_call(adjust_wrongly: bool):
+        import struct as _s
+        fn, copy, callee = 0x1000, 0x5000, 0x2000
+        rel_old = callee - (fn + 5)
+        rel_new = rel_old if adjust_wrongly else callee - (copy + 5)
+        body = b"\xE8" + _s.pack("<i", rel_old) + b"\xC3" + b"\x90" * 10
+        cbody = b"\xE8" + _s.pack("<i", rel_new) + b"\xC3" + b"\x90" * 10
+        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
+        orig = [(".text", fn, body, CODE), (".more", callee, b"\xC3" * 16, CODE)]
+        obf = [(".text", fn, tramp, CODE), (".more", callee, b"\xC3" * 16, CODE),
+               (".cp1", copy, cbody, CODE)]
+        return pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
+
+    def external_call_unadjusted():
+        res = external_call(adjust_wrongly=True)
+        assert not res.ok, "an external call that no longer reaches its callee was accepted"
+        assert any("external" in f for f in res.failures), res.failures
+    run("relocated body whose external call drifted rejected",
+        external_call_unadjusted, failures)
+
+    def external_call_adjusted():
+        res = external_call(adjust_wrongly=False)
+        assert res.ok, f"a correctly adjusted external call was rejected: {res.failures}"
+    run("relocated body with a correct external call accepted",
+        external_call_adjusted, failures)
+
+    # 17. A copy whose instruction stream diverges at all. check_rip_targets()
+    #     `continue`s past exactly this case, so before this test a relocation
+    #     that emitted a different instruction was invisible.
+    def rewritten_body():
+        import struct as _s
+        fn, copy = 0x1000, 0x5000
+        body = b"\x48\x31\xC0\xC3" + b"\x90" * 12          # xor rax,rax; ret
+        cbody = b"\x48\xFF\xC0\xC3" + b"\x90" * 12         # inc rax;     ret
+        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
+        orig = [(".text", fn, body, CODE)]
+        obf = [(".text", fn, tramp, CODE), (".cp1", copy, cbody, CODE)]
+        res = pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
+        assert not res.ok, "a copy running different instructions was accepted"
+        assert any("became" in f for f in res.failures), res.failures
+    run("relocated body running different instructions rejected",
+        rewritten_body, failures)
+
+    # 18. Base relocations. ObfuGuard does not clone .reloc entries and relies on
+    #     its gate to refuse any function that needs one. These two cases are the
+    #     only thing that keeps that promise honest: an uncloned fixup is silent
+    #     on a binary that loads at its preferred base and fatal on every ASLR
+    #     build that gets rebased.
+    def reloc_block(page: int, offsets_and_types) -> bytes:
+        import struct as _s
+        words = b"".join(_s.pack("<H", (t << 12) | o) for o, t in offsets_and_types)
+        if len(words) % 4:
+            words += b"\x00\x00"                     # IMAGE_REL_BASED_ABSOLUTE pad
+        return _s.pack("<II", page, 8 + len(words)) + words
+
+    IMAGE_REL_BASED_DIR64 = 10
+    BASERELOC_DIR = 5
+
+    def base_reloc(clone: bool):
+        import struct as _s
+        fn, copy = 0x1000, 0x5000
+        # mov rax, <absolute address>; ret -- the imm64 at offset 2 needs a fixup.
+        body = b"\x48\xB8" + _s.pack("<Q", 0x140003000) + b"\xC3" + b"\x90" * 5
+        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
+        orig_blocks = reloc_block(0x1000, [(0x002, IMAGE_REL_BASED_DIR64)])
+        orig = [(".text", fn, body, CODE),
+                (".reloc", 0x9000, orig_blocks, IMAGE_SCN_MEM_READ)]
+        obf = [(".text", fn, tramp, CODE), (".cp1", copy, body, CODE),
+               (".reloc", 0x9000, orig_blocks, IMAGE_SCN_MEM_READ)]
+        dirs_a = {BASERELOC_DIR: (0x9000, len(orig_blocks))}
+        dirs_b = dict(dirs_a)
+        if clone:
+            # The tool never edits a section it did not create, so a cloned table
+            # has to live in a new section with the directory repointed -- the
+            # same shape pdata_builder uses for .0Pdata.
+            both = orig_blocks + reloc_block(0x5000, [(0x002, IMAGE_REL_BASED_DIR64)])
+            obf.append((".0Reloc", 0xA000, both, IMAGE_SCN_MEM_READ))
+            dirs_b = {BASERELOC_DIR: (0xA000, len(both))}
+        pd = [(fn, fn + 0x10, 0)]
+        a = build_pe(orig, pd, tmp, extra_dirs=dirs_a)
+        b = build_pe(obf, pd, tmp, extra_dirs=dirs_b)
+        return verify_pe.verify_pair(a, b)
+
+    def reloc_uncloned():
+        res = base_reloc(clone=False)
+        assert not res.ok, "a relocated body with an uncloned base relocation was accepted"
+        assert any("not cloned" in f for f in res.failures), res.failures
+    run("uncloned base relocation in a moved body rejected", reloc_uncloned, failures)
+
+    def reloc_cloned():
+        res = base_reloc(clone=True)
+        assert res.ok, f"a correctly cloned base relocation was rejected: {res.failures}"
+    run("cloned base relocation accepted", reloc_cloned, failures)
+
+    def reloc_dropped():
+        import struct as _s
+        fn = 0x1000
+        blocks = reloc_block(0x1000, [(0x002, IMAGE_REL_BASED_DIR64)])
+        empty = reloc_block(0x1000, [])
+        secs_a = [(".text", fn, b"\x90" * 0x40, CODE),
+                  (".reloc", 0x9000, blocks, IMAGE_SCN_MEM_READ)]
+        secs_b = [(".text", fn, b"\x90" * 0x40, CODE),
+                  (".reloc", 0x9000, blocks, IMAGE_SCN_MEM_READ),
+                  (".0Reloc", 0xA000, empty, IMAGE_SCN_MEM_READ)]
+        pd = [(fn, fn + 0x40, 0)]
+        a = build_pe(secs_a, pd, tmp, extra_dirs={BASERELOC_DIR: (0x9000, len(blocks))})
+        b = build_pe(secs_b, pd, tmp, extra_dirs={BASERELOC_DIR: (0xA000, len(empty))})
+        res = verify_pe.verify_pair(a, b)
+        assert not res.ok, "a base relocation table that lost an entry was accepted"
+        assert any("are gone" in f for f in res.failures), res.failures
+    run("dropped base relocation rejected", reloc_dropped, failures)
+
+    # 19. Data directories. The loader reads imports, relocations, exceptions and
+    #     TLS before the entry point runs, so a directory left pointing past the
+    #     image is a load-time failure that running the program cannot reveal --
+    #     the process never starts.
+    def dir_out_of_image():
+        secs = [(".text", 0x1000, text, CODE)]
+        pd = [(0x1000, 0x1041, 0)]
+        a = build_pe(secs, pd, tmp)
+        b = build_pe(secs, pd, tmp, extra_dirs={1: (0x900000, 0x40)})   # IMPORT
+        res = verify_pe.verify_pair(a, b)
+        assert not res.ok, "an IMPORT directory past SizeOfImage was accepted"
+        assert any("runs past SizeOfImage" in f for f in res.failures), res.failures
+    run("data directory past SizeOfImage rejected", dir_out_of_image, failures)
+
+    def entry_point_not_executable():
+        secs = [(".text", 0x1000, text, CODE),
+                (".rdata", 0x3000, b"\x00" * 0x40, IMAGE_SCN_MEM_READ)]
+        pd = [(0x1000, 0x1041, 0)]
+        a = build_pe(secs, pd, tmp)
+        b = build_pe(secs, pd, tmp, entry_point=0x3000)
+        res = verify_pe.verify_pair(a, b)
+        assert not res.ok, "an entry point in a non-executable section was accepted"
+        assert any("non-executable" in f for f in res.failures), res.failures
+    run("entry point in a non-executable section rejected",
+        entry_point_not_executable, failures)
+
+    # 20. A debug record that claims space past the end of its own section. This
+    #     is the direct form of the bug check_untouched_sections() caught only by
+    #     its consequences: a rewritten CodeView record built from a longer PDB
+    #     path ran 771 bytes past the old one and over the CRT's tables.
+    def debug_record(size_of_data: int):
+        import struct as _s
+        entry = (_s.pack("<IIHHI", 0, 0, 0, 0, 2) +            # Type 2 = CODEVIEW
+                 _s.pack("<III", size_of_data, 0x3100, 0))
+        rdata = bytearray(b"\x00" * 0x180)
+        rdata[0:len(entry)] = entry
+        secs = [(".text", 0x1000, text, CODE),
+                (".rdata", 0x3000, bytes(rdata), IMAGE_SCN_MEM_READ)]
+        pd = [(0x1000, 0x1041, 0)]
+        a = build_pe(secs, pd, tmp)
+        b = build_pe(secs, pd, tmp, extra_dirs={6: (0x3000, 28)})
+        return verify_pe.verify_pair(a, b)
+
+    def debug_overruns():
+        res = debug_record(0x400)
+        assert not res.ok, "a debug record running past its section was accepted"
+        assert any("past the end of section" in f for f in res.failures), res.failures
+    run("debug record overrunning its section rejected", debug_overruns, failures)
+
+    def debug_fits():
+        res = debug_record(0x40)
+        assert res.ok, f"a debug record that fits was rejected: {res.failures}"
+    run("debug record inside its section accepted", debug_fits, failures)
 
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
