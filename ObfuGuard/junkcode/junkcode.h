@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #pragma once
+
+#include "../common/rng.h"
 
 #ifndef JUNKCODE_H
 #define JUNKCODE_H
@@ -13,6 +18,7 @@
 #include <capstone/capstone.h>
 
 #include "../common/function_info.h"
+#include "../common/pdata_builder.h"
 #include "../constants.h"
 
 // Forward declaration
@@ -28,11 +34,14 @@ private:
     std::unique_ptr<LIEF::PE::Binary> binary_ptr;
     uint64_t image_base;
     bool is_64_bit;
-    std::mt19937 rng_;
+    ObfuGuard::Rng rng_;
     csh cs_handle_ = 0;
     bool cs_ready_ = false;
     ks_engine* ks_engine_ = nullptr;
     bool verbose_ = false;
+    // old -> new RVA for every body this injector relocated; consumed by
+    // save_pe() to give the copies their own RUNTIME_FUNCTION entries.
+    std::vector<ObfuGuard::MovedFunction> moved_;
 
     void print_bytes(const std::string& prefix, const std::vector<uint8_t>& bytes);
     bool ensure_disasm_engines();

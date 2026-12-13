@@ -28,7 +28,7 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 
 - **64-bit PE only**  
 - Builds basic blocks, shuffles them, routes execution through a **dispatcher** driven by a state in `rax`/`eax`  
-- Preserves CPU flags around blocks with `pushf` / `popf`  
+- Preserves CPU flags around blocks with `pushfq` / `popfq` (full 64-bit RFLAGS)  
 - Relocates flattened code into a new section **`.0Cff`**  
 - Leaves trampoline-style `jmp` stubs at original function starts  
 - Skips functions that look like they use **jump tables**  
@@ -51,9 +51,20 @@ Both modes share the same discovery path:
 PE path
   → ObfuGuard::FunctionDiscovery   (pe64 + pdbparser)
   → ObfuGuard::FunctionFilter      (min size, blacklist, optional file)
+  → ObfuGuard::apply_safety_gates  (unwind data, inbound branches,
+                                    indirect jumps, base relocations)
   → mode-specific engine
   → output PE
 ```
+
+The safety gates reject functions that cannot be moved soundly regardless of
+their name or size — see [Safety gates](../README.md#safety-gates). They are the
+reason obfuscated coverage is lower than the filtered function count.
+
+Junk mode additionally rebuilds the exception directory after writing the
+output, so relocated bodies carry their own `RUNTIME_FUNCTION` entries. CFF
+cannot do this — flattening invalidates the prolog unwind codes — so it only
+accepts functions that need no unwind data at all.
 
 | Filter rule | Behavior |
 |-------------|----------|

@@ -2,24 +2,55 @@
 
 ## Overview
 
-ObfuGuard ships ~**60** small C++ programs under `binary_test/`, each with:
+ObfuGuard ships **71** C++ programs under `binary_test/`, each with:
 
 - Original `name.exe`  
 - Matching `name.pdb`  
 - Prebuilt `name.cff.exe` / `name.junk.exe` (optional; regenerate with scripts)  
 
-Scripts automate obfuscation and **behavioral** comparison of stdout.
+Two independent checks run over the corpus:
 
-**Platform:** full runs need Windows + a built `ObfuGuard.exe`. Scripts themselves are plain Python 3.
+| Script | What it proves | What it cannot see |
+|--------|----------------|--------------------|
+| `match_check.py` | **Behaviour**: exit code + stdout + stderr match the original, on every input | Anything the executed path does not touch |
+| `verify_pe.py` | **Structure**: `.pdata` validity, unwind coverage of relocated code, branches into overwritten bytes | Whether the program computes the right answer |
+| `selftest_pe_reject.py` | **Robustness**: a structurally broken PE is refused, not crashed on | Whether a *valid* PE is handled correctly |
+| `stress_linux.py` | **Environment**: hostile paths, read-only output, truncated stdin, memory caps, concurrent runs | Anything about the PE itself |
+| `stress_synthetic_pe.py` | **Limits**: legal images sitting on boundaries the corpus never reaches | Whether ordinary binaries work |
+| `stress_chained.py` | **Reentrancy**: obfuscating output the tool itself produced | A single pass over a compiler-made PE |
+| `selftest_determinism.py` | **Reproducibility**: `OBFUGUARD_SEED` pins the output, and leaving it unset does not | Whether the output is *correct*, only whether it repeats |
+| `match_check.ps1` | **Behaviour, without Python**: the `match_check.py` oracle on a bare Windows box | Anything Windows cannot run |
+
+The structural check exists because the behavioural one is blind to the two
+defects that actually break obfuscated binaries in the field: relocated code
+with no `RUNTIME_FUNCTION` entry (fatal only when an exception or stack walk
+crosses it), and a branch that lands on a byte the obfuscator filled with junk
+(fatal only when that branch is taken). Both hide in code a smoke test never
+reaches, so a green `match_check.py` alone is not evidence of correctness.
+
+**Platform:** `match_check.py` needs Windows + a built `ObfuGuard.exe`.
+`verify_pe.py` is pure file analysis and runs anywhere (needs `capstone`).
 
 ## Layout
 
 ```
 binary_test/
-├── auto_test.py
-├── match_check.py
-├── create_ObfuGuard_obfu.py
-├── input.txt
+├── auto_test.py                # drive ObfuGuard over the corpus
+├── create_ObfuGuard_obfu.py    # self-obfuscation smoke test (the tool only)
+├── match_check.py              # behavioural oracle
+├── verify_pe.py                # structural verifier
+├── selftest_verify_pe.py       # self-test for the verifier (synthetic PEs)
+├── selftest_pe_reject.py       # malformed PEs must be refused, not crash
+├── stress_linux.py             # hostile paths, output dirs, stdin, limits, races
+├── stress_synthetic_pe.py      # legal PEs built to sit on the tool's limits
+├── stress_chained.py           # obfuscate the tool's own output, both orders
+├── selftest_determinism.py     # OBFUGUARD_SEED must pin the output
+├── match_check.ps1             # the behavioural oracle with no Python installed
+├── build_tests.ps1             # rebuild the corpus from source (MSVC)
+├── input.txt                   # shared stdin, used when a program has no inputs/
+├── exception_throw/
+│   ├── exception_throw.cpp     # source is committed for new programs
+│   └── exception_throw.exe     # produced by build_tests.ps1
 ├── helloworld/
 │   ├── helloworld.exe
 │   ├── helloworld.pdb
@@ -28,6 +59,10 @@ binary_test/
 ├── factorial/
 └── ... (~60 directories)
 ```
+
+> Older corpus directories ship `.exe` + `.pdb` only -- no source. Programs added
+> from now on commit their `.cpp` so the corpus can be rebuilt; run
+> `build_tests.ps1` to produce the `.exe`/`.pdb` pairs.
 
 ## Sample programs (real directories)
 
@@ -40,6 +75,39 @@ binary_test/
 | Patterns | `pyramid`, `draw_diamond`, `draw_rec`, `right_triangle` |
 | Control | `condition`, `switch_case`, `loop`, `functions`, `compare` |
 | Misc | `flip_coin`, `roll_dice`, `traffic_light`, `simple_struct`, `binary_CFF`, `binary_normal` |
+| **Release-binary shapes** | `game_loop`, `simd_math`, `virtual_scene`, `state_machine`, `physics_exceptions`, `deep_recursion`, `thread_pool`, `asset_cache` |
+| **Regression targets** | `exception_throw`, `exception_nested`, `shared_tail` |
+
+### Regression targets
+
+These three exist to fail when the obfuscator breaks something a trivial console
+program would never notice:
+
+| Program | Exercises | Breaks when |
+|---------|-----------|-------------|
+| `exception_throw` | `throw` across three RAII frames | a moved function has no `RUNTIME_FUNCTION`, so unwinding treats it as a leaf |
+| `exception_nested` | nested handlers, rethrow, catch funclets | a catch funclet inside the parent's range is stranded by the move |
+| `shared_tail` | `/OPT:ICF`-folded tails, long local `jmp rel32` | a branch targets a non-entry address that was overwritten with junk |
+
+### Release-binary shapes
+
+The rest of the corpus demonstrates one language feature per program, so every
+one of them has the same shape: a few dozen functions, none tiny, none
+enormous, no SIMD, no threads, no vtables, no jump tables. A game is none of
+those, and neither is any real release binary. These eight exist for what they
+cost the obfuscator, not for what they compute. All are deterministic and run
+in under 0.1 s.
+
+| Program | The shape it brings | Why it is hard |
+|---------|--------------------|----------------|
+| `game_loop` | fixed-timestep simulation, 8000 frames, 128 entities, seeded xorshift | a hot loop that *executes* whatever the obfuscator damages, with floats live in XMM across calls |
+| `simd_math` | SSE2 intrinsics held across call boundaries | forces MSVC to spill XMM6-15 and emit `UWOP_SAVE_XMM128` prologue codes |
+| `virtual_scene` | deep hierarchy, virtual dispatch, `dynamic_cast` | vtable slots are pointers the loader fixes up; two overrides are written identically so `/OPT:ICF` folds them onto one address |
+| `state_machine` | a dense 32-way and a 26-way `switch` | jump tables of RVAs in `.rdata` pointing *into* the function, which the obfuscator must therefore refuse to move |
+| `physics_exceptions` | throws unwound through a dozen RAII frames, translated and rethrown | handler-class unwind at depth: scope tables hold RVAs of the original body |
+| `deep_recursion` | an 8 KB frame, 150 live frames, a run-time-sized frame | `__chkstk` in the prologue, `UWOP_ALLOC_LARGE`, and a frame pointer (`UWOP_SET_FPREG`) |
+| `thread_pool` | `std::thread`, `thread_local`, atomics | a TLS directory full of absolute addresses the loader reads *before* `main` |
+| `asset_cache` | maps, sets, strings, sorting | ~900 functions, many under 16 bytes, several folded by ICF |
 
 Full list: every subdirectory of `binary_test/` that contains a `.pdb`.
 
@@ -70,6 +138,192 @@ Compares stdout of original vs `.cff.exe` vs `.junk.exe` (feeds `input.txt` if p
 python match_check.py
 ```
 
+### `selftest_pe_reject.py`
+
+**67** PE32+ images, each wrong in one specific named way, run through both
+engines. The mutations are structure-aware rather than random: each aims at a
+field the tool must trust before it can read anything.
+
+| Group | Cases | Examples |
+|-------|-------|----------|
+| whole file | 8 | empty, truncated, all zeros, seeded noise, not a PE at all |
+| `e_lfanew` | 7 | past EOF, negative, zero, unaligned, inside the DOS header |
+| COFF header | 7 | zero sections, 0xFFFF sections, `SizeOfOptionalHeader` of 0 or 0xFFFF, i386, ARM64 |
+| optional header | 16 | PE32 magic, `SizeOfImage` zero/tiny/max/unaligned, alignment of 0 or 0x1234, entry point past the image |
+| section table | 13 | `VirtualAddress` of 1, in the headers, past the image, unaligned, overflowing 32 bits; raw pointer past EOF; two sections at one VA |
+| data directories | 12 | each of EXPORT/IMPORT/EXCEPTION/BASERELOC/DEBUG/TLS pointed past the image, and given a 4 GB size |
+| `.pdata` contents | 5 | all `0xFF`, Begin after End, UNWIND_INFO past the image, descending entries |
+
+```bash
+python3 selftest_pe_reject.py ./build/ObfuGuard
+```
+
+Two properties, not one. The tool may reject any image -- that is the point --
+but it may not die on a signal, hang, or trip a sanitizer. And when it decides
+an input *is* processable it writes a file, so that file has to be readable
+too.
+
+The second property only works stated as a **difference**. A malformed input
+carries its own defects into the output: an image whose IMPORT directory points
+past the image produces an image whose IMPORT directory points past the image,
+and that is the tool faithfully copying a field. So each defect is keyed by its
+message with the numbers blanked, and only kinds absent from the input count.
+Of the 44 files produced from malformed inputs, none is broken in a way its
+input was not.
+
+`section_va_one` and `section_va_in_header` are regression tests for a crash
+found by fuzzing: the image mapper's bounds checks only asked whether a
+section's bytes would *fit* in the buffer, and a `VirtualAddress` of 1 fits --
+it just lands in the middle of the DOS header. The copy destroyed `e_lfanew`
+and the next `get_nt()` followed the wreckage off the end of the buffer. Build
+with `-fsanitize=address,undefined` to get the most out of this script.
+
+### `stress_linux.py`
+
+47 cases attacking everything *around* the input: the path, the output
+directory, stdin, the memory limit, and concurrency.
+
+| Group | Examples |
+|-------|----------|
+| the path | spaces, unicode, a leading dash, a tab, 3 KB long, a symlink, `..`, relative, a trailing slash, a directory, `/dev/null`, unreadable, a symlink loop, a FIFO, empty, past `PATH_MAX`, an embedded NUL |
+| the output | read-only directory, output name taken by a directory, read-only existing output |
+| stdin | empty, EOF mid-prompt, invalid menu, 20 000 newlines, 1 MB of junk, binary noise, a megabyte-long line |
+| limits | `ulimit -v 262144`, `ulimit -n 32` |
+| concurrency | 8 instances on 8 copies in one directory, 8 instances on the *same* file |
+
+```bash
+python3 stress_linux.py ./build/ObfuGuard
+```
+
+It found three defects the first time it ran. A symlink loop, a path past
+`PATH_MAX` and a megabyte-long line all reached `std::filesystem`'s throwing
+overloads in `get_file_input()`, and neither mode function's `try` block nor
+`main()` was above them, so the process died on `std::terminate`. All three are
+reachable by typing at the prompt. See `ObfuGuard/main.cpp`.
+
+`memory_capped_256mb` is skipped on a sanitizer build: ASan reserves tens of
+terabytes of address space for its shadow map before `main()`, so `ulimit -v`
+stops it starting at all.
+
+### `stress_synthetic_pe.py`
+
+Fourteen legal PE32+ images built to order, each sitting on a limit the 63
+compiler-produced programs never approach, run through both engines. Runs on
+Windows too -- the limits live in shared code, so the answer must match.
+
+| Image | Why |
+|-------|-----|
+| no functions | an empty `.pdata` is not an error, just nothing to do |
+| **a function split by chained unwind** | one function described by two `RUNTIME_FUNCTION`s, the second chained to the first. Neither range may be touched: the function cannot move as one block, and moving half of it hangs the program. This is the regression for the bug the Windows VM found |
+| one function | the smallest input either engine can act on |
+| 2 000 / 20 000 functions | junk mode adds a section per function; `PE_MAX_SECTIONS` must hold |
+| 1-byte and 4-byte bodies | one byte short of a five-byte `jmp rel32` |
+| 5-byte bodies | exactly a trampoline; the first size that works |
+| a 1 MB function | relocate the small ones, leave the giant |
+| 93 sections, and `PE_MAX_SECTIONS` | three below the cap, and at it |
+| adjacent bodies, no padding | an off-by-one lands in a neighbour, not in alignment |
+| a body filling its section | any read past its end leaves the section |
+| **a header with no slack** | junk mode reaches the end, cannot fit the rebuilt exception directory, and must throw the output away rather than ship relocated code with no unwind data |
+
+```bash
+python3 stress_synthetic_pe.py ./build/ObfuGuard
+```
+
+Each case records both engines' outcome and why: `output` means a file that
+passes the full structural gate, `refused` means the tool declined and wrote
+nothing. `either` appears twice and only where the outcome turns on a tunable
+size estimate rather than a structural limit. The cap is read out of
+`ObfuGuard/constants.h` rather than written here, so the test cannot drift
+from the tool.
+
+### `stress_chained.py`
+
+Every other suite hands the tool a PE a compiler made. This one hands it a PE
+*the tool* made: seventy-odd one-function sections, a rebuilt exception
+directory in `.0Pdata` rather than `.pdata`, trampolines where function
+entries used to be, and a section budget already mostly spent. Nothing in the
+corpus looks like that, and it is the one input shape the tool is guaranteed
+to meet in the field, because people chain passes.
+
+| Chain | Outcome | Why |
+|-------|---------|-----|
+| `cff -> cff` | refused | `.0Cff` already exists; the image is already flattened |
+| `cff -> junk` | output | junk mode relocating bodies that flattening rewrote |
+| `junk -> cff` | output | flattening bodies junk mode moved into sections of their own |
+| `junk -> junk` | refused | the section budget is spent, and on a small image the rebuilt exception directory would hold **duplicate Begin RVAs** -- which breaks `RtlLookupFunctionEntry`'s binary search, so the output is discarded rather than written |
+| any third pass | refused | one guard or the other |
+
+```bash
+python3 stress_chained.py ./build/ObfuGuard
+```
+
+Each stage is judged against the file it was *given*, not against the
+original: the question at each step is whether that step was sound, and
+`verify_pe.py`'s model is pairwise. The suite uses `binary_exeption/test_no_pdb.exe`
+plus up to two corpus binaries if they happen to be built, so it covers one
+shape on Linux CI and three on Windows.
+
+### `selftest_determinism.py`
+
+Both engines are random by design, so two runs over one input give two
+different binaries. `OBFUGUARD_SEED` pins the stream, and every run prints the
+seed it used so a failure can be replayed from its own log.
+
+Four properties, because three of them can hold while the feature is useless:
+
+| Property | What its absence would mean |
+|----------|-----------------------------|
+| same seed twice -> byte-identical | the seed is decorative |
+| two seeds -> different output | the seed never reaches that engine |
+| no seed -> still different | obfuscation stopped being random for everyone who does not set it |
+| a seed that is not a number -> a loud warning | the run looks repeatable and is not |
+
+```bash
+python3 selftest_determinism.py ./build/ObfuGuard
+```
+
+The seed means the same thing on both hosts, and the `fingerprint-match` job
+proves it: `linux-build` and `build` each obfuscate the same committed PE with
+the same seed, publish a SHA-256 per engine, and that job fails the build if
+they disagree. It is a gate rather than two numbers in two logs because the
+hosts disagreed twice, for unrelated reasons, and neither showed up any other
+way:
+
+- `cfflattening` seeded a `std::default_random_engine`, which is
+  implementation-defined. `common/rng.h` is now `std::mt19937` with its own
+  bounded draw and Fisher-Yates shuffle, since `std::shuffle` and
+  `std::uniform_int_distribution` are not portable either.
+- `sort_functions_by_size_desc` compared on size alone. That is not a total
+  order, `std::sort` is not stable, and junk mode takes the first N off the
+  list — so **which** functions got relocated depended on the standard library.
+  432 of 94720 bytes apart, one relocated function. Ties now break on RVA.
+
+CI deliberately does **not** pin a seed for the other suites: a fixed seed
+would stop them exploring. Reproducing a CI failure means copying the seed out
+of that run's log.
+
+### `match_check.ps1`
+
+The behavioural oracle on a machine with no Python. Same comparison as
+`match_check.py` -- exit code, stdout and stderr, byte for byte, over every
+input, with Windows crash codes named -- in PowerShell 5.1.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File match_check.ps1 `
+    -Root C:\corpus -SharedInput C:\corpus\input.txt
+```
+
+This exists because of an asymmetry that cost real bugs. Linux can build the
+tool and check the **structure** of its output, and cannot run a Windows PE at
+all. So Linux-built output had never been executed anywhere. Carrying it to a
+Windows VM and running this script found six corpus programs that hung or fell
+silent while passing every structural gate -- a function split across chained
+`.pdata` ranges, relocated half at a time. See the `function_split_by_chained_unwind`
+case in `stress_synthetic_pe.py` for the regression that now pins it.
+
+A run that compares nothing exits 1: a green report from a harness that found
+no binaries looks exactly like success.
+
 ### `create_ObfuGuard_obfu.py`
 
 Self-obfuscation smoke test: run the tool on `ObfuGuard.exe`, then check obfuscated copies still start and exit on menu `0`.
@@ -85,7 +339,6 @@ python create_ObfuGuard_obfu.py
 | File | Purpose |
 |------|---------|
 | `test_no_pdb.exe` / `.cpp` | PE without usable PDB |
-| `heap_dbf` | Edge binary sample |
 
 ## Manual single-target test
 
@@ -118,3 +371,129 @@ fc o.txt c.txt
 
 - [user-guide.md](user-guide.md)  
 - [benchmarking.md](benchmarking.md)  
+
+
+## Multiple inputs per program
+
+`match_check.py` runs each program once per input file:
+
+```
+binary_test/my_program/
+├── my_program.cpp
+├── my_program.exe
+└── inputs/
+    ├── 01_typical.txt
+    ├── 02_empty.txt
+    └── 03_error_path.txt
+```
+
+When a program has no `inputs/` directory the shared `binary_test/input.txt` is
+used. Adding an input that drives the *error* path is usually worth more than
+another happy-path case: that is where obfuscation damage hides.
+
+## Structural verification
+
+```powershell
+# one pair
+python verify_pe.py loop\loop.exe loop\loop.cff.exe
+
+# the whole corpus
+python verify_pe.py --suite
+```
+
+Checks performed:
+
+1. **PE structure** - section raw data within the file, `SizeOfImage` covers the
+   last section and is `SectionAlignment`-aligned.
+2. **`.pdata` validity** - entries sorted ascending by `Begin` (the unwinder
+   binary-searches the table), `End > Begin`, and both the entry and its
+   `UNWIND_INFO` mapped.
+3. **Unwind coverage** - every new executable section holding relocated code has
+   at least one `RUNTIME_FUNCTION` entry.
+4. **Branch targets** - no direct `E8`/`E9` branch in relocated code lands on a
+   byte that differs from the original image unless that address is a function
+   entry (where the trampoline/stub lives).
+5. **RIP-relative operands** - a displacement that moved with its instruction
+   must still resolve to the same absolute address.
+6. **Verbatim-copy equivalence** - a body reached by an entry trampoline to a
+   section base was copied, not rewritten, so it must decode to the same
+   program: same instruction count, same mnemonics, same lengths, and every
+   direct branch reaching the *same instruction* -- rebased when the original
+   target was inside the body, unchanged when it was outside. Checks 4 and 5
+   both skip past a stream that has diverged; this is the one that fails on it,
+   and the only one that catches an intra-function `rel32` copied without
+   adjustment, because such a branch still lands inside relocated code and is
+   therefore "valid" to check 4.
+7. **Base relocations** - the tool does not clone `.reloc` entries and relies
+   on its gate to refuse any function that needs one. No byte inside a
+   relocated copy may need a fixup the copy does not have, and the original
+   table may not lose entries. An uncloned fixup is silent on a binary that
+   loads at its preferred base and fatal on every ASLR build that gets rebased.
+8. **Data directories** - everything the loader reads before the entry point:
+   directories inside the image, an entry point in an executable section, and a
+   debug record that stays inside its own section. (`SECURITY` is exempt: alone
+   among the sixteen it holds a file offset, not an RVA.)
+9. **Chained-split functions** - a function described by several
+   `RUNTIME_FUNCTION`s (a primary plus continuations carrying
+   `UNW_FLAG_CHAININFO`) must be left entirely alone. It cannot move as one
+   block, and relocating the primary copies half a function and fills the rest
+   with junk. Measured against output from before the fix, this flags **52 of
+   the 63** programs the corpus then had; running them on Windows caught **6**.
+   The other 46 had the same damage on a path the test input never walked,
+   which is the argument for a structural gate stated in numbers.
+10. **Untouched sections** - no original section but `.text` may change.
+
+Exit code is 0 only when every check passes.
+
+> **The corpus is built, not committed.** Every `binary_test/<name>/` holds
+> `<name>.cpp`; run `build_tests.ps1` to produce the `.exe` + `.pdb` pairs, then
+> `auto_test.py` to obfuscate them. No binary under `binary_test/` is tracked,
+> so what the gates judge is always output of the build in front of you.
+>
+> It was not always so: the repository used to ship 240 `.exe`/`.pdb` files
+> (81 MB) from a 2025 build, of which only three had sources. They failed the
+> structural checks, could not be regenerated, and nobody could say what they
+> were supposed to test. They are gone; the sources that replace them are
+> deterministic by construction, because `match_check.py` compares stdout.
+>
+> `create_ObfuGuard_obfu.py` does *not* build the corpus: it obfuscates
+> `x64/Release/ObfuGuard.exe` itself and never walks `binary_test/`.
+>
+> `--with-source` on `auto_test.py`, `match_check.py` and `verify_pe.py`
+> restricts a run to folders that carry a source. It now matches everything,
+> and stays as the guard that keeps a gate from judging a stray binary.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` has three jobs that run on every push, fastest first.
+
+| Job | Runner | Time | What it proves |
+|-----|--------|------|----------------|
+| `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
+| `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
+| `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
+| `linux-build` | Linux | ~1 min warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, and produces structurally sound output for a PE that ships no PDB |
+| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 71 corpus programs build, both engines run over all of them, and both gates judge that output |
+
+Neither job can run a Windows PE that Linux produced. That is the one question
+CI does not answer, and `match_check.ps1` on a Windows VM is how it gets
+answered by hand; doing so once already found a defect every automated gate
+had passed.
+
+The split between the last two is deliberate. Linux can build the tool and
+check the *structure* of what it emits, but it cannot run a Windows PE, so it
+cannot answer whether the output still behaves like the original. Windows
+answers that. Neither job alone is sufficient and together they cover both
+questions.
+
+The two fast Linux jobs exist because a 15-minute feedback loop is the wrong
+tool for a type error. Four of the five compile blockers found while this branch
+was developed would have been caught by `portable-compile` in seconds.
+
+In the `build` job the obfuscation step is `continue-on-error` with a final
+"Obfuscation result" step that fails the job. That is deliberate: when one engine
+fails, the gates still run against whatever the other produced, so a red run
+still reports something about the output instead of stopping at the first error.
+
+Only folders holding `<name>/<name>.cpp` take part (`--with-source`), so a gate
+can only ever judge output of that same build, never the committed artifacts.

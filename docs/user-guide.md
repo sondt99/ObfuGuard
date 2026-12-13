@@ -42,7 +42,7 @@ Paths may be entered with surrounding quotes (Windows drag-and-drop).
    - **Filter** CRT/runtime and tiny functions  
    - Reserve a **`.0Cff`** section sized from remaining code (capped; not always 10 MB)  
    - Flatten eligible functions; skip jump-table suspects  
-   - Optionally encode entry-point metadata when the flag is enabled (CLI passes `true`)  
+   - Entry-point metadata encoding exists behind a flag the CLI passes as `false` (the custom entry stub is not wired)  
    - Write **`<stem>.cff.exe`** next to the input  
 
 ### Example
@@ -92,7 +92,7 @@ Enter your choice (1 or 2):
 ### Auto (`1`)
 
 1. Discover all PDB functions.  
-2. Filter by size (min **6** bytes in auto path) and blacklist.  
+2. Filter by size (min **`MIN_FUNCTION_SIZE`** = 5 bytes, in both the auto and manual paths) and blacklist.  
 3. Sort by size descending.  
 4. Inject until PE **section budget** is exhausted.  
 5. Write **`<stem>.junk.exe`**.
@@ -110,7 +110,7 @@ Enter your choice (1 or 2):
 |------|-------------|
 | `*.junk.exe` | Injected PE |
 | New sections | One per injected function (short name derived from symbol) |
-| Original RVA | Trampoline: junk + `E9 rel32` + more junk/NOPs |
+| Original RVA | Trampoline: `E9 rel32` first, then junk / multi-byte NOPs |
 
 Batch layout: all new sections are created, **one** LIEF rebuild assigns VAs, then bodies are re-relocated and trampolines installed.
 

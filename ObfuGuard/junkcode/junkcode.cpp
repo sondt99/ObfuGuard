@@ -1,4 +1,7 @@
-﻿#include "junkcode.h"
+﻿// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "junkcode.h"
 #include "../constants.h"
 
 #include <iostream>
@@ -11,15 +14,18 @@
 #include <sstream>
 #include <set>
 #include <filesystem>
+#include <system_error>
 
 #include <LIEF/LIEF.hpp>
 #include <keystone/keystone.h>
 
+#include <cstdint>
+#include <cstring>
 #include "../common/function_info.h"
 #include "../common/function_filter.h"
 
 // Constructor/Destructor
-TrampolineInjector::TrampolineInjector() : image_base(0), is_64_bit(false), rng_(std::random_device{}()) {
+TrampolineInjector::TrampolineInjector() : image_base(0), is_64_bit(false), rng_(ObfuGuard::RNG_SITE_JUNK) {
 }
 
 TrampolineInjector::~TrampolineInjector() {
@@ -29,17 +35,49 @@ TrampolineInjector::~TrampolineInjector() {
 bool TrampolineInjector::ensure_disasm_engines() {
     if (!cs_ready_) {
         cs_mode mode = is_64_bit ? CS_MODE_64 : CS_MODE_32;
-        if (cs_open(CS_ARCH_X86, mode, &cs_handle_) != CS_ERR_OK) {
-            std::cerr << "Error: Failed to initialize Capstone." << std::endl;
+        const char* mode_name = is_64_bit ? "CS_MODE_64" : "CS_MODE_32";
+
+        const cs_err cs_status = cs_open(CS_ARCH_X86, mode, &cs_handle_);
+        if (cs_status != CS_ERR_OK) {
+            // The old message was the bare string "Failed to initialize Capstone",
+            // which distinguishes none of cs_open's failure modes -- CS_ERR_ARCH
+            // (this build has no x86), CS_ERR_MODE (mode rejected for the arch),
+            // CS_ERR_MEMSETUP (built with CAPSTONE_USE_SYS_DYN_MEM=OFF, so the
+            // caller must supply allocators first) and CS_ERR_MEM are four
+            // different problems with four different fixes. Report enough to tell
+            // them apart on the first failure rather than the third.
+            int major = 0, minor = 0;
+            cs_version(&major, &minor);
+            std::cerr << "Error: Failed to initialize Capstone: "
+                      << cs_strerror(cs_status) << " (code " << static_cast<int>(cs_status)
+                      << ", arch CS_ARCH_X86, mode " << mode_name
+                      << "; runtime library " << major << "." << minor
+                      << ", x86 support " << (cs_support(CS_ARCH_X86) ? "yes" : "NO")
+                      << ", diet build " << (cs_support(CS_SUPPORT_DIET) ? "yes" : "no")
+                      << ")." << std::endl;
+            cs_handle_ = 0;
             return false;
         }
-        cs_option(cs_handle_, CS_OPT_DETAIL, CS_OPT_ON);
+        // Without detail, Capstone leaves insn[0].detail == nullptr and the
+        // relocation loop dereferences it on the very first instruction -- while
+        // halfway through rewriting an executable.
+        if (cs_option(cs_handle_, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK) {
+            std::cerr << "Error: Failed to enable Capstone detail mode." << std::endl;
+            cs_close(&cs_handle_);
+            cs_handle_ = 0;
+            return false;
+        }
         cs_ready_ = true;
     }
     if (!ks_engine_) {
         ks_mode mode = is_64_bit ? KS_MODE_64 : KS_MODE_32;
-        if (ks_open(KS_ARCH_X86, mode, &ks_engine_) != KS_ERR_OK) {
-            std::cerr << "Error: Failed to initialize Keystone." << std::endl;
+        const ks_err ks_status = ks_open(KS_ARCH_X86, mode, &ks_engine_);
+        if (ks_status != KS_ERR_OK) {
+            std::cerr << "Error: Failed to initialize Keystone: "
+                      << ks_strerror(ks_status) << " (code " << static_cast<int>(ks_status)
+                      << ", arch KS_ARCH_X86, mode "
+                      << (is_64_bit ? "KS_MODE_64" : "KS_MODE_32") << ")." << std::endl;
+            ks_engine_ = nullptr;
             return false;
         }
     }
@@ -111,7 +149,8 @@ uint32_t TrampolineInjector::calculate_max_injectable_functions() const {
     }
 
     uint32_t current_sections = get_current_section_count();
-    uint32_t max_usable_sections = ObfuGuard::PE_MAX_SECTIONS - ObfuGuard::PE_SECTION_SAFETY_MARGIN - ObfuGuard::PE_RESERVED_SYSTEM_SECTIONS;
+    uint32_t max_usable_sections = ObfuGuard::PE_MAX_SECTIONS - ObfuGuard::PE_SECTION_SAFETY_MARGIN
+        - ObfuGuard::PE_RESERVED_SYSTEM_SECTIONS - ObfuGuard::PE_RESERVED_PDATA_SECTIONS;
 
     if (current_sections >= max_usable_sections) {
         return 0; // Cannot inject any more functions if limit is reached
@@ -231,39 +270,92 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
             }
             std::vector<uint8_t> instr_bytes(insn[0].bytes, insn[0].bytes + insn[0].size);
 
-            // Process CALL and JMP instructions
-            if (insn[0].id == X86_INS_CALL || insn[0].id == X86_INS_JMP) {
+            // Any DIRECT RELATIVE branch, of any form: jmp/call rel32, jmp rel8,
+            // jcc rel8, jcc rel32, loop/jrcxz rel8. The old test was
+            // `id == CALL || id == JMP` followed by `bytes[0] in {0xE8, 0xE9}`,
+            // which matched neither conditional jumps (they are never id JMP) nor
+            // 0xEB short jumps -- so every one of those was copied verbatim with a
+            // displacement still measured from the ORIGINAL site, landing `delta`
+            // bytes away from the intended code once the body moved. The inbound
+            // gate does not cover this: it rejects functions that are branched
+            // *into*, not ones that branch *out* short.
+            const bool is_relative_branch =
+                cs_insn_group(cs_handle_, &insn[0], X86_GRP_BRANCH_RELATIVE) &&
+                insn[0].detail->x86.op_count == 1 &&
+                insn[0].detail->x86.operands[0].type == X86_OP_IMM;
+
+            if (is_relative_branch) {
+                const uint64_t old_instr_va = insn[0].address;
+                // Capstone resolves a relative branch's immediate to the absolute
+                // target, so this needs no manual decoding of the displacement.
+                const uint64_t old_target_va =
+                    static_cast<uint64_t>(insn[0].detail->x86.operands[0].imm);
+
+                // Intra-function branch: the whole body is copied with instruction
+                // lengths preserved, so source and target move by the same delta and
+                // the displacement stays valid. Rewriting it to the old absolute
+                // target would point back into the original site, which
+                // create_trampoline fills with junk -- a guaranteed crash on any
+                // long local jump.
+                if (old_target_va >= original_func_va &&
+                    old_target_va < original_func_va + scan_limit) {
+                    relocated_code_buffer.insert(relocated_code_buffer.end(),
+                                                 instr_bytes.begin(), instr_bytes.end());
+                    current_copied_offset += insn[0].size;
+                    cs_free(insn, count);
+                    continue;
+                }
+
+                const uint8_t imm_off = insn[0].detail->x86.encoding.imm_offset;
+                const uint8_t imm_sz = insn[0].detail->x86.encoding.imm_size;
+                if (imm_off == 0 || imm_sz == 0 ||
+                    static_cast<std::size_t>(imm_off) + imm_sz > instr_bytes.size()) {
+                    std::cerr << "Error: cannot locate the displacement of the branch at VA 0x"
+                        << std::hex << old_instr_va << std::dec << std::endl;
+                    cs_free(insn, count);
+                    return false;
+                }
+
+                const uint64_t new_instr_va = new_func_base_va + current_copied_offset;
+                const int64_t new_rel = static_cast<int64_t>(old_target_va) -
+                    static_cast<int64_t>(new_instr_va + insn[0].size);
+
+                // The copy must keep every instruction length, so a displacement
+                // that no longer fits its encoded width cannot be widened here.
+                bool fits = false;
+                switch (imm_sz) {
+                case 1: fits = (new_rel >= INT8_MIN && new_rel <= INT8_MAX); break;
+                case 2: fits = (new_rel >= INT16_MIN && new_rel <= INT16_MAX); break;
+                case 4: fits = (new_rel >= INT32_MIN && new_rel <= INT32_MAX); break;
+                default: fits = false; break;
+                }
+                if (!fits) {
+                    std::cerr << "Error: Cannot relocate " << insn[0].mnemonic
+                        << " at VA 0x" << std::hex << old_instr_va
+                        << " — displacement 0x" << new_rel << " does not fit in "
+                        << std::dec << static_cast<int>(imm_sz)
+                        << " byte(s) at the new address." << std::endl;
+                    cs_free(insn, count);
+                    return false;
+                }
+
+                switch (imm_sz) {
+                case 1: { const int8_t v = static_cast<int8_t>(new_rel);
+                          memcpy(instr_bytes.data() + imm_off, &v, sizeof(v)); break; }
+                case 2: { const int16_t v = static_cast<int16_t>(new_rel);
+                          memcpy(instr_bytes.data() + imm_off, &v, sizeof(v)); break; }
+                default: { const int32_t v = static_cast<int32_t>(new_rel);
+                           memcpy(instr_bytes.data() + imm_off, &v, sizeof(v)); break; }
+                }
+            }
+
+            // Indirect CALL/JMP and RIP-relative memory operands on them
+            else if (insn[0].id == X86_INS_CALL || insn[0].id == X86_INS_JMP) {
                 if (insn[0].detail->x86.op_count == 1) {
                     const cs_x86_op* op = &(insn[0].detail->x86.operands[0]);
 
                     if (op->type == X86_OP_IMM) {
-                        if (insn[0].bytes[0] == 0xE8 || insn[0].bytes[0] == 0xE9) { // CALL rel32 or JMP rel32
-                            int32_t original_relative_offset;
-                            memcpy(&original_relative_offset, &insn[0].bytes[1], sizeof(int32_t));
-
-                            uint64_t old_instr_va = insn[0].address;
-                            uint64_t old_target_va = old_instr_va + insn[0].size + original_relative_offset;
-                            uint64_t new_instr_va = new_func_base_va + current_copied_offset;
-
-                            int64_t new_relative_offset_64 = static_cast<int64_t>(old_target_va) - static_cast<int64_t>(new_instr_va + insn[0].size);
-
-                            if (new_relative_offset_64 >= INT32_MIN && new_relative_offset_64 <= INT32_MAX) {
-                                int32_t new_relative_offset = static_cast<int32_t>(new_relative_offset_64);
-                                memcpy(instr_bytes.data() + 1, &new_relative_offset, sizeof(int32_t));
-                            }
-                            else {
-                                // Fail closed: do not keep a stale relative after the move
-                                std::cerr << "Error: Cannot relocate " << (insn[0].bytes[0] == 0xE8 ? "CALL" : "JMP")
-                                    << " at VA 0x" << std::hex << old_instr_va
-                                    << " — relative offset 0x" << new_relative_offset_64
-                                    << " exceeds INT32 range." << std::dec << std::endl;
-                                cs_free(insn, count);
-                                return false;
-                            }
-                        }
-                        else if (insn[0].bytes[0] == 0xFF) {
-                            // Indirect CALL/JMP -- no relocation needed
-                        }
+                        // Immediate but not a relative branch: nothing to adjust.
                     }
                     else if (op->type == X86_OP_MEM && is_64_bit) {
                         if (op->mem.base == X86_REG_RIP) {
@@ -281,9 +373,24 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                             }
                             int32_t new_disp = static_cast<int32_t>(new_disp64);
 
-                            if (insn[0].detail->x86.encoding.disp_offset > 0 && insn[0].detail->x86.encoding.disp_size == sizeof(int32_t)) {
-                                memcpy(instr_bytes.data() + insn[0].detail->x86.encoding.disp_offset, &new_disp, sizeof(int32_t));
+                            // x86-64 RIP-relative addressing is ModRM mod=00 r/m=101,
+                            // which ALWAYS encodes the displacement as disp32. Capstone's
+                            // encoding.disp_size reports the number of SIGNIFICANT bytes of
+                            // the value, not the encoded width: for `movdqa xmm, [rip+0x3e475]`
+                            // it says 2 while the instruction really carries four. Gating the
+                            // fixup on `disp_size == 4` therefore skipped it in silence --
+                            // 35 such operands in one test binary, 28 of them inside functions
+                            // that were relocated, each left pointing `delta` bytes away from
+                            // its data. That was the access violation junk output crashed with.
+                            const uint8_t disp_off = insn[0].detail->x86.encoding.disp_offset;
+                            if (disp_off == 0 ||
+                                static_cast<std::size_t>(disp_off) + sizeof(int32_t) > instr_bytes.size()) {
+                                std::cerr << "Error: cannot locate the RIP-relative displacement of the "
+                                    << "CALL/JMP at VA 0x" << std::hex << old_instr_va << std::dec << std::endl;
+                                cs_free(insn, count);
+                                return false;
                             }
+                            memcpy(instr_bytes.data() + disp_off, &new_disp, sizeof(int32_t));
                         }
                     }
                 }
@@ -308,13 +415,17 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                         }
                         int32_t new_disp = static_cast<int32_t>(new_disp64);
 
-                        if (insn[0].detail->x86.encoding.disp_offset > 0 && insn[0].detail->x86.encoding.disp_size > 0) {
-                            if ((insn[0].detail->x86.encoding.disp_offset + insn[0].detail->x86.encoding.disp_size) <= instr_bytes.size()) {
-                                if (insn[0].detail->x86.encoding.disp_size == sizeof(int32_t)) {
-                                    memcpy(instr_bytes.data() + insn[0].detail->x86.encoding.disp_offset, &new_disp, sizeof(int32_t));
-                                }
-                            }
+                        // Same disp32 rule as above; see the comment on the CALL/JMP path.
+                        const uint8_t disp_off = insn[0].detail->x86.encoding.disp_offset;
+                        if (disp_off == 0 ||
+                            static_cast<std::size_t>(disp_off) + sizeof(int32_t) > instr_bytes.size()) {
+                            std::cerr << "Error: cannot locate the RIP-relative displacement of "
+                                << insn[0].mnemonic << " at VA 0x" << std::hex << old_instr_va
+                                << std::dec << std::endl;
+                            cs_free(insn, count);
+                            return false;
                         }
+                        memcpy(instr_bytes.data() + disp_off, &new_disp, sizeof(int32_t));
                     }
                 }
             }
@@ -361,9 +472,14 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                 << "); refusing partial inject." << std::endl;
             return false;
         }
-        if (current_copied_offset < known_function_size &&
-            current_copied_offset + 16 < known_function_size) {
-            // Allow tiny trailing pad for undecodable alignment bytes, else fail
+        if (current_copied_offset != known_function_size) {
+            // The old guard allowed a 16-byte shortfall as "trailing alignment pad",
+            // then still reported the FULL PDB size back -- so create_trampoline
+            // junk-filled bytes that were never copied, and because use_pdb_size is
+            // set the compensating RET is not appended either. A function losing its
+            // epilogue (`add rsp,28h; ret` is 5 bytes) runs into the section's zero
+            // padding. MSVC pads with INT3, which Capstone decodes fine, so an
+            // undecodable tail is not alignment padding -- it is unhandled code.
             std::cerr << "Error: Only relocated " << current_copied_offset
                 << " of " << known_function_size
                 << " PDB-reported bytes; refusing partial function body." << std::endl;
@@ -498,7 +614,7 @@ std::string TrampolineInjector::get_random_junk_instruction() {
     };
 
     const auto& pool = is_64_bit ? junk_64bit : junk_32bit;
-    return pool[std::uniform_int_distribution<size_t>(0, pool.size() - 1)(rng_)];
+    return pool[rng_.bounded(static_cast<uint32_t>(pool.size()))];
 }
 
 // Fill remaining memory space with NOPs (no-operation)
@@ -813,9 +929,20 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     };
 
     std::vector<PendingInject> pending;
+    std::size_t skipped = 0;
+    std::size_t injected = 0;
     pending.reserve(function_rvas.size());
 
-    // Phase 1: disassemble/relocate with provisional VA (0) and create all sections
+    // Phase 1: size each body and create all sections.
+    //
+    // The provisional base must be *plausible*, not zero. Phase 3 is what produces
+    // the bytes that get written; Phase 1 only needs the encoded length, which does
+    // not depend on the displacement value. Passing 0 made every outbound rel32
+    // evaluate to ~image_base, which exceeds INT32 range and trips the fail-closed
+    // branch in get_and_relocate_original_function_code() -- aborting the whole run
+    // on the first function containing a call to anything outside itself.
+    // Using the function's own VA reproduces the original displacements exactly, so
+    // Phase 1 can never fail for a reason Phase 3 would not also hit.
     for (size_t i = 0; i < function_rvas.size(); ++i) {
         PendingInject item;
         item.rva = function_rvas[i];
@@ -824,20 +951,27 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         item.section_name = generate_unique_section_name(item.name, static_cast<int>(i + 1));
 
         uint64_t original_function_va = image_base + item.rva;
-        if (!get_and_relocate_original_function_code(original_function_va, 0, item.code_bytes,
-                item.original_processed_size, item.known_size)) {
-            std::cerr << "Error processing original function code for " << item.name << std::endl;
-            return false;
+        if (!get_and_relocate_original_function_code(original_function_va, original_function_va,
+                item.code_bytes, item.original_processed_size, item.known_size)) {
+            // Skip, do not abort. The eligibility gates drop what they can predict
+            // statically; anything they cannot (an out-of-range displacement, a
+            // decode failure, a keystone error) used to kill a 70-function run over
+            // one function. Dropping that function is the whole point of the gates.
+            std::cerr << "  skip " << item.name << ": cannot relocate its body" << std::endl;
+            ++skipped;
+            continue;
         }
         if (item.code_bytes.empty()) {
-            std::cerr << "Error: Relocated code is empty for function " << item.name << std::endl;
-            return false;
+            std::cerr << "  skip " << item.name << ": relocated code is empty" << std::endl;
+            ++skipped;
+            continue;
         }
 
         if (!create_new_section(item.section_name, ObfuGuard::DEFAULT_SECTION_SIZE)) {
-            std::cerr << "Error: Could not create section " << item.section_name
-                << " for function " << item.name << std::endl;
-            return false;
+            std::cerr << "  skip " << item.name << ": could not create section "
+                << item.section_name << std::endl;
+            ++skipped;
+            continue;
         }
 
         LIEF::PE::Section* new_section_ptr = nullptr;
@@ -848,8 +982,10 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             }
         }
         if (!new_section_ptr) {
-            std::cerr << "Error: Could not find created section " << item.section_name << std::endl;
-            return false;
+            std::cerr << "  skip " << item.name << ": could not find created section "
+                << item.section_name << std::endl;
+            ++skipped;
+            continue;
         }
 
         uint32_t raw_size = 0, virt_size = 0;
@@ -863,9 +999,37 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
 
     // Phase 2: one layout build for all new sections (assigns final VAs)
     {
-        LIEF::PE::Builder layout_builder(*binary_ptr);
-        layout_builder.build_imports(false);
-        layout_builder.patch_imports(false);
+        // LIEF 0.17 replaced the setter-style Builder with a config struct:
+        // there is no Builder(Binary&), build_imports() takes no argument, and
+        // patch_imports() does not exist at all. config_t::imports (default
+        // false) is the only import-related control, and false is what this call
+        // site always wanted -- we are only laying out new sections, not touching
+        // the import table.
+        // Every one of these flags means "RECONSTRUCT this table". ObfuGuard adds
+        // sections and patches bytes; it never changes an import, an export, a
+        // resource, a relocation, the load config or the TLS directory, so
+        // asking LIEF to rebuild any of them is pure risk.
+        //
+        // `debug` in particular is how junk output was corrupting itself: with
+        // the default (true) LIEF rewrote the CodeView record, and on a build
+        // whose PDB path is longer than the original's -- D:\a\ObfuGuard\... on
+        // a CI runner, say -- the replacement spilled past the old record and
+        // over 771 bytes of live .rdata. Among the casualties was the CRT's
+        // power-of-ten table (10000, 100000, 1000000, ...) used to format
+        // integers, which is an access violation the moment anything prints a
+        // number. Nothing structural could see it: the relocated bodies were
+        // byte-perfect, every RIP target resolved correctly, every branch landed
+        // where it should, and the exception directory was sound. The damage was
+        // in a section the tool has no business writing to at all.
+        LIEF::PE::Builder::config_t layout_config;
+        layout_config.imports = false;
+        layout_config.exports = false;
+        layout_config.resources = false;
+        layout_config.relocations = false;
+        layout_config.load_configuration = false;
+        layout_config.tls = false;
+        layout_config.debug = false;
+        LIEF::PE::Builder layout_builder(*binary_ptr, layout_config);
         try {
             layout_builder.build();
         }
@@ -887,8 +1051,10 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             }
         }
         if (!new_section_ptr) {
-            std::cerr << "Error: Lost section " << item.section_name << " after layout build." << std::endl;
-            return false;
+            std::cerr << "  skip " << item.name << ": lost section "
+                << item.section_name << " after layout build" << std::endl;
+            ++skipped;
+            continue;
         }
 
         uint64_t original_function_va = image_base + item.rva;
@@ -897,8 +1063,30 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         item.code_bytes.clear();
         if (!get_and_relocate_original_function_code(original_function_va, new_function_base_va,
                 item.code_bytes, item.original_processed_size, item.known_size)) {
-            std::cerr << "Error re-relocating function " << item.name << std::endl;
-            return false;
+            // No trampoline is installed, so the original body is left untouched
+            // and the program still behaves correctly.
+            //
+            // The section is NOT left as it was, though. Phase 1 filled it with a
+            // copy relocated against the function's OWN address -- byte-identical
+            // to the original, because that makes every displacement a no-op --
+            // purely so the section had a realistic size for the layout build.
+            // Leaving that copy behind strands a body whose every outbound branch
+            // still carries the original displacement, so each one resolves one
+            // relocation delta away from its target. Nothing reaches it (there is
+            // no trampoline), but it is a function-shaped blob of code that
+            // branches into the middle of unrelated sections, and the structural
+            // verifier is right to call that out. Blank it.
+            // item.code_bytes was cleared before the call and holds only whatever
+            // the failed attempt managed to append, so size it from what Phase 1
+            // actually wrote. 0xCC, not zeros: if anything ever does reach this
+            // section it should trap immediately instead of executing whatever
+            // `add [rax], al` leads to.
+            new_section_ptr->content(
+                std::vector<uint8_t>(item.original_processed_size, 0xCC));
+            std::cerr << "  skip " << item.name << ": cannot relocate at its final address"
+                << std::endl;
+            ++skipped;
+            continue;
         }
 
         new_section_ptr->content(item.code_bytes);
@@ -913,9 +1101,27 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         }
 
         if (!create_trampoline(original_function_va, new_function_base_va, item.original_processed_size)) {
-            std::cerr << "Error creating trampoline for function " << item.name << std::endl;
-            return false;
+            std::cerr << "  skip " << item.name << ": could not install trampoline" << std::endl;
+            ++skipped;
+            continue;
         }
+        ++injected;
+
+        ObfuGuard::MovedFunction record;
+        record.old_rva = item.rva;
+        record.new_rva = new_section_ptr->virtual_address();
+        record.size = static_cast<uint32_t>(item.original_processed_size);
+        record.name = item.name;
+        moved_.push_back(std::move(record));
+    }
+
+    if (skipped > 0) {
+        std::cout << "Skipped " << skipped << " function(s) that could not be relocated."
+                  << std::endl;
+    }
+    if (injected == 0) {
+        std::cerr << "Error: no function could be injected." << std::endl;
+        return false;
     }
 
     return true;
@@ -976,10 +1182,14 @@ bool TrampolineInjector::inject_multiple_function_trampolines_with_limit(
     }
 
     // Perform injection of qualified functions
+    const std::size_t moved_before = moved_.size();
     bool result = inject_multiple_function_trampolines(limited_rvas, limited_names, limited_sizes);
 
     if (result) {
-        actual_injected_count = functions_to_inject;
+        // Report what was actually injected, not what was planned: individual
+        // functions can now be skipped instead of failing the whole batch, and
+        // moved_ gains exactly one entry per installed trampoline.
+        actual_injected_count = static_cast<uint32_t>(moved_.size() - moved_before);
     }
 
     return result;
@@ -1012,12 +1222,16 @@ bool TrampolineInjector::inject_trampoline_to_multiple_functions(
 // Implement automatic code injection mode
 int JunkCodeManager::run_auto_injection_mode(const std::string& input_pe_path,
     const std::string& output_pe_path,
-    bool is_64_bit,
+    // Unused: TrampolineInjector::load_pe() reads the machine type out of the
+    // PE itself, so the caller's opinion is redundant. Kept in the signature
+    // because main.cpp passes it and the check it performs is still worth doing
+    // there, before any of this runs.
+    [[maybe_unused]] bool is_64_bit,
     const std::vector<ObfuGuard::FunctionInfo>& discovered_functions) {
     std::cout << "Running auto-injection mode..." << std::endl;
 
     try {
-        // Filter functions: remove blacklisted and those with size < 6 (i.e. size > 5)
+        // Filter functions: remove blacklisted and those below MIN_FUNCTION_SIZE (5)
         std::vector<ObfuGuard::FunctionInfo> filtered = ObfuGuard::filter_functions(
             discovered_functions, input_pe_path, ObfuGuard::MIN_FUNCTION_SIZE);
 
@@ -1070,7 +1284,11 @@ int JunkCodeManager::run_auto_injection_mode(const std::string& input_pe_path,
 // Implement manual injection mode
 int JunkCodeManager::run_manual_injection_mode(const std::string& input_pe_path,
     const std::string& output_pe_path,
-    bool is_64_bit,
+    // Unused: TrampolineInjector::load_pe() reads the machine type out of the
+    // PE itself, so the caller's opinion is redundant. Kept in the signature
+    // because main.cpp passes it and the check it performs is still worth doing
+    // there, before any of this runs.
+    [[maybe_unused]] bool is_64_bit,
     const std::vector<ObfuGuard::FunctionInfo>& discovered_functions) {
     std::cout << "Running manual injection mode..." << std::endl;
 
@@ -1164,18 +1382,57 @@ bool TrampolineInjector::inject_trampoline_to_multiple_functions_smart(
 
 bool TrampolineInjector::save_pe(const std::string& output_path) {
     /*std::cout << "Building and writing modified PE..." << std::endl;*/
-    LIEF::PE::Builder builder(*binary_ptr);
+    // Same LIEF 0.17 config-struct API as the layout build above. Imports are
+    // left alone: junk mode relocates function bodies, it does not add or change
+    // any import.
+    // Same reasoning as the layout build above: reconstruct nothing. In
+    // particular debug=false, or LIEF rewrites the CodeView record and can
+    // overrun live .rdata with the replacement PDB path.
+    LIEF::PE::Builder::config_t build_config;
+    build_config.imports = false;
+    build_config.exports = false;
+    build_config.resources = false;
+    build_config.relocations = false;
+    build_config.load_configuration = false;
+    build_config.tls = false;
+    build_config.debug = false;
+    LIEF::PE::Builder builder(*binary_ptr, build_config);
 
     try {
         builder.build();
         builder.write(output_path);
         /*std::cout << "Successfully wrote modified PE to: " << output_path << std::endl;*/
-        return true;
     }
     catch (const std::exception& e) {
         std::cerr << "LIEF Error during final build/write: " << e.what() << std::endl;
         return false;
     }
+
+    // Relocated bodies need their own unwind coverage, or the OS treats them as
+    // leaf frames and any exception crossing one corrupts the unwind state.
+    // Done on the finished file so it does not depend on LIEF's data-directory
+    // API, which differs between versions.
+    ObfuGuard::PdataRebuildStats stats;
+    std::string pdata_error;
+    if (!ObfuGuard::rebuild_exception_directory(output_path, moved_, stats, pdata_error)) {
+        std::cerr << "Error: could not rebuild the exception directory: " << pdata_error
+            << "\nThe output would have relocated code with no unwind data, so it is "
+            "being discarded.\n";
+        std::error_code ec;
+        std::filesystem::remove(output_path, ec);
+        return false;
+    }
+
+    if (stats.emitted > 0 || stats.skipped_handler > 0) {
+        std::cout << "Exception directory: +" << stats.emitted << " entries for relocated code";
+        if (stats.skipped_handler > 0)
+            std::cout << ", " << stats.skipped_handler << " skipped (handler/chained unwind info)";
+        if (stats.skipped_no_entry > 0)
+            std::cout << ", " << stats.skipped_no_entry << " leaf function(s) needed none";
+        std::cout << std::endl;
+    }
+
+    return true;
 }
 
 // Static function: inject a single function

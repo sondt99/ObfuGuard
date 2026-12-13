@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #pragma once
 #include <cstdint>
 
@@ -9,7 +12,15 @@ namespace ObfuGuard {
     constexpr uint32_t PE_MAX_SECTIONS = 96;
     constexpr uint32_t PE_SECTION_SAFETY_MARGIN = 10;
     constexpr uint32_t PE_RESERVED_SYSTEM_SECTIONS = 5;
-    constexpr uint32_t PE_HEADER_SIZE = 0x1000;
+    // One slot kept free for the rebuilt exception directory (.0Pdata),
+    // which is appended after injection; see common/pdata_builder.h.
+    constexpr uint32_t PE_RESERVED_PDATA_SECTIONS = 1;
+
+// Worst-case growth of a function under Control Flow Flattening: a 14-byte
+// dispatcher entry per basic block, a 12-byte transition per outgoing edge, and
+// 4 bytes per rel8 conditional branch widened to rel32. A body made of 2-byte
+// conditional branches approaches 19x; reserve for that rather than abort.
+constexpr uint64_t CFF_EXPANSION_FACTOR = 20ull;
     constexpr uint32_t MAX_PE_IMAGE_SIZE = 512 * 1024 * 1024;
 
     // CFF obfuscation constants

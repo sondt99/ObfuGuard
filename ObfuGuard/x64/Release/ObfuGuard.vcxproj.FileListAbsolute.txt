@@ -1,2 +1,0 @@
-E:\ObfuGuard\ObfuGuard\x64\Release\ObfuGuard.vcxproj.Up2Date
-E:\Graduation-Thesis-HUST\ObfuGuard\x64\Release\ObfuGuard.vcxproj.Up2Date

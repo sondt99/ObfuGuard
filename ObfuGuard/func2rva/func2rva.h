@@ -1,10 +1,17 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #pragma once
 #include <string>
 #include <vector>
 #include <cstdint>
 #include <memory>
 #include "../pe/pe.h"
+#if defined(_WIN32)
+// DbgHelp, hence Windows-only. Off Windows the exception directory supplies the
+// same bounds; see common/pdata_functions.h.
 #include "../pdbparser/pdbparser.h"
+#endif
 #include "../common/function_info.h"
 
 namespace FuncToRVA {
@@ -35,7 +42,9 @@ namespace FuncToRVA {
     private:
         std::string pe_path_str_;                       
         std::unique_ptr<pe64> pe_file_handle_;          
-        std::unique_ptr<pdbparser> pdb_parser_handle_;  
+#if defined(_WIN32)
+        std::unique_ptr<pdbparser> pdb_parser_handle_;
+#endif
         std::vector<FunctionInfo> resolved_functions_list_; // List of resolved functions
         bool is_initialized_ = false;                   // Initialization state
         uint64_t image_base_ = 0;                       // PE ImageBase

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #include "pdbparser.h"
 #include "../constants.h"
 
@@ -10,6 +13,7 @@
 #include <vector>
 #include <algorithm>
 #include <unordered_set>
+#include <cstring>
 
 #pragma comment(lib, "dbghelp.lib")
 
@@ -44,6 +48,43 @@ pdbparser::pdbparser(pe64* pe_image) {
 
     std::string exe_path = pe_image->get_path();
     auto dbg_dir_va = pe_image->get_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress;
+
+    // SymLoadModuleEx does NOT validate GUID/Age when handed an explicit PDB path,
+    // so a stale PDB left at the recorded build path loads without complaint and
+    // every function offset silently comes from a different build. codeviewInfo_t
+    // was declared for this check in pdbparser.h and then never wired up.
+    auto identity_matches = [&](const GUID& guid, ULONG age) -> bool {
+        IMAGEHLP_MODULE64 mi{};
+        mi.SizeOfStruct = sizeof(mi);
+        if (!SymGetModuleInfo64(process_handle,
+                reinterpret_cast<DWORD64>(this->module_base), &mi))
+            return false; // cannot tell -> treat as a mismatch
+        return std::memcmp(&mi.PdbSig70, &guid, sizeof(GUID)) == 0 && mi.PdbAge == age;
+    };
+
+    // Non-throwing: lets the caller try the next candidate instead of aborting.
+    auto try_load_matching = [&](const std::string& pdb_path,
+                                 const GUID& guid, ULONG age, bool verify) -> bool {
+        std::error_code ec;
+        if (pdb_path.empty() || !std::filesystem::exists(pdb_path, ec))
+            return false;
+        const auto file_size64 = std::filesystem::file_size(pdb_path, ec);
+        if (ec || file_size64 == 0 || file_size64 > (4ull * 1024 * 1024 * 1024))
+            return false;
+        this->module_base = reinterpret_cast<uint8_t*>(
+            SymLoadModuleEx(process_handle, nullptr, pdb_path.c_str(), nullptr,
+                ObfuGuard::SYM_LOAD_BASE_ADDRESS,
+                static_cast<DWORD>(file_size64), nullptr, 0));
+        if (!this->module_base)
+            return false;
+        if (verify && !identity_matches(guid, age)) {
+            SymUnloadModule64(process_handle,
+                reinterpret_cast<DWORD64>(this->module_base));
+            this->module_base = nullptr;
+            return false;
+        }
+        return true;
+    };
 
     auto try_load = [&](const std::string& pdb_path) {
         auto file_size64 = std::filesystem::file_size(pdb_path);
@@ -125,16 +166,37 @@ pdbparser::pdbparser(pe64* pe_image) {
             std::string embedded_pdb(path_ptr, path_len);
             std::filesystem::path embedded_path(embedded_pdb);
 
-            std::string resolved;
-            if (is_safe_local_pdb_path(embedded_path) && std::filesystem::exists(embedded_path)) {
-                resolved = embedded_path.string();
-            } else {
-                // Sibling-only fallback (do not follow arbitrary remote/parent paths)
-                resolved = load_sibling_pdb(exe_path);
-            }
+            // CodeView RSDS: CvSignature(4) GUID(16) Age(4) PdbFileName.
+            // memcpy rather than a cast: `raw` points into a byte buffer at an
+            // arbitrary offset and GUID needs 4-byte alignment.
+            codeviewInfo_t cv{};
+            constexpr size_t kIdentitySize = sizeof(ULONG) + sizeof(GUID) + sizeof(ULONG);
+            std::memcpy(&cv, raw, kIdentitySize);
+            constexpr ULONG kRsdsSignature = 0x53445352; // 'RSDS'
+            const bool have_identity = (cv.CvSignature == kRsdsSignature);
+            const GUID cv_guid = cv.Signature;
+            const ULONG cv_age = cv.Age;
 
-            try_load(resolved);
-            return;
+            // Sibling first. The comment on is_safe_local_pdb_path has always said
+            // "prefer sibling .pdb next to the EXE", but the code preferred the
+            // embedded path -- an absolute build-machine path where a PDB from an
+            // earlier build of the same project very often still sits.
+            std::error_code sib_ec;
+            auto sibling = std::filesystem::path(exe_path).replace_extension(".pdb");
+            if (std::filesystem::exists(sibling, sib_ec) &&
+                try_load_matching(sibling.string(), cv_guid, cv_age, have_identity))
+                return;
+
+            if (is_safe_local_pdb_path(embedded_path) &&
+                try_load_matching(embedded_path.string(), cv_guid, cv_age, have_identity))
+                return;
+
+            // Both candidates exist-or-not but none matched this binary's identity.
+            // Loading a mismatched PDB would place every trampoline at a wrong
+            // address, so fail instead.
+            throw std::runtime_error(
+                "no PDB matching this binary's CodeView GUID/Age was found (tried '" +
+                sibling.string() + "' and '" + embedded_path.string() + "')");
         }
 
         // No usable CodeView entry — sibling fallback (parity with no-debug-dir case)
@@ -181,9 +243,16 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
         sym_func fn_data{};
         fn_data.offset = 0;
 
-        // Section-relative / address-offset as used by FunctionDiscovery (.text + offset)
-        if (!SymGetTypeInfo(GetCurrentProcess(), ctx->base_address, sym_info->Index, TI_GET_OFFSET, &fn_data.offset)) {
-            SymGetTypeInfo(GetCurrentProcess(), ctx->base_address, sym_info->Index, TI_GET_ADDRESSOFFSET, &fn_data.offset);
+        // Section-relative / address-offset as used by FunctionDiscovery (.text + offset).
+        // TI_GET_OFFSET is a data-member query and normally fails for SymTagFunction,
+        // so TI_GET_ADDRESSOFFSET is the one that actually runs. Its result used to be
+        // discarded: when it failed too, offset stayed 0 and the symbol was emitted as
+        // a function at .text + 0 under the wrong name and size -- and because 0 was
+        // then in seen_offsets, every later failure was silently dropped with no
+        // diagnostic. Drop the symbol instead.
+        if (!SymGetTypeInfo(GetCurrentProcess(), ctx->base_address, sym_info->Index, TI_GET_OFFSET, &fn_data.offset) &&
+            !SymGetTypeInfo(GetCurrentProcess(), ctx->base_address, sym_info->Index, TI_GET_ADDRESSOFFSET, &fn_data.offset)) {
+            return TRUE;
         }
 
         if (!ctx->seen_offsets->insert(fn_data.offset).second) {
@@ -201,8 +270,13 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
         return TRUE;
         };
 
+    // `+callback` applies the captureless lambda's conversion to a plain function
+    // pointer, so the compiler checks the signature against
+    // PSYM_ENUMERATESYMBOLS_CALLBACK. The reinterpret_cast that used to be here
+    // is ill-formed on a closure type (MSVC accepts it as an extension, GCC does
+    // not) and silenced any future signature mismatch.
     if (!SymEnumSymbols(GetCurrentProcess(), collector_ctx.base_address, nullptr,
-        reinterpret_cast<PSYM_ENUMERATESYMBOLS_CALLBACK>(callback), &collector_ctx)) {
+        +callback, &collector_ctx)) {
         throw std::runtime_error("Failed to enumerate symbols from PDB.");
     }
 

@@ -2,13 +2,19 @@
 
 **Windows PE binary obfuscation tool** for research and software protection.
 
-ObfuGuard transforms compiled **64-bit** Portable Executable files at the machine-code level. It increases reverse-engineering cost while aiming to preserve program behavior. It needs a matching **PDB** for function discovery.
+ObfuGuard transforms compiled **64-bit** Portable Executable files at the machine-code level. It increases reverse-engineering cost while aiming to preserve program behavior.
+
+What separates it from a plain code mover is that it refuses to produce a binary it cannot keep **exception-safe**. Relocating compiled code silently invalidates the x64 unwind data that `.pdata` describes; ObfuGuard classifies every function's `UNWIND_INFO` first, skips what cannot be honoured at a new address, and rebuilds the exception directory so each relocated body keeps its own `RUNTIME_FUNCTION`.
+
+A matching **PDB** is preferred — it supplies function names, which the blacklist matches on. Without one, function boundaries are read from the exception directory instead, so a binary that ships no PDB can still be processed.
 
 | | |
 |---|---|
 | **Version** | 4.2.0 |
 | **License** | MIT |
-| **Platform** | Windows x64 (MSVC v143 / VS 2022) |
+| **Target** | Windows PE32+ (x64) |
+| **Build** | Windows (MSVC v143 / VS 2022) **and Linux** (g++/clang + CMake). See [Installation](docs/installation.md). |
+| **Linux caveat** | PDB reading needs DbgHelp, so off Windows function bounds come from the exception directory instead and names are synthetic — which makes the name blacklist inert there. The four structural gates do not use names and are unaffected. |
 | **Author** | [sondt99](https://github.com/sondt99) |
 
 ---
@@ -71,6 +77,15 @@ Output: `x64\Release\ObfuGuard.exe` (plus dependency DLLs from vcpkg app-local c
 
 Full steps: [docs/installation.md](docs/installation.md).
 
+### Prebuilt binaries
+
+Build output is **not committed**. Each tagged release carries a
+`ObfuGuard-<tag>-win-x64.zip` (tool + runtime DLLs + `blacklist_default.txt`)
+and a `SHA256SUMS.txt`, produced by
+[`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+> **Releases** → pick a tag → download the zip → verify the checksum.
+
 ---
 
 ## Quick start
@@ -129,7 +144,7 @@ Detailed walkthrough: [docs/user-guide.md](docs/user-guide.md).
 
 1. Discover and filter functions.  
 2. Disassemble with Zydis; split basic blocks.  
-3. Shuffle blocks; build a **dispatcher** using a state in `eax`/`rax` and `pushf`/`popf`.  
+3. Shuffle the dispatcher compare order; build a **dispatcher** using a state in `eax`/`rax` and `pushfq`/`popfq`.  
 4. Relocate flattened code into a new **`.0Cff`** section; leave `jmp` stubs in `.text`.  
 5. Optionally encode entry-point metadata for research entry-point tricks.
 
@@ -142,6 +157,70 @@ Detailed walkthrough: [docs/user-guide.md](docs/user-guide.md).
 5. **One** LIEF layout build for the batch (performance).
 
 Technical detail: [docs/control-flow-flattening.md](docs/control-flow-flattening.md), [docs/junk-code-injection.md](docs/junk-code-injection.md).
+
+---
+
+## Safety gates
+
+Moving compiled code is only sound when nothing else still points at where it
+used to be. Before either engine touches the image, four structural gates run.
+None of them look at a function's name, so they work whether or not a PDB was
+available:
+
+| Gate | Rejects | Why |
+|------|---------|-----|
+| **Unwind** | functions whose `UNWIND_INFO` cannot be honored at the new address | the x64 unwinder resolves RIP through `.pdata`; code with no entry is treated as a *leaf*, so any exception or stack walk crossing it unwinds a frame that is not one |
+| **Inbound branch** | functions branched into at a **non-entry** address | only the entry keeps a trampoline/stub; MSVC `/OPT:ICF` folds identical tails, so a sibling function can jump into the middle of a body that is about to be overwritten |
+| **Indirect jump** | functions containing `jmp rax`, `jmp [table]` or a register tail call | the destination is computed at runtime from the original layout, and a `switch` table in `.rdata` still holds RVAs of blocks that are about to be filled with junk. Indirect `call` is allowed: it returns to the following instruction |
+| **Base relocation** | functions whose body contains a relocation site | the copy would keep preferred-base absolute addresses while the loader fixes up the original site, which is now junk. Measured across the test corpus: 2314 relocation sites, 1 inside executable code, **0 of 8781 functions rejected** — the gate is close to free |
+
+Consequences differ per mode, because they move code differently:
+
+- **Junk/trampoline** copies the body verbatim, so prolog-only unwind data stays
+  valid for the copy. Those functions stay eligible, and after the output is
+  written the exception directory is rebuilt so each relocated body gets its own
+  `RUNTIME_FUNCTION` entry.
+- **CFF** rewrites the instruction stream, so prolog unwind codes describe code
+  that no longer exists. No rewrite is possible, so those functions are skipped —
+  which is why CFF coverage is much lower than junk coverage.
+
+The CLI prints what was skipped and why. To disable the gates for research:
+
+```powershell
+$env:OBFUGUARD_UNWIND_POLICY = "permissive"
+```
+
+This restores the pre-gate behaviour and produces binaries that crash on any
+exception crossing a moved frame. See [CHANGELOG.md](CHANGELOG.md) for the
+measured coverage impact.
+
+### Repeating a run
+
+Both engines are random by design, so obfuscating the same input twice gives
+two different binaries. Every run prints the seed it used:
+
+```
+[seed] 17205349535359057394 (random; set OBFUGUARD_SEED to this value to repeat this run)
+```
+
+Setting that value back pins the output byte for byte:
+
+```powershell
+$env:OBFUGUARD_SEED = "17205349535359057394"   # or 0x... ; both parse
+```
+
+Useful for diffing two builds, for shipping a reproducible binary, and above
+all for turning "it crashed once" into a file somebody can open.
+
+The seed means the same thing on Linux and on Windows, and CI measures that
+rather than assuming it: both jobs obfuscate the same committed PE with the
+same seed and a third job fails the build if the hashes differ. Getting there
+took two fixes that nothing else would have found — `cfflattening` used
+`std::default_random_engine`, which is implementation-defined, and functions
+were ordered by size alone with an unstable `std::sort`, so the two toolchains
+relocated slightly different sets. `common/rng.h` is now `std::mt19937` with a
+bounded draw and a Fisher-Yates shuffle written out, because `std::shuffle` and
+`std::uniform_int_distribution` are not portable either.
 
 ---
 
@@ -170,7 +249,7 @@ ObfuGuard/
 │   ├── main.cpp               # CLI
 │   ├── constants.h
 │   ├── blacklist_default.txt
-│   ├── common/                # FunctionDiscovery, FunctionFilter, FunctionInfo
+│   ├── common/                # discovery, filtering, safety gates, .pdata rebuild
 │   ├── pe/                    # pe64 manual PE map + section create
 │   ├── pdbparser/             # DbgHelp PDB
 │   ├── obfuscatecff/          # CFF engine
@@ -212,9 +291,14 @@ Architecture: [docs/architecture.md](docs/architecture.md).
 ```powershell
 cd binary_test
 # Optional: $env:OBFUGUARD_EXE = "D:\path\to\ObfuGuard.exe"
-python auto_test.py      # run CFF + junk on suite
-python match_check.py    # compare stdout vs original
+powershell -File build_tests.ps1   # rebuild corpus from source (needs MSVC)
+python auto_test.py                # run CFF + junk on suite
+python match_check.py              # exit code + stdout + stderr vs original
+python verify_pe.py --suite        # unwind coverage + branch-target safety
 ```
+
+`match_check.py` proves behaviour on the paths it executes; `verify_pe.py`
+proves structure the behavioural check cannot see. Run both.
 
 Paths are repo-relative; override with `OBFUGUARD_EXE`. Details: [docs/testing.md](docs/testing.md).
 

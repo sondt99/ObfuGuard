@@ -1,6 +1,9 @@
-﻿#include "func2rva.h" 
+﻿// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "func2rva.h" 
 #include "../pe/pe.h" 
-#include "../pdbparser/pdbparser.h" 
+#include "../common/pdata_functions.h"
 
 #include <iostream>
 #include <iomanip>   
@@ -12,6 +15,8 @@
 #include <memory>    
 
 
+#include <cstdint>
+#include <string>
 namespace FuncToRVA { // Namespace for resolving functions to RVAs
 
     RVAResolver::RVAResolver(const std::string& pe_path) // Constructor of RVAResolver class, takes path to PE file (EXE/DLL)
@@ -54,33 +59,45 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
                 // Based on func2rva.cpp, assume that offset from PDB is added to the RVA address of .text section
             }
 
+            resolved_functions_list_.clear();
+
+#if defined(_WIN32)
             pdb_parser_handle_ = std::make_unique<pdbparser>(pe_file_handle_.get());
             std::vector<pdbparser::sym_func> functions_from_pdb = pdb_parser_handle_->parse_functions();
 
             if (functions_from_pdb.empty()) {
                 std::cout << "Info: No functions found or parsed from PDB for file "
                     << pe_path_str_ << std::endl;
-             
             }
 
-            resolved_functions_list_.clear();
             for (const auto& pdb_func : functions_from_pdb) {
                 FunctionInfo info;
                 info.name = pdb_func.name;
-                info.pdb_offset = pdb_func.offset; 
-                info.size = pdb_func.size;        
+                info.pdb_offset = pdb_func.offset;
+                info.size = pdb_func.size;
 
                 if (has_text_section_for_reference_) {
                     info.rva = text_section_rva_ + pdb_func.offset;
                 }
                 else {
-         
                     std::cerr << "Warning: Cannot compute RVA for function '" << info.name
                         << "' because '.text' section was not found." << std::endl;
-                    info.rva = 0; 
+                    info.rva = 0;
                 }
                 resolved_functions_list_.push_back(info);
             }
+#else
+            // No DbgHelp here, so take the bounds from the exception directory.
+            // Same source FunctionDiscovery falls back to, so the interactive
+            // resolver and the engines agree on what a function is. Names are
+            // synthetic (sub_<rva>) and the RVA is authoritative rather than
+            // reconstructed from a .text-relative offset.
+            resolved_functions_list_ = ObfuGuard::functions_from_pdata(*pe_file_handle_);
+            if (resolved_functions_list_.empty()) {
+                std::cout << "Info: no functions found in the exception directory of "
+                    << pe_path_str_ << std::endl;
+            }
+#endif
             return true; 
         }
         catch (const std::exception& e) {
@@ -149,6 +166,12 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
             std::cout << "Select function by No. (enter 0 to cancel): ";
             std::cin >> choice;
 
+            if (std::cin.eof()) {
+                // clear() + ignore() at EOF immediately re-sets failbit, so the
+                // old recovery path looped forever on a closed stdin.
+                std::cerr << "\nInput stream closed; aborting selection." << std::endl;
+                return false;
+            }
             if (std::cin.fail()) {
                 std::cin.clear(); 
                 std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n'); 
@@ -204,7 +227,10 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
         std::string input_str;
         while (true) {
             std::cout << "Select functions by No. (comma-separated, e.g., '1,3,5' or enter 0 to cancel): ";
-            std::getline(std::cin, input_str);
+            if (!std::getline(std::cin, input_str)) {
+                std::cerr << "\nInput stream closed; aborting selection." << std::endl;
+                return false;
+            }
 
             if (input_str.empty()) {
                 std::cout << "Invalid input. Please enter numbers separated by commas." << std::endl;
