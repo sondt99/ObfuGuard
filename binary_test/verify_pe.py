@@ -1215,11 +1215,15 @@ def main() -> int:
     ap.add_argument("--quiet", action="store_true", help="only print failures")
     ap.add_argument("--allow-empty", action="store_true",
                     help="with --suite, succeed when no pairs are discovered")
+    ap.add_argument("--corpus", default="",
+                    help="directory of <name>/<name>.exe to scan instead of binary_test/ "
+                         "(the generated corpus lives in binary_test/generated)")
     ap.add_argument("--with-source", action="store_true", help="only test folders holding <name>/<name>.cpp, i.e. the ones build_tests.ps1 can rebuild. Use this in CI so the gate never runs against committed artifacts from an older build.")
     args = ap.parse_args()
 
     if args.suite:
-        pairs = list(discover_suite(Path(__file__).resolve().parent, args.with_source))
+        root = Path(args.corpus).resolve() if args.corpus else Path(__file__).resolve().parent
+        pairs = list(discover_suite(root, args.with_source))
         if not pairs:
             # A gate that passes having checked nothing is worse than no gate: a run
             # where obfuscation silently produced no output would go green.
