@@ -492,6 +492,20 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
 }
 
 // Create new section with name and initial size
+bool TrampolineInjector::in_primary_code_section(uint32_t rva) const {
+    if (!binary_ptr)
+        return false;
+    const uint64_t entry = binary_ptr->optional_header().addressof_entrypoint();
+    for (const LIEF::PE::Section& sec : binary_ptr->sections()) {
+        const uint64_t va = sec.virtual_address();
+        const uint64_t span = (std::max)(static_cast<uint64_t>(sec.virtual_size()),
+                                         static_cast<uint64_t>(sec.sizeof_raw_data()));
+        if (entry >= va && entry < va + span)
+            return rva >= va && rva < va + span;
+    }
+    return false;
+}
+
 bool TrampolineInjector::has_section(const std::string& section_name) const {
     if (!binary_ptr)
         return false;
@@ -955,7 +969,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     // can be injected these are the only thing that tells an operator whether
     // the binary is unsuitable, the budget is spent, or the tool is broken.
     std::size_t skip_relocate = 0, skip_empty = 0, skip_section = 0,
-                skip_final = 0, skip_trampoline = 0;
+                skip_final = 0, skip_trampoline = 0, skip_outside = 0;
     std::size_t not_attempted = 0;
     // A ceiling on how much code this will copy, so that an image with
     // thousands of eligible functions cannot be grown without bound. 64 MB of
@@ -992,6 +1006,26 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         item.rva = function_rvas[i];
         item.name = function_names[i];
         item.known_size = function_sizes.empty() ? 0 : function_sizes[i];
+
+        // Only bodies in the image's primary code section may move.
+        //
+        // Chaining a second junk pass over the first one's output used to
+        // relocate bodies the FIRST pass had placed -- installing trampolines
+        // into .log11, .init2 and .setm3 rather than .text, which is data the
+        // tool never meant to write. It was invisible until packing freed
+        // enough section budget for a second pass to get that far, and then
+        // only on Windows, where PDB discovery finds several times more
+        // functions than the .pdata fallback does.
+        //
+        // The entry point's section is the primary one by definition; naming
+        // ".text" would miss an image whose code section is called something
+        // else, and there is no shortage of those.
+        if (!in_primary_code_section(item.rva)) {
+            std::cerr << "  skip " << item.name
+                << ": its body is not in the primary code section" << std::endl;
+            ++skipped; ++skip_outside;
+            continue;
+        }
 
         uint64_t original_function_va = image_base + item.rva;
         if (!get_and_relocate_original_function_code(original_function_va, original_function_va,
@@ -1239,6 +1273,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         line(skip_section, "could not be given a section (PE section budget)");
         line(skip_final, "could not be relocated at their final address");
         line(skip_trampoline, "could not have a trampoline installed");
+        line(skip_outside, "are not in the primary code section (already relocated once?)");
         line(not_attempted, "were never attempted: the section budget ran out first");
         std::cerr << "  The input is unsuitable for this engine; the original "
                      "is unchanged and no output was written.\n";
@@ -1485,27 +1520,6 @@ bool TrampolineInjector::inject_trampoline_to_multiple_functions_smart(
     TrampolineInjector injector;
 
     if (!injector.load_pe(input_pe_path)) {
-        return false;
-    }
-
-    // Already our own junk output? Refuse.
-    //
-    // Before relocated bodies were packed, a second junk pass was refused by
-    // accident: the first pass had spent the section budget, so there was no
-    // room left. Packing removed that accident and the second pass went ahead
-    // -- relocating bodies the FIRST pass had placed, writing trampolines into
-    // sections that are not .text, and leaving two rebuilt exception tables to
-    // reconcile. CI caught it on armstrong_number, where the Windows build
-    // discovers far more functions through the PDB than the Linux build finds
-    // in .pdata, so the budget had never run out there to begin with.
-    //
-    // .0Pdata is the signature: pdata_builder writes the rebuilt exception
-    // directory into a section of that name, and nothing else does.
-    if (injector.has_section(ObfuGuard::PDATA_REBUILD_SECTION_NAME)) {
-        std::cerr << "Error: this image already carries " << ObfuGuard::PDATA_REBUILD_SECTION_NAME
-                  << ", so it is already junk-mode output. A second junk pass would "
-                     "relocate bodies the first pass placed and rebuild an exception "
-                     "directory that is already rebuilt. Refusing.\n";
         return false;
     }
 

@@ -741,6 +741,21 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 			}
 
 			memcpy(base + src, jmp_shell, sizeof(jmp_shell));
+
+			// Record the move. The relocated body's LENGTH is the sum of what
+			// was emitted, not func->size: flattening grows a function, and an
+			// entry sized from the original would describe a range that stops
+			// in the middle of the copy.
+			std::size_t emitted = 0;
+			for (const auto& inst : func->instructions)
+				emitted += inst.raw_bytes.size();
+
+			ObfuGuard::MovedFunction record;
+			record.old_rva = src;
+			record.new_rva = dst;
+			record.size = static_cast<uint32_t>(emitted);
+			record.name = func->name;
+			moved_.push_back(std::move(record));
 		}
 	}
 

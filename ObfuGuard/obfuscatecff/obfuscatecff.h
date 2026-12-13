@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <cstddef>
 #include <asmjit/asmjit.h>
+#include "../common/pdata_builder.h"
 class obfuscatecff {
 private:
     pe64* pe;
@@ -28,6 +29,7 @@ private:
     // Reset per instance in the constructor body.
     static int instruction_id;
     int function_iterator = 0;
+    std::vector<ObfuGuard::MovedFunction> moved_;
 
     static std::unordered_map<ZydisRegister_, asmjit::x86::Gp> lookupmap;
 
@@ -162,6 +164,9 @@ public:
     void run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point);
 
     uint32_t get_added_size() const;
+
+    // Every body this run relocated, for the exception-directory rebuild.
+    const std::vector<ObfuGuard::MovedFunction>& get_moved() const { return moved_; }
 
     // Functions that were not skipped (no jumptable) after analysis
     uint32_t get_flattened_function_count() const;
