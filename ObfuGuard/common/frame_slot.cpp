@@ -174,6 +174,24 @@ FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
             }
         }
 
+        // A direct call into this same function -- recursion -- is not rebased
+        // by the relocation, so the copy's call still lands on the ORIGINAL
+        // entry. That entry is a trampoline back to the copy, so it works, but
+        // it leaves the copy depending on bytes outside itself and the
+        // structural verifier is right to call it a copy that is not faithful.
+        // Refuse until the relocation rebases it. Found on `factorial`, the one
+        // self-recursive function among 74 programs' worth of candidates.
+        if (info.meta.category == ZYDIS_CATEGORY_CALL && visible >= 1 &&
+            insn.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            insn.operands[0].imm.is_relative) {
+            ZyanU64 target = 0;
+            if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&info, &insn.operands[0],
+                                                      func_rva + offset, &target)) &&
+                target >= func_rva && target < static_cast<ZyanU64>(func_rva) + func_size)
+                return refuse("contains a direct call into its own body, which the "
+                              "relocation does not rebase");
+        }
+
         if (!is_frame_adjust) {
             for (uint8_t i = 0; i < visible; ++i) {
                 const ZydisDecodedOperand& op = insn.operands[i];

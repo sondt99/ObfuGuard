@@ -92,6 +92,15 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
 
         report.eligible.reserve(candidates.size());
 
+        // Read once: the engine's behaviour must not change halfway through a run.
+        const bool frame_slot = (mode == EngineMode::ControlFlowFlattening) &&
+                                frame_slot_enabled();
+        if (frame_slot) {
+            std::cout << "  note: OBFUGUARD_CFF_FRAME=1 -- functions that can carry the "
+                         "dispatcher's state in their own frame are eligible for "
+                         "flattening.\n";
+        }
+
         for (const auto& fn : candidates) {
             std::string reason;
 
@@ -113,6 +122,21 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                         ++report.frame_slot_usable;
                         if (plan.fixup_offsets.empty())
                             ++report.frame_slot_no_fixups;
+
+                        // Admitted on the strength of the frame slot, but only
+                        // the subset that needs nothing adjusted. A function
+                        // with displacements reaching above the old frame needs
+                        // each of them moved with it, and that rewrite is not
+                        // written yet; letting those through would ship code
+                        // reading its own arguments 16 bytes off.
+                        if (frame_slot && plan.fixup_offsets.empty()) {
+                            --report.rejected_unwind;
+                            FunctionInfo admitted = fn;
+                            admitted.frame_slot_alloc = plan.alloc_size;
+                            admitted.frame_slot_prolog = plan.prolog_size;
+                            report.eligible.push_back(std::move(admitted));
+                            continue;
+                        }
                     }
                 }
                 add_sample(report, fn.name, reason);
@@ -240,8 +264,8 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
 
     if (report.frame_slot_usable > 0) {
         std::cout << "  note: " << report.frame_slot_usable
-                  << " of the rejected function(s) could carry the dispatcher's state "
-                     "in their own frame (" << report.frame_slot_no_fixups
+                  << " function(s) can carry the dispatcher's state in their own frame ("
+                  << report.frame_slot_no_fixups
                   << " with no displacement to adjust); see frame_slot.h\n";
     }
 
