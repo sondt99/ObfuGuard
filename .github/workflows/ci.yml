@@ -204,6 +204,34 @@ jobs:
         # must be refused, and a third pass is always refused.
         run: python3 binary_test/stress_chained.py ./build/ObfuGuard
 
+      - name: Many seeds, not only the one this run drew
+        # Every other gate judges one run of the obfuscator, and that run used
+        # one seed. Users who set nothing get a random 64-bit one, so "it works"
+        # is a claim about the seed space. A shuffle that is wrong one time in
+        # thirty passes thirty runs out of thirty-one and breaks the first
+        # binary a user tries.
+        #
+        # --inputs, not --corpus: binary_test/ holds 180 .exe files on a
+        # developer's disk and NONE in a fresh checkout -- they are build
+        # output, not tracked. The first version of this step pointed at that
+        # directory, found nothing, and failed saying so. The one PE this
+        # repository actually ships is the input here, and it is swept deeply
+        # instead of widely. The corpus-wide sweep belongs to the Windows job,
+        # which builds the corpus in the same run.
+        run: |
+          set -uo pipefail
+          python3 -m pip install --quiet capstone
+          python3 binary_test/sweep_seeds.py --tool ./build/ObfuGuard \
+            --inputs binary_exeption/test_no_pdb.exe --seeds 24
+        shell: bash
+
+      - name: The games' terminal interface, through a real pty
+        # The games pick their mode from isatty(stdin), so every gate that
+        # redirects stdin takes the deterministic branch and play_terminal --
+        # raw mode, the ANSI frame writer, the input decoder, the restore on
+        # the way out -- is never executed at all. A pty is the only way in.
+        run: python3 binary_test/selftest_terminal_games.py --build
+
       - name: Obfuscate a real PE from Linux
         # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this
         # exercises exactly the path Linux depends on: function bounds read from
@@ -396,6 +424,55 @@ jobs:
         working-directory: binary_test
         run: python verify_pe.py --suite --with-source
         shell: pwsh
+
+      - name: Many seeds, not only the one this run drew
+        # Same argument as the Linux job's sweep, with the stronger oracle:
+        # here the binaries can actually run, so each seed's output is compared
+        # against the original's exit code, stdout and stderr as well as being
+        # structurally verified. --with-source keeps it to the folders
+        # build_tests.ps1 just rebuilt.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        run: >
+          python binary_test/sweep_seeds.py
+          --tool x64\Release\ObfuGuard.exe
+          --corpus binary_test --with-source --seeds 3 --behaviour on
+        shell: pwsh
+
+      - name: Both engines chained over the whole corpus
+        # stress_chained.py answers this for ONE binary. Chaining is what people
+        # actually do, and the shapes that make it hard -- a jump table, a
+        # chained unwind range, a handler funclet, 900 tiny functions -- are
+        # spread across the corpus, not concentrated in that one. This is the
+        # job that has a corpus: it built it a few steps ago.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        run: >
+          python binary_test/chain_corpus.py
+          --tool x64\Release\ObfuGuard.exe
+          --corpus binary_test --with-source
+          --out "${{ runner.temp }}\chains" --seed 20261213
+        shell: pwsh
+
+      - name: The games' windows must still draw
+        # play_windowed() is the half of each game no redirected-stdin gate can
+        # reach: CreateWindowExW, a message loop, and StretchDIBits onto the
+        # window DC every frame. This opens the real window, posts keys at the
+        # real window procedure, and reads the pixels back off the window's own
+        # DC -- so an obfuscated binary that can no longer put a picture on
+        # screen fails here rather than passing everything.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        run: >
+          powershell -ExecutionPolicy Bypass -File binary_test/window_check.ps1
+          -Root binary_test -ShotDir "${{ github.workspace }}\shots"
+          -ReportPath "${{ github.workspace }}\shots\window_report.txt"
+        shell: pwsh
+
+      - name: Upload what the game windows drew
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-windows
+          path: shots
+          if-no-files-found: ignore
 
       - name: Self-obfuscation smoke test
         # Separate from the corpus gates: this one runs ObfuGuard on its own binary.

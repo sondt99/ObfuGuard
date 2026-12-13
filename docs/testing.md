@@ -45,7 +45,11 @@ binary_test/
 ├── stress_synthetic_pe.py      # legal PEs built to sit on the tool's limits
 ├── stress_chained.py           # obfuscate the tool's own output, both orders
 ├── selftest_determinism.py     # OBFUGUARD_SEED must pin the output
+├── sweep_seeds.py              # every gate again, under many different seeds
+├── chain_corpus.py             # both engines chained over the whole corpus
+├── selftest_terminal_games.py  # the games' terminal interface, through a pty
 ├── match_check.ps1             # the behavioural oracle with no Python installed
+├── window_check.ps1            # the games' windows must open and keep drawing
 ├── build_tests.ps1             # rebuild the corpus from source (MSVC)
 ├── input.txt                   # shared stdin, used when a program has no inputs/
 ├── exception_throw/
@@ -124,7 +128,7 @@ Each runs three ways, and the mode is chosen from whether stdin is a terminal be
 
 | | |
 |---|---|
-| stdin redirected | a scripted deterministic session, checksums on stdout, no window. This is what CI compares. |
+| stdin redirected | a scripted deterministic session, checksums on stdout, no window. This is what CI compares. Redirected means a pipe, a file **or the null device**: `_isatty()` answers "is this a character device", and `NUL` is one, so `game.exe < NUL` used to open a window and wait forever for a keystroke nothing could send. `stdin_is_tty()` asks `GetConsoleMode` instead, and both interface gates now check it. |
 | a terminal | play it: a real window on Windows, a real ANSI UI on Linux with no X11 and no curses |
 | `--selftest` / `--play` | force either |
 
@@ -337,6 +341,110 @@ CI deliberately does **not** pin a seed for the other suites: a fixed seed
 would stop them exploring. Reproducing a CI failure means copying the seed out
 of that run's log.
 
+### `sweep_seeds.py`
+
+Every other gate judges one run of the obfuscator, and that run used one seed.
+A user who does not set `OBFUGUARD_SEED` gets a random 64-bit one, so *"the tool
+works"* is a claim about the whole seed space, not about the seed CI happened to
+draw. A shuffle that is wrong one time in thirty passes thirty runs out of
+thirty-one and breaks a user's binary the first time they try it.
+
+This re-runs the structural verifier — and, where the binaries can execute, the
+behavioural oracle — over the whole corpus once per seed.
+
+```bash
+python3 sweep_seeds.py --tool ./build/ObfuGuard --corpus binary_test --seeds 32
+python3 sweep_seeds.py --seed-list 16294208416658607535 --only game_tetris
+```
+
+Seeds come from splitmix64 over the index, so `--seeds 16` means the same
+sixteen 64-bit values on every host and a failure reproduces from its index
+alone; feeding `0,1,2,…` straight in would be reproducible too, but every seed
+would sit in the bottom few bits of a space users draw from uniformly.
+
+The sweep also sees a property no single-seed run can. Each output's digest is
+recorded per seed, and an engine whose digests never move is an engine that
+ignores the seed: it emits the same pattern for every user, which is the one
+thing an obfuscator must not do. Per-program invariance is legitimate — a
+program with nothing worth transforming has nothing to vary — so only a whole
+engine that never moves is a failure.
+
+Which corpus a host sweeps is not the same question on both. `binary_test/`
+holds 180 `.exe` files on a developer's disk and **none at all in a fresh
+checkout** — they are build output, not tracked — so the Linux job sweeps the
+one PE this repository ships, deeply (24 seeds), via `--inputs`. The
+corpus-wide sweep belongs to the Windows job, which builds the corpus a few
+steps earlier in the same run.
+
+Each (seed, program) pair works in its own directory, with the input hardlinked
+rather than copied: the corpus's PDBs alone are 400 MB, and 32 seeds of copies
+would be 13 GB of writes to measure nothing.
+
+### `chain_corpus.py`
+
+`stress_chained.py` proves a chained pass is *structurally* sound, over one
+binary, pairwise. What had never happened is **running** the result. A binary
+that survives cff and then junk has had its code moved twice, its exception
+directory rebuilt twice and its section table filled twice, and whether it
+still behaves like the program the compiler produced is a different question
+from whether each step was sound.
+
+```bash
+python3 chain_corpus.py --tool ./build/ObfuGuard --corpus corpus --out /tmp/chains
+```
+
+It writes the chained corpus laid out as a corpus of its own — `<name>/<name>.exe`
+beside the chained result, named for the engine that ran last — so
+`match_check.ps1` can run it on a Windows host knowing nothing about chaining.
+
+Measured over the 74 programs, both working orders, seed pinned:
+
+| | chained | refused | unsound | behaviour on Windows |
+|---|---|---|---|---|
+| `cff` → `junk` | 74 | 0 | 0 | **75 match / 0 mismatch** |
+| `junk` → `cff` | 74 | 0 | 0 | **75 match / 0 mismatch** |
+
+### `selftest_terminal_games.py`
+
+The games pick their mode from `isatty(stdin)`. Every gate that has ever run
+them redirected stdin, so every gate took the deterministic self-test branch,
+and the interactive half — raw mode, the ANSI frame writer, the input decoder,
+the terminal restore on the way out — has never once been executed. A pty is
+the only way in.
+
+```bash
+python3 selftest_terminal_games.py --build
+```
+
+Per game it asserts that frames arrive and keep arriving, that the picture
+changes while it runs (a frozen frame is a hang that draws), that `q` is
+honoured and the process exits 0, and that the cursor is shown again on the way
+out so the terminal is usable afterwards. Verified by mutation: pointed at
+programs that draw nothing, all four assertions fire.
+
+### `window_check.ps1`
+
+The Windows counterpart, and the half of each game no redirected-stdin gate can
+reach: `CreateWindowExW`, a message loop, and `StretchDIBits` straight onto the
+window DC every frame. A binary whose code has been moved can pass every
+structural check and still fail to put a picture on screen.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File window_check.ps1 -Root binary_test -ShotDir shots
+```
+
+It finds the window by its registered class, **not** by `MainWindowHandle` —
+these are console programs that also open a window, and that handle is the
+console's; using it captures a console window and reports a blank game. Then it
+posts keys at the real window procedure and reads pixels back **off the window's
+own DC**, not off the screen: on a headless VM the monitor reads back black, and
+a blanked monitor and a dead renderer look identical through `CopyFromScreen`.
+
+Requirements per binary: the window exists with the class and title the source
+names, more than one colour in it, pixels that change between grabs, and
+`WM_CLOSE` honoured with exit 0. Verified by mutation: a corpus program wearing
+a game's name fails on "the process exited before showing one".
+
 ### `match_check.ps1`
 
 The behavioural oracle on a machine with no Python. Same comparison as
@@ -507,8 +615,8 @@ Exit code is 0 only when every check passes.
 | `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
 | `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
-| `linux-build` | Linux | ~1 min warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, and produces structurally sound output for a PE that ships no PDB |
-| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 74 corpus programs build, both engines run over all of them, and both gates judge that output |
+| `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, and drives all three games through a real pty |
+| `build` | Windows | ~8 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 74 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, both engines are chained over the whole corpus, and all three games open a real window that is still drawing |
 
 Neither job can run a Windows PE that Linux produced. That is the one question
 CI does not answer, and `match_check.ps1` on a Windows VM is how it gets

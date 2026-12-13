@@ -42,7 +42,6 @@
 #define _UNICODE
 #endif
 #include <windows.h>
-#include <io.h>
 // build_tests.ps1 links with no explicit libraries, and neither user32 nor
 // gdi32 is among the CRT's defaults for a console application. Without these
 // the games compile and fail at link, so the request travels with the code
@@ -176,9 +175,21 @@ public:
     virtual void report() const {}                // extra lines after the run
 };
 
+// Is standard input a terminal a person is typing at? Everything else -- a
+// pipe, a file, the null device -- means a harness is driving, and the game
+// must take the deterministic branch.
 inline bool stdin_is_tty() {
 #if defined(_WIN32)
-    return _isatty(_fileno(stdin)) != 0;
+    // NOT _isatty: on Windows that answers "is this a character device", and
+    // NUL is one. `game.exe < NUL` -- the ordinary way to say "no input",
+    // and what `< /dev/null` becomes on this platform -- therefore opened a
+    // window and waited forever for a keystroke that nothing could send.
+    // GetConsoleMode succeeds only for a real console input buffer, which is
+    // the question actually being asked.
+    const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    return in != nullptr && in != INVALID_HANDLE_VALUE &&
+           GetConsoleMode(in, &mode) != 0;
 #else
     return isatty(STDIN_FILENO) != 0;
 #endif
