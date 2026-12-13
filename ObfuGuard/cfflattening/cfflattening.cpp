@@ -6,6 +6,7 @@
 #include "../common/byte_access.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -86,15 +87,78 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		// imm8, so neither instruction changes length and no unwind-code offset
 		// moves.
 		bool widened_sub = false;
-		for (auto& inst : func->instructions) {
+		std::size_t sub_index = 0;
+		for (std::size_t ix = 0; ix < func->instructions.size(); ++ix) {
+			auto& inst = func->instructions[ix];
 			auto& b = inst.raw_bytes;
 			if (b.size() != 4 || b[0] != 0x48 || b[1] != 0x83 || b[3] != slot)
 				continue;
-			if (b[2] == 0xEC) { b[3] = static_cast<uint8_t>(slot + kFrameSlotBytes); inst.reload(); widened_sub = true; }
+			if (b[2] == 0xEC) {
+				b[3] = static_cast<uint8_t>(slot + kFrameSlotBytes); inst.reload();
+				widened_sub = true; sub_index = ix;
+			}
 			else if (b[2] == 0xC4) { b[3] = static_cast<uint8_t>(slot + kFrameSlotBytes); inst.reload(); }
 		}
 		if (!widened_sub)
 			return false;
+
+		// Displacements that reach ABOVE the old frame move with it.
+		//
+		// Everything the function addresses inside its own frame keeps the
+		// displacement it had: the 16 new bytes went on at the TOP, at
+		// [rsp+N], which was below RSP before and belonged to nobody. What is
+		// above the frame -- stack arguments past the fourth, the return
+		// address -- is now 16 bytes further away, and each of those operands
+		// has to say so.
+		//
+		// plan_frame_slot() has already established that every one of them
+		// still fits its current encoding, so no instruction changes length
+		// and no unwind-code offset moves.
+		// Only AFTER the `sub rsp`. Before it, rsp still points where the
+		// caller left it, and MSVC spills its register parameters into the
+		// caller's home space there -- `mov [rsp+8], rcx` and friends, whose
+		// displacements are 8, 16, 24, 32 and therefore above a small frame's
+		// N. Those addresses do not move, because the entry rsp does not move;
+		// adding 16 to them sends every spilled parameter 16 bytes wide, and
+		// rewrites bytes inside the prologue, which must stay identical.
+		//
+		// append_text hung for exactly this reason, on a Windows run where
+		// every structural check passed: 76 of 77 matched and one looped
+		// forever on a parameter it had written to the wrong slot.
+		for (std::size_t ix = sub_index + 1; ix < func->instructions.size(); ++ix) {
+			auto& inst = func->instructions[ix];
+			const ZydisDecodedInstruction& info = inst.zyinstr.info;
+			for (uint8_t oi = 0; oi < info.operand_count_visible; ++oi) {
+				const ZydisDecodedOperand& op = inst.zyinstr.operands[oi];
+				if (op.type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
+				if (op.mem.base != ZYDIS_REGISTER_RSP) continue;
+				if (!op.mem.disp.has_displacement) continue;
+				if (op.mem.disp.value < static_cast<int64_t>(slot)) continue;
+
+				const uint8_t at = info.raw.disp.offset;
+				const uint8_t bits = info.raw.disp.size;
+				if (bits == 0 || at == 0) return false;
+				if (bits == 8) {
+					if (static_cast<std::size_t>(at) >= inst.raw_bytes.size()) return false;
+					const int32_t v = static_cast<int8_t>(inst.raw_bytes[at]) +
+					                  static_cast<int32_t>(kFrameSlotBytes);
+					if (v < -128 || v > 127) return false;
+					inst.raw_bytes[at] = static_cast<uint8_t>(static_cast<int8_t>(v));
+				}
+				else if (bits == 32) {
+					if (static_cast<std::size_t>(at) + 4 > inst.raw_bytes.size()) return false;
+					int32_t v = 0;
+					std::memcpy(&v, inst.raw_bytes.data() + at, sizeof(v));
+					v += static_cast<int32_t>(kFrameSlotBytes);
+					std::memcpy(inst.raw_bytes.data() + at, &v, sizeof(v));
+				}
+				else {
+					return false;   // 16-bit displacement: not a shape we emit
+				}
+				inst.reload();
+				break;              // one rsp-relative memory operand per instruction
+			}
+		}
 
 		kept_prologue.assign(func->instructions.begin(),
 		                     func->instructions.begin() + static_cast<std::ptrdiff_t>(count));

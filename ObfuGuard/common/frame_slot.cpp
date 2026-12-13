@@ -102,7 +102,15 @@ bool frame_slot_enabled() {
     const char* raw = std::getenv("OBFUGUARD_CFF_FRAME");
     const std::string text = raw ? std::string(raw) : std::string();
 #endif
-    return text == "1" || text == "true" || text == "yes" || text == "on";
+    // On by default. Off with OBFUGUARD_CFF_FRAME=0.
+    //
+    // It was opt-in while it was unproven, which was the right way round: a
+    // frame described wrongly does not fail in a test run, it fails the first
+    // time a customer's binary throws. What changed is the evidence -- see the
+    // table in frame_slot.h -- and leaving it off by default now would mean
+    // shipping an engine that flattens 4 functions out of 416 when it can
+    // safely flatten 250.
+    return !(text == "0" || text == "false" || text == "no" || text == "off");
 }
 
 FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
@@ -260,11 +268,19 @@ FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
                     op.mem.base == ZYDIS_REGISTER_RSP && op.mem.disp.has_displacement) {
                     const int64_t disp = op.mem.disp.value;
                     if (disp >= static_cast<int64_t>(alloc_size)) {
-                        // Reaches above the old frame -- a stack argument or the
-                        // return address -- so it moves with the frame.
+                        // Reaches ABOVE the old frame -- a stack argument, or
+                        // the return address -- so it moves with the frame and
+                        // the displacement moves with it.
+                        //
+                        // Only a widening that would need a longer encoding is
+                        // refused: that would change the instruction's length,
+                        // and if it sat in the prologue every unwind-code
+                        // offset after it would be wrong.
                         if (disp >= -128 && disp <= 127 &&
                             !(disp + kSlotBytes >= -128 && disp + kSlotBytes <= 127))
                             return refuse("a displacement would need a wider encoding");
+                        if (info.raw.disp.size == 0)
+                            return refuse("a displacement with no encoded field");
                         plan.fixup_offsets.push_back(offset);
                     }
                 }

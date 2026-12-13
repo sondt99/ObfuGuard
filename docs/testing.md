@@ -341,6 +341,40 @@ CI deliberately does **not** pin a seed for the other suites: a fixed seed
 would stop them exploring. Reproducing a CI failure means copying the seed out
 of that run's log.
 
+### `cff_unwind/` and the frame-slot engine
+
+`binary_test/cff_unwind/` was written before the engine it exists to judge, and
+that order was the point: an oracle written afterwards gets tuned until it
+passes. It drives exceptions and stack walks through relocated frames, counting
+destructors per frame — a frame unwound incorrectly does not run them, so it
+changes a printed number instead of crashing some of the time on some machines.
+
+What it guards: control-flow flattening used to refuse any function whose
+unwind data carries prolog codes, which is 98% of a real image. The dispatcher
+kept its state with `push rax; pushfq`, which moves RSP while those codes
+insist the frame has not moved. It now keeps that state inside the frame the
+function already allocates, so RSP never moves at all.
+
+|  | flattened |
+|---|---|
+| `game_tetris`, 416 functions | 4 → **250** |
+| `big_objects`, 1998 functions | 15 → **1444** |
+
+On by default; `OBFUGUARD_CFF_FRAME=0` restores the old engine, and CI tests
+that way back rather than the default, which every other step already covers.
+
+Two defects on the way there, both invisible to every structural check and both
+found by running the binaries on Windows:
+
+- the allocation was widened in the instruction and not in the unwind code, so
+  every flattened frame was described 16 bytes from where it is. `verify_pe.py`
+  gained `check_frame_allocation` — decode the prologue, read the code, compare
+  two numbers — *before* the fix, so it could fail on the binary that hung.
+- displacements were rewritten across the whole function, including the
+  prologue, where MSVC spills register parameters into the caller's home space
+  at addresses that do not move. `append_text` looped forever on a parameter it
+  had written to the wrong slot.
+
 ### `sweep_seeds.py`
 
 Every other gate judges one run of the obfuscator, and that run used one seed.
