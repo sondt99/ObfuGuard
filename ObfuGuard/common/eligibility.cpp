@@ -2,6 +2,8 @@
 // Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "eligibility.h"
+
+#include "../constants.h"
 #include "branch_target_index.h"
 #include "reloc_index.h"
 
@@ -103,6 +105,23 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
+            // The junk engine copies a whole body or none of it, and its
+            // relocation scan is bounded by MAX_FUNC_SCAN_SIZE. Rejecting here
+            // rather than deep inside the injector matters for two reasons: the
+            // operator gets one counted line instead of one error per function,
+            // and -- because candidates are tried largest first and the section
+            // budget is finite -- a body that can never be moved no longer
+            // occupies a slot that a smaller one could have used.
+            if (mode == EngineMode::JunkTrampoline && fn.size > MAX_FUNC_SCAN_SIZE) {
+                ++report.rejected_oversize;
+                char buf[112];
+                std::snprintf(buf, sizeof(buf),
+                              "body is %u bytes, past the %u-byte relocation limit",
+                              fn.size, MAX_FUNC_SCAN_SIZE);
+                add_sample(report, fn.name, buf);
+                continue;
+            }
+
             // An indirect JMP resolves through the ORIGINAL layout: a switch
             // jump table in .rdata still holds RVAs of the blocks about to be
             // filled with junk, and a register tail call lands wherever the old
@@ -198,6 +217,11 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
     if (report.rejected_reloc > 0) {
         std::cout << "  - " << report.rejected_reloc
                   << " skipped: body contains a base relocation (absolute address)\n";
+    }
+    if (report.rejected_oversize > 0) {
+        std::cout << "  - " << report.rejected_oversize
+                  << " skipped: body larger than the " << MAX_FUNC_SCAN_SIZE
+                  << "-byte relocation limit\n";
     }
 
     for (const auto& sample : report.samples)

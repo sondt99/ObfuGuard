@@ -899,7 +899,8 @@ std::string TrampolineInjector::generate_unique_section_name(const std::string& 
 // Inject multiple functions with a single LIEF layout build (major speedup vs per-function rebuild)
 bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<uint32_t>& function_rvas,
     const std::vector<std::string>& function_names,
-    const std::vector<uint32_t>& function_sizes) {
+    const std::vector<uint32_t>& function_sizes,
+    uint32_t section_budget) {
     if (function_rvas.empty()) {
         std::cerr << "Error: No functions provided for injection." << std::endl;
         return false;
@@ -931,6 +932,12 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     std::vector<PendingInject> pending;
     std::size_t skipped = 0;
     std::size_t injected = 0;
+    // Tallied by reason, because "it failed" is not a diagnosis. When nothing
+    // can be injected these are the only thing that tells an operator whether
+    // the binary is unsuitable, the budget is spent, or the tool is broken.
+    std::size_t skip_relocate = 0, skip_empty = 0, skip_section = 0,
+                skip_final = 0, skip_trampoline = 0;
+    std::size_t not_attempted = 0;
     pending.reserve(function_rvas.size());
 
     // Phase 1: size each body and create all sections.
@@ -944,6 +951,15 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     // Using the function's own VA reproduces the original displacements exactly, so
     // Phase 1 can never fail for a reason Phase 3 would not also hit.
     for (size_t i = 0; i < function_rvas.size(); ++i) {
+        if (section_budget != 0 && pending.size() >= section_budget) {
+            // The budget counts sections actually created. Truncating the
+            // candidate list up front instead -- which is what this used to do
+            // -- spends a slot on every function that turns out to be
+            // unmovable, and since candidates arrive largest-first those are
+            // exactly the ones most likely to be refused.
+            not_attempted = function_rvas.size() - i;
+            break;
+        }
         PendingInject item;
         item.rva = function_rvas[i];
         item.name = function_names[i];
@@ -958,19 +974,19 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             // decode failure, a keystone error) used to kill a 70-function run over
             // one function. Dropping that function is the whole point of the gates.
             std::cerr << "  skip " << item.name << ": cannot relocate its body" << std::endl;
-            ++skipped;
+            ++skipped; ++skip_relocate;
             continue;
         }
         if (item.code_bytes.empty()) {
             std::cerr << "  skip " << item.name << ": relocated code is empty" << std::endl;
-            ++skipped;
+            ++skipped; ++skip_empty;
             continue;
         }
 
         if (!create_new_section(item.section_name, ObfuGuard::DEFAULT_SECTION_SIZE)) {
             std::cerr << "  skip " << item.name << ": could not create section "
                 << item.section_name << std::endl;
-            ++skipped;
+            ++skipped; ++skip_section;
             continue;
         }
 
@@ -984,7 +1000,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         if (!new_section_ptr) {
             std::cerr << "  skip " << item.name << ": could not find created section "
                 << item.section_name << std::endl;
-            ++skipped;
+            ++skipped; ++skip_section;
             continue;
         }
 
@@ -1053,7 +1069,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         if (!new_section_ptr) {
             std::cerr << "  skip " << item.name << ": lost section "
                 << item.section_name << " after layout build" << std::endl;
-            ++skipped;
+            ++skipped; ++skip_final;
             continue;
         }
 
@@ -1085,7 +1101,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
                 std::vector<uint8_t>(item.original_processed_size, 0xCC));
             std::cerr << "  skip " << item.name << ": cannot relocate at its final address"
                 << std::endl;
-            ++skipped;
+            ++skipped; ++skip_final;
             continue;
         }
 
@@ -1102,7 +1118,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
 
         if (!create_trampoline(original_function_va, new_function_base_va, item.original_processed_size)) {
             std::cerr << "  skip " << item.name << ": could not install trampoline" << std::endl;
-            ++skipped;
+            ++skipped; ++skip_trampoline;
             continue;
         }
         ++injected;
@@ -1120,7 +1136,19 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
                   << std::endl;
     }
     if (injected == 0) {
-        std::cerr << "Error: no function could be injected." << std::endl;
+        std::cerr << "Error: no function could be injected. Of "
+                  << function_rvas.size() << " candidate(s):\n";
+        auto line = [](std::size_t n, const char* why) {
+            if (n > 0) std::cerr << "  - " << n << ' ' << why << '\n';
+        };
+        line(skip_relocate, "could not have their body relocated");
+        line(skip_empty, "disassembled to nothing");
+        line(skip_section, "could not be given a section (PE section budget)");
+        line(skip_final, "could not be relocated at their final address");
+        line(skip_trampoline, "could not have a trampoline installed");
+        line(not_attempted, "were never attempted: the section budget ran out first");
+        std::cerr << "  The input is unsuitable for this engine; the original "
+                     "is unchanged and no output was written.\n";
         return false;
     }
 
@@ -1163,27 +1191,19 @@ bool TrampolineInjector::inject_multiple_function_trampolines_with_limit(
         return false;
     }
 
-    // Limit number of functions to inject
-    uint32_t functions_to_inject = std::min(planned_injections, max_injectable);
-    if (functions_to_inject < planned_injections) {
-        std::cout << "Note: Auto-limiting inject count from " << planned_injections
-            << " to " << functions_to_inject << " due to PE section budget.\n";
+    if (max_injectable < planned_injections) {
+        std::cout << "Note: at most " << max_injectable << " of " << planned_injections
+            << " function(s) can be injected; the PE section budget is "
+            << ObfuGuard::PE_MAX_SECTIONS << " sections.\n";
     }
 
-    /*std::cout << "Proceeding with injection of " << functions_to_inject << " function(s) out of "
-        << planned_injections << " requested." << std::endl;*/
-
-        // Create limited vector
-    std::vector<uint32_t> limited_rvas(function_rvas.begin(), function_rvas.begin() + functions_to_inject);
-    std::vector<std::string> limited_names(function_names.begin(), function_names.begin() + functions_to_inject);
-    std::vector<uint32_t> limited_sizes;
-    if (!function_sizes.empty()) {
-        limited_sizes.assign(function_sizes.begin(), function_sizes.begin() + functions_to_inject);
-    }
-
-    // Perform injection of qualified functions
+    // The whole candidate list travels, with the budget as a budget. Handing
+    // down a truncated list instead meant every unmovable function still cost a
+    // slot -- and since the list arrives largest-first, the unmovable ones are
+    // over-represented at the front.
     const std::size_t moved_before = moved_.size();
-    bool result = inject_multiple_function_trampolines(limited_rvas, limited_names, limited_sizes);
+    bool result = inject_multiple_function_trampolines(function_rvas, function_names,
+                                                      function_sizes, max_injectable);
 
     if (result) {
         // Report what was actually injected, not what was planned: individual
@@ -1267,7 +1287,9 @@ int JunkCodeManager::run_auto_injection_mode(const std::string& input_pe_path,
             actual_injected_count, function_sizes);
 
         if (!result) {
-            std::cerr << "Smart Auto-injection failed!\n";
+            // No bare "failed!" here: whatever refused has already said why, in
+            // the only place that knows. A second, contentless line on top of a
+            // real diagnosis is how an operator learns to ignore the output.
             return 1;
         }
 
