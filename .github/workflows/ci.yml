@@ -209,25 +209,20 @@ jobs:
         # one seed. Users who set nothing get a random 64-bit one, so "it works"
         # is a claim about the seed space. A shuffle that is wrong one time in
         # thirty passes thirty runs out of thirty-one and breaks the first
-        # binary a user tries. The corpus here is committed PEs used as INPUT,
-        # which is what binary_exeption/test_no_pdb.exe already is; the output
-        # being judged is this build's.
+        # binary a user tries.
+        #
+        # --inputs, not --corpus: binary_test/ holds 180 .exe files on a
+        # developer's disk and NONE in a fresh checkout -- they are build
+        # output, not tracked. The first version of this step pointed at that
+        # directory, found nothing, and failed saying so. The one PE this
+        # repository actually ships is the input here, and it is swept deeply
+        # instead of widely. The corpus-wide sweep belongs to the Windows job,
+        # which builds the corpus in the same run.
         run: |
           set -uo pipefail
           python3 -m pip install --quiet capstone
           python3 binary_test/sweep_seeds.py --tool ./build/ObfuGuard \
-            --corpus binary_test --seeds 6
-        shell: bash
-
-      - name: Both engines chained over the whole corpus
-        # stress_chained.py above answers this for ONE binary. Chaining is what
-        # people actually do, and the shapes that make it hard -- a jump table,
-        # a chained unwind range, a handler funclet, 900 tiny functions -- are
-        # spread across the corpus, not concentrated in the one seed binary.
-        run: |
-          set -uo pipefail
-          python3 binary_test/chain_corpus.py --tool ./build/ObfuGuard \
-            --corpus binary_test --out "$RUNNER_TEMP/chains" --seed 20261213
+            --inputs binary_exeption/test_no_pdb.exe --seeds 24
         shell: bash
 
       - name: The games' terminal interface, through a real pty
@@ -441,6 +436,20 @@ jobs:
           python binary_test/sweep_seeds.py
           --tool x64\Release\ObfuGuard.exe
           --corpus binary_test --with-source --seeds 3 --behaviour on
+        shell: pwsh
+
+      - name: Both engines chained over the whole corpus
+        # stress_chained.py answers this for ONE binary. Chaining is what people
+        # actually do, and the shapes that make it hard -- a jump table, a
+        # chained unwind range, a handler funclet, 900 tiny functions -- are
+        # spread across the corpus, not concentrated in that one. This is the
+        # job that has a corpus: it built it a few steps ago.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        run: >
+          python binary_test/chain_corpus.py
+          --tool x64\Release\ObfuGuard.exe
+          --corpus binary_test --with-source
+          --out "${{ runner.temp }}\chains" --seed 20261213
         shell: pwsh
 
       - name: The games' windows must still draw

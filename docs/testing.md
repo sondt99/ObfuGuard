@@ -369,6 +369,13 @@ thing an obfuscator must not do. Per-program invariance is legitimate — a
 program with nothing worth transforming has nothing to vary — so only a whole
 engine that never moves is a failure.
 
+Which corpus a host sweeps is not the same question on both. `binary_test/`
+holds 180 `.exe` files on a developer's disk and **none at all in a fresh
+checkout** — they are build output, not tracked — so the Linux job sweeps the
+one PE this repository ships, deeply (24 seeds), via `--inputs`. The
+corpus-wide sweep belongs to the Windows job, which builds the corpus a few
+steps earlier in the same run.
+
 Each (seed, program) pair works in its own directory, with the input hardlinked
 rather than copied: the corpus's PDBs alone are 400 MB, and 32 seeds of copies
 would be 13 GB of writes to measure nothing.
@@ -608,8 +615,8 @@ Exit code is 0 only when every check passes.
 | `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
 | `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
-| `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **6 different seeds** across the corpus, and drives all three games through a real pty |
-| `build` | Windows | ~7 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 74 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, and all three games open a real window that is still drawing |
+| `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, and drives all three games through a real pty |
+| `build` | Windows | ~8 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 74 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, both engines are chained over the whole corpus, and all three games open a real window that is still drawing |
 
 Neither job can run a Windows PE that Linux produced. That is the one question
 CI does not answer, and `match_check.ps1` on a Windows VM is how it gets
