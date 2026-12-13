@@ -222,6 +222,15 @@ relocated slightly different sets. `common/rng.h` is now `std::mt19937` with a
 bounded draw and a Fisher-Yates shuffle written out, because `std::shuffle` and
 `std::uniform_int_distribution` are not portable either.
 
+A seed that can be pinned is also a seed that can be *swept*. Every other gate
+judges one run, and that run used one seed, so "it works" was a claim about the
+seed space tested at a single point — and a user who sets nothing draws a
+random one. `binary_test/sweep_seeds.py` re-runs the gates once per seed:
+**32 seeds over all 74 programs and both engines on Linux, 4736 obfuscations,
+none failing**, every program's output distinct under all 32, and the same 32
+seeds checked again on Windows by running the binaries — **4800 comparisons of
+exit code, stdout and stderr, all matching**.
+
 ---
 
 ## Proof of concept
