@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "cfflattening.h"
+#include "../common/rng.h"
 #include "../common/byte_access.h"
 #include <algorithm>
 #include <cstdint>
@@ -148,8 +149,13 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	func->instructions.begin()->is_first_instruction = false;
 
 	// Shuffle only the dispatcher compare order — not which blocks get transitions
-	auto rng = std::default_random_engine{ std::random_device{}() };
-	std::shuffle(blocks.begin(), blocks.end(), rng);
+	//
+	// static, so the stream advances from one function to the next. A generator
+	// constructed here would be re-seeded on every call, which costs a
+	// random_device read per function and, once OBFUGUARD_SEED pins the seed,
+	// would deal every function the same permutation.
+	static ObfuGuard::Rng rng(ObfuGuard::RNG_SITE_CFF_SHUFFLE);
+	rng.shuffle(blocks.begin(), blocks.end());
 
 	// Dispatcher prologue
 	instruction_t push_rax{}; push_rax.load(func->func_id, x86_opcodes::PUSH_RAX);

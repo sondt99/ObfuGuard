@@ -25,7 +25,7 @@
 #include "../common/function_filter.h"
 
 // Constructor/Destructor
-TrampolineInjector::TrampolineInjector() : image_base(0), is_64_bit(false), rng_(std::random_device{}()) {
+TrampolineInjector::TrampolineInjector() : image_base(0), is_64_bit(false), rng_(ObfuGuard::RNG_SITE_JUNK) {
 }
 
 TrampolineInjector::~TrampolineInjector() {
@@ -614,7 +614,7 @@ std::string TrampolineInjector::get_random_junk_instruction() {
     };
 
     const auto& pool = is_64_bit ? junk_64bit : junk_32bit;
-    return pool[std::uniform_int_distribution<size_t>(0, pool.size() - 1)(rng_)];
+    return pool[rng_.bounded(static_cast<uint32_t>(pool.size()))];
 }
 
 // Fill remaining memory space with NOPs (no-operation)

@@ -102,6 +102,9 @@
     <ClCompile Include="common\pdata_builder.cpp">
       <Filter>Source Files\common</Filter>
     </ClCompile>
+    <ClCompile Include="common\rng.cpp">
+      <Filter>Source Files\common</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="constants.h">
@@ -135,6 +138,9 @@
       <Filter>Header Files\common</Filter>
     </ClInclude>
     <ClInclude Include="common\pdata_builder.h">
+      <Filter>Header Files\common</Filter>
+    </ClInclude>
+    <ClInclude Include="common\rng.h">
       <Filter>Header Files\common</Filter>
     </ClInclude>
     <ClInclude Include="pe\pe.h">

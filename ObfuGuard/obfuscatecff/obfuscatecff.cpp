@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "obfuscatecff.h"
+#include "../common/rng.h"
 #include "../common/byte_access.h"
 #include "../constants.h"
 #include <iostream>
@@ -712,8 +713,7 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 	auto* base = this->pe->get_buffer()->data();
 	const size_t image_size = this->pe->get_buffer()->size();
 
-	static std::mt19937 pad_rng{ std::random_device{}() };
-	std::uniform_int_distribution<int> pad_dist(1, 255);
+	static ObfuGuard::Rng pad_rng(ObfuGuard::RNG_SITE_CFF_PAD);
 
 	for (auto func = functions.begin(); func != functions.end(); ++func) {
 
@@ -737,7 +737,7 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 			ObfuGuard::store_le<int32_t>(&jmp_shell[1], static_cast<int32_t>(static_cast<int64_t>(dst) - static_cast<int64_t>(src) - sizeof(jmp_shell)));
 
 			for (uint32_t i = 5; i < func->size; ++i) {
-				base[src + i] = static_cast<uint8_t>(pad_dist(pad_rng));
+				base[src + i] = static_cast<uint8_t>(pad_rng.uniform(1, 255));
 			}
 
 			memcpy(base + src, jmp_shell, sizeof(jmp_shell));
