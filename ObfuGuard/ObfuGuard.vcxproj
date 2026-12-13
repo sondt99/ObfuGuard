@@ -166,6 +166,10 @@
     <ClCompile Include="common\pdata_builder.cpp" />
     <ClCompile Include="common\rng.cpp" />
     <ClCompile Include="common\frame_slot.cpp" />
+    <ClCompile Include="elf\elf_index.cpp" />
+    <ClCompile Include="elf\elf_writer.cpp" />
+    <ClCompile Include="elf\elf_junk.cpp" />
+    <ClCompile Include="elf\elf_cff.cpp" />
     <ClCompile Include="func2rva\func2rva.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="obfuscatecff\obfuscatecff.cpp" />
@@ -187,6 +191,10 @@
     <ClInclude Include="common\pdata_builder.h" />
     <ClInclude Include="common\rng.h" />
     <ClInclude Include="common\frame_slot.h" />
+    <ClInclude Include="elf\elf_index.h" />
+    <ClInclude Include="elf\elf_writer.h" />
+    <ClInclude Include="elf\elf_junk.h" />
+    <ClInclude Include="elf\elf_cff.h" />
     <ClInclude Include="cfflattening\cfflattening.h" />
     <ClInclude Include="func2rva\func2rva.h" />
     <ClInclude Include="obfuscatecff\obfuscatecff.h" />

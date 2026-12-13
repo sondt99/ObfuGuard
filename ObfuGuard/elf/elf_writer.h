@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ObfuGuard {
+
+// Gives an ELF image new executable memory without moving anything already in
+// it.
+//
+// The alternative was measured before this was written. LIEF will add an
+// executable section in three calls and the result runs -- but to make room
+// for one more program header it relocated the whole image: every section of
+// the test binary moved up by 0x1000, and the pointers in .data and .got were
+// rewritten to match. Correct, and the wrong foundation for an obfuscator,
+// because once every address may move, no check can tell a deliberate edit
+// from a mistaken one. The PE engines add a section header and leave the ones
+// already there alone; this is that bargain, kept on Linux.
+//
+// How the room is found, given that the program header table sits immediately
+// after the ELF header with mapped bytes behind it and cannot simply grow:
+// PT_NOTE describes build-id and ABI-tag data that nothing reads at run time,
+// and the kernel does not require it. One PT_NOTE entry is rewritten in place
+// into the PT_LOAD that maps the appended bytes. Nothing moves; one program
+// header changes meaning. The note SECTIONS are left untouched, so the data is
+// still there for anything reading the file rather than the image.
+//
+// The section header table and .shstrtab are not allocated at run time, so
+// they are rewritten at the end of the file to name the new section. That
+// changes no address either.
+class ElfWriter {
+public:
+    explicit ElfWriter(const std::string& path);
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+    [[nodiscard]] const std::string& error() const noexcept { return error_; }
+
+    // Appends `content` as a new mapped section and returns the virtual
+    // address it will live at, or 0 on failure.
+    //
+    // All of it shares one segment and is therefore readable and executable
+    // whatever the section says, but the section header still has to say what
+    // the bytes are: a verifier that disassembles everything marked
+    // executable will otherwise read an unwind search table as code and
+    // report its contents as wild branches.
+    uint64_t add_section(const std::string& name, const std::vector<uint8_t>& content,
+                         bool executable);
+
+    // Where the next section added would land. Content that has to name its
+    // own address -- an FDE's pcrel initial_location, a search table whose
+    // entries are relative to the table itself -- has to be built before it
+    // can be handed over, so it needs this first.
+    [[nodiscard]] uint64_t next_section_vaddr(uint64_t align = 16) const;
+
+    // Overwrites bytes already in the image, by virtual address. Used for the
+    // trampoline that replaces a body that moved.
+    bool patch(uint64_t vaddr, const std::vector<uint8_t>& bytes);
+
+    // True when [vaddr, vaddr+size) lies in the section holding the entry
+    // point. The PE engines learned to ask this the hard way; on ELF the
+    // first thing it keeps out is the PLT, whose single FDE covers a run of
+    // 16-byte stubs that callers jump into at every offset but the first.
+    [[nodiscard]] bool in_primary_code(uint64_t vaddr, uint64_t size) const;
+
+    // The section holding the entry point, as (address, bytes).
+    [[nodiscard]] bool primary_code(uint64_t& addr, std::vector<uint8_t>& bytes) const;
+
+    // True when this address falls inside something the image maps.
+    [[nodiscard]] bool is_mapped(uint64_t vaddr) const;
+
+    // Reads bytes back out of the image by virtual address.
+    [[nodiscard]] std::vector<uint8_t> read(uint64_t vaddr, uint64_t size) const;
+
+    // Points PT_GNU_EH_FRAME at a new .eh_frame_hdr. The unwinder reaches the
+    // search table through that header and nothing else, so a rebuilt table
+    // can live in appended memory instead of being squeezed into the old one.
+    bool retarget_eh_frame_hdr(uint64_t vaddr);
+
+    bool save(const std::string& path);
+
+    [[nodiscard]] uint64_t entry() const noexcept { return entry_; }
+    [[nodiscard]] uint64_t max_vaddr() const noexcept { return max_vaddr_; }
+
+private:
+    struct SectionRec {
+        std::string name;
+        uint32_t type = 0;
+        uint64_t flags = 0, addr = 0, offset = 0, size = 0, addralign = 0, entsize = 0;
+        uint32_t link = 0, info = 0;
+        [[nodiscard]] bool nobits() const { return type == 8; }   // SHT_NOBITS
+    };
+
+    bool parse();
+    [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
+
+    bool ok_ = false;
+    std::string error_;
+    std::vector<uint8_t> data_;
+    std::vector<SectionRec> sections_;
+    std::vector<uint8_t> appended_;     // new content, page-aligned after the file
+    uint64_t append_vaddr_ = 0;         // where appended_ will be mapped
+    uint64_t append_offset_ = 0;        // and where it starts in the file
+    uint64_t entry_ = 0;
+    uint64_t max_vaddr_ = 0;
+    uint64_t shstrndx_ = 0;
+    uint64_t new_eh_frame_hdr_ = 0;
+};
+
+} // namespace ObfuGuard
