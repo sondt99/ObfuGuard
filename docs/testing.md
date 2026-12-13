@@ -18,6 +18,8 @@ Two independent checks run over the corpus:
 | `stress_linux.py` | **Environment**: hostile paths, read-only output, truncated stdin, memory caps, concurrent runs | Anything about the PE itself |
 | `stress_synthetic_pe.py` | **Limits**: legal images sitting on boundaries the corpus never reaches | Whether ordinary binaries work |
 | `stress_chained.py` | **Reentrancy**: obfuscating output the tool itself produced | A single pass over a compiler-made PE |
+| `selftest_determinism.py` | **Reproducibility**: `OBFUGUARD_SEED` pins the output, and leaving it unset does not | Whether the output is *correct*, only whether it repeats |
+| `match_check.ps1` | **Behaviour, without Python**: the `match_check.py` oracle on a bare Windows box | Anything Windows cannot run |
 
 The structural check exists because the behavioural one is blind to the two
 defects that actually break obfuscated binaries in the field: relocated code
@@ -42,6 +44,8 @@ binary_test/
 ├── stress_linux.py             # hostile paths, output dirs, stdin, limits, races
 ├── stress_synthetic_pe.py      # legal PEs built to sit on the tool's limits
 ├── stress_chained.py           # obfuscate the tool's own output, both orders
+├── selftest_determinism.py     # OBFUGUARD_SEED must pin the output
+├── match_check.ps1             # the behavioural oracle with no Python installed
 ├── build_tests.ps1             # rebuild the corpus from source (MSVC)
 ├── input.txt                   # shared stdin, used when a program has no inputs/
 ├── exception_throw/
@@ -182,13 +186,14 @@ stops it starting at all.
 
 ### `stress_synthetic_pe.py`
 
-Thirteen legal PE32+ images built to order, each sitting on a limit the 63
+Fourteen legal PE32+ images built to order, each sitting on a limit the 63
 compiler-produced programs never approach, run through both engines. Runs on
 Windows too -- the limits live in shared code, so the answer must match.
 
 | Image | Why |
 |-------|-----|
 | no functions | an empty `.pdata` is not an error, just nothing to do |
+| **a function split by chained unwind** | one function described by two `RUNTIME_FUNCTION`s, the second chained to the first. Neither range may be touched: the function cannot move as one block, and moving half of it hangs the program. This is the regression for the bug the Windows VM found |
 | one function | the smallest input either engine can act on |
 | 2 000 / 20 000 functions | junk mode adds a section per function; `PE_MAX_SECTIONS` must hold |
 | 1-byte and 4-byte bodies | one byte short of a five-byte `jmp rel32` |
@@ -236,6 +241,56 @@ original: the question at each step is whether that step was sound, and
 `verify_pe.py`'s model is pairwise. The suite uses `binary_exeption/test_no_pdb.exe`
 plus up to two corpus binaries if they happen to be built, so it covers one
 shape on Linux CI and three on Windows.
+
+### `selftest_determinism.py`
+
+Both engines are random by design, so two runs over one input give two
+different binaries. `OBFUGUARD_SEED` pins the stream, and every run prints the
+seed it used so a failure can be replayed from its own log.
+
+Four properties, because three of them can hold while the feature is useless:
+
+| Property | What its absence would mean |
+|----------|-----------------------------|
+| same seed twice -> byte-identical | the seed is decorative |
+| two seeds -> different output | the seed never reaches that engine |
+| no seed -> still different | obfuscation stopped being random for everyone who does not set it |
+| a seed that is not a number -> a loud warning | the run looks repeatable and is not |
+
+```bash
+python3 selftest_determinism.py ./build/ObfuGuard
+```
+
+The seed means the same thing on both hosts: `common/rng.h` is `std::mt19937`
+with its own bounded draw and Fisher-Yates shuffle, because `std::shuffle`,
+`std::uniform_int_distribution` and `std::default_random_engine` are all
+implementation-defined and disagree between MSVC and libstdc++.
+
+CI deliberately does **not** pin a seed for the other suites: a fixed seed
+would stop them exploring. Reproducing a CI failure means copying the seed out
+of that run's log.
+
+### `match_check.ps1`
+
+The behavioural oracle on a machine with no Python. Same comparison as
+`match_check.py` -- exit code, stdout and stderr, byte for byte, over every
+input, with Windows crash codes named -- in PowerShell 5.1.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File match_check.ps1 `
+    -Root C:\corpus -SharedInput C:\corpus\input.txt
+```
+
+This exists because of an asymmetry that cost real bugs. Linux can build the
+tool and check the **structure** of its output, and cannot run a Windows PE at
+all. So Linux-built output had never been executed anywhere. Carrying it to a
+Windows VM and running this script found six corpus programs that hung or fell
+silent while passing every structural gate -- a function split across chained
+`.pdata` ranges, relocated half at a time. See the `function_split_by_chained_unwind`
+case in `stress_synthetic_pe.py` for the regression that now pins it.
+
+A run that compares nothing exits 1: a green report from a harness that found
+no binaries looks exactly like success.
 
 ### `create_ObfuGuard_obfu.py`
 
@@ -376,8 +431,13 @@ Exit code is 0 only when every check passes.
 |-----|--------|------|----------------|
 | `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **29** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
-| `linux-build` | Linux | ~1 min warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 13 boundary images, chains both engines over its own output, and produces structurally sound output for a PE that ships no PDB |
-| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 13 boundary images, chains passes over three binaries, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
+| `linux-build` | Linux | ~1 min warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, and produces structurally sound output for a PE that ships no PDB |
+| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
+
+Neither job can run a Windows PE that Linux produced. That is the one question
+CI does not answer, and `match_check.ps1` on a Windows VM is how it gets
+answered by hand; doing so once already found a defect every automated gate
+had passed.
 
 The split between the last two is deliberate. Linux can build the tool and
 check the *structure* of what it emits, but it cannot run a Windows PE, so it
