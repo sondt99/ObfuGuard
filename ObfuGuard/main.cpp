@@ -21,6 +21,7 @@
 #include "pe/pe.h"
 #include "pdbparser/pdbparser.h"
 #include "obfuscatecff/obfuscatecff.h"
+#include "elf/elf_index.h"
 #include "common/pdata_builder.h"
 #include "junkcode/junkcode.h"
 #include "func2rva/func2rva.h"
@@ -95,6 +96,31 @@ void print_menu() {
     }
 
     if (dos_header.e_magic != IMAGE_DOS_SIGNATURE) {
+        if (ObfuGuard::looks_like_elf64(file_path)) {
+            // Saying "Missing MZ signature" at a Linux binary is true and
+            // useless. Report what it IS, and what this build can do with it.
+            std::cerr << "This is an ELF64 image, not a PE.\n";
+            ObfuGuard::ElfIndex idx(file_path);
+            if (!idx.ok()) {
+                std::cerr << "  could not be analysed: " << idx.error() << "\n";
+            } else {
+                const std::size_t plain = idx.count(ObfuGuard::CfiClass::PlainCfi);
+                const std::size_t lsda = idx.count(ObfuGuard::CfiClass::HasLsda);
+                const std::size_t bad = idx.count(ObfuGuard::CfiClass::Malformed);
+                std::cerr << "  " << (idx.is_pie() ? "position-independent" : "fixed-base")
+                          << ", entry 0x" << std::hex << idx.entry() << std::dec << "\n"
+                          << "  " << idx.entries().size() << " FDE(s) in .eh_frame: "
+                          << plain << " plain CFI, " << lsda << " with a personality routine, "
+                          << bad << " malformed\n";
+                std::size_t inner = 0;
+                for (const auto& e : idx.entries())
+                    if (e.size && idx.has_inner_entry(e.start, e.size)) ++inner;
+                std::cerr << "  " << inner << " contain another described range inside them\n";
+            }
+            std::cerr << "  No ELF engine is implemented yet: the analysis above is what "
+                         "exists so far. Nothing was written.\n";
+            return false;
+        }
         std::cerr << "Error [DetectPE]: Not a valid PE file (Missing MZ signature): " << file_path << std::endl;
         return false;
     }
@@ -150,7 +176,11 @@ void print_menu() {
 [[nodiscard]] bool get_valid_pe_file_path(const std::string& prompt, std::string& path, bool& is_64_bit) {
     if (!get_file_input(prompt, path)) return false;
     if (!detect_pe_architecture(path, is_64_bit)) {
-        std::cerr << "Failed to determine PE architecture for " << path << ".\n";
+        // The ELF path has already said what the file is and what this build
+        // can do with it; repeating "failed to determine PE architecture"
+        // after that reads as a second, unrelated failure.
+        if (!ObfuGuard::looks_like_elf64(path))
+            std::cerr << "Failed to determine PE architecture for " << path << ".\n";
         return false;
     }
     return true;

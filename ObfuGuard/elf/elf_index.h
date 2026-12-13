@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ObfuGuard {
+
+// The Linux side of the same question the PE engines ask: which function
+// bodies can be moved without lying to the unwinder?
+//
+// The answer differs in a way worth stating, because it decides how much of
+// the PE design carries over. On x64 Windows, UNWIND_INFO describes a prologue
+// with opcodes at fixed offsets, a handler's scope table holds RVAs of the
+// ORIGINAL body, and a chained entry points at another RUNTIME_FUNCTION by
+// RVA -- which is why 19% of that corpus carries a handler the engines must
+// refuse outright and 15% is chained.
+//
+// DWARF CFI is position-independent by construction. Every rule in an FDE is
+// an offset from the function's start, and the call-site table in an LSDA is
+// too. Moving a body and re-pointing its FDE's initial_location keeps the
+// description correct. Measured over 200 generated Linux binaries: 119805 of
+// 120063 FDEs (99.8%) carry plain CFI with no handler at all.
+//
+// What replaces that difficulty: .eh_frame_hdr holds a sorted binary-search
+// table the unwinder depends on, pointers are DW_EH_PE-encoded rather than
+// plain RVAs, and a PIE's .rela.dyn carries R_X86_64_RELATIVE entries that may
+// point into a body being moved.
+
+enum class CfiClass : uint8_t {
+    PlainCfi = 0,   // rules only: the copy is described by the same FDE
+    HasLsda,        // a personality routine and a call-site table come with it
+    Malformed,      // unreadable: fail closed
+};
+
+[[nodiscard]] const char* to_string(CfiClass c) noexcept;
+
+struct FdeEntry {
+    uint64_t start = 0;        // virtual address of the function
+    uint64_t size = 0;         // address_range from the FDE
+    uint64_t fde_offset = 0;   // file offset of the FDE itself
+    uint64_t cie_offset = 0;
+    CfiClass cls = CfiClass::Malformed;
+};
+
+// Everything the engines need to know about one ELF64 image, read-only.
+class ElfIndex {
+public:
+    explicit ElfIndex(const std::string& path);
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+    [[nodiscard]] const std::string& error() const noexcept { return error_; }
+    [[nodiscard]] bool is_pie() const noexcept { return pie_; }
+    [[nodiscard]] uint64_t entry() const noexcept { return entry_; }
+    [[nodiscard]] const std::vector<FdeEntry>& entries() const noexcept { return fdes_; }
+
+    // The FDE whose range starts exactly at this address, or nullptr.
+    [[nodiscard]] const FdeEntry* find(uint64_t addr) const;
+
+    // True when some other FDE starts strictly inside [addr, addr+size).
+    // The analogue of UnwindIndex::has_inner_entry: a body that contains
+    // another described range cannot be moved as one piece.
+    [[nodiscard]] bool has_inner_entry(uint64_t addr, uint64_t size) const;
+
+    [[nodiscard]] std::size_t count(CfiClass c) const;
+
+private:
+    bool ok_ = false;
+    bool pie_ = false;
+    uint64_t entry_ = 0;
+    std::string error_;
+    std::vector<FdeEntry> fdes_;
+};
+
+// Reads the first bytes of a file and says whether it is an ELF64 image. Used
+// by main() to pick an engine rather than reporting "Missing MZ signature" at
+// a Linux binary, which is true and useless.
+[[nodiscard]] bool looks_like_elf64(const std::string& path);
+
+} // namespace ObfuGuard

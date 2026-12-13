@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "elf_index.h"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+
+namespace ObfuGuard {
+namespace {
+
+// ELF64 header and section header, by the spec rather than by <elf.h>, so this
+// compiles the same on a host that has no ELF headers at all -- which is the
+// Windows build.
+#pragma pack(push, 1)
+struct Elf64Header {
+    uint8_t  ident[16];
+    uint16_t type;
+    uint16_t machine;
+    uint32_t version;
+    uint64_t entry;
+    uint64_t phoff;
+    uint64_t shoff;
+    uint32_t flags;
+    uint16_t ehsize;
+    uint16_t phentsize;
+    uint16_t phnum;
+    uint16_t shentsize;
+    uint16_t shnum;
+    uint16_t shstrndx;
+};
+struct Elf64Section {
+    uint32_t name;
+    uint32_t type;
+    uint64_t flags;
+    uint64_t addr;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t link;
+    uint32_t info;
+    uint64_t addralign;
+    uint64_t entsize;
+};
+#pragma pack(pop)
+
+constexpr uint16_t ET_DYN = 3;
+constexpr uint16_t EM_X86_64 = 62;
+
+// DW_EH_PE pointer encodings, the subset GCC and clang actually emit.
+constexpr uint8_t DW_EH_PE_omit    = 0xFF;
+constexpr uint8_t DW_EH_PE_uleb128 = 0x01;
+constexpr uint8_t DW_EH_PE_udata2  = 0x02;
+constexpr uint8_t DW_EH_PE_udata4  = 0x03;
+constexpr uint8_t DW_EH_PE_udata8  = 0x04;
+constexpr uint8_t DW_EH_PE_sleb128 = 0x09;
+constexpr uint8_t DW_EH_PE_sdata2  = 0x0A;
+constexpr uint8_t DW_EH_PE_sdata4  = 0x0B;
+constexpr uint8_t DW_EH_PE_sdata8  = 0x0C;
+constexpr uint8_t DW_EH_PE_pcrel   = 0x10;
+
+class Reader {
+public:
+    Reader(const uint8_t* p, std::size_t n) : p_(p), n_(n) {}
+    [[nodiscard]] bool left(std::size_t k) const { return at_ + k <= n_; }
+    [[nodiscard]] std::size_t at() const { return at_; }
+    void seek(std::size_t a) { at_ = a; }
+
+    template <typename T>
+    bool read(T& out) {
+        if (!left(sizeof(T))) return false;
+        std::memcpy(&out, p_ + at_, sizeof(T));
+        at_ += sizeof(T);
+        return true;
+    }
+    bool byte(uint8_t& out) { return read(out); }
+
+    bool uleb(uint64_t& out) {
+        out = 0;
+        unsigned shift = 0;
+        for (;;) {
+            uint8_t b = 0;
+            if (!byte(b)) return false;
+            if (shift < 64) out |= static_cast<uint64_t>(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return true;
+            shift += 7;
+            if (shift > 70) return false;
+        }
+    }
+    bool sleb(int64_t& out) {
+        uint64_t v = 0;
+        unsigned shift = 0;
+        uint8_t b = 0;
+        do {
+            if (!byte(b)) return false;
+            if (shift < 64) v |= static_cast<uint64_t>(b & 0x7F) << shift;
+            shift += 7;
+            if (shift > 70) return false;
+        } while (b & 0x80);
+        if (shift < 64 && (b & 0x40)) v |= ~uint64_t{0} << shift;
+        out = static_cast<int64_t>(v);
+        return true;
+    }
+
+    // Decodes one DW_EH_PE-encoded pointer. `base` is the virtual address of
+    // the byte being read, needed for the pcrel forms -- which is how a
+    // position-independent image encodes nearly everything.
+    bool encoded(uint8_t enc, uint64_t base, uint64_t& out) {
+        if (enc == DW_EH_PE_omit) { out = 0; return true; }
+        const std::size_t here = at_;
+        uint64_t raw = 0;
+        int64_t sraw = 0;
+        bool is_signed = false;
+        switch (enc & 0x0F) {
+        case DW_EH_PE_uleb128: if (!uleb(raw)) return false; break;
+        case DW_EH_PE_sleb128: if (!sleb(sraw)) return false; is_signed = true; break;
+        case DW_EH_PE_udata2: { uint16_t v; if (!read(v)) return false; raw = v; break; }
+        case DW_EH_PE_udata4: { uint32_t v; if (!read(v)) return false; raw = v; break; }
+        case DW_EH_PE_udata8: { uint64_t v; if (!read(v)) return false; raw = v; break; }
+        case DW_EH_PE_sdata2: { int16_t v; if (!read(v)) return false; sraw = v; is_signed = true; break; }
+        case DW_EH_PE_sdata4: { int32_t v; if (!read(v)) return false; sraw = v; is_signed = true; break; }
+        case DW_EH_PE_sdata8: { int64_t v; if (!read(v)) return false; sraw = v; is_signed = true; break; }
+        case 0x00: { uint64_t v; if (!read(v)) return false; raw = v; break; }   // absptr
+        default: return false;
+        }
+        const uint64_t value = is_signed ? static_cast<uint64_t>(sraw) : raw;
+        out = ((enc & 0x70) == DW_EH_PE_pcrel) ? (base + here + value) : value;
+        return true;
+    }
+
+private:
+    const uint8_t* p_;
+    std::size_t n_;
+    std::size_t at_ = 0;
+};
+
+} // namespace
+
+const char* to_string(CfiClass c) noexcept {
+    switch (c) {
+    case CfiClass::PlainCfi: return "plain CFI (no handler)";
+    case CfiClass::HasLsda:  return "personality routine and LSDA";
+    default:                 return "malformed CFI";
+    }
+}
+
+bool looks_like_elf64(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    uint8_t magic[5] = {};
+    in.read(reinterpret_cast<char*>(magic), 5);
+    return in.gcount() == 5 && magic[0] == 0x7F && magic[1] == 'E' &&
+           magic[2] == 'L' && magic[3] == 'F' && magic[4] == 2;  // ELFCLASS64
+}
+
+ElfIndex::ElfIndex(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { error_ = "cannot open " + path; return; }
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+    if (buf.size() < sizeof(Elf64Header)) { error_ = "file is shorter than an ELF header"; return; }
+
+    Elf64Header eh{};
+    std::memcpy(&eh, buf.data(), sizeof(eh));
+    if (!(eh.ident[0] == 0x7F && eh.ident[1] == 'E' && eh.ident[2] == 'L' &&
+          eh.ident[3] == 'F' && eh.ident[4] == 2)) {
+        error_ = "not an ELF64 image";
+        return;
+    }
+    if (eh.machine != EM_X86_64) { error_ = "not x86-64"; return; }
+    pie_ = (eh.type == ET_DYN);
+    entry_ = eh.entry;
+
+    if (eh.shoff == 0 || eh.shnum == 0) { error_ = "no section headers"; return; }
+    const std::size_t sh_end = static_cast<std::size_t>(eh.shoff) +
+                               static_cast<std::size_t>(eh.shnum) * eh.shentsize;
+    if (sh_end > buf.size() || eh.shentsize < sizeof(Elf64Section)) {
+        error_ = "section table runs past the end of the file";
+        return;
+    }
+
+    auto section = [&](uint16_t i) {
+        Elf64Section s{};
+        std::memcpy(&s, buf.data() + eh.shoff + static_cast<std::size_t>(i) * eh.shentsize, sizeof(s));
+        return s;
+    };
+    if (eh.shstrndx >= eh.shnum) { error_ = "bad section-name index"; return; }
+    const Elf64Section shstr = section(eh.shstrndx);
+    if (shstr.offset + shstr.size > buf.size()) { error_ = "section names outside the file"; return; }
+    const char* names = reinterpret_cast<const char*>(buf.data() + shstr.offset);
+
+    Elf64Section ehframe{};
+    bool found = false;
+    for (uint16_t i = 0; i < eh.shnum; ++i) {
+        const Elf64Section s = section(i);
+        if (s.name >= shstr.size) continue;
+        if (std::strcmp(names + s.name, ".eh_frame") == 0) { ehframe = s; found = true; break; }
+    }
+    if (!found) {
+        // Not a failure: an image with no .eh_frame has nothing to invalidate,
+        // exactly as a PE with no exception directory has nothing.
+        ok_ = true;
+        return;
+    }
+    if (ehframe.offset + ehframe.size > buf.size()) {
+        error_ = ".eh_frame runs past the end of the file";
+        return;
+    }
+
+    Reader r(buf.data() + ehframe.offset, static_cast<std::size_t>(ehframe.size));
+    // Per CIE: the FDE pointer encoding, and whether an LSDA travels with it.
+    struct CieInfo { uint8_t fde_enc = 0x00; bool has_lsda = false; bool ok = false; };
+    std::vector<std::pair<std::size_t, CieInfo>> cies;
+
+    while (r.left(4)) {
+        const std::size_t entry_at = r.at();
+        uint32_t len32 = 0;
+        if (!r.read(len32)) break;
+        if (len32 == 0) break;                       // terminator
+        uint64_t len = len32;
+        if (len32 == 0xFFFFFFFFu) {                  // 64-bit DWARF
+            uint64_t l64 = 0;
+            if (!r.read(l64)) break;
+            len = l64;
+        }
+        const std::size_t body_at = r.at();
+        const std::size_t next = body_at + static_cast<std::size_t>(len);
+        if (next > static_cast<std::size_t>(ehframe.size)) break;
+
+        uint32_t id = 0;
+        if (!r.read(id)) break;
+
+        if (id == 0) {                                // CIE
+            CieInfo info;
+            uint8_t version = 0;
+            if (r.byte(version)) {
+                std::string aug;
+                uint8_t c = 0;
+                while (r.byte(c) && c != 0) aug.push_back(static_cast<char>(c));
+                uint64_t code_align = 0; int64_t data_align = 0; uint64_t ra = 0;
+                bool good = r.uleb(code_align) && r.sleb(data_align);
+                good = good && (version == 1 ? r.byte(reinterpret_cast<uint8_t&>(ra)) : r.uleb(ra));
+                if (good && !aug.empty() && aug[0] == 'z') {
+                    uint64_t aug_len = 0;
+                    if (r.uleb(aug_len)) {
+                        const std::size_t aug_end = r.at() + static_cast<std::size_t>(aug_len);
+                        for (std::size_t k = 1; k < aug.size(); ++k) {
+                            uint8_t enc = 0;
+                            if (aug[k] == 'R') { if (!r.byte(enc)) break; info.fde_enc = enc; }
+                            else if (aug[k] == 'L') { if (!r.byte(enc)) break; info.has_lsda = true; }
+                            else if (aug[k] == 'P') {
+                                uint8_t penc = 0; uint64_t dummy = 0;
+                                if (!r.byte(penc)) break;
+                                r.encoded(penc, ehframe.addr - ehframe.offset, dummy);
+                            }
+                        }
+                        r.seek(aug_end);
+                        info.ok = true;
+                    }
+                } else if (good) {
+                    info.ok = true;
+                }
+            }
+            cies.emplace_back(entry_at, info);
+        } else {
+            // FDE: `id` is how far back the CIE sits from the id field itself.
+            const std::size_t cie_at = body_at - id;
+            CieInfo info;
+            for (auto it = cies.rbegin(); it != cies.rend(); ++it) {
+                if (it->first == cie_at) { info = it->second; break; }
+            }
+            FdeEntry e;
+            e.fde_offset = ehframe.offset + entry_at;
+            e.cie_offset = ehframe.offset + cie_at;
+            // The virtual address of the byte we are about to read, which the
+            // pcrel encodings are relative to.
+            const uint64_t vbase = ehframe.addr - ehframe.offset;
+            uint64_t start = 0, range = 0;
+            const uint8_t enc = info.fde_enc;
+            const bool got = r.encoded(enc, vbase + ehframe.offset, start) &&
+                             r.encoded(static_cast<uint8_t>(enc & 0x0F), 0, range);
+            if (!info.ok || !got) {
+                e.cls = CfiClass::Malformed;
+            } else {
+                e.start = start;
+                e.size = range;
+                e.cls = info.has_lsda ? CfiClass::HasLsda : CfiClass::PlainCfi;
+            }
+            fdes_.push_back(e);
+        }
+        r.seek(next);
+    }
+
+    std::sort(fdes_.begin(), fdes_.end(),
+              [](const FdeEntry& a, const FdeEntry& b) { return a.start < b.start; });
+    ok_ = true;
+}
+
+const FdeEntry* ElfIndex::find(uint64_t addr) const {
+    auto it = std::lower_bound(fdes_.begin(), fdes_.end(), addr,
+                               [](const FdeEntry& e, uint64_t a) { return e.start < a; });
+    if (it != fdes_.end() && it->start == addr) return &*it;
+    return nullptr;
+}
+
+bool ElfIndex::has_inner_entry(uint64_t addr, uint64_t size) const {
+    for (const FdeEntry& e : fdes_) {
+        if (e.start > addr && e.start < addr + size) return true;
+    }
+    return false;
+}
+
+std::size_t ElfIndex::count(CfiClass c) const {
+    std::size_t n = 0;
+    for (const FdeEntry& e : fdes_) if (e.cls == c) ++n;
+    return n;
+}
+
+} // namespace ObfuGuard
