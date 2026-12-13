@@ -4,6 +4,8 @@
 #include "pdata_builder.h"
 #include "../constants.h"
 
+#include <cstdio>
+
 #include "pe_format.h"
 
 #include <algorithm>
@@ -259,7 +261,12 @@ bool rebuild_exception_directory(const std::string& pe_path,
             ++stats.skipped_handler;
             continue;
         }
-        const uint32_t length = src.end - src.begin;
+        // The mover knows how long the COPY is; the original entry only knows
+        // how long the ORIGINAL was. Identical for a verbatim relocation, and
+        // different the moment an engine rewrites the body -- where an entry
+        // sized from the original leaves the tail of the copy outside any
+        // RUNTIME_FUNCTION, which is a leaf frame in the middle of a function.
+        const uint32_t length = mv.size != 0 ? mv.size : (src.end - src.begin);
         if (mv.new_rva > UINT32_MAX - length) {
             error = "relocated function range overflows at RVA";
             return false;
@@ -373,8 +380,34 @@ bool rebuild_exception_directory(const std::string& pe_path,
     // Every new RVA sits above the original ones, so appending keeps the table
     // sorted relative to the sections it describes.
     std::memset(new_header->Name, 0, IMAGE_SIZEOF_SHORT_NAME);
-    std::memcpy(new_header->Name, PDATA_SECTION_NAME,
-                (std::min)(std::strlen(PDATA_SECTION_NAME),
+    // A fresh name per rebuild: .0Pdata, .1Pdata, ...
+    //
+    // This always appends a section rather than reusing one, so chaining a
+    // second pass over output that already carries a rebuilt directory
+    // produced TWO sections called .0Pdata. Nothing in the format forbids
+    // duplicate names, and the loader does not care -- but every tool that
+    // looks a section up BY name then gets whichever it happens to find
+    // first, including the structural verifier, which compared the original
+    // .0Pdata against the new one and reported 103 bytes of a read-only
+    // section as overwritten.
+    char pdata_name[9] = { '.', '0', 'P', 'd', 'a', 't', 'a', '\0', '\0' };
+    {
+        int existing = 0;
+        for (uint16_t i = 0; i < img.section_count; ++i) {
+            const char* nm = reinterpret_cast<const char*>(img.sections[i].Name);
+            if (nm[0] == '.' && nm[1] >= '0' && nm[1] <= '9' &&
+                std::strncmp(nm + 2, "Pdata", 5) == 0)
+                ++existing;
+        }
+        if (existing > 9) {
+            error = "this image already carries ten rebuilt exception directories";
+            return false;
+        }
+        pdata_name[1] = static_cast<char>('0' + existing);
+    }
+    const char* section_name = pdata_name;
+    std::memcpy(new_header->Name, section_name,
+                (std::min)(std::strlen(section_name),
                            static_cast<std::size_t>(IMAGE_SIZEOF_SHORT_NAME)));
     new_header->Misc.VirtualSize = payload_size;
     new_header->VirtualAddress = new_rva;
