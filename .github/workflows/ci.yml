@@ -281,6 +281,14 @@ jobs:
       - name: Malformed PEs must be refused, not crash
         run: python binary_test/selftest_pe_reject.py x64/Release/ObfuGuard.exe
 
+      - name: Boundary images both engines must handle or refuse
+        # The same synthetic images the Linux job builds. They are plain PE32+
+        # with no platform dependency, and the limits they sit on -- the section
+        # cap, the five-byte trampoline, header slack -- are in shared code, so
+        # the answer has to be the same on both hosts. Running it only on Linux
+        # would leave the MSVC build's version of those limits unmeasured.
+        run: python binary_test/stress_synthetic_pe.py x64/Release/ObfuGuard.exe
+
       - name: Structural check (unwind data + branch targets)
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         # This is the gate for the two defects a stdout comparison cannot see:

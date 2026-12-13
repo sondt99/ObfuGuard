@@ -15,6 +15,8 @@ Two independent checks run over the corpus:
 | `match_check.py` | **Behaviour**: exit code + stdout + stderr match the original, on every input | Anything the executed path does not touch |
 | `verify_pe.py` | **Structure**: `.pdata` validity, unwind coverage of relocated code, branches into overwritten bytes | Whether the program computes the right answer |
 | `selftest_pe_reject.py` | **Robustness**: a structurally broken PE is refused, not crashed on | Whether a *valid* PE is handled correctly |
+| `stress_linux.py` | **Environment**: hostile paths, read-only output, truncated stdin, memory caps, concurrent runs | Anything about the PE itself |
+| `stress_synthetic_pe.py` | **Limits**: legal images sitting on boundaries the corpus never reaches | Whether ordinary binaries work |
 
 The structural check exists because the behavioural one is blind to the two
 defects that actually break obfuscated binaries in the field: relocated code
@@ -36,6 +38,8 @@ binary_test/
 ├── verify_pe.py                # structural verifier
 ├── selftest_verify_pe.py       # self-test for the verifier (synthetic PEs)
 ├── selftest_pe_reject.py       # malformed PEs must be refused, not crash
+├── stress_linux.py             # hostile paths, output dirs, stdin, limits, races
+├── stress_synthetic_pe.py      # legal PEs built to sit on the tool's limits
 ├── build_tests.ps1             # rebuild the corpus from source (MSVC)
 ├── input.txt                   # shared stdin, used when a program has no inputs/
 ├── exception_throw/
@@ -109,22 +113,100 @@ python match_check.py
 
 ### `selftest_pe_reject.py`
 
-Twelve PE32+ files that are each wrong in one specific way -- truncated, bad
-signature, `e_lfanew` past EOF or negative, `SizeOfImage` of zero, raw data
-past EOF, a section whose `VirtualAddress` lands inside the headers. The tool
-may reject any of them, but it may not die on a signal, hang, or trip a
-sanitizer.
+**67** PE32+ images, each wrong in one specific named way, run through both
+engines. The mutations are structure-aware rather than random: each aims at a
+field the tool must trust before it can read anything.
+
+| Group | Cases | Examples |
+|-------|-------|----------|
+| whole file | 8 | empty, truncated, all zeros, seeded noise, not a PE at all |
+| `e_lfanew` | 7 | past EOF, negative, zero, unaligned, inside the DOS header |
+| COFF header | 7 | zero sections, 0xFFFF sections, `SizeOfOptionalHeader` of 0 or 0xFFFF, i386, ARM64 |
+| optional header | 16 | PE32 magic, `SizeOfImage` zero/tiny/max/unaligned, alignment of 0 or 0x1234, entry point past the image |
+| section table | 13 | `VirtualAddress` of 1, in the headers, past the image, unaligned, overflowing 32 bits; raw pointer past EOF; two sections at one VA |
+| data directories | 12 | each of EXPORT/IMPORT/EXCEPTION/BASERELOC/DEBUG/TLS pointed past the image, and given a 4 GB size |
+| `.pdata` contents | 5 | all `0xFF`, Begin after End, UNWIND_INFO past the image, descending entries |
 
 ```bash
 python3 selftest_pe_reject.py ./build/ObfuGuard
 ```
 
-`section_va_one` is a regression test for a crash found by fuzzing: the image
-mapper's bounds checks only asked whether a section's bytes would *fit* in the
-buffer, and a `VirtualAddress` of 1 fits -- it just lands in the middle of the
-DOS header. The copy destroyed `e_lfanew` and the next `get_nt()` followed the
-wreckage off the end of the buffer. Build with
-`-fsanitize=address,undefined` to get the most out of this script.
+Two properties, not one. The tool may reject any image -- that is the point --
+but it may not die on a signal, hang, or trip a sanitizer. And when it decides
+an input *is* processable it writes a file, so that file has to be readable
+too.
+
+The second property only works stated as a **difference**. A malformed input
+carries its own defects into the output: an image whose IMPORT directory points
+past the image produces an image whose IMPORT directory points past the image,
+and that is the tool faithfully copying a field. So each defect is keyed by its
+message with the numbers blanked, and only kinds absent from the input count.
+Of the 44 files produced from malformed inputs, none is broken in a way its
+input was not.
+
+`section_va_one` and `section_va_in_header` are regression tests for a crash
+found by fuzzing: the image mapper's bounds checks only asked whether a
+section's bytes would *fit* in the buffer, and a `VirtualAddress` of 1 fits --
+it just lands in the middle of the DOS header. The copy destroyed `e_lfanew`
+and the next `get_nt()` followed the wreckage off the end of the buffer. Build
+with `-fsanitize=address,undefined` to get the most out of this script.
+
+### `stress_linux.py`
+
+47 cases attacking everything *around* the input: the path, the output
+directory, stdin, the memory limit, and concurrency.
+
+| Group | Examples |
+|-------|----------|
+| the path | spaces, unicode, a leading dash, a tab, 3 KB long, a symlink, `..`, relative, a trailing slash, a directory, `/dev/null`, unreadable, a symlink loop, a FIFO, empty, past `PATH_MAX`, an embedded NUL |
+| the output | read-only directory, output name taken by a directory, read-only existing output |
+| stdin | empty, EOF mid-prompt, invalid menu, 20 000 newlines, 1 MB of junk, binary noise, a megabyte-long line |
+| limits | `ulimit -v 262144`, `ulimit -n 32` |
+| concurrency | 8 instances on 8 copies in one directory, 8 instances on the *same* file |
+
+```bash
+python3 stress_linux.py ./build/ObfuGuard
+```
+
+It found three defects the first time it ran. A symlink loop, a path past
+`PATH_MAX` and a megabyte-long line all reached `std::filesystem`'s throwing
+overloads in `get_file_input()`, and neither mode function's `try` block nor
+`main()` was above them, so the process died on `std::terminate`. All three are
+reachable by typing at the prompt. See `ObfuGuard/main.cpp`.
+
+`memory_capped_256mb` is skipped on a sanitizer build: ASan reserves tens of
+terabytes of address space for its shadow map before `main()`, so `ulimit -v`
+stops it starting at all.
+
+### `stress_synthetic_pe.py`
+
+Thirteen legal PE32+ images built to order, each sitting on a limit the 63
+compiler-produced programs never approach, run through both engines. Runs on
+Windows too -- the limits live in shared code, so the answer must match.
+
+| Image | Why |
+|-------|-----|
+| no functions | an empty `.pdata` is not an error, just nothing to do |
+| one function | the smallest input either engine can act on |
+| 2 000 / 20 000 functions | junk mode adds a section per function; `PE_MAX_SECTIONS` must hold |
+| 1-byte and 4-byte bodies | one byte short of a five-byte `jmp rel32` |
+| 5-byte bodies | exactly a trampoline; the first size that works |
+| a 1 MB function | relocate the small ones, leave the giant |
+| 93 sections, and `PE_MAX_SECTIONS` | three below the cap, and at it |
+| adjacent bodies, no padding | an off-by-one lands in a neighbour, not in alignment |
+| a body filling its section | any read past its end leaves the section |
+| **a header with no slack** | junk mode reaches the end, cannot fit the rebuilt exception directory, and must throw the output away rather than ship relocated code with no unwind data |
+
+```bash
+python3 stress_synthetic_pe.py ./build/ObfuGuard
+```
+
+Each case records both engines' outcome and why: `output` means a file that
+passes the full structural gate, `refused` means the tool declined and wrote
+nothing. `either` appears twice and only where the outcome turns on a tunable
+size estimate rather than a structural limit. The cap is read out of
+`ObfuGuard/constants.h` rather than written here, so the test cannot drift
+from the tool.
 
 ### `create_ObfuGuard_obfu.py`
 
@@ -215,6 +297,27 @@ Checks performed:
 4. **Branch targets** - no direct `E8`/`E9` branch in relocated code lands on a
    byte that differs from the original image unless that address is a function
    entry (where the trampoline/stub lives).
+5. **RIP-relative operands** - a displacement that moved with its instruction
+   must still resolve to the same absolute address.
+6. **Verbatim-copy equivalence** - a body reached by an entry trampoline to a
+   section base was copied, not rewritten, so it must decode to the same
+   program: same instruction count, same mnemonics, same lengths, and every
+   direct branch reaching the *same instruction* -- rebased when the original
+   target was inside the body, unchanged when it was outside. Checks 4 and 5
+   both skip past a stream that has diverged; this is the one that fails on it,
+   and the only one that catches an intra-function `rel32` copied without
+   adjustment, because such a branch still lands inside relocated code and is
+   therefore "valid" to check 4.
+7. **Base relocations** - the tool does not clone `.reloc` entries and relies
+   on its gate to refuse any function that needs one. No byte inside a
+   relocated copy may need a fixup the copy does not have, and the original
+   table may not lose entries. An uncloned fixup is silent on a binary that
+   loads at its preferred base and fatal on every ASLR build that gets rebased.
+8. **Data directories** - everything the loader reads before the entry point:
+   directories inside the image, an entry point in an executable section, and a
+   debug record that stays inside its own section. (`SECURITY` is exempt: alone
+   among the sixteen it holds a file offset, not an RVA.)
+9. **Untouched sections** - no original section but `.text` may change.
 
 Exit code is 0 only when every check passes.
 
@@ -242,10 +345,10 @@ Exit code is 0 only when every check passes.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
-| `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **17** cases, and the empty-suite gate really fails |
+| `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **29** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
-| `linux-build` | Linux | ~25 s warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses twelve malformed PEs without crashing, runs, and produces structurally sound output for a PE that ships no PDB |
-| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same twelve malformed PEs, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
+| `linux-build` | Linux | ~40 s warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 13 boundary images, and produces structurally sound output for a PE that ships no PDB |
+| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 13 boundary images, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
 
 The split between the last two is deliberate. Linux can build the tool and
 check the *structure* of what it emits, but it cannot run a Windows PE, so it
