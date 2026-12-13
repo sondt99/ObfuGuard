@@ -109,6 +109,8 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                     ? cff_unwind_allows(unwind, fn.rva, fn.size, policy, reason)
                     : junk_unwind_allows(unwind, fn.rva, fn.size, policy, reason);
 
+            uint32_t frame_alloc = 0;
+            uint32_t frame_prolog = 0;
             if (!unwind_ok) {
                 ++report.rejected_unwind;
                 // Count what a frame slot would buy, for the functions this is
@@ -130,17 +132,26 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                         // written yet; letting those through would ship code
                         // reading its own arguments 16 bytes off.
                         if (frame_slot && plan.fixup_offsets.empty()) {
+                            // Admitted -- but NOT short-circuited. Everything
+                            // below (base relocations, indirect jumps, inbound
+                            // branches) applies to this function exactly as it
+                            // applies to any other, and jumping straight to
+                            // `eligible` skipped all of it. That is how a
+                            // function whose body a chained RUNTIME_FUNCTION
+                            // still describes came to be flattened: 64 of 75
+                            // programs, on Windows only, because PDB discovery
+                            // reports a function and its continuations as one
+                            // range while .pdata keeps them apart.
                             --report.rejected_unwind;
-                            FunctionInfo admitted = fn;
-                            admitted.frame_slot_alloc = plan.alloc_size;
-                            admitted.frame_slot_prolog = plan.prolog_size;
-                            report.eligible.push_back(std::move(admitted));
-                            continue;
+                            frame_alloc = plan.alloc_size;
+                            frame_prolog = plan.prolog_size;
                         }
                     }
                 }
-                add_sample(report, fn.name, reason);
-                continue;
+                if (frame_alloc == 0) {
+                    add_sample(report, fn.name, reason);
+                    continue;
+                }
             }
 
             // The junk engine copies a whole body or none of it, and its
@@ -206,7 +217,10 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
-            report.eligible.push_back(fn);
+            FunctionInfo admitted = fn;
+            admitted.frame_slot_alloc = frame_alloc;
+            admitted.frame_slot_prolog = frame_prolog;
+            report.eligible.push_back(std::move(admitted));
         }
     }
     catch (const std::exception& e) {
