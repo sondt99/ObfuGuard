@@ -539,19 +539,9 @@ def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
         res.warn("capstone not installed - RIP-relative check skipped")
         return
 
-    new_code = relocated_sections(orig, obf)
-    if not new_code:
+    moves = entry_trampoline_moves(orig, obf)
+    if not moves:
         return
-    bases = {s["va"] for s in new_code}
-
-    # old entry RVA -> new RVA, read off the trampoline left behind.
-    moves = {}
-    for begin, _end, _u in orig.runtime_functions():
-        t = obf.read_rva(begin, 5)
-        if t and t[0] == 0xE9:
-            target = begin + 5 + struct.unpack_from("<i", t, 1)[0]
-            if target in bases:
-                moves[begin] = target
 
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     md.detail = True
@@ -591,6 +581,314 @@ def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
                  f"(off by {got - want:+#x}); the displacement was not adjusted")
     if len(bad) > 10:
         res.fail(f"... and {len(bad) - 10} more unadjusted RIP-relative displacements")
+
+
+def entry_trampoline_moves(orig: PE, obf: PE) -> dict:
+    """old function RVA -> new RVA, for bodies that were relocated verbatim.
+
+    A `jmp rel32` at offset 0 of a function's original entry landing on the BASE
+    of a section that did not exist in the original image is junk mode's
+    signature: the body was copied into a section of its own and the entry now
+    redirects there. Requiring offset 0 and a section base keeps a stray 0xE9
+    inside junk filler from inventing a mapping.
+
+    recover_moves() answers a different question -- it scans the whole body and
+    resolves competing claims between functions -- and stays separate.
+    """
+    bases = {s["va"] for s in relocated_sections(orig, obf)}
+    if not bases:
+        return {}
+    moves = {}
+    for begin, _end, _u in orig.runtime_functions():
+        t = obf.read_rva(begin, 5)
+        if t and t[0] == 0xE9:
+            target = begin + 5 + struct.unpack_from("<i", t, 1)[0]
+            if target in bases:
+                moves[begin] = target
+    return moves
+
+
+def check_relocated_equivalence(orig: PE, obf: PE, res: Result) -> None:
+    """A body relocated verbatim must decode to the same program.
+
+    Two gaps meet here, and neither of the checks that leave them can be blamed:
+
+    check_rip_targets() compares the two instruction streams only where they
+    already agree. It abandons a function whose instruction COUNTS differ and
+    `continue`s past any pair whose mnemonic or length differs -- precisely the
+    cases where the relocation went wrong -- because its job is the displacement,
+    not the stream. Nothing else was looking at them.
+
+    check_branch_targets() asks whether a branch target is *valid*, and a target
+    inside relocated code is valid by construction. So an intra-function `jcc`
+    whose rel32 was copied without adjustment -- landing delta bytes from the
+    instruction it meant to reach, still inside the copy -- passes it. Here the
+    target must be the SAME instruction: rebased when the original target was
+    inside the body, unchanged when it was outside, because an external call
+    must still reach the absolute address it reached before.
+
+    Scope: this is the contract of a verbatim relocation, so it applies only to
+    bodies reached by an entry trampoline to a section base. A rewriting engine
+    (flattening) produces no such mapping and is not measured here. If one ever
+    does adopt that layout, this check firing is correct -- it means the
+    verifier's model of what the tool emits is out of date.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - relocated-body equivalence check skipped")
+        return
+
+    moves = entry_trampoline_moves(orig, obf)
+    if not moves:
+        return
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+
+    spans = {b: (b, e) for b, e, _u in orig.runtime_functions()}
+    bad = []
+    bodies = insns = branches = 0
+
+    for old_rva, new_rva in sorted(moves.items()):
+        lo, hi = spans.get(old_rva, (0, 0))
+        length = hi - lo
+        if length <= 0:
+            continue
+        before_bytes = orig.read_rva(lo, length)
+        if before_bytes is None:
+            continue
+        after_bytes = obf.read_rva(new_rva, length)
+        if after_bytes is None:
+            bad.append((old_rva, new_rva,
+                        "the copy is not backed by raw data in the obfuscated image"))
+            continue
+
+        before = list(md.disasm(before_bytes, orig.image_base + lo))
+        after = list(md.disasm(after_bytes, obf.image_base + new_rva))
+        if len(before) != len(after):
+            bad.append((old_rva, new_rva,
+                        f"the copy decodes to {len(after)} instructions, the "
+                        f"original body to {len(before)}"))
+            continue
+
+        bodies += 1
+        insns += len(before)
+        for a, c in zip(before, after):
+            if a.mnemonic != c.mnemonic or a.size != c.size:
+                bad.append((old_rva, new_rva,
+                            f"`{a.mnemonic} {a.op_str}` at original RVA "
+                            f"{a.address - orig.image_base:#x} became "
+                            f"`{c.mnemonic} {c.op_str}` in the copy"))
+                break
+            if not (capstone.CS_GRP_JUMP in a.groups or capstone.CS_GRP_CALL in a.groups):
+                continue
+            ops = a.operands
+            if len(ops) != 1 or ops[0].type != capstone.CS_OP_IMM:
+                continue  # indirect: not statically resolvable
+            branches += 1
+            told = ops[0].imm - orig.image_base
+            tnew = c.operands[0].imm - obf.image_base
+            inside = lo <= told < hi
+            want = new_rva + (told - lo) if inside else told
+            if tnew != want:
+                kind = "an internal" if inside else "an external"
+                bad.append((old_rva, new_rva,
+                            f"{kind} `{a.mnemonic}` at original RVA "
+                            f"{a.address - orig.image_base:#x} reached {told:#x}; "
+                            f"its copy reaches {tnew:#x} instead of {want:#x} "
+                            f"(off by {tnew - want:+#x})"))
+                break
+
+    res.note(f"verbatim-relocated bodies compared instruction for instruction: "
+             f"{bodies} ({insns} instructions, {branches} direct branches)")
+    for old_rva, new_rva, why in bad[:10]:
+        res.fail(f"body moved from RVA {old_rva:#x} to {new_rva:#x} is not a faithful "
+                 f"copy: {why}")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more relocated bodies that differ from "
+                 f"their originals")
+
+
+IMAGE_REL_BASED_ABSOLUTE = 0
+
+
+def base_relocations(pe: PE):
+    """[(type, rva)] from the BASERELOC directory, or None if it is unreadable.
+
+    Padding entries (type 0) are dropped: they exist only to pad a block to a
+    4-byte boundary and relocate nothing.
+    """
+    va, size = pe.dirs.get("BASERELOC", (0, 0))
+    if not va or not size:
+        return []
+    out = []
+    off = 0
+    while off + 8 <= size:
+        head = pe.read_rva(va + off, 8)
+        if head is None:
+            return None
+        page, block = struct.unpack("<II", head)
+        if block < 8 or off + block > size:
+            return None
+        body = pe.read_rva(va + off + 8, block - 8)
+        if body is None:
+            return None
+        for i in range(0, len(body) - 1, 2):
+            (word,) = struct.unpack_from("<H", body, i)
+            kind = word >> 12
+            if kind != IMAGE_REL_BASED_ABSOLUTE:
+                out.append((kind, page + (word & 0xFFF)))
+        off += block
+    return out
+
+
+def check_base_relocations(orig: PE, obf: PE, res: Result) -> None:
+    """Base relocations must survive the move, or the move must not happen.
+
+    ObfuGuard does not clone `.reloc` entries. Its relocation gate is what keeps
+    that safe: a function holding an absolute address that the loader has to fix
+    up is supposed to be refused, never copied. Nothing checked that it was.
+
+    An uncloned entry is silent on a binary that loads at its preferred base and
+    fatal on one that does not, which is every ASLR build on a machine that
+    rebases it -- the hardest class of bug to catch by running the program, and
+    one no other check here can see. So: no byte inside a relocated copy may
+    need a fixup the copy does not have, and the original table may not lose
+    entries.
+    """
+    before = base_relocations(orig)
+    after = base_relocations(obf)
+    if before is None:
+        res.note("original has no readable .reloc table (nothing to compare)")
+        return
+    if after is None:
+        res.fail("the obfuscated image's base relocation table no longer parses; "
+                 "the loader walks this table before any code runs")
+        return
+
+    (_dll,) = struct.unpack_from("<H", obf.data, obf.nt + 24 + 70)
+    aslr = bool(_dll & 0x0040)
+
+    missing = sorted(set(before) - set(after))
+    if missing:
+        res.fail(f"{len(missing)} base relocation(s) present in the original are gone "
+                 f"from the obfuscated image, the first at RVA {missing[0][1]:#x}; "
+                 f"the loader will leave that address pointing at the preferred base")
+
+    unmapped = [r for _k, r in after if obf.section_of(r) is None]
+    if unmapped:
+        res.fail(f"{len(unmapped)} base relocation(s) point outside every section, "
+                 f"the first at RVA {unmapped[0]:#x}")
+
+    moves = entry_trampoline_moves(orig, obf)
+    spans = {b: (b, e) for b, e, _u in orig.runtime_functions()}
+    have = set(after)
+    uncloned = []
+    carried = 0
+    for old_rva, new_rva in sorted(moves.items()):
+        lo, hi = spans.get(old_rva, (0, 0))
+        if hi <= lo:
+            continue
+        for kind, rva in before:
+            if not (lo <= rva < hi):
+                continue
+            carried += 1
+            if (kind, new_rva + (rva - lo)) not in have:
+                uncloned.append((old_rva, new_rva, rva, kind))
+
+    res.note(f"base relocations: {len(before)} original, {len(after)} obfuscated, "
+             f"{carried} inside a relocated body, ASLR={'on' if aslr else 'off'}")
+
+    for old_rva, new_rva, rva, kind in uncloned[:10]:
+        res.fail(f"function at RVA {old_rva:#x} was copied to {new_rva:#x} but its "
+                 f"type-{kind} base relocation at {rva:#x} was not cloned to "
+                 f"{new_rva + (rva - old_rva):#x}; the copy keeps a preferred-base "
+                 f"address the loader never fixes up")
+    if len(uncloned) > 10:
+        res.fail(f"... and {len(uncloned) - 10} more uncloned base relocations")
+
+
+def check_data_directories(pe: PE, res: Result) -> None:
+    """Every directory the loader reads must still be inside the image.
+
+    The loader parses imports, relocations, exceptions and TLS before a single
+    instruction of the program runs, so a directory left pointing past the image
+    is a load-time failure -- the process never starts, and no amount of running
+    the obfuscated binary on a path that works tells you about it.
+
+    SECURITY (index 4) is deliberately exempt: alone among the sixteen it holds
+    a FILE OFFSET, not an RVA, and validating it as one reports a false failure
+    on every signed binary.
+    """
+    (num_dirs,) = struct.unpack_from("<I", pe.data, pe.nt + 24 + 108)
+    if num_dirs > 16:
+        res.fail(f"NumberOfRvaAndSizes is {num_dirs}, more than the 16 slots the "
+                 f"optional header has room for")
+
+    for name, (va, size) in pe.dirs.items():
+        if not va:
+            continue
+        if name == "SECURITY":
+            if va + size > len(pe.data):
+                res.fail(f"SECURITY directory (a file offset) runs past the end of "
+                         f"the file: {va:#x}+{size:#x} > {len(pe.data):#x}")
+            continue
+        if va + size > pe.size_of_image:
+            res.fail(f"{name} directory {va:#x}+{size:#x} runs past SizeOfImage "
+                     f"{pe.size_of_image:#x}; the loader reads this before the "
+                     f"entry point")
+            continue
+        if pe.section_of(va) is None:
+            res.fail(f"{name} directory starts at RVA {va:#x}, which is outside "
+                     f"every section")
+
+    (entry,) = struct.unpack_from("<I", pe.data, pe.nt + 24 + 16)
+    if entry:
+        s = pe.section_of(entry)
+        if s is None:
+            res.fail(f"AddressOfEntryPoint {entry:#x} is outside every section")
+        elif not s["chars"] & IMAGE_SCN_MEM_EXECUTE:
+            res.fail(f"AddressOfEntryPoint {entry:#x} is in non-executable section "
+                     f"{s['name']}")
+
+    check_debug_directory(pe, res)
+
+
+def check_debug_directory(pe: PE, res: Result) -> None:
+    """A debug record must stay inside the section it starts in.
+
+    This is the direct form of the failure check_untouched_sections() caught by
+    its consequences: a rewritten CodeView record built from a longer PDB path
+    ran 771 bytes past the old one and over live .rdata. That check sees the
+    damage only when the victim section's bytes change; this one sees the record
+    itself claiming space that is not its own, which is true even when the
+    overrun lands in padding today and on live data after the next build.
+    """
+    va, size = pe.dirs.get("DEBUG", (0, 0))
+    if not va or size < 28:
+        return
+    for i in range(size // 28):
+        raw = pe.read_rva(va + i * 28, 28)
+        if raw is None:
+            res.fail(f"DEBUG directory entry {i} is not backed by raw data")
+            return
+        data_size, addr_raw, ptr_raw = struct.unpack_from("<III", raw, 16)
+        if not data_size:
+            continue
+        if ptr_raw and ptr_raw + data_size > len(pe.data):
+            res.fail(f"debug record {i} claims {data_size:#x} bytes at file offset "
+                     f"{ptr_raw:#x}, past the end of the file")
+        if not addr_raw:
+            continue
+        s = pe.section_of(addr_raw)
+        if s is None:
+            res.fail(f"debug record {i} starts at RVA {addr_raw:#x}, outside every "
+                     f"section")
+            continue
+        end = s["va"] + max(s["vsize"], s["rsize"])
+        if addr_raw + data_size > end:
+            res.fail(f"debug record {i} spans {addr_raw:#x}..{addr_raw + data_size:#x}, "
+                     f"running {addr_raw + data_size - end:#x} bytes past the end of "
+                     f"section {s['name']} and into whatever follows it")
 
 
 # .text is where trampolines and overwritten bodies go, so it is expected to
@@ -659,6 +957,9 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_unwind_coverage(orig, obf, entries, res)
     check_branch_targets(orig, obf, entries, res)
     check_rip_targets(orig, obf, entries, res)
+    check_relocated_equivalence(orig, obf, res)
+    check_base_relocations(orig, obf, res)
+    check_data_directories(obf, res)
     check_untouched_sections(orig, obf, res)
     return res
 
