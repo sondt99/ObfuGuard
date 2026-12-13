@@ -102,11 +102,20 @@ foreach ($s in $sources) {
     try {
         # /Zi + /DEBUG: ObfuGuard discovers functions through the PDB.
         # /O2 keeps the codegen representative of a real release binary.
-        & cl.exe /nologo /std:c++20 /EHsc /O2 /Zi /W4 `
+        #
+        # Captured rather than piped to Out-Null. Discarding the compiler's
+        # output costs nothing while every program builds and everything when
+        # one stops: a failure reported as "cl.exe exited with 2" names neither
+        # the file, the line, nor the diagnostic, and the only way to find out
+        # was to add this and push again.
+        $output = & cl.exe /nologo /std:c++20 /EHsc /O2 /Zi /W4 `
             /Fe:"$($s.Name).exe" /Fd:"$($s.Name).pdb" `
-            "$($s.Source)" /link /DEBUG /OPT:REF /OPT:ICF | Out-Null
+            "$($s.Source)" /link /DEBUG /OPT:REF /OPT:ICF 2>&1
 
-        if ($LASTEXITCODE -ne 0) { throw "cl.exe exited with $LASTEXITCODE" }
+        if ($LASTEXITCODE -ne 0) {
+            $output | ForEach-Object { Write-Host "    $_" }
+            throw "cl.exe exited with $LASTEXITCODE"
+        }
         if (-not (Test-Path "$($s.Name).exe")) { throw 'no .exe produced' }
         if (-not (Test-Path "$($s.Name).pdb")) { throw 'no .pdb produced (ObfuGuard needs it)' }
         $built++
