@@ -165,6 +165,14 @@ jobs:
         # never shipped as output that fails the structural gate.
         run: python3 binary_test/stress_synthetic_pe.py ./build/ObfuGuard
 
+      - name: Chained passes, where the input is the tool's own output
+        # The one input shape the tool is guaranteed to meet in the field and
+        # the corpus can never provide: seventy one-function sections, a
+        # rebuilt exception directory in .0Pdata, trampolines where entries
+        # were, and the section budget mostly spent. Two orders must work, two
+        # must be refused, and a third pass is always refused.
+        run: python3 binary_test/stress_chained.py ./build/ObfuGuard
+
       - name: Obfuscate a real PE from Linux
         # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this
         # exercises exactly the path Linux depends on: function bounds read from
@@ -280,6 +288,11 @@ jobs:
 
       - name: Malformed PEs must be refused, not crash
         run: python binary_test/selftest_pe_reject.py x64/Release/ObfuGuard.exe
+
+      - name: Chained passes, where the input is the tool's own output
+        # Here the corpus is built, so this covers three real binaries rather
+        # than the one PE the Linux job has to make do with.
+        run: python binary_test/stress_chained.py x64/Release/ObfuGuard.exe
 
       - name: Boundary images both engines must handle or refuse
         # The same synthetic images the Linux job builds. They are plain PE32+
