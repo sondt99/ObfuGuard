@@ -145,6 +145,17 @@ jobs:
       - name: Malformed PEs must be refused, not crash
         run: python3 binary_test/selftest_pe_reject.py ./build/ObfuGuard
 
+      - name: Hostile paths, directories, stdin, limits and races
+        # Everything AROUND the input rather than inside it: a path with a
+        # space or a symlink loop, a read-only output directory, stdin that
+        # ends mid-prompt, a virtual-memory cap, eight instances at once.
+        # This step found three aborts the first time it ran -- a symlink
+        # loop, a path past PATH_MAX and a megabyte-long line all reached
+        # std::filesystem's throwing overloads with no catch above them.
+        # Linux-only by construction: mkfifo, chmod and ulimit have no
+        # equivalent in the Windows job.
+        run: python3 binary_test/stress_linux.py ./build/ObfuGuard
+
       - name: Obfuscate a real PE from Linux
         # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this
         # exercises exactly the path Linux depends on: function bounds read from
