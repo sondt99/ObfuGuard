@@ -2,7 +2,7 @@
 
 ## Overview
 
-ObfuGuard ships ~**60** small C++ programs under `binary_test/`, each with:
+ObfuGuard ships **71** C++ programs under `binary_test/`, each with:
 
 - Original `name.exe`  
 - Matching `name.pdb`  
@@ -75,6 +75,7 @@ binary_test/
 | Patterns | `pyramid`, `draw_diamond`, `draw_rec`, `right_triangle` |
 | Control | `condition`, `switch_case`, `loop`, `functions`, `compare` |
 | Misc | `flip_coin`, `roll_dice`, `traffic_light`, `simple_struct`, `binary_CFF`, `binary_normal` |
+| **Release-binary shapes** | `game_loop`, `simd_math`, `virtual_scene`, `state_machine`, `physics_exceptions`, `deep_recursion`, `thread_pool`, `asset_cache` |
 | **Regression targets** | `exception_throw`, `exception_nested`, `shared_tail` |
 
 ### Regression targets
@@ -87,6 +88,26 @@ program would never notice:
 | `exception_throw` | `throw` across three RAII frames | a moved function has no `RUNTIME_FUNCTION`, so unwinding treats it as a leaf |
 | `exception_nested` | nested handlers, rethrow, catch funclets | a catch funclet inside the parent's range is stranded by the move |
 | `shared_tail` | `/OPT:ICF`-folded tails, long local `jmp rel32` | a branch targets a non-entry address that was overwritten with junk |
+
+### Release-binary shapes
+
+The rest of the corpus demonstrates one language feature per program, so every
+one of them has the same shape: a few dozen functions, none tiny, none
+enormous, no SIMD, no threads, no vtables, no jump tables. A game is none of
+those, and neither is any real release binary. These eight exist for what they
+cost the obfuscator, not for what they compute. All are deterministic and run
+in under 0.1 s.
+
+| Program | The shape it brings | Why it is hard |
+|---------|--------------------|----------------|
+| `game_loop` | fixed-timestep simulation, 8000 frames, 128 entities, seeded xorshift | a hot loop that *executes* whatever the obfuscator damages, with floats live in XMM across calls |
+| `simd_math` | SSE2 intrinsics held across call boundaries | forces MSVC to spill XMM6-15 and emit `UWOP_SAVE_XMM128` prologue codes |
+| `virtual_scene` | deep hierarchy, virtual dispatch, `dynamic_cast` | vtable slots are pointers the loader fixes up; two overrides are written identically so `/OPT:ICF` folds them onto one address |
+| `state_machine` | a dense 32-way and a 26-way `switch` | jump tables of RVAs in `.rdata` pointing *into* the function, which the obfuscator must therefore refuse to move |
+| `physics_exceptions` | throws unwound through a dozen RAII frames, translated and rethrown | handler-class unwind at depth: scope tables hold RVAs of the original body |
+| `deep_recursion` | an 8 KB frame, 150 live frames, a run-time-sized frame | `__chkstk` in the prologue, `UWOP_ALLOC_LARGE`, and a frame pointer (`UWOP_SET_FPREG`) |
+| `thread_pool` | `std::thread`, `thread_local`, atomics | a TLS directory full of absolute addresses the loader reads *before* `main` |
+| `asset_cache` | maps, sets, strings, sorting | ~900 functions, many under 16 bytes, several folded by ICF |
 
 Full list: every subdirectory of `binary_test/` that contains a `.pdb`.
 
@@ -412,7 +433,15 @@ Checks performed:
    directories inside the image, an entry point in an executable section, and a
    debug record that stays inside its own section. (`SECURITY` is exempt: alone
    among the sixteen it holds a file offset, not an RVA.)
-9. **Untouched sections** - no original section but `.text` may change.
+9. **Chained-split functions** - a function described by several
+   `RUNTIME_FUNCTION`s (a primary plus continuations carrying
+   `UNW_FLAG_CHAININFO`) must be left entirely alone. It cannot move as one
+   block, and relocating the primary copies half a function and fills the rest
+   with junk. Measured against output from before the fix, this flags **52 of
+   the 63** programs the corpus then had; running them on Windows caught **6**.
+   The other 46 had the same damage on a path the test input never walked,
+   which is the argument for a structural gate stated in numbers.
+10. **Untouched sections** - no original section but `.text` may change.
 
 Exit code is 0 only when every check passes.
 
@@ -440,11 +469,11 @@ Exit code is 0 only when every check passes.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
-| `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **29** cases, and the empty-suite gate really fails |
+| `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
 | `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
 | `linux-build` | Linux | ~1 min warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, and produces structurally sound output for a PE that ships no PDB |
-| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
+| `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 71 corpus programs build, both engines run over all of them, and both gates judge that output |
 
 Neither job can run a Windows PE that Linux produced. That is the one question
 CI does not answer, and `match_check.ps1` on a Windows VM is how it gets
