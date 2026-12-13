@@ -24,6 +24,7 @@ struct EligibilityReport {
     std::size_t rejected_inbound = 0;   // branched into at a non-entry address
     std::size_t rejected_indirect = 0;  // contains an indirect JMP (jump table / tail call)
     std::size_t rejected_reloc = 0;     // body contains a base-relocation site
+    std::size_t rejected_oversize = 0;  // junk: body larger than MAX_FUNC_SCAN_SIZE
 
     // Up to a handful of "<name>: <reason>" lines for the operator.
     std::vector<std::string> samples;

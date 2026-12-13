@@ -24,7 +24,7 @@ constexpr uint8_t UNWIND_FLAG_EHANDLER = 0x1;
 constexpr uint8_t UNWIND_FLAG_UHANDLER = 0x2;
 constexpr uint8_t UNWIND_FLAG_CHAININFO = 0x4;
 constexpr uint32_t RUNTIME_FUNCTION_SIZE = 12;
-constexpr const char* PDATA_SECTION_NAME = ".0Pdata";
+constexpr const char* PDATA_SECTION_NAME = ObfuGuard::PDATA_REBUILD_SECTION_NAME;
 
 struct RuntimeFunction {
     uint32_t begin;

@@ -289,15 +289,29 @@ def relocated_sections(orig: PE, obf: PE):
 def recover_moves(orig: PE, obf: PE, entries, new_code):
     """old function RVA -> new RVA, read back from the trampoline left behind.
 
-    Junk mode overwrites the original entry with `E9 rel32` to the relocated copy,
-    and each copy starts at the base of its own section. Requiring the target to be
-    a section base, and requiring a 1:1 match, keeps a stray 0xE9 inside junk from
-    inventing a mapping. Validated against real output by the Python prototype this
-    check was derived from.
+    Junk mode overwrites the original entry with `E9 rel32` to the relocated copy.
+    A target counts when it lands inside a relocated section AND is either that
+    section's base or the Begin of a RUNTIME_FUNCTION. Requiring one of those,
+    plus a 1:1 match, keeps a stray 0xE9 inside junk from inventing a mapping.
+
+    Both alternatives are needed, and neither alone is enough. "Section base"
+    alone assumes one function per section, which is only true while the section
+    budget allows it -- pack several copies into one section and every copy but
+    the first becomes invisible here. "RUNTIME_FUNCTION Begin" alone misses a
+    relocated leaf, which correctly has no entry at all.
     """
     bases = {s["va"] for s in new_code}
     if not bases:
         return {}
+
+    def in_new_code(rva: int) -> bool:
+        return any(s["va"] <= rva < s["va"] + max(s["vsize"], s["rsize"])
+                   for s in new_code)
+
+    entry_begins = {b for b, _e, _u in entries}
+
+    def plausible(target: int) -> bool:
+        return target in bases or (target in entry_begins and in_new_code(target))
 
     claims: dict[int, list[int]] = {}
     for begin, end, _unwind in entries:
@@ -320,7 +334,7 @@ def recover_moves(orig: PE, obf: PE, entries, new_code):
                 continue
             (rel,) = struct.unpack_from("<i", a, off + 1)
             target = begin + off + 5 + rel
-            if target in bases:
+            if plausible(target):
                 claims.setdefault(target, []).append(begin)
                 break
 
@@ -586,24 +600,35 @@ def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
 def entry_trampoline_moves(orig: PE, obf: PE) -> dict:
     """old function RVA -> new RVA, for bodies that were relocated verbatim.
 
-    A `jmp rel32` at offset 0 of a function's original entry landing on the BASE
-    of a section that did not exist in the original image is junk mode's
-    signature: the body was copied into a section of its own and the entry now
-    redirects there. Requiring offset 0 and a section base keeps a stray 0xE9
-    inside junk filler from inventing a mapping.
+    A `jmp rel32` at offset 0 of a function's original entry, landing inside a
+    section that did not exist in the original image, is junk mode's signature:
+    the body was copied out and the entry now redirects there.
+
+    The landing site must be that section's base or the Begin of a
+    RUNTIME_FUNCTION, which keeps a stray 0xE9 inside junk filler from inventing
+    a mapping. Accepting only a base would assume one function per section --
+    true only while the section budget allows it, and these checks exist
+    precisely to judge what happens when it does not.
 
     recover_moves() answers a different question -- it scans the whole body and
     resolves competing claims between functions -- and stays separate.
     """
-    bases = {s["va"] for s in relocated_sections(orig, obf)}
+    new_code = relocated_sections(orig, obf)
+    bases = {sec["va"] for sec in new_code}
     if not bases:
         return {}
+    entry_begins = {b for b, _e, _u in obf.runtime_functions()}
+
+    def inside(rva: int) -> bool:
+        return any(sec["va"] <= rva < sec["va"] + max(sec["vsize"], sec["rsize"])
+                   for sec in new_code)
+
     moves = {}
     for begin, _end, _u in orig.runtime_functions():
         t = obf.read_rva(begin, 5)
         if t and t[0] == 0xE9:
             target = begin + 5 + struct.unpack_from("<i", t, 1)[0]
-            if target in bases:
+            if target in bases or (target in entry_begins and inside(target)):
                 moves[begin] = target
     return moves
 
