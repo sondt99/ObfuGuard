@@ -95,10 +95,9 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
         // Read once: the engine's behaviour must not change halfway through a run.
         const bool frame_slot = (mode == EngineMode::ControlFlowFlattening) &&
                                 frame_slot_enabled();
-        if (frame_slot) {
-            std::cout << "  note: OBFUGUARD_CFF_FRAME=1 -- functions that can carry the "
-                         "dispatcher's state in their own frame are eligible for "
-                         "flattening.\n";
+        if (mode == EngineMode::ControlFlowFlattening && !frame_slot) {
+            std::cout << "  note: OBFUGUARD_CFF_FRAME=0 -- only functions needing no "
+                         "frame description at all are eligible for flattening.\n";
         }
 
         for (const auto& fn : candidates) {
@@ -125,13 +124,11 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                         if (plan.fixup_offsets.empty())
                             ++report.frame_slot_no_fixups;
 
-                        // Admitted on the strength of the frame slot, but only
-                        // the subset that needs nothing adjusted. A function
-                        // with displacements reaching above the old frame needs
-                        // each of them moved with it, and that rewrite is not
-                        // written yet; letting those through would ship code
-                        // reading its own arguments 16 bytes off.
-                        if (frame_slot && plan.fixup_offsets.empty()) {
+                        // Admitted on the strength of the frame slot.
+                        // Displacements reaching above the old frame -- stack
+                        // arguments and the return address -- move with it, and
+                        // the flattener rewrites each one.
+                        if (frame_slot) {
                             // Admitted -- but NOT short-circuited. Everything
                             // below (base relocations, indirect jumps, inbound
                             // branches) applies to this function exactly as it

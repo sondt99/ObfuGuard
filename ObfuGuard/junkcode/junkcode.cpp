@@ -492,6 +492,30 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
 }
 
 // Create new section with name and initial size
+bool TrampolineInjector::already_a_trampoline(uint32_t rva) const {
+    // A body that is nothing but `jmp rel32` out of the primary code section
+    // is not a function any more: a previous pass moved it and left this
+    // behind, with the rest of the original bytes filled with junk.
+    //
+    // Relocating one copies that junk, and junk decodes as branches to
+    // wherever the random bytes say -- "branch at RVA 0xa9017 targets RVA
+    // 0x422f1ff5, which is not backed by any section's raw data", fourteen
+    // times over, the moment control-flow flattening started leaving 250
+    // trampolines behind instead of 4.
+    if (!binary_ptr)
+        return false;
+    LIEF::span<const uint8_t> head =
+        binary_ptr->get_content_from_virtual_address(image_base + rva, 5);
+    if (head.size() != 5 || head[0] != 0xE9)
+        return false;
+    int32_t rel = 0;
+    std::memcpy(&rel, head.data() + 1, sizeof(rel));
+    const int64_t target = static_cast<int64_t>(rva) + 5 + rel;
+    if (target < 0 || target > UINT32_MAX)
+        return true;              // a jmp to nowhere is certainly not a function
+    return !in_primary_code_section(static_cast<uint32_t>(target));
+}
+
 bool TrampolineInjector::in_primary_code_section(uint32_t rva) const {
     if (!binary_ptr)
         return false;
@@ -1023,6 +1047,12 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         if (!in_primary_code_section(item.rva)) {
             std::cerr << "  skip " << item.name
                 << ": its body is not in the primary code section" << std::endl;
+            ++skipped; ++skip_outside;
+            continue;
+        }
+        if (already_a_trampoline(item.rva)) {
+            std::cerr << "  skip " << item.name
+                << ": its body is already a trampoline left by an earlier pass" << std::endl;
             ++skipped; ++skip_outside;
             continue;
         }
