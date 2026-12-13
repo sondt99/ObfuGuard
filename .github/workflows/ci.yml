@@ -219,6 +219,17 @@ jobs:
             --corpus binary_test --seeds 6
         shell: bash
 
+      - name: Both engines chained over the whole corpus
+        # stress_chained.py above answers this for ONE binary. Chaining is what
+        # people actually do, and the shapes that make it hard -- a jump table,
+        # a chained unwind range, a handler funclet, 900 tiny functions -- are
+        # spread across the corpus, not concentrated in the one seed binary.
+        run: |
+          set -uo pipefail
+          python3 binary_test/chain_corpus.py --tool ./build/ObfuGuard \
+            --corpus binary_test --out "$RUNNER_TEMP/chains" --seed 20261213
+        shell: bash
+
       - name: The games' terminal interface, through a real pty
         # The games pick their mode from isatty(stdin), so every gate that
         # redirects stdin takes the deterministic branch and play_terminal --

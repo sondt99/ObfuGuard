@@ -39,19 +39,46 @@ Also included:
 
 ## Requirements
 
-- **Windows 10/11** (x64)  
-- **Visual Studio 2022** — Desktop development with C++ (MSVC v143)  
-- **[vcpkg](https://github.com/microsoft/vcpkg)** integrated with VS  
-- Target **`.exe` + matching `.pdb`** (same directory / name when possible)
+The **target** is always a Windows PE32+ binary. The **host** does not have to be
+Windows: a PE is a file format, not an operating system, and everything here
+reads and writes bytes. ObfuGuard builds and runs on Linux, and CI proves it on
+every push rather than claiming it.
+
+| | Windows host | Linux host |
+|---|---|---|
+| Toolchain | Visual Studio 2022, MSVC v143 | g++ or clang with C++20, CMake |
+| Libraries | vcpkg (`x64-windows`) | vcpkg (`x64-linux`), or distro packages |
+| Target input | `.exe` **+ matching `.pdb`** when you have one | `.exe` alone — **no PDB needed** |
+| Function discovery | DbgHelp reads the PDB, so functions keep their real names | the exception directory (`.pdata`), so names are synthetic `sub_<rva>` |
+| Output | an obfuscated `.exe` beside the input | byte-for-byte the same `.exe`, under the same `OBFUGUARD_SEED` |
+
+DbgHelp is the one genuinely Windows-only dependency, and `CMakeLists.txt`
+excludes it elsewhere. Losing it costs **names**, not capability: the name
+blacklist is inert on Linux, while every structural safety gate works from the
+image itself and is unaffected.
 
 ### Libraries (vcpkg)
 
 ```powershell
-vcpkg install capstone:x64-windows
-vcpkg install keystone:x64-windows
-vcpkg install lief:x64-windows
-vcpkg install asmjit:x64-windows
-vcpkg install zydis:x64-windows
+# Windows
+vcpkg install capstone:x64-windows keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+```
+
+```bash
+# Linux
+./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86]' keystone lief asmjit zydis
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
+cmake --build build -j"$(nproc)"
+```
+
+One binary in, one binary out, on either host — the menu takes its two answers
+on stdin, so it scripts:
+
+```bash
+printf '1\n/path/to/target.exe\n'    | ./build/ObfuGuard   # control flow flattening
+printf '2\n/path/to/target.exe\n1\n' | ./build/ObfuGuard   # junk / trampoline
+# -> /path/to/target.cff.exe  and  /path/to/target.junk.exe
 ```
 
 | Library | Role |
