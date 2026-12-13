@@ -360,6 +360,7 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
 
     missing = []
     wrong_size = []
+    rewritten = 0
     for old_rva, new_rva in sorted(moves.items()):
         if new_rva not in by_begin:
             # A function that needed no unwind data at its old address needs none
@@ -372,12 +373,26 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
             continue
         old_b, old_e, _ = by_begin[old_rva] if old_rva in by_begin else (0, 0, 0)
         new_b, new_e, _ = by_begin[new_rva]
-        if old_e > old_b and (new_e - new_b) != (old_e - old_b):
-            wrong_size.append((new_rva, new_e - new_b, old_e - old_b))
+        if old_e > old_b:
+            got, want = new_e - new_b, old_e - old_b
+            # A VERBATIM copy must be exactly as long as what it copied. A
+            # REWRITTEN one cannot be: flattening emits more code than it was
+            # given, and an entry sized from the original would stop in the
+            # middle of the copy -- a leaf frame inside a function, which is
+            # the very thing this check exists to prevent. So the invariant
+            # that holds for both is that the entry may not be SHORTER, and a
+            # longer one is reported as a rewrite rather than as a defect.
+            if got < want:
+                wrong_size.append((new_rva, got, want))
+            elif got > want:
+                rewritten += 1
 
     if moves:
         res.note(f"relocated functions recovered from trampolines: {len(moves)}, "
                  f"with a matching RUNTIME_FUNCTION: {len(moves) - len(missing)}")
+    if rewritten:
+        res.note(f"relocated bodies whose entry is LONGER than the original, i.e. "
+                 f"rewritten rather than copied: {rewritten}")
 
     for old_rva, new_rva in missing[:10]:
         res.fail(f"function moved from RVA {old_rva:#x} to {new_rva:#x} has no "
@@ -387,8 +402,9 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
         res.fail(f"... and {len(missing) - 10} more relocated functions with no unwind entry")
 
     for new_rva, got, want in wrong_size[:10]:
-        res.fail(f"RUNTIME_FUNCTION at {new_rva:#x} covers {got:#x} bytes but the "
-                 f"original body was {want:#x}")
+        res.fail(f"RUNTIME_FUNCTION at {new_rva:#x} covers only {got:#x} bytes of a "
+                 f"body that was {want:#x}; the tail of the copy is outside any "
+                 f"entry, which the unwinder reads as a leaf frame mid-function")
 
     # The real invariant, and the one that does not need to know where anything
     # went: a function carrying NON-TRIVIAL unwind data must not have been
@@ -652,11 +668,20 @@ def check_relocated_equivalence(orig: PE, obf: PE, res: Result) -> None:
     inside the body, unchanged when it was outside, because an external call
     must still reach the absolute address it reached before.
 
-    Scope: this is the contract of a verbatim relocation, so it applies only to
-    bodies reached by an entry trampoline to a section base. A rewriting engine
-    (flattening) produces no such mapping and is not measured here. If one ever
-    does adopt that layout, this check firing is correct -- it means the
-    verifier's model of what the tool emits is out of date.
+    Scope: this is the contract of a VERBATIM relocation, and a copy is verbatim
+    when the RUNTIME_FUNCTION describing it is the same length as the original's.
+    A rewriting engine -- flattening -- emits a longer body and a longer entry,
+    and demanding instruction-for-instruction equality of it would be demanding
+    that it not do its job. Those are counted and named as transformed, never
+    skipped silently: a verbatim copy that quietly changed length would be a
+    defect, and the only way to tell the two apart is to say how many of each
+    there were.
+
+    (The previous rule was "reached by an entry trampoline to a SECTION BASE",
+    which excluded flattened bodies by accident rather than on purpose -- they
+    had no RUNTIME_FUNCTION at all, so nothing found them. The moment CFF
+    started emitting entries for what it moves, every flattened body arrived
+    here and was reported as an unfaithful copy.)
     """
     if capstone is None:
         res.warn("capstone not installed - relocated-body equivalence check skipped")
@@ -670,13 +695,20 @@ def check_relocated_equivalence(orig: PE, obf: PE, res: Result) -> None:
     md.detail = True
 
     spans = {b: (b, e) for b, e, _u in orig.runtime_functions()}
+    new_spans = {b: e - b for b, e, _u in obf.runtime_functions()}
     bad = []
     bodies = insns = branches = 0
+    transformed = 0
 
     for old_rva, new_rva in sorted(moves.items()):
         lo, hi = spans.get(old_rva, (0, 0))
         length = hi - lo
         if length <= 0:
+            continue
+        # A copy whose entry covers a different number of bytes is not a copy.
+        new_length = new_spans.get(new_rva)
+        if new_length is not None and new_length != length:
+            transformed += 1
             continue
         before_bytes = orig.read_rva(lo, length)
         if before_bytes is None:
@@ -723,6 +755,9 @@ def check_relocated_equivalence(orig: PE, obf: PE, res: Result) -> None:
                             f"(off by {tnew - want:+#x})"))
                 break
 
+    if transformed:
+        res.note(f"bodies relocated and rewritten (not verbatim, so not compared "
+                 f"instruction for instruction): {transformed}")
     res.note(f"verbatim-relocated bodies compared instruction for instruction: "
              f"{bodies} ({insns} instructions, {branches} direct branches)")
     for old_rva, new_rva, why in bad[:10]:
@@ -1012,6 +1047,83 @@ def check_chained_functions(orig: PE, obf: PE, res: Result) -> None:
 WRITABLE_SECTIONS = {".text"}
 
 
+def check_frame_allocation(obf: PE, res: Result) -> None:
+    """The prologue's `sub rsp, N` and its UWOP_ALLOC_SMALL must agree.
+
+    UNWIND_INFO is a description of an instruction stream, and the one thing a
+    description must do is match. An engine that widens the allocation to make
+    room for itself -- as flattening does, to keep its dispatcher state off the
+    stack top -- has to widen the unwind code with it, or every frame it
+    touches is described 16 bytes from where it is.
+
+    Nothing here caught that. The copy verified clean: its entry existed, its
+    length was right, its branches landed, its RIP operands resolved. It took
+    running the binaries on Windows, where one program out of 74 hung, to find
+    that the unwinder was being lied to. This is the check that would have said
+    so in a second, and it is cheap: decode the prologue, read the code, compare
+    two numbers.
+    """
+    UWOP_ALLOC_LARGE, UWOP_ALLOC_SMALL, UWOP_SET_FPREG = 1, 2, 3
+    checked = 0
+    bad = []
+    for begin, end, unwind in obf.runtime_functions():
+        hdr = obf.read_rva(unwind, 4)
+        if not hdr:
+            continue
+        flags, prolog, count, frame = hdr[0] >> 3, hdr[1], hdr[2], hdr[3] & 0x0F
+        if flags & 0x4 or count == 0 or frame != 0 or prolog == 0:
+            continue
+        codes = obf.read_rva(unwind + 4, count * 2)
+        if not codes:
+            continue
+        alloc = None
+        i = 0
+        while i < count:
+            op, info = codes[i * 2 + 1] & 0xF, codes[i * 2 + 1] >> 4
+            if op == UWOP_SET_FPREG:
+                alloc = None
+                break
+            if op == UWOP_ALLOC_SMALL:
+                if alloc is not None:      # more than one: not our shape
+                    alloc = None
+                    break
+                alloc = (info + 1) * 8
+            i += 1 + (2 if op == UWOP_ALLOC_LARGE and info == 0 else
+                      (3 if op == UWOP_ALLOC_LARGE else 0)) + (1 if op in (4, 8) else 0)
+        if alloc is None:
+            continue
+
+        body = obf.read_rva(begin, min(prolog, 64))
+        if not body:
+            continue
+        # `sub rsp, imm8` is 48 83 EC NN; imm32 form is 48 81 EC NN NN NN NN.
+        found = None
+        off = 0
+        while off + 4 <= len(body):
+            if body[off:off + 3] == b"\x48\x83\xec":
+                found = body[off + 3]
+                break
+            if body[off:off + 3] == b"\x48\x81\xec" and off + 7 <= len(body):
+                found = struct.unpack_from("<I", body, off + 3)[0]
+                break
+            off += 1
+        if found is None:
+            continue
+        checked += 1
+        if found != alloc:
+            bad.append((begin, found, alloc))
+
+    if checked:
+        res.note(f"prologue allocations checked against their unwind codes: {checked}")
+    for begin, found, alloc in bad[:10]:
+        res.fail(f"function at RVA {begin:#x} allocates {found:#x} bytes but its "
+                 f"UWOP_ALLOC_SMALL describes {alloc:#x}; the unwinder would rebuild "
+                 f"every frame in it {found - alloc:+#x} bytes from where it is")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more functions whose allocation and unwind "
+                 f"code disagree")
+
+
 def check_untouched_sections(orig: PE, obf: PE, res: Result) -> None:
     """No original section except .text may have its bytes changed.
 
@@ -1076,6 +1188,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_chained_functions(orig, obf, res)
     check_base_relocations(orig, obf, res)
     check_data_directories(obf, res)
+    check_frame_allocation(obf, res)
     check_untouched_sections(orig, obf, res)
     return res
 
