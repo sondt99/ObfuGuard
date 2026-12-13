@@ -208,7 +208,6 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
     }
     /*std::cout << "Found section '" << original_section->name() << "' for VA 0x" << std::hex << original_func_va << std::dec << std::endl;*/
 
-
     uint64_t section_base_va = image_base + original_section->virtual_address(); // Calculate starting VA address of section
     uint64_t offset_in_section = original_func_va - section_base_va; // Calculate function offset within section
 
@@ -493,6 +492,16 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
 }
 
 // Create new section with name and initial size
+bool TrampolineInjector::has_section(const std::string& section_name) const {
+    if (!binary_ptr)
+        return false;
+    for (const LIEF::PE::Section& sec : binary_ptr->sections()) {
+        if (sec.name() == section_name)
+            return true;
+    }
+    return false;
+}
+
 bool TrampolineInjector::create_new_section(const std::string& section_name, uint32_t initial_size) {
     LIEF::PE::Section new_section_obj(section_name);
     new_section_obj.add_characteristic(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE);
@@ -1476,6 +1485,27 @@ bool TrampolineInjector::inject_trampoline_to_multiple_functions_smart(
     TrampolineInjector injector;
 
     if (!injector.load_pe(input_pe_path)) {
+        return false;
+    }
+
+    // Already our own junk output? Refuse.
+    //
+    // Before relocated bodies were packed, a second junk pass was refused by
+    // accident: the first pass had spent the section budget, so there was no
+    // room left. Packing removed that accident and the second pass went ahead
+    // -- relocating bodies the FIRST pass had placed, writing trampolines into
+    // sections that are not .text, and leaving two rebuilt exception tables to
+    // reconcile. CI caught it on armstrong_number, where the Windows build
+    // discovers far more functions through the PDB than the Linux build finds
+    // in .pdata, so the budget had never run out there to begin with.
+    //
+    // .0Pdata is the signature: pdata_builder writes the rebuilt exception
+    // directory into a section of that name, and nothing else does.
+    if (injector.has_section(ObfuGuard::PDATA_REBUILD_SECTION_NAME)) {
+        std::cerr << "Error: this image already carries " << ObfuGuard::PDATA_REBUILD_SECTION_NAME
+                  << ", so it is already junk-mode output. A second junk pass would "
+                     "relocate bodies the first pass placed and rebuild an exception "
+                     "directory that is already rebuilt. Refusing.\n";
         return false;
     }
 

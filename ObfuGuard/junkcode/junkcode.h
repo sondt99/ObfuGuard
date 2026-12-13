@@ -80,6 +80,7 @@ public:
         const std::vector<uint32_t>& function_sizes = {},
         uint32_t section_budget = 0);
 
+    [[nodiscard]] bool has_section(const std::string& section_name) const;
     uint32_t get_current_section_count() const;
     uint32_t calculate_max_injectable_functions() const;
     bool check_section_limit_before_injection(uint32_t planned_injections) const;
