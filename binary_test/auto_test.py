@@ -90,6 +90,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--only", nargs="+", metavar="NAME",
                     help="obfuscate only these test folders")
+    ap.add_argument("--corpus", default="",
+                    help="directory of <name>/<name>.exe to drive instead of binary_test/")
     ap.add_argument("--with-source", action="store_true",
                     help="obfuscate only folders holding <name>/<name>.cpp, i.e. the "
                          "ones build_tests.ps1 can rebuild. Use this in CI so the "
@@ -98,6 +100,9 @@ def main():
     args = ap.parse_args()
 
     print(f"ObfuGuard: {obfuguard_path}")
+    global root_dir
+    if args.corpus:
+        root_dir = Path(args.corpus).resolve()
     print(f"Test root: {root_dir}")
 
     if not obfuguard_path.is_file():
