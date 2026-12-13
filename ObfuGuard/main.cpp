@@ -50,11 +50,30 @@ void print_menu() {
     if (!file_path.empty() && file_path.front() == '"' && file_path.back() == '"') {
         file_path = file_path.substr(1, file_path.length() - 2);
     }
-    if (!std::filesystem::exists(file_path)) {
+    // The throwing overloads of exists()/is_regular_file() are the wrong tool
+    // for a path a user just typed. They raise filesystem_error for anything
+    // the OS refuses to stat -- a symlink loop (ELOOP), a name past PATH_MAX
+    // (ENAMETOOLONG), a directory component without search permission -- and
+    // nothing between here and main() catches it, so the process died on
+    // std::terminate instead of printing a message and asking again. Both
+    // cases are reachable by typing at the prompt.
+    //
+    // status(p, ec) answers the same two questions in one syscall and reports
+    // the refusal as a value, which also lets the message say WHICH of the
+    // three it was instead of claiming a path that is plainly there does not
+    // exist.
+    std::error_code ec;
+    const auto st = std::filesystem::status(file_path, ec);
+    if (ec) {
+        std::cerr << "Error: Path '" << file_path << "' cannot be examined: "
+            << ec.message() << "\n";
+        return false;
+    }
+    if (!std::filesystem::exists(st)) {
         std::cerr << "Error: File '" << file_path << "' does not exist!\n";
         return false;
     }
-    if (!std::filesystem::is_regular_file(file_path)) {
+    if (!std::filesystem::is_regular_file(st)) {
         std::cerr << "Error: Path '" << file_path << "' is not a regular file!\n";
         return false;
     }
@@ -399,26 +418,43 @@ int mode_trampoline_junkcode() {
 }
 
 int main() {
-    print_banner();
-    print_menu();
+    // Both mode functions open a try block, but only AFTER they have taken a
+    // path from the user and stat'ed it, and main() itself had none at all --
+    // so every throw outside those two blocks reached std::terminate and
+    // aborted the process. For a tool whose whole input is attacker-shaped
+    // that is the wrong last resort: an abort loses the diagnostic, returns a
+    // signal instead of an exit code, and on a crash-reporting host looks like
+    // memory corruption. Report it and exit.
+    try {
+        print_banner();
+        print_menu();
 
-    std::string choice_str;
-    if (!std::getline(std::cin, choice_str)) {
-        std::cerr << "Error: Failed to read input.\n";
+        std::string choice_str;
+        if (!std::getline(std::cin, choice_str)) {
+            std::cerr << "Error: Failed to read input.\n";
+            return 1;
+        }
+        int choice = (choice_str.size() == 1 && std::isdigit(static_cast<unsigned char>(choice_str[0]))) ? choice_str[0] - '0' : -1;
+
+        switch (choice) {
+        case 1:
+            return mode_control_flow_flattening();
+        case 2:
+            return mode_trampoline_junkcode();
+        case 0:
+            std::cout << "Exiting ObfuGuard by sondt. Goodbye!\n";
+            return 0;
+        default:
+            std::cerr << "Error: Invalid choice. Please enter a number from the menu.\n";
+            return 1;
+        }
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Error: unhandled exception: " << e.what() << "\n";
         return 1;
     }
-    int choice = (choice_str.size() == 1 && std::isdigit(static_cast<unsigned char>(choice_str[0]))) ? choice_str[0] - '0' : -1;
-
-    switch (choice) {
-    case 1:
-        return mode_control_flow_flattening();
-    case 2:
-        return mode_trampoline_junkcode();
-    case 0:
-        std::cout << "Exiting ObfuGuard by sondt. Goodbye!\n";
-        return 0;
-    default:
-        std::cerr << "Error: Invalid choice. Please enter a number from the menu.\n";
+    catch (...) {
+        std::cerr << "Error: unhandled non-standard exception.\n";
         return 1;
     }
 }
