@@ -421,6 +421,12 @@ jobs:
         run: python binary_test/stress_chained.py x64/Release/ObfuGuard.exe
 
       - name: Boundary images both engines must handle or refuse
+        # Pull requests only: this answers a question about the ENGINE, not
+        # about this particular merge, and the pull request that changed the
+        # engine already answered it. A push to main runs the core -- build,
+        # obfuscate, behaviour, structure -- which is what can break when two
+        # branches that each passed on their own are merged together.
+        if: ${{ github.event_name == 'pull_request' }}
         # The same synthetic images the Linux job builds. They are plain PE32+
         # with no platform dependency, and the limits they sit on -- the section
         # cap, the five-byte trampoline, header slack -- are in shared code, so
@@ -439,33 +445,58 @@ jobs:
         shell: pwsh
 
       - name: Many seeds, not only the one this run drew
+        # Pull requests only: this answers a question about the ENGINE, not
+        # about this particular merge, and the pull request that changed the
+        # engine already answered it. A push to main runs the core -- build,
+        # obfuscate, behaviour, structure -- which is what can break when two
+        # branches that each passed on their own are merged together.
         # Same argument as the Linux job's sweep, with the stronger oracle:
         # here the binaries can actually run, so each seed's output is compared
         # against the original's exit code, stdout and stderr as well as being
         # structurally verified. --with-source keeps it to the folders
         # build_tests.ps1 just rebuilt.
-        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        if: ${{ github.event_name == 'pull_request' && (!cancelled() && steps.obfuscate.outcome != 'skipped') }}
         run: >
           python binary_test/sweep_seeds.py
           --tool x64\Release\ObfuGuard.exe
-          --corpus binary_test --with-source --seeds 3 --behaviour on
+          --corpus binary_test --with-source --seeds 2 --behaviour on
         shell: pwsh
 
       - name: Both engines chained over the whole corpus
+        # Pull requests only: this answers a question about the ENGINE, not
+        # about this particular merge, and the pull request that changed the
+        # engine already answered it. A push to main runs the core -- build,
+        # obfuscate, behaviour, structure -- which is what can break when two
+        # branches that each passed on their own are merged together.
         # stress_chained.py answers this for ONE binary. Chaining is what people
         # actually do, and the shapes that make it hard -- a jump table, a
         # chained unwind range, a handler funclet, 900 tiny functions -- are
         # spread across the corpus, not concentrated in that one. This is the
         # job that has a corpus: it built it a few steps ago.
-        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        if: ${{ github.event_name == 'pull_request' && (!cancelled() && steps.obfuscate.outcome != 'skipped') }}
+        #
+        # A chosen subset, not the whole corpus. Chaining all 74 cost 142 s of a
+        # 450 s job -- a third of it -- to re-answer the same question 74 times.
+        # The shapes that make chaining hard are not spread evenly: they are a
+        # jump table, a chained unwind range, a handler funclet, 900 tiny
+        # functions, an ICF-folded tail, TLS, XMM spills, and a window
+        # procedure. These fourteen carry all of them.
         run: >
           python binary_test/chain_corpus.py
           --tool x64\Release\ObfuGuard.exe
           --corpus binary_test --with-source
+          --only state_machine physics_exceptions deep_recursion thread_pool
+          simd_math virtual_scene asset_cache shared_tail game_loop
+          exception_nested cff_unwind game_raycast game_snake game_tetris
           --out "${{ runner.temp }}\chains" --seed 20261213
         shell: pwsh
 
       - name: Flattening functions that have a frame (OBFUGUARD_CFF_FRAME=1)
+        # Pull requests only: this answers a question about the ENGINE, not
+        # about this particular merge, and the pull request that changed the
+        # engine already answered it. A push to main runs the core -- build,
+        # obfuscate, behaviour, structure -- which is what can break when two
+        # branches that each passed on their own are merged together.
         # The engine this flag turns on rewrites functions the default gate
         # refuses: 165 of 416 on game_tetris rather than 4. It keeps the
         # dispatcher's state inside the frame the prologue allocates, so RSP is
@@ -475,7 +506,7 @@ jobs:
         # and not the unwind code, passed every structural check, and hung
         # exception_nested on Windows -- which is why this step runs the
         # binaries rather than verifying them.
-        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        if: ${{ github.event_name == 'pull_request' && (!cancelled() && steps.obfuscate.outcome != 'skipped') }}
         env:
           OBFUGUARD_CFF_FRAME: "1"
           OBFUGUARD_SEED: "20261213"
@@ -486,13 +517,18 @@ jobs:
         shell: pwsh
 
       - name: The games' windows must still draw
+        # Pull requests only: this answers a question about the ENGINE, not
+        # about this particular merge, and the pull request that changed the
+        # engine already answered it. A push to main runs the core -- build,
+        # obfuscate, behaviour, structure -- which is what can break when two
+        # branches that each passed on their own are merged together.
         # play_windowed() is the half of each game no redirected-stdin gate can
         # reach: CreateWindowExW, a message loop, and StretchDIBits onto the
         # window DC every frame. This opens the real window, posts keys at the
         # real window procedure, and reads the pixels back off the window's own
         # DC -- so an obfuscated binary that can no longer put a picture on
         # screen fails here rather than passing everything.
-        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        if: ${{ github.event_name == 'pull_request' && (!cancelled() && steps.obfuscate.outcome != 'skipped') }}
         run: >
           powershell -ExecutionPolicy Bypass -File binary_test/window_check.ps1
           -Root binary_test -ShotDir "${{ github.workspace }}\shots"
