@@ -99,6 +99,15 @@ jobs:
     # and the only Windows-only dependency is DbgHelp, which CMakeLists.txt
     # excludes off Windows so discovery falls back to the exception directory.
     runs-on: ubuntu-latest
+    # Manual only. Testing happens on the machine that has the hardware for
+    # it: a Windows VM for running PEs, this machine for everything else. What
+    # stays automatic here is the part that is cheap and catches typos --
+    # byte-compiling the harness, the verifier's self-test, and compiling the
+    # portable modules under -Wall -Wextra -Werror.
+    #
+    # Run it when it is worth running:
+    #     gh workflow run ci.yml --ref <branch>
+    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
 
@@ -195,6 +204,7 @@ jobs:
         with:
           name: fingerprint-linux
           path: fingerprint.txt
+          retention-days: 3
 
       - name: Chained passes, where the input is the tool's own output
         # The one input shape the tool is guaranteed to meet in the field and
@@ -267,6 +277,15 @@ jobs:
   build:
     name: Build and verify (Windows)
     runs-on: windows-latest
+    # Manual only. Testing happens on the machine that has the hardware for
+    # it: a Windows VM for running PEs, this machine for everything else. What
+    # stays automatic here is the part that is cheap and catches typos --
+    # byte-compiling the harness, the verifier's self-test, and compiling the
+    # portable modules under -Wall -Wextra -Werror.
+    #
+    # Run it when it is worth running:
+    #     gh workflow run ci.yml --ref <branch>
+    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
 
@@ -388,12 +407,15 @@ jobs:
         shell: pwsh
 
       - name: Upload the built corpus
-        # The corpus is MSVC output and Linux cannot produce it, so without
-        # this the Linux side can only ever test the one PE committed under
-        # binary_exeption/. Publishing it lets the structural gate and the
-        # Windows VM behavioural oracle be run against the same binaries CI
-        # judged.
-        if: ${{ !cancelled() }}
+        # The corpus is MSVC output that Linux cannot produce, so publishing it
+        # lets the same binaries CI judged be re-examined elsewhere. It is also
+        # the single most expensive thing this workflow does: ~500 MB a run,
+        # and 2.9 GB of it was sitting in storage -- which is what the bill on
+        # a PUBLIC repository is actually made of, since minutes on public
+        # repositories are free and storage is not.
+        #
+        # Manual runs only, and gone in a day. Anyone who needs it asks for it.
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
         uses: actions/upload-artifact@v4
         with:
           name: corpus-windows
@@ -401,6 +423,7 @@ jobs:
             binary_test/*/*.exe
             binary_test/*/*.pdb
           if-no-files-found: warn
+          retention-days: 1
 
       - name: Upload the Windows fingerprint and the bytes behind it
         # The bytes, not just the hash: when the two hosts disagree the only
@@ -413,6 +436,7 @@ jobs:
             fingerprint.txt
             fp/t.*.exe
           if-no-files-found: warn
+          retention-days: 3
 
       - name: Chained passes, where the input is the tool's own output
         # Here the corpus is built, so this covers three real binaries rather
@@ -542,6 +566,7 @@ jobs:
           name: game-windows
           path: shots
           if-no-files-found: ignore
+          retention-days: 3
 
       - name: Self-obfuscation smoke test
         # Separate from the corpus gates: this one runs ObfuGuard on its own binary.
@@ -594,7 +619,7 @@ jobs:
           path: |
             binary_test/**/*.exe
             binary_test/**/*.pdb
-          retention-days: 7
+          retention-days: 2
 
   # Opt-in: the .exe files committed to the repo were produced by an older
   # build and are known to fail the structural checks. Kept behind a manual
@@ -603,7 +628,8 @@ jobs:
     name: The same seed must give the same bytes on both hosts
     runs-on: ubuntu-latest
     needs: [linux-build, build]
-    if: ${{ !cancelled() }}
+    # Needs both of the manual jobs, so it is manual too.
+    if: ${{ github.event_name == 'workflow_dispatch' && !cancelled() }}
     steps:
       - uses: actions/download-artifact@v4
         with:
