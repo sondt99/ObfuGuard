@@ -54,6 +54,11 @@ SHOW_CURSOR = b"\x1b[?25h"
 MIN_FRAMES = 20
 MIN_MOVING_FRAMES = 3
 QUIT_TIMEOUT = 5.0
+# A redirected stdin must reach the deterministic branch and finish. The
+# Windows twin of this check caught a real hang: _isatty() is true for the NUL
+# device, so `game.exe < NUL` opened a window and waited for a keystroke that
+# nothing could send.
+HEADLESS_TIMEOUT = 30.0
 
 
 class Timeout(Exception):
@@ -151,6 +156,31 @@ def check(name: str, exe: Path, seconds: float, cols: int, rows: int) -> bool:
     return not problems
 
 
+def check_headless(name: str, exe: Path) -> bool:
+    """Redirected stdin must take the deterministic branch, and must finish."""
+    problems = []
+    for label, kwargs in (("/dev/null", {"stdin": subprocess.DEVNULL}),
+                          ("a pipe", {"input": b""})):
+        try:
+            proc = subprocess.run([str(exe)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=HEADLESS_TIMEOUT, **kwargs)
+        except subprocess.TimeoutExpired:
+            problems.append(f"stdin from {label}: still running after "
+                            f"{HEADLESS_TIMEOUT:.0f}s -- it took the interactive branch")
+            continue
+        if proc.returncode != 0:
+            problems.append(f"stdin from {label}: exit {proc.returncode}")
+        elif b"rolling" not in proc.stdout:
+            problems.append(f"stdin from {label}: no self-test output")
+
+    status = "FAIL" if problems else "ok"
+    print(f"[{status:4}] {name:14} redirected stdin reaches the deterministic branch")
+    for problem in problems:
+        print(f"         X {problem}")
+    return not problems
+
+
 def build(into: Path) -> Path:
     into.mkdir(parents=True, exist_ok=True)
     for name in GAMES:
@@ -195,13 +225,14 @@ def main() -> int:
                 print(f"[FAIL] {name:14} not built: {exe}")
                 results.append(False)
                 continue
+            results.append(check_headless(name, exe))
             results.append(check(name, exe, args.seconds, args.cols, args.rows))
     finally:
         if temp:
             temp.cleanup()
 
     bad = results.count(False)
-    print(f"\n{len(results)} game(s) driven through a pty, {bad} failing.")
+    print(f"\n{len(results)} check(s) over {len(GAMES)} games, {bad} failing.")
     return 1 if bad else 0
 
 
