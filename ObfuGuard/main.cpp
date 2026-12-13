@@ -1,15 +1,22 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #include <iostream>
 #include <string>
 #include <filesystem>
 #include <vector>
+#include <utility>
 #include <limits>
 #include <iomanip>
 #include <chrono>
 #include <stdexcept>
 #include <fstream>
 #include <cstdint>
+#include <system_error>
 
-#include <windows.h>
+#include <cstring>
+// Only DWORD is needed here, and that is a PE/COFF type, not an API.
+#include "common/pe_format.h"
 
 #include "pe/pe.h"
 #include "pdbparser/pdbparser.h"
@@ -20,6 +27,7 @@
 #include "common/function_discovery.h"
 #include "common/function_filter.h"
 #include "common/function_info.h"
+#include "common/eligibility.h"
 
 void print_banner() {
     std::cout << "========================================\n";
@@ -42,11 +50,30 @@ void print_menu() {
     if (!file_path.empty() && file_path.front() == '"' && file_path.back() == '"') {
         file_path = file_path.substr(1, file_path.length() - 2);
     }
-    if (!std::filesystem::exists(file_path)) {
+    // The throwing overloads of exists()/is_regular_file() are the wrong tool
+    // for a path a user just typed. They raise filesystem_error for anything
+    // the OS refuses to stat -- a symlink loop (ELOOP), a name past PATH_MAX
+    // (ENAMETOOLONG), a directory component without search permission -- and
+    // nothing between here and main() catches it, so the process died on
+    // std::terminate instead of printing a message and asking again. Both
+    // cases are reachable by typing at the prompt.
+    //
+    // status(p, ec) answers the same two questions in one syscall and reports
+    // the refusal as a value, which also lets the message say WHICH of the
+    // three it was instead of claiming a path that is plainly there does not
+    // exist.
+    std::error_code ec;
+    const auto st = std::filesystem::status(file_path, ec);
+    if (ec) {
+        std::cerr << "Error: Path '" << file_path << "' cannot be examined: "
+            << ec.message() << "\n";
+        return false;
+    }
+    if (!std::filesystem::exists(st)) {
         std::cerr << "Error: File '" << file_path << "' does not exist!\n";
         return false;
     }
-    if (!std::filesystem::is_regular_file(file_path)) {
+    if (!std::filesystem::is_regular_file(st)) {
         std::cerr << "Error: Path '" << file_path << "' is not a regular file!\n";
         return false;
     }
@@ -167,13 +194,31 @@ int mode_control_flow_flattening() {
             ObfuGuard::FunctionDiscovery discovery(binary_path);
             const auto& functions = discovery.get_functions();
             if (functions.empty()) {
-                std::cout << "Warning: No functions found through PDB.\n";
+                std::cout << "Warning: no functions could be discovered.\n";
             } else {
-                std::cout << "Successfully analyzed " << functions.size() << " functions.\n";
+                std::cout << "Successfully analyzed " << functions.size() << " function(s) from "
+                          << (discovery.names_are_real() ? "the PDB" : "the exception directory")
+                          << ".\n";
+                if (!discovery.names_are_real()) {
+                    std::cout << "  Names are synthetic (sub_<rva>), so the name blacklist "
+                                 "matches nothing.\n"
+                                 "  The structural gates below do not use names and still apply.\n";
+                }
             }
 
             auto eligible = ObfuGuard::filter_functions(functions, binary_path, ObfuGuard::MIN_FUNCTION_SIZE);
             std::cout << "Eligible for CFF after filtering: " << eligible.size() << " function(s).\n";
+
+            // Structural safety gates: x64 unwind data and inbound non-entry branches.
+            // CFF rewrites the instruction stream, so prolog unwind codes cannot be
+            // carried over -- only frames that need no unwind data may be flattened.
+            {
+                auto gated = ObfuGuard::apply_safety_gates(
+                    eligible, binary_path, ObfuGuard::EngineMode::ControlFlowFlattening,
+                    ObfuGuard::unwind_policy_from_env());
+                ObfuGuard::print_eligibility_report(gated, ObfuGuard::EngineMode::ControlFlowFlattening);
+                eligible = std::move(gated.eligible);
+            }
 
             for (const auto& f : eligible) {
                 pdbparser::sym_func sf;
@@ -183,8 +228,20 @@ int mode_control_flow_flattening() {
                 sf.obfuscate = true;
                 sf.cff_flattening = true;
                 sym_functions.push_back(sf);
-                // Checked accumulation (avoid uint32 wrap)
-                const uint64_t add = static_cast<uint64_t>(f.size) * 4ull + 256ull;
+                // Checked accumulation (avoid uint32 wrap).
+                //
+                // Flattening adds a 14-byte dispatcher entry per basic block plus a
+                // 12-byte transition per outgoing edge, and widens each rel8 jcc by
+                // 4. A function built from 2-byte conditional branches yields about
+                // size/2 blocks with up to two edges each, i.e. roughly 19x the
+                // original -- so the old 4x + 256 reservation tripped "flattened
+                // code exceeds reserved .0Cff section size" on realistic
+                // branch-dense input. The real block and edge counts are not known
+                // until analyze_functions() has run, which is after the section has
+                // to exist, so reserve for the worst case: unused reservation costs
+                // only file size, while under-reserving aborts the whole run.
+                const uint64_t add = static_cast<uint64_t>(f.size) *
+                    ObfuGuard::CFF_EXPANSION_FACTOR + 256ull;
                 if (estimated_section_bytes > UINT64_MAX - add)
                     throw std::runtime_error("CFF section size estimate overflow");
                 estimated_section_bytes += add;
@@ -223,8 +280,23 @@ int mode_control_flow_flattening() {
             return 1;
         }
 
+        // Write to a temporary first. save_to_disk() opens the final path directly
+        // and throws from a short write, which left a truncated but plausibly
+        // executable .cff.exe behind; and a failure earlier in the run left any
+        // .cff.exe from a previous run in place, one `return 1` away from being
+        // executed as if it were current. Junk mode is already atomic.
         std::string output = build_output_path(binary_path, ".cff");
-        pe.save_to_disk(output, new_section, obf.get_added_size());
+        const std::string staging = output + ".tmp";
+        std::error_code rm_ec;
+        std::filesystem::remove(staging, rm_ec);
+        try {
+            pe.save_to_disk(staging, new_section, obf.get_added_size());
+            std::filesystem::rename(staging, output);
+        }
+        catch (...) {
+            std::filesystem::remove(staging, rm_ec);
+            throw;
+        }
         std::cout << "\nSuccessfully control-flow-flattened "
             << obf.get_flattened_function_count() << " function(s)"
             << " (of " << sym_functions.size() << " eligible; jumptable funcs skipped).\n";
@@ -268,17 +340,44 @@ int mode_trampoline_junkcode() {
     try {
         // 2. Discover functions (shared step -- same as CFF)
         std::vector<ObfuGuard::FunctionInfo> all_functions;
+        bool names_are_real = false;
         {
             ObfuGuard::FunctionDiscovery discovery(input_pe_path);
             all_functions = discovery.get_functions(); // copy, since discovery will be destroyed
+            names_are_real = discovery.names_are_real();
         }
 
         if (all_functions.empty()) {
-            std::cerr << "Error: No functions found through PDB.\n";
+            std::cerr << "Error: no functions could be discovered.\n";
             return 1;
         }
 
-        std::cout << "Discovered " << all_functions.size() << " functions from PDB.\n";
+        // Say which source was used. "from PDB" was printed unconditionally, and
+        // is simply false on the exception-directory path -- which is the only
+        // path off Windows, and the path for any binary that ships no PDB.
+        std::cout << "Discovered " << all_functions.size() << " function(s) from "
+                  << (names_are_real ? "the PDB" : "the exception directory") << ".\n";
+        if (!names_are_real) {
+            std::cout << "  Names are synthetic (sub_<rva>), so the name blacklist "
+                         "matches nothing.\n"
+                         "  The structural gates below do not use names and still apply.\n";
+        }
+
+        // Structural safety gates. Junk mode copies the body verbatim, so functions
+        // whose unwind info is prolog-only can still move; handler/chained data and
+        // inbound non-entry branches cannot be relocated and are rejected here.
+        {
+            auto gated = ObfuGuard::apply_safety_gates(
+                all_functions, input_pe_path, ObfuGuard::EngineMode::JunkTrampoline,
+                ObfuGuard::unwind_policy_from_env());
+            ObfuGuard::print_eligibility_report(gated, ObfuGuard::EngineMode::JunkTrampoline);
+            all_functions = std::move(gated.eligible);
+        }
+
+        if (all_functions.empty()) {
+            std::cerr << "Error: no functions remain after safety gates.\n";
+            return 1;
+        }
 
         // 3. Choose mode
         std::string mode_choice;
@@ -319,26 +418,43 @@ int mode_trampoline_junkcode() {
 }
 
 int main() {
-    print_banner();
-    print_menu();
+    // Both mode functions open a try block, but only AFTER they have taken a
+    // path from the user and stat'ed it, and main() itself had none at all --
+    // so every throw outside those two blocks reached std::terminate and
+    // aborted the process. For a tool whose whole input is attacker-shaped
+    // that is the wrong last resort: an abort loses the diagnostic, returns a
+    // signal instead of an exit code, and on a crash-reporting host looks like
+    // memory corruption. Report it and exit.
+    try {
+        print_banner();
+        print_menu();
 
-    std::string choice_str;
-    if (!std::getline(std::cin, choice_str)) {
-        std::cerr << "Error: Failed to read input.\n";
+        std::string choice_str;
+        if (!std::getline(std::cin, choice_str)) {
+            std::cerr << "Error: Failed to read input.\n";
+            return 1;
+        }
+        int choice = (choice_str.size() == 1 && std::isdigit(static_cast<unsigned char>(choice_str[0]))) ? choice_str[0] - '0' : -1;
+
+        switch (choice) {
+        case 1:
+            return mode_control_flow_flattening();
+        case 2:
+            return mode_trampoline_junkcode();
+        case 0:
+            std::cout << "Exiting ObfuGuard by sondt. Goodbye!\n";
+            return 0;
+        default:
+            std::cerr << "Error: Invalid choice. Please enter a number from the menu.\n";
+            return 1;
+        }
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Error: unhandled exception: " << e.what() << "\n";
         return 1;
     }
-    int choice = (choice_str.size() == 1 && std::isdigit(static_cast<unsigned char>(choice_str[0]))) ? choice_str[0] - '0' : -1;
-
-    switch (choice) {
-    case 1:
-        return mode_control_flow_flattening();
-    case 2:
-        return mode_trampoline_junkcode();
-    case 0:
-        std::cout << "Exiting ObfuGuard by sondt. Goodbye!\n";
-        return 0;
-    default:
-        std::cerr << "Error: Invalid choice. Please enter a number from the menu.\n";
+    catch (...) {
+        std::cerr << "Error: unhandled non-standard exception.\n";
         return 1;
     }
 }

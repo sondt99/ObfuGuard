@@ -1,9 +1,54 @@
-/.vs
-/ObfuGuard/.vscode
-/ObfuGuard/x64/Debug
-/.vscode
-/ObfuGuard/.vscode
-/ObfuGuard/.vscode
+# ---- Visual Studio / MSBuild ----
+.vs/
+*.vcxproj.user
+*.VC.db
+*.VC.VC.opendb
 
+# Build output. Prebuilt binaries ship as GitHub release assets
+# (.github/workflows/release.yml), never as commits.
+ObfuGuard/x64/
+x64/
+
+# Build intermediates, wherever they appear
+*.tlog
+*.obj
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+*.recipe
+*.lastbuildstate
+*.Build.CppClean.log
+
+# Program databases produced by the compiler for the tool itself
+vc[0-9]*.pdb
+
+# ---- Editors ----
+.vscode/
+.idea/
+
+# ---- Python (benchmark / binary_test harness) ----
 __pycache__/
-*.pyc
+*.py[cod]
+.venv/
+venv/
+
+# The regression corpus is BUILT, not committed. Every binary_test/<name>/
+# holds <name>.cpp and build_tests.ps1 produces the .exe + .pdb from it, so the
+# binaries are reproducible from this repository rather than being 85 MB of
+# artifacts nobody can regenerate. binary_exeption/ is deliberately exempt: its
+# binary exists precisely to be a PE with no usable PDB.
+binary_test/*/*.exe
+binary_test/*/*.pdb
+binary_test/*/*.ilk
+binary_test/*/*.obj
+
+# Diagnostic built by build_tests.ps1, not a test fixture
+binary_test/crash_addr.exe
+binary_test/crash_addr.obj
+binary_test/crash_addr.pdb
+
+# ---- Runtime / scratch ----
+binary_test/app.log
+*.tmp
+*.bak

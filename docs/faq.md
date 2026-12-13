@@ -4,7 +4,11 @@
 
 ### What is ObfuGuard?
 
-A Windows **PE post-link obfuscator** with two modes: **control-flow flattening** (x64) and **junk + trampoline** relocation (x86/x64). It needs a **PDB** for function discovery.
+A Windows **PE post-link obfuscator** with two modes: **control-flow flattening** and **junk + trampoline** relocation, both x64-only.
+
+What distinguishes it is that it will not emit a binary whose exception handling it has broken. Moving compiled code invalidates the x64 unwind data in `.pdata`; ObfuGuard classifies each function's `UNWIND_INFO` before touching it, skips what cannot be honoured at a new address, and rebuilds the exception directory for the bodies it does relocate.
+
+A **PDB** is preferred, because it supplies the function names the blacklist matches on. Without one, boundaries come from the exception directory instead.
 
 ### Will it make my software uncrackable?
 

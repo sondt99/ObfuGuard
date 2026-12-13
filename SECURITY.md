@@ -45,10 +45,15 @@ If you discover a security vulnerability in ObfuGuard, please report it responsi
 
 ObfuGuard modifies PE structure extensively. The following changes are expected and not considered vulnerabilities:
 
-- New PE sections (`.0Cff`, `.0Dev`, and per-function sections)
-- Modified entry point
+- New PE sections (`.0Cff` for flattened code, one per relocated function in
+  junk mode, and `.0Pdata` for the rebuilt exception directory)
+- A rewritten `IMAGE_DIRECTORY_ENTRY_EXCEPTION` and a zeroed `CheckSum`
 - Relocated function code
 - Increased binary size
+
+The entry point is **not** currently modified: the encoding path exists but the
+CLI passes `obfuscate_entry_point = false` until the custom entry stub is wired.
+`.0Dev` is only ever *read* (it is recognised in existing input), never created.
 
 ### PDB File Handling
 

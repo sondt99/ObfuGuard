@@ -1,14 +1,24 @@
 import os
 import csv
+import statistics
 import time
 import logging
 import angr
+import capstone
 
 # Hide logs to keep terminal clean
 for lib in ["angr", "cle", "pyvex"]:
     logging.getLogger(lib).setLevel(logging.CRITICAL)
 
 OUTPUT_CSV = "benchmark_time_compare.csv"
+
+# Each timing used to be a single unreplicated sample, so the headline
+# reverse-engineering-cost proxy (time_cfg) carried no measured variance at all --
+# and boxplot_time.py's remove_outliers() then IQR-trimmed ACROSS BINARIES, which
+# is not a measurement-noise correction. Take several samples per binary and
+# report the median, as benchmark_runtime.py already does. Override with
+# OBFUGUARD_TIMING_REPEATS; a full CFGFast run dominates the cost, so keep it low.
+TIMING_REPEATS = max(1, int(os.environ.get("OBFUGUARD_TIMING_REPEATS", "3")))
 
 def get_text_section(project):
     return next((s for s in project.loader.main_object.sections if s.name == ".text"), None)
@@ -37,11 +47,20 @@ def analyze_timing_ms(path: str) -> dict:
     _ = project.analyses.CFGFast(normalize=True)
     t_cfg1 = time.perf_counter()
 
-    # Load section .text
+    # Disassemble .text. The timed region used to be just
+    # `project.loader.memory.load(...)`, a memory-backer copy with no disassembler
+    # in it at all, while boxplot_time.py labelled the column "Disassembly Time
+    # Difference (%)". The shipped CSV shows what that measured: 0.014 ms against
+    # 855 ms for time_cfg. Run a real linear sweep instead.
     text = get_text_section(project)
     t_dis0 = time.perf_counter()
     if text:
-        _ = project.loader.memory.load(text.vaddr, text.memsize)
+        code = project.loader.memory.load(text.vaddr, text.memsize)
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        md.skipdata = True
+        insn_count = 0
+        for _insn in md.disasm(code, text.vaddr):
+            insn_count += 1
     t_dis1 = time.perf_counter()
 
     t_end = time.perf_counter()
@@ -85,11 +104,18 @@ def append_comparison_row(orig_path, variant_path, variant_type, base_metrics, v
     with open(OUTPUT_CSV, "a", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=row.keys()).writerow(row)
 
+def analyze_timing_median_ms(path: str, repeats: int = TIMING_REPEATS) -> dict:
+    """Median of `repeats` independent runs, per metric."""
+    samples = [analyze_timing_ms(path) for _ in range(repeats)]
+    return {key: statistics.median(s[key] for s in samples) for key in samples[0]}
+
+
 def main():
+    print(f"Timing repeats per binary: {TIMING_REPEATS} (median reported)")
     write_csv_header(OUTPUT_CSV)
     for orig in find_original_binaries("../binary_test"):
         try:
-            base_metrics = analyze_timing_ms(orig)
+            base_metrics = analyze_timing_median_ms(orig)
         except Exception as e:
             print(f"[!] Error analyzing original {orig}: {e}")
             continue
@@ -100,7 +126,7 @@ def main():
             if not os.path.exists(variant_path):
                 continue
             try:
-                variant_metrics = analyze_timing_ms(variant_path)
+                variant_metrics = analyze_timing_median_ms(variant_path)
                 append_comparison_row(orig, variant_path, variant_type, base_metrics, variant_metrics)
                 print(f"[✓] Comparison {os.path.basename(orig)} → {os.path.basename(variant_path)} completed.")
             except Exception as e:

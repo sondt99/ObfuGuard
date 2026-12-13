@@ -64,6 +64,153 @@ bool select_functions_interactive(
 
 ---
 
+### Safety gates
+
+Composed by `apply_safety_gates()` and run before either engine touches the image.
+
+#### `common/unwind_index.h`
+
+```cpp
+enum class UnwindClass : uint8_t { None, Trivial, PrologOnly, Handler, Chained, Malformed };
+enum class UnwindPolicy : uint8_t { Safe, Permissive };
+
+const char* to_string(UnwindClass c) noexcept;
+
+class UnwindIndex {
+public:
+    struct Entry { uint32_t begin, end, unwind_rva; UnwindClass cls; };
+
+    explicit UnwindIndex(pe64& pe);
+
+    bool available() const noexcept;   // an exception directory was parsed
+    bool malformed() const noexcept;   // present but unreadable -> gates fail closed
+    std::size_t size() const noexcept;
+    const std::vector<Entry>& entries() const noexcept;
+
+    const Entry* find(uint32_t func_rva) const;          // exact Begin match
+    UnwindClass classify(uint32_t func_rva) const;
+    bool has_inner_entry(uint32_t func_rva, uint32_t size) const;
+    bool is_inside_other_entry(uint32_t func_rva) const;
+};
+
+bool cff_unwind_allows (const UnwindIndex&, uint32_t rva, uint32_t size,
+                        UnwindPolicy, std::string& reason);
+bool junk_unwind_allows(const UnwindIndex&, uint32_t rva, uint32_t size,
+                        UnwindPolicy, std::string& reason);
+```
+
+CFF rejects `PrologOnly`; junk accepts it, because the body is copied verbatim and
+`rebuild_exception_directory()` emits a matching entry for the new range.
+
+#### `common/branch_target_index.h`
+
+```cpp
+class BranchTargetIndex {
+public:
+    BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& functions);
+    bool available() const noexcept;   // false when nothing could be scanned
+    std::size_t reference_count() const noexcept;
+    bool has_external_inbound_target(uint32_t func_rva, uint32_t func_size) const;
+    uint32_t first_external_source(uint32_t func_rva, uint32_t func_size) const;
+    bool has_indirect_jump(uint32_t func_rva) const;
+};
+```
+
+Two gates from one scan of each function body.
+
+`has_external_inbound_target` catches functions branched into at a **non-entry**
+address — MSVC `/OPT:ICF` tail folding produces these.
+
+`has_indirect_jump` catches `jmp rax`, `jmp qword ptr [r9+rax*8]` and register
+tail calls, whose destination is computed at runtime from the original layout.
+Junk mode previously had no such gate at all — `obfuscatecff::remove_jumptables()`
+is CFF-only — so any function containing an MSVC x64 `switch` was relocated while
+its `.rdata` table still pointed at the junk-filled original blocks. Indirect
+`call` is deliberately **not** reported: it returns to the following instruction,
+so relocation does not invalidate it.
+
+#### `common/eligibility.h`
+
+```cpp
+enum class EngineMode { ControlFlowFlattening, JunkTrampoline };
+
+struct EligibilityReport {
+    std::vector<FunctionInfo> eligible;
+    std::size_t input_count;
+    std::size_t rejected_unwind, rejected_inbound, rejected_indirect, rejected_reloc;
+    bool unwind_index_available, unwind_index_malformed;
+    bool branch_index_available, reloc_index_available;
+    std::vector<std::string> samples;
+};
+
+UnwindPolicy      unwind_policy_from_env();     // OBFUGUARD_UNWIND_POLICY=permissive
+EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>&,
+                                     const std::string& binary_path,
+                                     EngineMode, UnwindPolicy);
+void              print_eligibility_report(const EligibilityReport&, EngineMode);
+```
+
+#### `common/reloc_index.h`
+
+```cpp
+class RelocIndex {
+public:
+    explicit RelocIndex(pe64& pe);
+    bool available() const noexcept;   // a base relocation table was parsed
+    bool malformed() const noexcept;   // present but unreadable -> reject under Safe
+    std::size_t size() const noexcept;
+    bool covers(uint32_t rva, uint32_t size) const;
+    uint32_t first_site(uint32_t rva, uint32_t size) const;
+};
+```
+
+Rejects any function whose body contains a relocation site: the copy would keep
+preferred-base absolute addresses while the loader fixes up the original, now
+junk-filled, site. Cloning the entries to `new_rva + (site - old_rva)` is the
+complete fix and is deferred; across the test corpus the gate rejects 0 of 8781
+functions, because x64 code addresses data RIP-relatively.
+
+#### `common/pdata_functions.h`
+
+```cpp
+std::vector<FunctionInfo> functions_from_pdata(pe64& pe);
+```
+
+Function discovery without a PDB. Every non-leaf x64 function has a
+`RUNTIME_FUNCTION` carrying `Begin` and `End`, which is address and size.
+Entries are deduped by start address keeping the largest range, so a
+catch/finally funclet never shadows its parent, and names are synthesised as
+`sub_<rva>` — which means name-based blacklisting is inert on this path.
+`FunctionDiscovery::names_are_real()` reports which source was used.
+
+#### `common/pe_format.h`
+
+PE32+ structures for compiling off Windows. Includes `<Windows.h>` on Windows;
+elsewhere declares `IMAGE_DOS_HEADER`, `IMAGE_NT_HEADERS64`,
+`IMAGE_SECTION_HEADER`, `IMAGE_BASE_RELOCATION` and friends from the PE/COFF
+specification, with `static_assert`s on every size and offset. Not an API
+shim — these are file-format layouts, identical whatever host parses them.
+
+#### `common/pdata_builder.h`
+
+```cpp
+struct MovedFunction   { uint32_t old_rva, new_rva, size; std::string name; };
+struct PdataRebuildStats { std::size_t original_entries, emitted,
+                           skipped_handler, skipped_no_entry; };
+
+[[nodiscard]] bool rebuild_exception_directory(const std::string& pe_path,
+                                               const std::vector<MovedFunction>& moved,
+                                               PdataRebuildStats& stats,
+                                               std::string& error);
+```
+
+Junk mode only. Runs on the **finished file**, appends `.0Pdata` holding the
+original table plus one `RUNTIME_FUNCTION {new_rva, new_rva + size, original
+UnwindInfoAddress}` per moved body, repoints the directory, and writes atomically.
+Fails closed; the caller deletes the output on failure.
+
+---
+
 ## `class pe64`
 
 **Header:** `pe/pe.h`
@@ -124,9 +271,14 @@ explicit obfuscatecff(pe64* pe);
 void create_functions(const std::vector<pdbparser::sym_func>& functions);
 void run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point);
 uint32_t get_added_size() const;
+uint32_t get_flattened_function_count() const;   // functions actually flattened
 ```
 
-Nested types: `instruction_t`, `function_t` (instruction list, `inst_id_index`, jumptable flag).
+Nested types: `instruction_t`, `function_t` (instruction list, `inst_id_index`,
+`has_jumptables`, `was_flattened`).
+
+`get_flattened_function_count()` counts only functions `apply_control_flow_flattening()`
+reported success for — `main.cpp` treats a count of 0 as a failed run.
 
 Flattening implementation: `cfflattening/cfflattening.cpp` (member of `obfuscatecff`).
 
@@ -219,6 +371,8 @@ bool get_multiple_rvas_by_interactive_selection(...);
 |----------|---------|
 | `PE_MAX_SECTIONS` | 96 |
 | `PE_SECTION_SAFETY_MARGIN` / `PE_RESERVED_SYSTEM_SECTIONS` | Junk budget |
+| `PE_RESERVED_PDATA_SECTIONS` | Slot kept free for `.0Pdata` |
+| `CFF_EXPANSION_FACTOR` | Worst-case `.0Cff` growth per byte of input |
 | `MAX_PE_IMAGE_SIZE` | 512 MiB |
 | `CFF_SECTION_SIZE` / `CFF_SECTION_NAME` | CFF cap / `.0Cff` |
 | `CFF_DEV_SECTION_NAME` | `.0Dev` |

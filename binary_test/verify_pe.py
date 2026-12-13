@@ -1,0 +1,1120 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Thai Son Dinh (sondt)
+"""Structural verifier for ObfuGuard output.
+
+match_check.py proves only that one canned input produces the same stdout. That
+oracle cannot see the two failure modes that actually break obfuscated binaries
+in the field, because both only fire on code paths a smoke test never reaches:
+
+  1. x64 unwind data (.pdata / RUNTIME_FUNCTION) that still describes the
+     original .text range after the body moved, so any exception or stack walk
+     crossing a moved frame unwinds a leaf frame that is not one.
+
+  2. A direct branch in relocated code that lands on a byte the obfuscator
+     overwrote with junk/padding. MSVC emits these routinely: /OPT:ICF folds
+     identical tails and shared epilogues are reached by `jmp rel32` from a
+     sibling function, so the target is *not* the function entry where the
+     trampoline sits.
+
+This script checks both statically, on the produced file, and needs no Windows.
+
+Usage:
+    python verify_pe.py <original.exe> <obfuscated.exe> [...]
+    python verify_pe.py --suite            # walk binary_test/ pairs
+
+Exit code 0 when every check passes, 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import struct
+import sys
+from pathlib import Path
+
+try:
+    import capstone
+except ImportError:  # pragma: no cover
+    capstone = None
+
+DIR_NAMES = [
+    "EXPORT", "IMPORT", "RESOURCE", "EXCEPTION", "SECURITY", "BASERELOC",
+    "DEBUG", "ARCH", "GLOBALPTR", "TLS", "LOAD_CONFIG", "BOUND_IMPORT",
+    "IAT", "DELAY_IMPORT", "COM", "RESERVED",
+]
+
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
+
+
+class PEError(Exception):
+    pass
+
+
+class PE:
+    """Minimal PE32+ reader: just enough for the structural checks below."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.data = path.read_bytes()
+        d = self.data
+        if d[:2] != b"MZ":
+            raise PEError(f"{path.name}: not an MZ image")
+        (e_lfanew,) = struct.unpack_from("<I", d, 0x3C)
+        if e_lfanew <= 0 or e_lfanew + 24 > len(d):
+            raise PEError(f"{path.name}: bad e_lfanew")
+        if d[e_lfanew:e_lfanew + 4] != b"PE\0\0":
+            raise PEError(f"{path.name}: missing PE signature")
+
+        self.nt = e_lfanew
+        self.machine, self.num_sections = struct.unpack_from("<HH", d, e_lfanew + 4)
+        (self.size_of_opt,) = struct.unpack_from("<H", d, e_lfanew + 20)
+        opt = e_lfanew + 24
+        (magic,) = struct.unpack_from("<H", d, opt)
+        if magic != 0x20B:
+            raise PEError(f"{path.name}: not PE32+ (magic {magic:#x})")
+
+        (self.image_base,) = struct.unpack_from("<Q", d, opt + 24)
+        self.section_alignment, self.file_alignment = struct.unpack_from("<II", d, opt + 32)
+        self.size_of_image, self.size_of_headers = struct.unpack_from("<II", d, opt + 56)
+
+        self.dirs = {}
+        for i in range(16):
+            va, size = struct.unpack_from("<II", d, opt + 112 + i * 8)
+            self.dirs[DIR_NAMES[i]] = (va, size)
+
+        self.sections = []
+        table = opt + self.size_of_opt
+        for i in range(self.num_sections):
+            off = table + i * 40
+            if off + 40 > len(d):
+                raise PEError(f"{path.name}: section table truncated")
+            raw = d[off:off + 40]
+            vsize, va, rsize, praw = struct.unpack_from("<IIII", raw, 8)
+            (chars,) = struct.unpack_from("<I", raw, 36)
+            self.sections.append({
+                "name": raw[:8].rstrip(b"\0").decode("latin1"),
+                "vsize": vsize, "va": va, "rsize": rsize, "praw": praw,
+                "chars": chars,
+            })
+
+    def section_of(self, rva: int):
+        for s in self.sections:
+            span = max(s["vsize"], s["rsize"])
+            if s["va"] <= rva < s["va"] + span:
+                return s
+        return None
+
+    def rva_to_off(self, rva: int):
+        s = self.section_of(rva)
+        if s is None:
+            return None
+        # section_of() matches the VIRTUAL span, which may exceed SizeOfRawData
+        # (.textbss has vsize 0x10000 and rsize 0 in every MSVC debug build).
+        # Converting such an RVA with PointerToRawData silently returns the NEXT
+        # section's bytes, so every read past the raw data must fail instead.
+        delta = rva - s["va"]
+        if delta >= s["rsize"]:
+            return None
+        off = s["praw"] + delta
+        return off if off < len(self.data) else None
+
+    def read_rva(self, rva: int, length: int):
+        off = self.rva_to_off(rva)
+        if off is None:
+            return None
+        chunk = self.data[off:off + length]
+        return chunk if len(chunk) == length else None
+
+    def runtime_function_slots(self):
+        """Every slot in the exception directory, zeros included, in table order."""
+        va, size = self.dirs.get("EXCEPTION", (0, 0))
+        if not va or not size:
+            return []
+        out = []
+        for i in range(size // 12):
+            raw = self.read_rva(va + i * 12, 12)
+            if raw is None:
+                break
+            out.append(struct.unpack("<III", raw))
+        return out
+
+    def runtime_functions(self):
+        """Live entries only. Zero slots are classified by check_pdata()."""
+        return [e for e in self.runtime_function_slots() if e != (0, 0, 0)]
+
+    def code_sections(self):
+        return [s for s in self.sections if s["chars"] & IMAGE_SCN_MEM_EXECUTE]
+
+
+class Result:
+    def __init__(self):
+        self.failures: list[str] = []
+        self.warnings: list[str] = []
+        self.notes: list[str] = []
+
+    def fail(self, msg): self.failures.append(msg)
+    def warn(self, msg): self.warnings.append(msg)
+    def note(self, msg): self.notes.append(msg)
+
+    @property
+    def ok(self): return not self.failures
+
+
+def check_structure(pe: PE, res: Result) -> None:
+    """Section table and image-size sanity."""
+    max_end = 0
+    for s in pe.sections:
+        if s["rsize"] and s["praw"] + s["rsize"] > len(pe.data):
+            res.fail(f"section {s['name']}: raw data runs past end of file "
+                     f"({s['praw'] + s['rsize']:#x} > {len(pe.data):#x})")
+        max_end = max(max_end, s["va"] + max(s["vsize"], s["rsize"]))
+
+    if pe.size_of_image < max_end:
+        res.fail(f"SizeOfImage {pe.size_of_image:#x} < last section end {max_end:#x}")
+
+    if pe.section_alignment and pe.size_of_image % pe.section_alignment:
+        res.fail(f"SizeOfImage {pe.size_of_image:#x} is not SectionAlignment-aligned")
+
+
+def check_pdata(pe: PE, res: Result) -> list[tuple[int, int, int]]:
+    """.pdata must stay sorted and in-bounds: the unwinder binary-searches it."""
+    slots = pe.runtime_function_slots()
+    entries = [e for e in slots if e != (0, 0, 0)]
+    if not entries:
+        res.note("no exception directory (nothing to validate)")
+        return entries
+
+    # A zero slot is only harmless where RtlLookupFunctionEntry's binary search can
+    # never be steered wrong by it: before the first live entry (0 <= any key, so the
+    # search always moves right). A zero run in the middle or at the tail breaks the
+    # ascending invariant, and an obfuscator that nulls the entry of a function it
+    # moved produces exactly that -- which the old blanket "table is zero-padded"
+    # skip reported as clean padding.
+    seen_live = False
+    for i, slot in enumerate(slots):
+        if slot != (0, 0, 0):
+            seen_live = True
+        elif seen_live:
+            res.fail(f".pdata slot {i} is all zeroes but follows a live entry; "
+                     f"the table is no longer ascending and RtlLookupFunctionEntry "
+                     f"will mis-resolve frames")
+            break
+
+    prev_begin = -1
+    prev_end = 0
+    for begin, end, unwind in entries:
+        if begin <= prev_begin:
+            res.fail(f".pdata is not sorted ascending at entry {begin:#x} "
+                     f"(previous {prev_begin:#x}); RtlLookupFunctionEntry will miss entries")
+            break
+        if begin < prev_end:
+            res.fail(f".pdata entry {begin:#x} overlaps the previous range "
+                     f"which ends at {prev_end:#x}")
+            break
+        prev_begin, prev_end = begin, end
+
+    for begin, end, unwind in entries:
+        if end <= begin:
+            res.fail(f".pdata entry {begin:#x} has End {end:#x} <= Begin")
+            continue
+        begin_sec = pe.section_of(begin)
+        if begin_sec is None:
+            res.fail(f".pdata entry Begin {begin:#x} is outside every section")
+            continue
+        if not begin_sec["chars"] & IMAGE_SCN_MEM_EXECUTE:
+            res.fail(f".pdata entry Begin {begin:#x} is in non-executable section "
+                     f"{begin_sec['name']}")
+        # End is exclusive; the last covered byte must be in the same section.
+        end_sec = pe.section_of(end - 1)
+        if end_sec is None:
+            res.fail(f".pdata entry {begin:#x} has End {end:#x} outside every section")
+        elif end_sec is not begin_sec:
+            res.fail(f".pdata entry {begin:#x} spans from section {begin_sec['name']} "
+                     f"into {end_sec['name']}")
+        if unwind and pe.section_of(unwind) is None:
+            res.fail(f".pdata entry {begin:#x} points at unmapped UNWIND_INFO {unwind:#x}")
+
+    res.note(f".pdata: {len(entries)} RUNTIME_FUNCTION entries "
+             f"({len(slots) - len(entries)} zero slots)")
+    return entries
+
+
+UNWIND_FLAG_EHANDLER = 0x1
+UNWIND_FLAG_UHANDLER = 0x2
+UNWIND_FLAG_CHAININFO = 0x4
+
+
+def classify_unwind(pe: PE, unwind_rva: int) -> str:
+    """Class of an UNWIND_INFO block; mirrors ObfuGuard/common/unwind_index.cpp.
+
+    'none'/'trivial' describe a frame the unwinder can handle with no help: no
+    entry at all, or an entry with no prolog codes and no handler. Everything
+    else encodes something about a specific instruction stream.
+    """
+    if not unwind_rva:
+        return "none"
+    hdr = pe.read_rva(unwind_rva, 4)
+    if hdr is None:
+        return "malformed"
+    version = hdr[0] & 0x07
+    flags = hdr[0] >> 3
+    code_count = hdr[2]
+    if version not in (1, 2):
+        return "malformed"
+    if flags & UNWIND_FLAG_CHAININFO:
+        return "chained"
+    if flags & (UNWIND_FLAG_EHANDLER | UNWIND_FLAG_UHANDLER):
+        return "handler"
+    return "prolog" if code_count > 0 else "trivial"
+
+
+def relocated_sections(orig: PE, obf: PE):
+    """Executable regions of `obf` that are not present in the original image.
+
+    Identified by (VirtualAddress, size), never by name. Code written into a .text
+    cave, an extended .text, or a second section that is also called ".text" (PE
+    permits duplicate 8-byte names) would otherwise look like nothing moved, and
+    both checks below would report a clean PASS on a binary with no unwind coverage.
+    """
+    orig_ranges = {(s["va"], max(s["vsize"], s["rsize"])) for s in orig.sections}
+    out = []
+    for s in obf.code_sections():
+        if (s["va"], max(s["vsize"], s["rsize"])) in orig_ranges:
+            continue
+        out.append(s)
+    return out
+
+
+def recover_moves(orig: PE, obf: PE, entries, new_code):
+    """old function RVA -> new RVA, read back from the trampoline left behind.
+
+    Junk mode overwrites the original entry with `E9 rel32` to the relocated copy,
+    and each copy starts at the base of its own section. Requiring the target to be
+    a section base, and requiring a 1:1 match, keeps a stray 0xE9 inside junk from
+    inventing a mapping. Validated against real output by the Python prototype this
+    check was derived from.
+    """
+    bases = {s["va"] for s in new_code}
+    if not bases:
+        return {}
+
+    claims: dict[int, list[int]] = {}
+    for begin, end, _unwind in entries:
+        # Scan this function and NOTHING ELSE. A fixed 59-byte window reads past
+        # the end of any function shorter than that and can pick up the next
+        # one's trampoline: a 0x11-byte function was credited with the jump that
+        # belonged to its neighbour 0x20 bytes later, and then reported as
+        # relocated-without-an-entry. A jmp rel32 needs five bytes, so the last
+        # offset worth testing is span - 5.
+        span = max(end - begin, 0)
+        if span < 5:
+            continue
+        probe = min(span, 64)
+        a = obf.read_rva(begin, probe)
+        b = orig.read_rva(begin, probe)
+        if a is None or b is None or a == b:
+            continue  # untouched function
+        for off in range(0, len(a) - 4):
+            if a[off] != 0xE9:
+                continue
+            (rel,) = struct.unpack_from("<i", a, off + 1)
+            target = begin + off + 5 + rel
+            if target in bases:
+                claims.setdefault(target, []).append(begin)
+                break
+
+    return {owners[0]: target for target, owners in claims.items() if len(owners) == 1}
+
+
+def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
+    """Every function body that moved needs its own RUNTIME_FUNCTION entry."""
+    new_code = relocated_sections(orig, obf)
+    if not new_code:
+        # NOT a reason to stop: a body can be damaged in place without any new
+        # section at all, and returning here skipped the unwind-damage check
+        # entirely for that case. (Caught by selftest case 7.)
+        res.note("no new executable sections")
+
+    by_begin = {b: (b, e, u) for b, e, u in entries}
+
+    # Per-function check. Counting entries per SECTION is not an oracle: CFF puts
+    # every relocated body into a single .0Cff, so one entry anywhere inside it made
+    # the whole section look covered while dozens of frames were still bare.
+    moves = recover_moves(orig, obf, entries, new_code) if new_code else {}
+    orig_class = {b: classify_unwind(orig, u) for b, _e, u in orig.runtime_functions()}
+
+    missing = []
+    wrong_size = []
+    for old_rva, new_rva in sorted(moves.items()):
+        if new_rva not in by_begin:
+            # A function that needed no unwind data at its old address needs none
+            # at its new one: for a leaf, the ABSENCE of an entry is the correct
+            # description of the frame. Demanding one for every relocated function
+            # flagged correctly relocated leaves.
+            if orig_class.get(old_rva) in ("none", "trivial"):
+                continue
+            missing.append((old_rva, new_rva))
+            continue
+        old_b, old_e, _ = by_begin[old_rva] if old_rva in by_begin else (0, 0, 0)
+        new_b, new_e, _ = by_begin[new_rva]
+        if old_e > old_b and (new_e - new_b) != (old_e - old_b):
+            wrong_size.append((new_rva, new_e - new_b, old_e - old_b))
+
+    if moves:
+        res.note(f"relocated functions recovered from trampolines: {len(moves)}, "
+                 f"with a matching RUNTIME_FUNCTION: {len(moves) - len(missing)}")
+
+    for old_rva, new_rva in missing[:10]:
+        res.fail(f"function moved from RVA {old_rva:#x} to {new_rva:#x} has no "
+                 f"RUNTIME_FUNCTION entry; an exception or stack walk through it "
+                 f"unwinds a frame the OS believes is a leaf")
+    if len(missing) > 10:
+        res.fail(f"... and {len(missing) - 10} more relocated functions with no unwind entry")
+
+    for new_rva, got, want in wrong_size[:10]:
+        res.fail(f"RUNTIME_FUNCTION at {new_rva:#x} covers {got:#x} bytes but the "
+                 f"original body was {want:#x}")
+
+    # The real invariant, and the one that does not need to know where anything
+    # went: a function carrying NON-TRIVIAL unwind data must not have been
+    # touched. Its UNWIND_INFO describes one specific instruction stream --
+    # flattening rewrites that stream in place, and no mode can rewrite prolog
+    # codes -- so the only safe outcomes are "left alone" or "moved with a new
+    # entry covering the copy", which is the junk-mode case handled above.
+    #
+    # This replaces a blanket "any new executable section with zero entries
+    # fails" rule, which was wrong: CFF's gate deliberately restricts flattening
+    # to functions that need no unwind data, and for a true leaf the ABSENCE of
+    # an entry is the correct description. That rule failed every correctly
+    # gated CFF binary.
+    # Identify a relocated copy by its ENTRY, not by finding its trampoline.
+    # pdata_builder emits exactly {new_rva, new_rva + size, original
+    # UnwindInfoAddress}, so an entry that is absent from the original table but
+    # carries this function's UnwindInfoAddress and its exact length IS the copy.
+    # recover_moves() only sees functions whose trampoline target is a section
+    # base, which under-counted by 10 of 68 on the first real junk output and
+    # reported all ten as damaged.
+    orig_entry_keys = {(b, e, u) for b, e, u in orig.runtime_functions()}
+    relocated_copies = {(u, e - b) for b, e, u in entries
+                        if (b, e, u) not in orig_entry_keys and u}
+
+    damaged = []
+    classes: dict[str, int] = {}
+    for begin, end, unwind in orig.runtime_functions():
+        cls = classify_unwind(orig, unwind)
+        classes[cls] = classes.get(cls, 0) + 1
+        if cls in ("none", "trivial"):
+            continue
+        if begin in moves and moves[begin] in by_begin:
+            continue  # relocated with its own entry (found via trampoline)
+        if (unwind, end - begin) in relocated_copies:
+            continue  # relocated with its own entry (found via unwind + length)
+        probe = min(max(end - begin, 1), 64)
+        a = obf.read_rva(begin, probe)
+        b = orig.read_rva(begin, probe)
+        if a is None or b is None or a == b:
+            continue
+        damaged.append((begin, cls))
+
+    res.note("original unwind classes: " +
+             ", ".join(f"{k}={v}" for k, v in sorted(classes.items())))
+
+    for begin, cls in damaged[:10]:
+        res.fail(f"function at RVA {begin:#x} has {cls} unwind data but its body was "
+                 f"modified with no replacement RUNTIME_FUNCTION; its UNWIND_INFO now "
+                 f"describes instructions that are no longer there")
+    if len(damaged) > 10:
+        res.fail(f"... and {len(damaged) - 10} more functions with stale unwind data")
+
+    if not new_code:
+        return
+
+    covered = 0
+    uncovered = []
+    for s in new_code:
+        lo, hi = s["va"], s["va"] + max(s["vsize"], s["rsize"])
+        n = sum(1 for b, _e, _u in entries if lo <= b < hi)
+        covered += n
+        if n == 0:
+            uncovered.append(s)
+
+    res.note(f"relocated code sections: {len(new_code)}, unwind entries inside them: "
+             f"{covered}, sections with none: {len(uncovered)}")
+
+
+def check_branch_targets(orig: PE, obf: PE, entries, res: Result) -> None:
+    """No branch in relocated code may land on a byte the obfuscator destroyed."""
+    if capstone is None:
+        res.warn("capstone not installed - branch-target check skipped "
+                 "(pip install -r ../benchmark/requirements.txt)")
+        return
+
+    new_code = relocated_sections(orig, obf)
+    if not new_code:
+        return
+
+    entry_rvas = {b for b, _e, _u in entries}
+    new_ranges = [(s["va"], s["va"] + max(s["vsize"], s["rsize"])) for s in new_code]
+
+    def in_relocated(rva: int) -> bool:
+        return any(lo <= rva < hi for lo, hi in new_ranges)
+
+    def classify(rva: int):
+        """None if the target is fine, else a reason string."""
+        a = obf.read_rva(rva, 1)
+        if a is not None and a[0] == 0xE9:
+            # A relocated function whose original body had NO RUNTIME_FUNCTION --
+            # an import thunk or any other leaf stub -- still gets a jmp rel32 at
+            # its old entry, and that IS the correct redirect. Skipping only
+            # targets that appear as a .pdata Begin missed exactly those, and
+            # reported three valid trampolines per binary as branches into junk.
+            tramp = obf.read_rva(rva, 5)
+            if tramp is not None:
+                rel = struct.unpack_from("<i", tramp, 1)[0]
+                if in_relocated(rva + 5 + rel):
+                    return None
+        if a is None:
+            # Not backed by raw data in the OBFUSCATED image at all: the branch
+            # points into nothing. Previously this returned "fine".
+            return "is not backed by any section's raw data"
+        if in_relocated(rva):
+            return None  # inside code we just wrote; nothing to compare against
+        b = orig.read_rva(rva, 1)
+        if b is None:
+            return "is absent from the original image and outside relocated code"
+        if a != b:
+            return "was overwritten with junk/padding and is not a function entry"
+        return None
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    # detail=True is what makes conditional branches visible. Matching on
+    # mnemonic in ("jmp","call") plus bytes[0] in (0xE8,0xE9) discarded every jcc
+    # -- including the jcc rel32 that binary_test/shared_tail was written to emit.
+    md.detail = True
+    md.skipdata = True
+
+    bad = []
+    total = 0
+    for s in new_code:
+        off = s["praw"]
+        code = obf.data[off:off + s["rsize"]]
+        base = obf.image_base + s["va"]
+        for insn in md.disasm(code, base):
+            try:
+                groups = insn.groups
+                ops = insn.operands
+            except capstone.CsError:
+                continue
+            if not (capstone.CS_GRP_JUMP in groups or capstone.CS_GRP_CALL in groups):
+                continue
+            if len(ops) != 1 or ops[0].type != capstone.CS_OP_IMM:
+                continue  # indirect: not statically resolvable
+            total += 1
+            trva = ops[0].imm - obf.image_base
+            if trva in entry_rvas:
+                continue  # function entry: the trampoline/stub lives there
+            reason = classify(trva)
+            if reason:
+                bad.append((s["name"], insn.address - obf.image_base, trva, reason))
+
+    res.note(f"direct branches (jmp/call/jcc) in relocated code: {total}")
+    for sec, src, dst, reason in bad[:10]:
+        res.fail(f"{sec}: branch at RVA {src:#x} targets RVA {dst:#x}, which {reason}")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more branches into destroyed or unmapped code")
+
+
+def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
+    """A relocated instruction must still reach the SAME absolute address.
+
+    Nothing else here covers this. The branch check verifies where control goes;
+    this verifies where *data* references go. A RIP-relative displacement that
+    was copied without adjustment points `new_rva - old_rva` bytes away from its
+    operand, which is an access violation at runtime and completely invisible to
+    a .pdata or branch-target audit -- exactly how a junk binary passed every
+    structural check and still crashed.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - RIP-relative check skipped")
+        return
+
+    moves = entry_trampoline_moves(orig, obf)
+    if not moves:
+        return
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+
+    def decode(pe: PE, rva: int, length: int):
+        buf = pe.read_rva(rva, length)
+        return list(md.disasm(buf, pe.image_base + rva)) if buf else []
+
+    sizes = {b: e - b for b, e, _u in orig.runtime_functions()}
+    checked = 0
+    bad = []
+    for old_rva, new_rva in sorted(moves.items()):
+        length = sizes.get(old_rva, 0)
+        if not length:
+            continue
+        before = decode(orig, old_rva, length)
+        after = decode(obf, new_rva, length)
+        if len(before) != len(after):
+            continue  # lengths must be preserved; a mismatch is reported elsewhere
+        for a, c in zip(before, after):
+            if a.mnemonic != c.mnemonic or a.size != c.size:
+                continue
+            for ao, co in zip(a.operands, c.operands):
+                if ao.type != capstone.CS_OP_MEM or ao.mem.base != capstone.x86.X86_REG_RIP:
+                    continue
+                checked += 1
+                want = a.address + a.size + ao.mem.disp - orig.image_base
+                got = c.address + c.size + co.mem.disp - obf.image_base
+                if want != got:
+                    bad.append((old_rva, new_rva, a.address - orig.image_base,
+                                a.mnemonic, want, got))
+
+    res.note(f"RIP-relative operands re-checked in relocated code: {checked}")
+    for old_rva, new_rva, src, mn, want, got in bad[:10]:
+        res.fail(f"function {old_rva:#x} moved to {new_rva:#x}: `{mn}` at original RVA "
+                 f"{src:#x} referenced {want:#x} but its copy references {got:#x} "
+                 f"(off by {got - want:+#x}); the displacement was not adjusted")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more unadjusted RIP-relative displacements")
+
+
+def entry_trampoline_moves(orig: PE, obf: PE) -> dict:
+    """old function RVA -> new RVA, for bodies that were relocated verbatim.
+
+    A `jmp rel32` at offset 0 of a function's original entry landing on the BASE
+    of a section that did not exist in the original image is junk mode's
+    signature: the body was copied into a section of its own and the entry now
+    redirects there. Requiring offset 0 and a section base keeps a stray 0xE9
+    inside junk filler from inventing a mapping.
+
+    recover_moves() answers a different question -- it scans the whole body and
+    resolves competing claims between functions -- and stays separate.
+    """
+    bases = {s["va"] for s in relocated_sections(orig, obf)}
+    if not bases:
+        return {}
+    moves = {}
+    for begin, _end, _u in orig.runtime_functions():
+        t = obf.read_rva(begin, 5)
+        if t and t[0] == 0xE9:
+            target = begin + 5 + struct.unpack_from("<i", t, 1)[0]
+            if target in bases:
+                moves[begin] = target
+    return moves
+
+
+def check_relocated_equivalence(orig: PE, obf: PE, res: Result) -> None:
+    """A body relocated verbatim must decode to the same program.
+
+    Two gaps meet here, and neither of the checks that leave them can be blamed:
+
+    check_rip_targets() compares the two instruction streams only where they
+    already agree. It abandons a function whose instruction COUNTS differ and
+    `continue`s past any pair whose mnemonic or length differs -- precisely the
+    cases where the relocation went wrong -- because its job is the displacement,
+    not the stream. Nothing else was looking at them.
+
+    check_branch_targets() asks whether a branch target is *valid*, and a target
+    inside relocated code is valid by construction. So an intra-function `jcc`
+    whose rel32 was copied without adjustment -- landing delta bytes from the
+    instruction it meant to reach, still inside the copy -- passes it. Here the
+    target must be the SAME instruction: rebased when the original target was
+    inside the body, unchanged when it was outside, because an external call
+    must still reach the absolute address it reached before.
+
+    Scope: this is the contract of a verbatim relocation, so it applies only to
+    bodies reached by an entry trampoline to a section base. A rewriting engine
+    (flattening) produces no such mapping and is not measured here. If one ever
+    does adopt that layout, this check firing is correct -- it means the
+    verifier's model of what the tool emits is out of date.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - relocated-body equivalence check skipped")
+        return
+
+    moves = entry_trampoline_moves(orig, obf)
+    if not moves:
+        return
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+
+    spans = {b: (b, e) for b, e, _u in orig.runtime_functions()}
+    bad = []
+    bodies = insns = branches = 0
+
+    for old_rva, new_rva in sorted(moves.items()):
+        lo, hi = spans.get(old_rva, (0, 0))
+        length = hi - lo
+        if length <= 0:
+            continue
+        before_bytes = orig.read_rva(lo, length)
+        if before_bytes is None:
+            continue
+        after_bytes = obf.read_rva(new_rva, length)
+        if after_bytes is None:
+            bad.append((old_rva, new_rva,
+                        "the copy is not backed by raw data in the obfuscated image"))
+            continue
+
+        before = list(md.disasm(before_bytes, orig.image_base + lo))
+        after = list(md.disasm(after_bytes, obf.image_base + new_rva))
+        if len(before) != len(after):
+            bad.append((old_rva, new_rva,
+                        f"the copy decodes to {len(after)} instructions, the "
+                        f"original body to {len(before)}"))
+            continue
+
+        bodies += 1
+        insns += len(before)
+        for a, c in zip(before, after):
+            if a.mnemonic != c.mnemonic or a.size != c.size:
+                bad.append((old_rva, new_rva,
+                            f"`{a.mnemonic} {a.op_str}` at original RVA "
+                            f"{a.address - orig.image_base:#x} became "
+                            f"`{c.mnemonic} {c.op_str}` in the copy"))
+                break
+            if not (capstone.CS_GRP_JUMP in a.groups or capstone.CS_GRP_CALL in a.groups):
+                continue
+            ops = a.operands
+            if len(ops) != 1 or ops[0].type != capstone.CS_OP_IMM:
+                continue  # indirect: not statically resolvable
+            branches += 1
+            told = ops[0].imm - orig.image_base
+            tnew = c.operands[0].imm - obf.image_base
+            inside = lo <= told < hi
+            want = new_rva + (told - lo) if inside else told
+            if tnew != want:
+                kind = "an internal" if inside else "an external"
+                bad.append((old_rva, new_rva,
+                            f"{kind} `{a.mnemonic}` at original RVA "
+                            f"{a.address - orig.image_base:#x} reached {told:#x}; "
+                            f"its copy reaches {tnew:#x} instead of {want:#x} "
+                            f"(off by {tnew - want:+#x})"))
+                break
+
+    res.note(f"verbatim-relocated bodies compared instruction for instruction: "
+             f"{bodies} ({insns} instructions, {branches} direct branches)")
+    for old_rva, new_rva, why in bad[:10]:
+        res.fail(f"body moved from RVA {old_rva:#x} to {new_rva:#x} is not a faithful "
+                 f"copy: {why}")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more relocated bodies that differ from "
+                 f"their originals")
+
+
+IMAGE_REL_BASED_ABSOLUTE = 0
+
+
+def base_relocations(pe: PE):
+    """[(type, rva)] from the BASERELOC directory, or None if it is unreadable.
+
+    Padding entries (type 0) are dropped: they exist only to pad a block to a
+    4-byte boundary and relocate nothing.
+    """
+    va, size = pe.dirs.get("BASERELOC", (0, 0))
+    if not va or not size:
+        return []
+    out = []
+    off = 0
+    while off + 8 <= size:
+        head = pe.read_rva(va + off, 8)
+        if head is None:
+            return None
+        page, block = struct.unpack("<II", head)
+        if block < 8 or off + block > size:
+            return None
+        body = pe.read_rva(va + off + 8, block - 8)
+        if body is None:
+            return None
+        for i in range(0, len(body) - 1, 2):
+            (word,) = struct.unpack_from("<H", body, i)
+            kind = word >> 12
+            if kind != IMAGE_REL_BASED_ABSOLUTE:
+                out.append((kind, page + (word & 0xFFF)))
+        off += block
+    return out
+
+
+def check_base_relocations(orig: PE, obf: PE, res: Result) -> None:
+    """Base relocations must survive the move, or the move must not happen.
+
+    ObfuGuard does not clone `.reloc` entries. Its relocation gate is what keeps
+    that safe: a function holding an absolute address that the loader has to fix
+    up is supposed to be refused, never copied. Nothing checked that it was.
+
+    An uncloned entry is silent on a binary that loads at its preferred base and
+    fatal on one that does not, which is every ASLR build on a machine that
+    rebases it -- the hardest class of bug to catch by running the program, and
+    one no other check here can see. So: no byte inside a relocated copy may
+    need a fixup the copy does not have, and the original table may not lose
+    entries.
+    """
+    before = base_relocations(orig)
+    after = base_relocations(obf)
+    if before is None:
+        res.note("original has no readable .reloc table (nothing to compare)")
+        return
+    if after is None:
+        res.fail("the obfuscated image's base relocation table no longer parses; "
+                 "the loader walks this table before any code runs")
+        return
+
+    (_dll,) = struct.unpack_from("<H", obf.data, obf.nt + 24 + 70)
+    aslr = bool(_dll & 0x0040)
+
+    missing = sorted(set(before) - set(after))
+    if missing:
+        res.fail(f"{len(missing)} base relocation(s) present in the original are gone "
+                 f"from the obfuscated image, the first at RVA {missing[0][1]:#x}; "
+                 f"the loader will leave that address pointing at the preferred base")
+
+    unmapped = [r for _k, r in after if obf.section_of(r) is None]
+    if unmapped:
+        res.fail(f"{len(unmapped)} base relocation(s) point outside every section, "
+                 f"the first at RVA {unmapped[0]:#x}")
+
+    moves = entry_trampoline_moves(orig, obf)
+    spans = {b: (b, e) for b, e, _u in orig.runtime_functions()}
+    have = set(after)
+    uncloned = []
+    carried = 0
+    for old_rva, new_rva in sorted(moves.items()):
+        lo, hi = spans.get(old_rva, (0, 0))
+        if hi <= lo:
+            continue
+        for kind, rva in before:
+            if not (lo <= rva < hi):
+                continue
+            carried += 1
+            if (kind, new_rva + (rva - lo)) not in have:
+                uncloned.append((old_rva, new_rva, rva, kind))
+
+    res.note(f"base relocations: {len(before)} original, {len(after)} obfuscated, "
+             f"{carried} inside a relocated body, ASLR={'on' if aslr else 'off'}")
+
+    for old_rva, new_rva, rva, kind in uncloned[:10]:
+        res.fail(f"function at RVA {old_rva:#x} was copied to {new_rva:#x} but its "
+                 f"type-{kind} base relocation at {rva:#x} was not cloned to "
+                 f"{new_rva + (rva - old_rva):#x}; the copy keeps a preferred-base "
+                 f"address the loader never fixes up")
+    if len(uncloned) > 10:
+        res.fail(f"... and {len(uncloned) - 10} more uncloned base relocations")
+
+
+def check_data_directories(pe: PE, res: Result) -> None:
+    """Every directory the loader reads must still be inside the image.
+
+    The loader parses imports, relocations, exceptions and TLS before a single
+    instruction of the program runs, so a directory left pointing past the image
+    is a load-time failure -- the process never starts, and no amount of running
+    the obfuscated binary on a path that works tells you about it.
+
+    SECURITY (index 4) is deliberately exempt: alone among the sixteen it holds
+    a FILE OFFSET, not an RVA, and validating it as one reports a false failure
+    on every signed binary.
+    """
+    (num_dirs,) = struct.unpack_from("<I", pe.data, pe.nt + 24 + 108)
+    if num_dirs > 16:
+        res.fail(f"NumberOfRvaAndSizes is {num_dirs}, more than the 16 slots the "
+                 f"optional header has room for")
+
+    for name, (va, size) in pe.dirs.items():
+        if not va:
+            continue
+        if name == "SECURITY":
+            if va + size > len(pe.data):
+                res.fail(f"SECURITY directory (a file offset) runs past the end of "
+                         f"the file: {va:#x}+{size:#x} > {len(pe.data):#x}")
+            continue
+        if va + size > pe.size_of_image:
+            res.fail(f"{name} directory {va:#x}+{size:#x} runs past SizeOfImage "
+                     f"{pe.size_of_image:#x}; the loader reads this before the "
+                     f"entry point")
+            continue
+        if pe.section_of(va) is None:
+            res.fail(f"{name} directory starts at RVA {va:#x}, which is outside "
+                     f"every section")
+
+    (entry,) = struct.unpack_from("<I", pe.data, pe.nt + 24 + 16)
+    if entry:
+        s = pe.section_of(entry)
+        if s is None:
+            res.fail(f"AddressOfEntryPoint {entry:#x} is outside every section")
+        elif not s["chars"] & IMAGE_SCN_MEM_EXECUTE:
+            res.fail(f"AddressOfEntryPoint {entry:#x} is in non-executable section "
+                     f"{s['name']}")
+
+    check_debug_directory(pe, res)
+
+
+def check_debug_directory(pe: PE, res: Result) -> None:
+    """A debug record must stay inside the section it starts in.
+
+    This is the direct form of the failure check_untouched_sections() caught by
+    its consequences: a rewritten CodeView record built from a longer PDB path
+    ran 771 bytes past the old one and over live .rdata. That check sees the
+    damage only when the victim section's bytes change; this one sees the record
+    itself claiming space that is not its own, which is true even when the
+    overrun lands in padding today and on live data after the next build.
+    """
+    va, size = pe.dirs.get("DEBUG", (0, 0))
+    if not va or size < 28:
+        return
+    for i in range(size // 28):
+        raw = pe.read_rva(va + i * 28, 28)
+        if raw is None:
+            res.fail(f"DEBUG directory entry {i} is not backed by raw data")
+            return
+        data_size, addr_raw, ptr_raw = struct.unpack_from("<III", raw, 16)
+        if not data_size:
+            continue
+        if ptr_raw and ptr_raw + data_size > len(pe.data):
+            res.fail(f"debug record {i} claims {data_size:#x} bytes at file offset "
+                     f"{ptr_raw:#x}, past the end of the file")
+        if not addr_raw:
+            continue
+        s = pe.section_of(addr_raw)
+        if s is None:
+            res.fail(f"debug record {i} starts at RVA {addr_raw:#x}, outside every "
+                     f"section")
+            continue
+        end = s["va"] + max(s["vsize"], s["rsize"])
+        if addr_raw + data_size > end:
+            res.fail(f"debug record {i} spans {addr_raw:#x}..{addr_raw + data_size:#x}, "
+                     f"running {addr_raw + data_size - end:#x} bytes past the end of "
+                     f"section {s['name']} and into whatever follows it")
+
+
+UNWIND_FLAG_CHAININFO_MASK = 0x4
+
+
+def chained_functions(pe: PE):
+    """{primary Begin RVA: [(begin, end) of each continuation]}.
+
+    A RUNTIME_FUNCTION is a range, not a function. MSVC describes one function
+    with several when its code is not contiguous: a primary entry for the first
+    range, and an entry per further range whose UNWIND_INFO carries
+    UNW_FLAG_CHAININFO and, after its unwind codes, the RUNTIME_FUNCTION it
+    continues. Chains may nest, so the walk follows them to the primary.
+    """
+    out: dict = {}
+    for begin, end, unwind in pe.runtime_functions():
+        header = pe.read_rva(unwind, 4)
+        if header is None or not (header[0] >> 3) & UNWIND_FLAG_CHAININFO_MASK:
+            continue
+        primary = None
+        cursor = unwind
+        for _ in range(8):                      # bounded: a cyclic table must not spin
+            head = pe.read_rva(cursor, 4)
+            if head is None:
+                break
+            if not (head[0] >> 3) & UNWIND_FLAG_CHAININFO_MASK:
+                break
+            padded = (head[2] + 1) & ~1
+            record = pe.read_rva(cursor + 4 + 2 * padded, 12)
+            if record is None:
+                break
+            pb, _pe_end, pu = struct.unpack("<III", record)
+            primary, cursor = pb, pu
+        if primary is not None:
+            out.setdefault(primary, []).append((begin, end))
+    return out
+
+
+def check_chained_functions(orig: PE, obf: PE, res: Result) -> None:
+    """A function split across chained ranges must be left entirely alone.
+
+    It cannot be relocated: the ranges are not contiguous in general, and the
+    obfuscator moves one contiguous block. Moving the primary alone copies the
+    first range, fills the original with junk, and leaves every path that
+    re-enters the body past that range pointing into filler.
+
+    Nothing else here can see it. The copy is a faithful copy of what was
+    copied, its branches resolve, the rebuilt .pdata covers it, and the
+    continuation ranges left behind are untouched and still correct. The first
+    time this was measured, six of the 63 corpus programs hung or fell silent
+    on Windows while passing every other check in this file.
+    """
+    chains = chained_functions(orig)
+    if not chains:
+        res.note("no functions split across chained .pdata ranges")
+        return
+
+    spans = {b: (b, e) for b, e, _u in orig.runtime_functions()}
+    damaged = []
+    checked = 0
+    for primary, continuations in sorted(chains.items()):
+        ranges = list(continuations)
+        if primary in spans:
+            ranges.append(spans[primary])
+        for begin, end in ranges:
+            length = max(end - begin, 0)
+            if length <= 0:
+                continue
+            before = orig.read_rva(begin, length)
+            after = obf.read_rva(begin, length)
+            if before is None or after is None:
+                continue
+            checked += 1
+            if before != after:
+                first = next(i for i in range(length) if before[i] != after[i])
+                role = "primary" if (begin, end) == spans.get(primary) else "continuation"
+                damaged.append((primary, begin, role, begin + first))
+
+    res.note(f"functions split across chained .pdata ranges: {len(chains)} "
+             f"({checked} ranges compared, all required to be untouched)")
+
+    for primary, begin, role, at in damaged[:10]:
+        res.fail(f"the {role} range at RVA {begin:#x} of the function at "
+                 f"{primary:#x} was modified, first at {at:#x}. That function is "
+                 f"described by several RUNTIME_FUNCTIONs and cannot move as one "
+                 f"block; relocating part of it leaves every path back into the "
+                 f"rest pointing at junk")
+    if len(damaged) > 10:
+        res.fail(f"... and {len(damaged) - 10} more modified ranges of functions "
+                 f"split across chained unwind entries")
+
+
+# .text is where trampolines and overwritten bodies go, so it is expected to
+# differ. Nothing else is: ObfuGuard adds sections and patches code, it never
+# edits data.
+WRITABLE_SECTIONS = {".text"}
+
+
+def check_untouched_sections(orig: PE, obf: PE, res: Result) -> None:
+    """No original section except .text may have its bytes changed.
+
+    This exists because a junk binary once passed every other check here --
+    relocated bodies byte-identical to their originals, every RIP-relative
+    operand resolving correctly, every branch target intact, the exception
+    directory sound -- and still died with an access violation, because the PE
+    writer had rewritten the CodeView debug record and the replacement, built
+    from a longer PDB path, ran 771 bytes past the old one and over live
+    .rdata. One of the casualties was the CRT's power-of-ten table. Every
+    invariant about *code* held; the damage was in data the tool never meant to
+    write at all, and nothing was looking there.
+    """
+    by_name = {s["name"]: s for s in orig.sections}
+    damaged = []
+    for s in obf.sections:
+        t = by_name.get(s["name"])
+        if t is None or s["name"] in WRITABLE_SECTIONS:
+            continue
+        if t["rsize"] != s["rsize"]:
+            damaged.append((s["name"], -1, t["rsize"], s["rsize"]))
+            continue
+        n = t["rsize"]
+        if n == 0:
+            continue
+        a = orig.data[t["praw"]: t["praw"] + n]
+        b = obf.data[s["praw"]: s["praw"] + n]
+        if len(a) != n or len(b) != n or a == b:
+            continue
+        changed = sum(1 for x, y in zip(a, b) if x != y)
+        first = next(k for k in range(n) if a[k] != b[k])
+        damaged.append((s["name"], t["va"] + first, changed, n))
+
+    res.note(f"original sections compared: "
+             f"{sum(1 for s in obf.sections if s['name'] in by_name)}")
+
+    for name, rva, changed, total in damaged:
+        if rva < 0:
+            res.fail(f"section {name}: SizeOfRawData changed {changed:#x} -> {total:#x}; "
+                     f"the tool does not resize sections it did not create")
+        else:
+            res.fail(f"section {name}: {changed} of {total:#x} bytes were modified, "
+                     f"first at RVA {rva:#x}. Only .text may change -- anything else "
+                     f"means data the tool never meant to write was overwritten")
+
+
+def verify_pair(original: Path, obfuscated: Path) -> Result:
+    res = Result()
+    try:
+        orig = PE(original)
+        obf = PE(obfuscated)
+    except PEError as e:
+        res.fail(str(e))
+        return res
+
+    check_structure(obf, res)
+    entries = check_pdata(obf, res)
+    check_unwind_coverage(orig, obf, entries, res)
+    check_branch_targets(orig, obf, entries, res)
+    check_rip_targets(orig, obf, entries, res)
+    check_relocated_equivalence(orig, obf, res)
+    check_chained_functions(orig, obf, res)
+    check_base_relocations(orig, obf, res)
+    check_data_directories(obf, res)
+    check_untouched_sections(orig, obf, res)
+    return res
+
+
+def discover_suite(root: Path, with_source: bool = False):
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()):
+        if with_source and not (folder / f"{folder.name}.cpp").is_file():
+            continue
+        for original in sorted(folder.glob("*.exe")):
+            if original.name.endswith((".cff.exe", ".junk.exe")):
+                continue
+            for suffix in (".cff.exe", ".junk.exe"):
+                variant = folder / f"{original.stem}{suffix}"
+                if variant.is_file():
+                    yield original, variant
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("pair", nargs="*", help="original.exe obfuscated.exe")
+    ap.add_argument("--suite", action="store_true",
+                    help="verify every original/variant pair under binary_test/")
+    ap.add_argument("--quiet", action="store_true", help="only print failures")
+    ap.add_argument("--allow-empty", action="store_true",
+                    help="with --suite, succeed when no pairs are discovered")
+    ap.add_argument("--with-source", action="store_true", help="only test folders holding <name>/<name>.cpp, i.e. the ones build_tests.ps1 can rebuild. Use this in CI so the gate never runs against committed artifacts from an older build.")
+    args = ap.parse_args()
+
+    if args.suite:
+        pairs = list(discover_suite(Path(__file__).resolve().parent, args.with_source))
+        if not pairs:
+            # A gate that passes having checked nothing is worse than no gate: a run
+            # where obfuscation silently produced no output would go green.
+            print("No original/obfuscated pairs found.")
+            if args.allow_empty:
+                return 0
+            print("Nothing was verified. Pass --allow-empty if that is expected.")
+            return 1
+    else:
+        if len(args.pair) != 2:
+            ap.error("give exactly two files, or use --suite")
+        pairs = [(Path(args.pair[0]), Path(args.pair[1]))]
+
+    failed = 0
+    for original, obfuscated in pairs:
+        res = verify_pair(original, obfuscated)
+        if res.ok and args.quiet:
+            continue
+        status = "PASS" if res.ok else "FAIL"
+        print(f"[{status}] {obfuscated.name}")
+        if not args.quiet:
+            for n in res.notes:
+                print(f"    - {n}")
+        for w in res.warnings:
+            print(f"    ! {w}")
+        for f in res.failures:
+            print(f"    X {f}")
+        if not res.ok:
+            failed += 1
+
+    print(f"\n{len(pairs)} pair(s) checked, {failed} failing.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

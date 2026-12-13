@@ -1,0 +1,516 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Thai Son Dinh (sondt)
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      audit_committed_artifacts:
+        description: "Also run verify_pe.py over the .exe files committed in binary_test/"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast feedback that needs no Windows toolchain.
+  harness:
+    name: Python harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install harness dependencies
+        run: python -m pip install --upgrade pip capstone
+
+      - name: Byte-compile every harness script
+        run: python -m compileall -q binary_test benchmark
+
+      - name: Self-test the structural verifier
+        # verify_pe.py is the regression gate for the two failure modes that
+        # match_check.py cannot see. A gate that has quietly stopped detecting
+        # anything still reports a green build, so feed it synthetic PEs with
+        # known verdicts before trusting it below. `--help` only proved argparse
+        # worked. Verified by mutation: reverting the interior-zero-slot check
+        # makes this step fail.
+        run: python binary_test/selftest_verify_pe.py
+
+      - name: Empty-suite gate must fail
+        # A suite that discovers no pairs must not go green having verified zero
+        # binaries; --allow-empty is the only way to opt out.
+        run: |
+          mkdir -p "$RUNNER_TEMP/empty"
+          cp binary_test/verify_pe.py "$RUNNER_TEMP/empty/"
+          if python "$RUNNER_TEMP/empty/verify_pe.py" --suite; then
+            echo "empty suite returned success; the gate is not gating"; exit 1
+          fi
+          python "$RUNNER_TEMP/empty/verify_pe.py" --suite --allow-empty
+        shell: bash
+
+  portable-compile:
+    name: Compile portable modules (Linux)
+    # A real compiler in ~20 seconds instead of ~13 minutes. Everything that does
+    # not need MSVC, DbgHelp or a vcpkg library builds here, so a type error in
+    # the PE writer or in common/ is caught before the Windows job even starts.
+    # It also keeps common/pe_format.h honest: its static_asserts on every PE
+    # structure size and offset only run when something compiles it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: g++ -Wall -Wextra -Werror
+        run: |
+          set -uo pipefail
+          fail=0
+          for f in ObfuGuard/pe/pe.cpp \
+                   ObfuGuard/common/reloc_index.cpp \
+                   ObfuGuard/common/unwind_index.cpp \
+                   ObfuGuard/common/pdata_builder.cpp \
+                   ObfuGuard/common/function_filter.cpp \
+                   ObfuGuard/common/pdata_functions.cpp \
+                   ObfuGuard/common/function_discovery.cpp \
+                   ObfuGuard/func2rva/func2rva.cpp; do
+            printf '%-46s' "$f"
+            if g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. "$f"; then
+              echo ok
+            else
+              echo FAILED
+              fail=1
+            fi
+          done
+          exit $fail
+        shell: bash
+
+  linux-build:
+    name: Build and run the full tool (Linux)
+    # Proves the claim that ObfuGuard runs on Linux, rather than asserting it.
+    # The target is still a Windows PE -- that is a file format, not a host --
+    # and the only Windows-only dependency is DbgHelp, which CMakeLists.txt
+    # excludes off Windows so discovery falls back to the exception directory.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # restore + save rather than actions/cache, because that only writes the
+      # cache when the whole job succeeds. Building LIEF takes about five
+      # minutes, and a job that fails at the compile step after it would throw
+      # that away and pay it again on the next push -- which is exactly what
+      # happened while this job was being brought up.
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: vcpkg-linux-
+
+      - name: Set up vcpkg and dependencies
+        run: |
+          set -euo pipefail
+          if [ ! -x vcpkg/vcpkg ]; then
+            [ -d vcpkg ] || git clone --depth 1 https://github.com/microsoft/vcpkg.git
+            ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          fi
+          ./vcpkg/vcpkg install --triplet x64-linux \
+            'capstone[core,x86]' keystone lief asmjit zydis
+        shell: bash
+
+      - name: Save vcpkg binary cache
+        # Deliberately not conditional on the build succeeding.
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure and build
+        run: |
+          set -euo pipefail
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build -j"$(nproc)"
+        shell: bash
+
+      - name: Malformed PEs must be refused, not crash
+        run: python3 binary_test/selftest_pe_reject.py ./build/ObfuGuard
+
+      - name: Hostile paths, directories, stdin, limits and races
+        # Everything AROUND the input rather than inside it: a path with a
+        # space or a symlink loop, a read-only output directory, stdin that
+        # ends mid-prompt, a virtual-memory cap, eight instances at once.
+        # This step found three aborts the first time it ran -- a symlink
+        # loop, a path past PATH_MAX and a megabyte-long line all reached
+        # std::filesystem's throwing overloads with no catch above them.
+        # Linux-only by construction: mkfifo, chmod and ulimit have no
+        # equivalent in the Windows job.
+        run: python3 binary_test/stress_linux.py ./build/ObfuGuard
+
+      - name: Boundary images both engines must handle or refuse
+        # Legal PE32+ images built to sit on limits the 63-program corpus never
+        # reaches: no functions, one, twenty thousand, a body too short for a
+        # five-byte trampoline, a megabyte-long one, a header with no room for
+        # another section header, and an image already at PE_MAX_SECTIONS. Each
+        # must be obfuscated soundly or refused cleanly -- never crashed on, and
+        # never shipped as output that fails the structural gate.
+        run: python3 binary_test/stress_synthetic_pe.py ./build/ObfuGuard
+
+      - name: OBFUGUARD_SEED must pin the output
+        # Both engines are random by design, so a failure seen once could not be
+        # reproduced and CI could not diff anything. Every run now prints the
+        # seed it used, and this proves the variable is not decorative: the same
+        # seed twice is byte-identical, two seeds differ, no seed stays random,
+        # and a seed that is not a number is reported rather than ignored.
+        run: python3 binary_test/selftest_determinism.py ./build/ObfuGuard
+
+      - name: Fingerprint a seeded run
+        # Whether a seed means the same thing on both hosts is a claim, and a
+        # claim about output is settled by hashing the output. Same committed
+        # PE, same seed, both engines. The fingerprint-match job below compares
+        # this against the Windows job's and fails when they disagree.
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/fp && cp binary_exeption/test_no_pdb.exe /tmp/fp/t.exe
+          OBFUGUARD_SEED=20261213 ./build/ObfuGuard <<< $'1\n/tmp/fp/t.exe\n' > /dev/null
+          OBFUGUARD_SEED=20261213 ./build/ObfuGuard <<< $'2\n/tmp/fp/t.exe\n1\n' > /dev/null
+          {
+            echo "cff  $(sha256sum /tmp/fp/t.cff.exe  | cut -c1-64)"
+            echo "junk $(sha256sum /tmp/fp/t.junk.exe | cut -c1-64)"
+          } | tee fingerprint.txt
+        shell: bash
+
+      - name: Upload the Linux fingerprint
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fingerprint-linux
+          path: fingerprint.txt
+
+      - name: Chained passes, where the input is the tool's own output
+        # The one input shape the tool is guaranteed to meet in the field and
+        # the corpus can never provide: seventy one-function sections, a
+        # rebuilt exception directory in .0Pdata, trampolines where entries
+        # were, and the section budget mostly spent. Two orders must work, two
+        # must be refused, and a third pass is always refused.
+        run: python3 binary_test/stress_chained.py ./build/ObfuGuard
+
+      - name: Obfuscate a real PE from Linux
+        # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this
+        # exercises exactly the path Linux depends on: function bounds read from
+        # .pdata instead of DbgHelp. Then the same structural verifier the
+        # Windows job uses judges the result.
+        run: |
+          set -uo pipefail
+          cp binary_exeption/test_no_pdb.exe /tmp/target.exe
+          printf '2\n/tmp/target.exe\n1\n' | ./build/ObfuGuard || true
+          echo "--- produced:"
+          ls -la /tmp/*.exe
+          if [ -f /tmp/target.junk.exe ]; then
+            python3 -m pip install --quiet capstone
+            python3 binary_test/verify_pe.py /tmp/target.exe /tmp/target.junk.exe
+          else
+            echo "no junk output was produced; the tool ran but obfuscated nothing"
+            exit 1
+          fi
+        shell: bash
+
+  build:
+    name: Build and verify (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --upgrade pip capstone
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          # Binary cache only. Caching vcpkg/installed also recreated the vcpkg/
+          # directory on restore, so the clone below was skipped and bootstrap was
+          # then invoked on a script that had never been checked out -- under
+          # $ErrorActionPreference='stop' every run after the first cache hit died
+          # there. The archives cache is what actually saves the time (LIEF).
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+
+      - name: Set up vcpkg
+        run: |
+          # Gate on the bootstrap product, not the directory: whatever the cache
+          # restores must never be mistaken for a bootstrapped checkout.
+          if (-not (Test-Path vcpkg/vcpkg.exe)) {
+            if (-not (Test-Path vcpkg)) {
+              git clone --depth 1 https://github.com/microsoft/vcpkg.git
+            }
+            ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          }
+        shell: pwsh
+
+      - name: Install dependencies
+        # LIEF dominates this step; the cache above is what keeps it tolerable.
+        # capstone[x86]: the vcpkg port declares NO default-features, so every
+        # architecture is opt-in. A plain capstone:x64-windows builds a library
+        # with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH --
+        # which is exactly how junk mode failed. keystone has no features at all.
+        run: |
+          ./vcpkg/vcpkg.exe install `
+            capstone[x86]:x64-windows `
+            keystone:x64-windows `
+            lief:x64-windows `
+            asmjit:x64-windows `
+            zydis:x64-windows
+          ./vcpkg/vcpkg.exe integrate install
+        shell: pwsh
+
+      - name: Build ObfuGuard
+        run: msbuild ObfuGuard.sln /p:Configuration=Release /p:Platform=x64 /m
+        shell: pwsh
+
+      - name: Build test programs
+        working-directory: binary_test
+        run: powershell -ExecutionPolicy Bypass -File build_tests.ps1
+        shell: pwsh
+
+      - name: Obfuscate the freshly built test programs
+        # auto_test.py is the corpus obfuscator. create_ObfuGuard_obfu.py, which
+        # used to be invoked here, obfuscates x64/Release/ObfuGuard.exe itself and
+        # never touches binary_test/ -- so both gates below ran against the stale
+        # committed artifacts instead, which the audit-committed job exists to keep
+        # out of CI. --with-source restricts the run to the folders build_tests.ps1
+        # can actually rebuild, so a gate can only ever judge output of this build.
+        working-directory: binary_test
+        env:
+          OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
+        run: python auto_test.py --with-source
+        shell: pwsh
+        # Keep going when one engine fails. The gates below are the only way to
+        # learn anything about the output that WAS produced, and a run that stops
+        # here throws that away -- when junk mode failed while CFF produced three
+        # valid binaries, neither gate ran and the whole 18-minute cycle taught us
+        # one line. The job still fails, at the end, via "Obfuscation result".
+        id: obfuscate
+        continue-on-error: true
+
+      - name: Behavioural check (exit code + stdout + stderr)
+        # NOT always(): that also fires when the job is being CANCELLED, and the
+        # gates then run against a tree where nothing was built, reporting
+        # "nothing was compared" as if it were a finding. Run when obfuscation
+        # actually ran, pass or fail.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        working-directory: binary_test
+        run: python match_check.py --verbose --with-source
+        shell: pwsh
+
+      - name: Malformed PEs must be refused, not crash
+        run: python binary_test/selftest_pe_reject.py x64/Release/ObfuGuard.exe
+
+      - name: OBFUGUARD_SEED must pin the output
+        # The seed is only worth having if it means the same thing on both
+        # hosts, which is why Rng is std::mt19937 with its own bounded draw and
+        # Fisher-Yates: std::shuffle and std::uniform_int_distribution give
+        # different answers under MSVC than under libstdc++.
+        run: python binary_test/selftest_determinism.py x64/Release/ObfuGuard.exe
+
+      - name: Fingerprint a seeded run
+        run: |
+          # Inside the workspace, not C:\fp: upload-artifact refuses a path set
+          # whose least common ancestor is outside the workspace, so the bytes
+          # and the fingerprint have to live under the same root.
+          $fp = Join-Path $env:GITHUB_WORKSPACE "fp"
+          New-Item -ItemType Directory -Force $fp | Out-Null
+          Copy-Item binary_exeption\test_no_pdb.exe "$fp\t.exe" -Force
+          $env:OBFUGUARD_SEED = "20261213"
+          "1`n$fp\t.exe`n"      | & x64\Release\ObfuGuard.exe | Out-Null
+          "2`n$fp\t.exe`n1`n"   | & x64\Release\ObfuGuard.exe | Out-Null
+          $lines = foreach ($v in @("cff", "junk")) {
+            $f = "$fp\t.$v.exe"
+            if (Test-Path $f) {
+              "{0,-4} {1}" -f $v, (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            } else { "{0,-4} MISSING" -f $v }
+          }
+          $lines | Tee-Object -FilePath fingerprint.txt
+        shell: pwsh
+
+      - name: Upload the built corpus
+        # The corpus is MSVC output and Linux cannot produce it, so without
+        # this the Linux side can only ever test the one PE committed under
+        # binary_exeption/. Publishing it lets the structural gate and the
+        # Windows VM behavioural oracle be run against the same binaries CI
+        # judged.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-windows
+          path: |
+            binary_test/*/*.exe
+            binary_test/*/*.pdb
+          if-no-files-found: warn
+
+      - name: Upload the Windows fingerprint and the bytes behind it
+        # The bytes, not just the hash: when the two hosts disagree the only
+        # useful next question is WHERE, and a hash cannot answer it.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fingerprint-windows
+          path: |
+            fingerprint.txt
+            fp/t.*.exe
+          if-no-files-found: warn
+
+      - name: Chained passes, where the input is the tool's own output
+        # Here the corpus is built, so this covers three real binaries rather
+        # than the one PE the Linux job has to make do with.
+        run: python binary_test/stress_chained.py x64/Release/ObfuGuard.exe
+
+      - name: Boundary images both engines must handle or refuse
+        # The same synthetic images the Linux job builds. They are plain PE32+
+        # with no platform dependency, and the limits they sit on -- the section
+        # cap, the five-byte trampoline, header slack -- are in shared code, so
+        # the answer has to be the same on both hosts. Running it only on Linux
+        # would leave the MSVC build's version of those limits unmeasured.
+        run: python binary_test/stress_synthetic_pe.py x64/Release/ObfuGuard.exe
+
+      - name: Structural check (unwind data + branch targets)
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        # This is the gate for the two defects a stdout comparison cannot see:
+        # relocated code with no RUNTIME_FUNCTION entry, and branches into
+        # bytes the obfuscator overwrote. No --allow-empty: a suite that discovers
+        # nothing must fail rather than go green having verified zero binaries.
+        working-directory: binary_test
+        run: python verify_pe.py --suite --with-source
+        shell: pwsh
+
+      - name: Self-obfuscation smoke test
+        # Separate from the corpus gates: this one runs ObfuGuard on its own binary.
+        working-directory: binary_test
+        env:
+          OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
+        run: python create_ObfuGuard_obfu.py
+        shell: pwsh
+
+      - name: Locate the fault when an obfuscated binary crashes
+        # Everything structural can pass on a binary that still dies: bodies
+        # byte-identical to their originals, every RIP-relative operand
+        # resolving to the same address, every branch target intact, every moved
+        # function carrying its RUNTIME_FUNCTION. At that point the only thing
+        # left to ask is where it faulted, so ask it.
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
+        working-directory: binary_test
+        run: |
+          if (-not (Test-Path ./crash_addr.exe)) {
+            Write-Host 'crash_addr.exe was not built; skipping.'
+            exit 0
+          }
+          Get-ChildItem -Path (Join-Path . '*') -Directory | ForEach-Object {
+            if (-not (Test-Path (Join-Path $_.FullName ($_.Name + '.cpp')))) { return }
+            foreach ($suffix in '.cff.exe', '.junk.exe') {
+              $target = Join-Path $_.FullName ($_.Name + $suffix)
+              if (Test-Path $target) {
+                Write-Host "--- $($_.Name)$suffix"
+                Get-Content ../binary_test/input.txt -ErrorAction SilentlyContinue |
+                  & ./crash_addr.exe $target
+              }
+            }
+          }
+          exit 0
+        shell: pwsh
+
+      - name: Obfuscation result
+        # Placed after the gates so their output is in the log either way.
+        if: ${{ !cancelled() && steps.obfuscate.outcome == 'failure' }}
+        run: |
+          echo "auto_test.py failed; see the 'Obfuscate' step above."
+          exit 1
+        shell: bash
+
+      - name: Upload obfuscated artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: obfuscated-binaries
+          path: |
+            binary_test/**/*.exe
+            binary_test/**/*.pdb
+          retention-days: 7
+
+  # Opt-in: the .exe files committed to the repo were produced by an older
+  # build and are known to fail the structural checks. Kept behind a manual
+  # switch so it documents the gap without permanently reddening CI.
+  fingerprint-match:
+    name: The same seed must give the same bytes on both hosts
+    runs-on: ubuntu-latest
+    needs: [linux-build, build]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fingerprint-linux
+          path: fp-linux
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fingerprint-windows
+          path: fp-windows
+
+      - name: Compare
+        # OBFUGUARD_SEED is only worth having if a seed means the same thing
+        # everywhere. It did not, twice, for two unrelated reasons: cfflattening
+        # used std::default_random_engine, and functions were ordered by size
+        # with a std::sort that leaves equal elements wherever the
+        # implementation pleases. Both were invisible until the two hosts were
+        # made to hash the same thing, so the comparison is a gate rather than
+        # something read off two logs.
+        run: |
+          set -euo pipefail
+          echo "--- linux ---";   cat fp-linux/fingerprint.txt
+          echo "--- windows ---"; cat fp-windows/fingerprint.txt
+          if grep -q MISSING fp-linux/fingerprint.txt fp-windows/fingerprint.txt; then
+            echo "a host produced no output for one of the engines"
+            exit 1
+          fi
+          # Compare the parsed fields, not the text. The hosts disagree about
+          # column padding AND about line endings -- PowerShell writes CRLF --
+          # and a gate that fails on a carriage return while printing two
+          # identical hashes is worse than no gate.
+          norm() { tr -d '\r' < "$1" | awk 'NF {print $1, $2}'; }
+          if diff <(norm fp-linux/fingerprint.txt) \
+                  <(norm fp-windows/fingerprint.txt); then
+            echo "the same seed produced the same bytes on both hosts"
+          else
+            echo
+            echo "the same seed produced DIFFERENT bytes on Linux and Windows."
+            echo "Download the fingerprint-windows artifact, which carries the"
+            echo "binaries themselves, and diff against a local seeded run:"
+            echo "  OBFUGUARD_SEED=20261213 ./build/ObfuGuard  (menu 1, then 2)"
+            exit 1
+          fi
+        shell: bash
+
+  audit-committed:
+    name: Audit committed artifacts (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.audit_committed_artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip capstone
+      - run: python binary_test/verify_pe.py --suite

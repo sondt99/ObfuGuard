@@ -24,23 +24,21 @@ def analyze_code_complexity(code, vaddr):
 
     branches = 0
     total_insns = 0
-    branch_instrs = {
-        capstone.x86.X86_INS_JMP, capstone.x86.X86_INS_JE, capstone.x86.X86_INS_JNE,
-        capstone.x86.X86_INS_CALL, capstone.x86.X86_INS_RET,
-        capstone.x86.X86_INS_JG, capstone.x86.X86_INS_JGE,
-        capstone.x86.X86_INS_JLE, capstone.x86.X86_INS_JL,
-        capstone.x86.X86_INS_JNO, capstone.x86.X86_INS_JNP,
-        capstone.x86.X86_INS_JNS, capstone.x86.X86_INS_JO,
-        capstone.x86.X86_INS_JP, capstone.x86.X86_INS_JS,
-    }
 
+    # Counted via capstone's instruction groups rather than an explicit mnemonic
+    # list. The old list held JE/JNE/JG/JGE/JL/JLE/JO/JNO/JP/JNP/JS/JNS but none of
+    # the UNSIGNED conditionals -- JA/JAE/JB/JBE (0x77/0x73/0x72/0x76) -- which
+    # dominate MSVC /O2 output for bounds checks and loop counters, nor JCXZ/JECXZ/
+    # JRCXZ/LOOP. It also counted RET, which is not a branch. Every `branches`,
+    # `branch_density` and `cyclomatic_complexity` figure in the shipped CSVs and
+    # in the three boxplot_tech.py figures was computed that way.
     for insn in md.disasm(code, vaddr):
         total_insns += 1
-        if insn.id in branch_instrs:
+        groups = insn.groups
+        if capstone.CS_GRP_JUMP in groups or capstone.CS_GRP_CALL in groups:
             branches += 1
 
-    cyclomatic = branches + 1
-    return branches, cyclomatic, total_insns
+    return branches, total_insns
 
 def is_valid_function(project, func):
     segment = project.loader.find_segment_containing(func.addr)
@@ -81,7 +79,7 @@ def analyze_binary_full(path):
         raise Exception("Section .text not found")
     code = project.loader.memory.load(text_sec.vaddr, text_sec.memsize)
 
-    branches, cyclomatic, total_insns = analyze_code_complexity(code, text_sec.vaddr)
+    branches, total_insns = analyze_code_complexity(code, text_sec.vaddr)
 
     cfg, angr_funcs = get_angr_functions(project)
     angr_func_addrs = set(angr_funcs.keys())
@@ -97,6 +95,15 @@ def analyze_binary_full(path):
             continue
         for block in func.blocks:
             blocks.add(block.addr)
+
+    # Real cyclomatic complexity over the recovered CFG: E - N + 2P, with P the
+    # number of procedures. It used to be literally `branches + 1`, so the two
+    # boxplots boxplot_tech.py draws from `branches` and `cyclomatic_complexity`
+    # were the same series presented as two independent findings -- visible in the
+    # shipped data as -18.12% against -18.11% for the same binary. It was also not
+    # the cyclomatic complexity of anything: a linear sweep of .text has no node,
+    # edge or connected-component term in it.
+    cyclomatic = len(all_edges) - len(all_nodes) + 2 * len(all_func_addrs)
 
     return {
         "path": path,

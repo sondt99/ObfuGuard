@@ -1,7 +1,14 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #pragma once
 #include <string>
 #include <vector>
-#include <Windows.h>
+
+// PE32+ layouts. On Windows this pulls in <Windows.h>; elsewhere it supplies the
+// same structures from the PE/COFF spec, so pe64 and everything built on it can
+// be compiled and tested with a non-MSVC toolchain.
+#include "../common/pe_format.h"
 
 class pe64 {
 private:
@@ -26,7 +33,7 @@ public:
 
 	PIMAGE_SECTION_HEADER create_section(std::string name, uint32_t size, uint32_t characteristic);
 
-	void save_to_disk(std::string path, PIMAGE_SECTION_HEADER new_section, uint32_t total_size);
+	void save_to_disk(std::string output_path, PIMAGE_SECTION_HEADER new_section, uint32_t total_size);
 
 	std::string get_path() const;
 };

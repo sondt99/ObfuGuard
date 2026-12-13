@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2025 Thai Son Dinh (sondt)
+
 #include "function_filter.h"
 #include "../constants.h"
 
@@ -15,7 +18,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#if defined(_WIN32)
 #include <Windows.h>
+#else
+#include <unistd.h>
+#endif
 #endif
 
 namespace ObfuGuard {
@@ -119,13 +126,30 @@ bool load_blacklist_file(const std::string& path) {
         g_file_loaded = true;
         std::cout << "Loaded " << loaded << " blacklist entries from: " << path << std::endl;
     }
-    return loaded > 0 || in.eof();
+    // Was `loaded > 0 || in.eof()`: a readable but empty or comment-only file
+    // returned true, so ensure_blacklist_loaded() stopped at that candidate and
+    // never tried the later, valid ones -- dropping an empty blacklist_default.txt
+    // into the CWD silently disabled the whole big-binary blacklist.
+    return loaded > 0;
 }
 
 void ensure_blacklist_loaded(const std::string& binary_path) {
     std::call_once(g_blacklist_init_flag, init_defaults);
 
-    if (g_file_loaded) return;
+    // g_file_loaded is only set when a file actually contributed entries, so in the
+    // common "no blacklist file anywhere" case this guard never fired and the whole
+    // candidate scan -- up to five exists() + is_regular_file() pairs plus a
+    // GetModuleFileNameA -- re-ran on every is_function_blacklisted() call, i.e.
+    // once per discovered function.
+    // Two flags, because the candidate list depends on whether a binary path was
+    // supplied: filter_functions() passes one, is_function_blacklisted() does not.
+    // Collapsing them into a single flag would let whichever call happened first
+    // suppress the other's candidates. At most two scans per run either way.
+    static bool g_scanned_with_path = false;
+    static bool g_scanned_without_path = false;
+    bool& scanned = binary_path.empty() ? g_scanned_without_path : g_scanned_with_path;
+    if (g_file_loaded || scanned) return;
+    scanned = true;
 
     // Candidate paths: CWD, next to target binary, and common relative locations
     std::vector<std::filesystem::path> candidates = {
@@ -140,13 +164,20 @@ void ensure_blacklist_loaded(const std::string& binary_path) {
         candidates.push_back(bp.parent_path() / "ObfuGuard" / "blacklist_default.txt");
     }
 
-#ifdef _WIN32
-    // Also try next to ObfuGuard.exe
+    // Also try next to the ObfuGuard executable itself.
+#if defined(_WIN32)
     {
         char mod[MAX_PATH] = {};
         if (GetModuleFileNameA(nullptr, mod, MAX_PATH) > 0) {
             candidates.push_back(std::filesystem::path(mod).parent_path() / "blacklist_default.txt");
         }
+    }
+#else
+    {
+        std::error_code ec;
+        auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec)
+            candidates.push_back(self.parent_path() / "blacklist_default.txt");
     }
 #endif
 
@@ -210,8 +241,21 @@ std::vector<FunctionInfo> filter_functions(
 }
 
 void sort_functions_by_size_desc(std::vector<FunctionInfo>& functions) {
+    // Size alone is not a total order, and std::sort is not stable, so two
+    // functions of equal size came out in whichever order the implementation's
+    // introsort happened to leave them -- and MSVC and libstdc++ do not leave
+    // them the same way. Junk mode takes the first N off this list, so the SET
+    // of functions it relocated depended on which standard library built the
+    // tool. Measured: the same input and the same OBFUGUARD_SEED produced
+    // junk output differing in 432 bytes between the two CI hosts, one
+    // relocated function apart, while CFF output was byte-identical.
+    //
+    // RVA is unique after discovery's dedup, so breaking ties on it makes this
+    // a total order and the result the same everywhere.
     std::sort(functions.begin(), functions.end(),
-        [](const FunctionInfo& a, const FunctionInfo& b) { return a.size > b.size; });
+        [](const FunctionInfo& a, const FunctionInfo& b) {
+            return a.size != b.size ? a.size > b.size : a.rva < b.rva;
+        });
 }
 
 static void display_function_table(const std::vector<FunctionInfo>& functions) {
@@ -250,7 +294,15 @@ bool select_functions_interactive(
     std::string input_str;
     while (true) {
         std::cout << "Select functions by No. (comma-separated, e.g., '1,3,5' or enter 0 to cancel): ";
-        if (!std::getline(std::cin, input_str) || input_str.empty()) {
+        if (!std::getline(std::cin, input_str)) {
+            // EOF (or a hard stream error) is not a retryable mistake: the stream
+            // cannot be reopened, so "ask again" spins forever. This is reachable
+            // whenever stdin is a pipe or a redirected file whose lines run out,
+            // which is exactly how the test harness and CI drive the tool.
+            std::cerr << "\nInput stream closed; aborting selection." << std::endl;
+            return false;
+        }
+        if (input_str.empty()) {
             std::cout << "Invalid input." << std::endl;
             continue;
         }
