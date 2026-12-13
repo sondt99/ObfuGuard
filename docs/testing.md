@@ -261,10 +261,21 @@ Four properties, because three of them can hold while the feature is useless:
 python3 selftest_determinism.py ./build/ObfuGuard
 ```
 
-The seed means the same thing on both hosts: `common/rng.h` is `std::mt19937`
-with its own bounded draw and Fisher-Yates shuffle, because `std::shuffle`,
-`std::uniform_int_distribution` and `std::default_random_engine` are all
-implementation-defined and disagree between MSVC and libstdc++.
+The seed means the same thing on both hosts, and the `fingerprint-match` job
+proves it: `linux-build` and `build` each obfuscate the same committed PE with
+the same seed, publish a SHA-256 per engine, and that job fails the build if
+they disagree. It is a gate rather than two numbers in two logs because the
+hosts disagreed twice, for unrelated reasons, and neither showed up any other
+way:
+
+- `cfflattening` seeded a `std::default_random_engine`, which is
+  implementation-defined. `common/rng.h` is now `std::mt19937` with its own
+  bounded draw and Fisher-Yates shuffle, since `std::shuffle` and
+  `std::uniform_int_distribution` are not portable either.
+- `sort_functions_by_size_desc` compared on size alone. That is not a total
+  order, `std::sort` is not stable, and junk mode takes the first N off the
+  list — so **which** functions got relocated depended on the standard library.
+  432 of 94720 bytes apart, one relocated function. Ties now break on RVA.
 
 CI deliberately does **not** pin a seed for the other suites: a fixed seed
 would stop them exploring. Reproducing a CI failure means copying the seed out
@@ -431,6 +442,7 @@ Exit code is 0 only when every check passes.
 |-----|--------|------|----------------|
 | `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **29** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
+| `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
 | `linux-build` | Linux | ~1 min warm, ~6 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, and produces structurally sound output for a PE that ships no PDB |
 | `build` | Windows | ~4 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 63 corpus programs build, both engines run over all of them, and both gates judge that output |
 
