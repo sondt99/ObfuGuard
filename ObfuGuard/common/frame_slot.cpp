@@ -111,6 +111,25 @@ FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
     if (!entry)
         return refuse("no RUNTIME_FUNCTION starts here");
 
+    // The rules that apply to any engine moving this function, checked here
+    // too rather than trusted to the caller. The admission path in
+    // eligibility.cpp reached this function only because the unwind gate had
+    // already said no, and it is far too easy -- it happened -- to let that
+    // path skip the gates that run after it.
+    //
+    // has_inner_entry is the one that bit: on Windows, function bounds come
+    // from the PDB, which reports a function and its chained continuations as
+    // ONE range, while .pdata keeps them separate. Flattening the whole range
+    // then rewrites bytes that a separate chained RUNTIME_FUNCTION still
+    // describes. 64 of 75 programs, and invisible on Linux, where discovery
+    // falls back to .pdata and never offers the merged range.
+    if (idx.has_inner_entry(func_rva, func_size))
+        return refuse("another RUNTIME_FUNCTION starts inside this function");
+    if (idx.is_inside_other_entry(func_rva))
+        return refuse("this address lies inside another function's range");
+    if (idx.classify(func_rva) == UnwindClass::Malformed)
+        return refuse("malformed unwind info");
+
     std::vector<uint8_t>* buffer = pe.get_buffer();
     if (!buffer)
         return refuse("image buffer unavailable");
