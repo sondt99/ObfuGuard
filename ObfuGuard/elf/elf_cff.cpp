@@ -4,12 +4,14 @@
 #include "elf_cff.h"
 
 #include "elf_index.h"
+#include "elf_jumptable.h"
 #include "elf_writer.h"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <random>
 
 #include <capstone/capstone.h>
@@ -244,10 +246,22 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
         const uint64_t body_start = insn[split].address;
         const uint64_t body_end = e.start + e.size;
+        // Indirect jumps the engine has accounted for: the block they end
+        // keeps the instruction and gets no transition appended, because
+        // control leaves through the table rather than off the end.
+        std::set<uint64_t> blocks_terminal_indirect;
+
+        // Every address this decode produced, so a recovered table entry can
+        // be held to landing on one.
+        std::vector<uint64_t> boundaries;
+        boundaries.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) boundaries.push_back(insn[i].address);
 
         // Leaders: the first instruction after the prefix, every branch target
-        // inside the flattened part, and whatever follows a transfer.
+        // inside the flattened part, every case of a switch, and whatever
+        // follows a transfer.
         std::vector<uint64_t> leaders{body_start};
+        std::vector<JumpTable> tables;
         bool usable = true;
         bool indirect = false;
         for (std::size_t i = split; i < n && usable; ++i) {
@@ -255,11 +269,36 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             const cs_x86& x = in.detail->x86;
             const bool jump = cs_insn_group(cs, &in, X86_GRP_JUMP);
             if (jump && (x.op_count != 1 || x.operands[0].type != X86_OP_IMM)) {
-                // Indirect: a switch table holds addresses inside the body,
-                // and flattening moves every one of them.
-                usable = false;
-                indirect = true;
-                break;
+                // A switch table holds addresses inside the body, and
+                // flattening moves every one of them. Where the dispatch can
+                // be read back, each case becomes a block of its own and the
+                // table is rebuilt pointing at the dispatcher, so a case
+                // arrives the same way every other edge does.
+                JumpTable jt;
+                if (x.op_count == 1 && x.operands[0].type == X86_OP_MEM &&
+                    x.operands[0].mem.base == X86_REG_RIP &&
+                    x.operands[0].mem.index == X86_REG_INVALID) {
+                    // Reads its destination out of data the body does not own.
+                    blocks_terminal_indirect.insert(in.address);
+                    if (i + 1 < n) leaders.push_back(insn[i + 1].address);
+                    continue;
+                }
+                if (x.op_count != 1 || x.operands[0].type != X86_OP_REG ||
+                    recover_jump_table(cs, w, insn, n, i, e.start, e.start + e.size,
+                                       boundaries, jt) != JumpTableResult::Found) {
+                    usable = false;
+                    indirect = true;
+                    break;
+                }
+                for (uint64_t t : jt.targets) {
+                    if (t < body_start || t >= body_end) { usable = false; break; }
+                    leaders.push_back(t);
+                }
+                if (!usable) { indirect = true; break; }
+                blocks_terminal_indirect.insert(in.address);
+                tables.push_back(std::move(jt));
+                if (i + 1 < n) leaders.push_back(insn[i + 1].address);
+                continue;
             }
             if (jump) {
                 const uint64_t t = static_cast<uint64_t>(x.operands[0].imm);
@@ -302,6 +341,9 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             blk.terminator_at = static_cast<std::size_t>(in.address - e.start);
             blk.terminator_len = in.size;
             if (cs_insn_group(cs, &in, X86_GRP_RET)) {
+                blk.exit = Block::Exit::Terminal;
+            } else if (cs_insn_group(cs, &in, X86_GRP_JUMP) &&
+                       blocks_terminal_indirect.count(in.address)) {
                 blk.exit = Block::Exit::Terminal;
             } else if (cs_insn_group(cs, &in, X86_GRP_JUMP)) {
                 const uint64_t t = static_cast<uint64_t>(x.operands[0].imm);
@@ -359,10 +401,39 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             else if (b.exit == Block::Exit::Conditional)
                 cursor += kTransitionLen * 2 - b.terminator_len + 6;
         }
+        // One stub per case. A table entry cannot point straight at a block:
+        // every other edge reaches a block through the dispatcher, which
+        // restores the flags the transition saved, and a case that jumped
+        // directly would arrive with whatever the switch left in them. The
+        // stub is the ordinary transition, so a case is just another edge.
+        std::vector<std::pair<uint64_t, std::size_t>> stubs;   // target -> offset in f
+        std::map<uint64_t, std::size_t> stub_of;
+        for (const JumpTable& jt : tables)
+            for (uint64_t t : jt.targets)
+                if (!stub_of.count(t)) {
+                    stub_of[t] = cursor;
+                    stubs.emplace_back(t, cursor);
+                    cursor += kTransitionLen;
+                }
+
         const std::size_t total = cursor;
         if (!fits_i32(static_cast<int64_t>(total))) { give_up(rep.rejected_shape); continue; }
 
+        // The rebuilt tables sit past the code, outside the range the FDE
+        // describes, on a four-byte boundary. Each keeps its own base,
+        // because an entry is a delta from the table that was loaded.
+        const std::size_t tables_at = (total + 3) & ~std::size_t{3};
+        std::map<uint64_t, std::size_t> table_of;              // lea address -> offset
+        {
+            std::size_t off = 0;
+            for (const JumpTable& jt : tables) {
+                table_of[jt.lea_addr] = off;
+                off += 4 * jt.targets.size();
+            }
+        }
+
         const uint64_t new_va = code_va + region.size();
+        const uint64_t tables_va = new_va + tables_at;
         std::vector<uint8_t> f;
         f.reserve(total);
         f.insert(f.end(), body.begin(), body.begin() + static_cast<std::ptrdiff_t>(prefix_len));
@@ -409,6 +480,17 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                     rip = true;
             if (rip) {
                 if (x.encoding.disp_offset == 0) return false;
+                const auto lt = table_of.find(in.address);
+                if (lt != table_of.end()) {
+                    // This is the lea that loads a switch table. It names the
+                    // rebuilt copy, so the displacement is computed fresh
+                    // rather than carried over.
+                    const int64_t rel = static_cast<int64_t>(tables_va + lt->second) -
+                                        static_cast<int64_t>(new_va + at + in.size);
+                    if (!fits_i32(rel)) return false;
+                    put32(f, at + x.encoding.disp_offset, static_cast<int32_t>(rel));
+                    return true;
+                }
                 const uint64_t t = in.address + in.size + static_cast<uint64_t>(x.disp);
                 if (!w.is_mapped(t)) return false;
                 const int64_t adj = static_cast<int64_t>(x.disp) - moved;
@@ -454,6 +536,17 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 transition(id_of.count(b.taken) ? id_of[b.taken] : 0);
             }
         }
+        for (const auto& st : stubs) {
+            // Both of these are invariants, not expectations. A stub that
+            // lands anywhere but where the layout put it would leave the
+            // table pointing into the middle of an instruction, and an id of
+            // zero matches no arm, so the dispatcher would spin forever on
+            // the case nobody tested.
+            const auto it = id_of.find(st.first);
+            if (f.size() != st.second || it == id_of.end()) { emitted_ok = false; break; }
+            transition(it->second);
+        }
+        if (emitted_ok && f.size() != total) emitted_ok = false;
         if (!emitted_ok) { give_up(rep.rejected_rel8); continue; }
 
         // Patch the arms now that every block has an offset.
@@ -475,6 +568,24 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
         // Finally the instruction-level fixups: everything that named an
         // address relative to where it used to sit now sits somewhere else.
+        // The rebuilt tables, with every entry measured from the copy and
+        // pointing at the stub that enters the dispatcher.
+        std::vector<uint8_t> tbytes;
+        bool tables_ok = true;
+        for (const JumpTable& jt : tables) {
+            const uint64_t own_base = tables_va + table_of[jt.lea_addr];
+            for (uint64_t t : jt.targets) {
+                const auto it = stub_of.find(t);
+                if (it == stub_of.end()) { tables_ok = false; break; }
+                const int64_t entry = static_cast<int64_t>(new_va + it->second) -
+                                      static_cast<int64_t>(own_base);
+                if (!fits_i32(entry)) { tables_ok = false; break; }
+                push32(tbytes, static_cast<int32_t>(entry));
+            }
+            if (!tables_ok) break;
+        }
+        if (!tables_ok) { give_up(rep.rejected_shape); continue; }
+
         bool fixed = true;
         {
             cs_insn* after = nullptr;
@@ -486,7 +597,10 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                     if (x.operands[k].type == X86_OP_MEM && x.operands[k].mem.base == X86_REG_RIP) {
                         const uint64_t t = after[i].address + after[i].size +
                                            static_cast<uint64_t>(x.disp);
-                        if (!w.is_mapped(t)) fixed = false;
+                        // A rebuilt table is not mapped yet: the section that
+                        // holds it is added once every function is placed.
+                        const bool in_tables = t >= tables_va && t < tables_va + tbytes.size();
+                        if (!in_tables && !w.is_mapped(t)) fixed = false;
                     }
                 }
             }
@@ -496,6 +610,12 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         if (!fixed) { give_up(rep.rejected_shape); continue; }
 
         region.insert(region.end(), f.begin(), f.end());
+        if (!tbytes.empty()) {
+            region.resize((region.size() + 3) & ~std::size_t{3}, 0xCC);
+            region.insert(region.end(), tbytes.begin(), tbytes.end());
+            rep.tables_rebuilt += tables.size();
+            rep.table_entries += tbytes.size() / 4;
+        }
         region.resize((region.size() + 15) & ~std::size_t{15}, 0xCC);
         done.push_back({&e, new_va, static_cast<uint64_t>(f.size())});
         cs_free(insn, n);

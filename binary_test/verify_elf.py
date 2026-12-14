@@ -139,6 +139,32 @@ class Elf:
             out.append((hdr_va + pc, hdr_va + fde))
         return out
 
+    def fde_ranges(self):
+        """(start, size) read straight out of the FDEs the search table names.
+
+        pyelftools reads .eh_frame, and the engines describe what they write
+        in a section of their own, so the ranges that matter are not there.
+        Both engines emit FDEs whose pointer encoding is pcrel|sdata4, which
+        is the only form they accept on the way in, so the two fields can be
+        read directly: initial_location relative to where it sits, then a
+        four-byte length.
+        """
+        out = []
+        for _pc, fde in self.hdr_table():
+            head = self.bytes_at(fde, 16)
+            if head is None or len(head) < 16:
+                continue
+            (length,) = struct.unpack_from("<I", head, 0)
+            (cie_off,) = struct.unpack_from("<I", head, 4)
+            if length == 0 or cie_off == 0:        # a CIE, not an FDE
+                continue
+            (loc,) = struct.unpack_from("<i", head, 8)
+            (size,) = struct.unpack_from("<I", head, 12)
+            start = fde + 8 + loc
+            if size:
+                out.append((start, size))
+        return out
+
     def described(self):
         """Every address the image claims to have unwind rules for."""
         return {pc for pc, _ in self.hdr_table()} | {a for a, _ in self.fdes()}
@@ -327,20 +353,18 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
     new_code = new_executable_sections(orig, obf)
     if not new_code:
         return
-    moves = recover_moves(orig, obf, new_code)
-    if not moves:
+    spans = [(s["addr"], s["addr"] + s["size"]) for s in new_code.values()]
+    bodies = [(a, n) for a, n in obf.fde_ranges()
+              if any(lo <= a < hi for lo, hi in spans)]
+    if not bodies:
         return
-    sizes = dict(orig.fdes())
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     md.detail = True
     mapped = [(s["addr"], s["addr"] + s["size"]) for s in obf.sections.values() if s["addr"]]
     is_mapped = lambda a: any(lo <= a < hi for lo, hi in mapped)
 
     checked = bad = 0
-    for old, new_addr in sorted(moves.items()):
-        size = sizes.get(old)
-        if not size:
-            continue
+    for new_addr, size in sorted(bodies):
         blob = obf.bytes_at(new_addr, size)
         if blob is None:
             continue
@@ -377,6 +401,14 @@ for _i in range(8, 16):
 def _wide(md, reg):
     name = md.reg_name(reg) or ""
     return _WIDE.get(name, name)
+
+
+# What a flattening transition looks like: save the flags into the red zone,
+# load the block id, jump to the dispatcher. A rebuilt table points at one of
+# these rather than straight at a block, so that a case arrives with the flags
+# handled the same way every other edge does.
+_TRANSITION = bytes([0x48, 0x89, 0x44, 0x24, 0xF0, 0x9F, 0x0F, 0x90, 0xC0,
+                     0x48, 0x89, 0x44, 0x24, 0xE8, 0xB8])
 
 
 def _switch_idiom(md, insns, j):
@@ -428,9 +460,18 @@ def _switch_idiom(md, insns, j):
             continue
         nxt = insns[k + 1].id if k + 1 < len(insns) else None
         if nxt not in (x86.X86_INS_JA, x86.X86_INS_JAE):
-            return None
+            # Not the guard. A flattened function's dispatcher is a row of
+            # `cmp eax, <id>` / `jne`, and one of those sits wherever the
+            # blocks happened to land, so this has to keep looking rather
+            # than conclude the idiom was misread.
+            continue
         return (lea[1], ops[1].imm + (1 if nxt == x86.X86_INS_JA else 0))
-    return None
+    # No bound in reach. Flattening puts the guard branch in a block of its
+    # own and then shuffles the blocks, so the compare is no longer anywhere
+    # near the dispatch. The count is left for the caller to work out from
+    # where the entries point; reading fewer than there are only checks less,
+    # it never invents a failure.
+    return (lea[1], None)
 
 
 def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
@@ -446,19 +487,17 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
     new_code = new_executable_sections(orig, obf)
     if not new_code:
         return
-    moves = recover_moves(orig, obf, new_code)
-    if not moves:
+    spans = [(s["addr"], s["addr"] + s["size"]) for s in new_code.values()]
+    bodies = [(a, n) for a, n in obf.fde_ranges()
+              if any(lo <= a < hi for lo, hi in spans)]
+    if not bodies:
         return
-    sizes = dict(orig.fdes())
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     md.detail = True
     x86 = capstone.x86
 
     tables = cases = bad = 0
-    for old, new in sorted(moves.items()):
-        size = sizes.get(old)
-        if not size:
-            continue
+    for new, size in sorted(bodies):
         blob = obf.bytes_at(new, size)
         if blob is None:
             continue
@@ -481,6 +520,46 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
                 continue
             base, count = found
             tables += 1
+            open_ended = count is None
+            if open_ended:
+                # No bound within reach, which is what a flattened function
+                # looks like: the guard branch ends a block of its own and
+                # the blocks have been shuffled. Walk until an entry stops
+                # landing on an instruction in this function. Reading fewer
+                # entries than there are only checks less; it cannot invent
+                # a failure.
+                count = 0
+                stubs = 0
+                while count < 8192:
+                    raw = obf.bytes_at(base + 4 * count, 4)
+                    if raw is None or len(raw) != 4:
+                        break
+                    (d,) = struct.unpack_from("<i", raw, 0)
+                    t = base + d
+                    if not (new <= t < new + size) or t not in bounds:
+                        break
+                    if obf.bytes_at(t, len(_TRANSITION)) == _TRANSITION:
+                        stubs += 1
+                    count += 1
+                if count < 2:
+                    bad += 1
+                    if bad <= 10:
+                        res.fail(f"the table at {base:#x} for the function at {new:#x} "
+                                 f"has no entry landing in that function")
+                    continue
+                # A case that reaches a transition proves the function was
+                # flattened, and then every case must: one that jumped
+                # straight at a block would arrive with the flags the switch
+                # left behind rather than the ones the dispatcher restores.
+                if stubs and stubs != count:
+                    bad += 1
+                    if bad <= 10:
+                        res.fail(f"the table at {base:#x} for the function at {new:#x} "
+                                 f"sends {count - stubs} of {count} cases somewhere "
+                                 f"other than the dispatcher")
+                    continue
+                cases += count
+                continue
             raw = obf.bytes_at(base, 4 * count)
             if raw is None or len(raw) != 4 * count:
                 bad += 1
