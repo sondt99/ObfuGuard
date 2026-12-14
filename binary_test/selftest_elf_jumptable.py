@@ -130,10 +130,11 @@ def build(src: Path, out: Path, compiler: str, flags: list[str]) -> bool:
     return subprocess.run(cmd, capture_output=True).returncode == 0
 
 
-def obfuscate(tool: Path, target: Path) -> tuple[Path | None, str]:
-    proc = subprocess.run([str(tool)], input=f"2\n{target}\n", capture_output=True,
+def obfuscate(tool: Path, target: Path, engine: str) -> tuple[Path | None, str]:
+    menu = "2" if engine == "junk" else "1"
+    proc = subprocess.run([str(tool)], input=f"{menu}\n{target}\n", capture_output=True,
                           text=True, timeout=600, cwd=str(tool.parent))
-    out = target.with_name(target.name + "_junk")
+    out = target.with_name(target.name + f"_{engine}")
     text = proc.stdout + proc.stderr
     return (out if out.is_file() else None), text
 
@@ -189,55 +190,65 @@ def main() -> int:
                 print(f"  {name:<10} skipped, {args.compiler} would not build it")
                 continue
             want_code, want_out = run(target)
-            obf, log = obfuscate(args.tool, target)
-            if obf is None:
-                print(f"  {name:<10} FAIL  the tool wrote nothing")
-                failures += 1
-                continue
-            rebuilt = next((l for l in log.splitlines() if "switch table" in l), "")
-            # Not every shape compiles a switch to a table this reads. The
-            # non-PIE form indexes eight-byte absolute addresses instead of
-            # four-byte deltas, and is not recovered. That is a result worth
-            # testing too: what cannot be rebuilt has to be refused, never
-            # moved and left pointing at the old bytes.
-            refused = 0
-            m = re.search(r"(\d+) with an indirect jump", log)
-            if m:
-                refused = int(m.group(1))
-            if not rebuilt and not refused:
-                print(f"  {name:<10} FAIL  no table rebuilt and nothing refused, "
-                      f"so the switch was moved unexamined")
-                failures += 1
-                continue
-            got_code, got_out = run(obf)
-            checked += 1
-            if got_code != want_code or got_out != want_out:
-                first = next((i for i, (x, y) in enumerate(
-                    zip(want_out.splitlines(), got_out.splitlines())) if x != y), None)
-                where = f", first difference on line {first + 1}" if first is not None else ""
-                print(f"  {name:<10} FAIL  exit {want_code} -> {got_code}{where}")
-                failures += 1
-                continue
-            verify = subprocess.run(
-                [sys.executable, str(HERE / "verify_elf.py"), str(target), str(obf)],
-                capture_output=True, text=True, timeout=600)
-            if verify.returncode != 0:
-                why = [l.strip()[2:] for l in verify.stdout.splitlines()
-                       if l.strip().startswith("X ")]
-                print(f"  {name:<10} FAIL  structure: "
-                      f"{why[0] if why else verify.stdout.strip()[-200:]}")
-                for extra in why[1:3]:
-                    print(f"  {'':<10}       {extra}")
-                failures += 1
-                continue
-            tables = next((l.strip() for l in verify.stdout.splitlines()
-                           if "switch tables" in l), "")
-            if rebuilt:
-                print(f"  {name:<10} ok    {rebuilt.strip()}  |  {tables}")
-                rebuilt_any = True
-            else:
-                print(f"  {name:<10} ok    no table this engine reads; "
-                      f"{refused} body/bodies refused rather than moved")
+            for engine in ("junk", "cff"):
+              label = f"{name}/{engine}"
+              if True:
+                obf, log = obfuscate(args.tool, target, engine)
+                if obf is None:
+                    # Nothing eligible is a result, not a failure: the
+                    # non-PIE shape puts the only switch out of reach of
+                    # both engines, and refusing it is what should happen.
+                    if "No function could be flattened" in log or "no body was eligible" in log:
+                        print(f"  {label:<16} ok    nothing eligible in this shape, "
+                              f"and nothing was written")
+                        continue
+                    print(f"  {label:<16} FAIL  the tool wrote nothing")
+                    failures += 1
+                    continue
+                rebuilt = next((l for l in log.splitlines() if "switch table" in l), "")
+                # Not every shape compiles a switch to a table this reads. The
+                # non-PIE form indexes eight-byte absolute addresses instead of
+                # four-byte deltas, and is not recovered. That is a result worth
+                # testing too: what cannot be rebuilt has to be refused, never
+                # moved and left pointing at the old bytes.
+                refused = 0
+                m = re.search(r"(\d+) with an indirect jump", log)
+                if m:
+                    refused = int(m.group(1))
+                if not rebuilt and not refused:
+                    print(f"  {label:<16} FAIL  no table rebuilt and nothing refused, "
+                          f"so the switch was moved unexamined")
+                    failures += 1
+                    continue
+                got_code, got_out = run(obf)
+                checked += 1
+                if got_code != want_code or got_out != want_out:
+                    first = next((i for i, (x, y) in enumerate(
+                        zip(want_out.splitlines(), got_out.splitlines())) if x != y), None)
+                    where = f", first difference on line {first + 1}" if first is not None else ""
+                    print(f"  {label:<16} FAIL  exit {want_code} -> {got_code}{where}")
+                    failures += 1
+                    continue
+                verify = subprocess.run(
+                    [sys.executable, str(HERE / "verify_elf.py"), str(target), str(obf)],
+                    capture_output=True, text=True, timeout=600)
+                if verify.returncode != 0:
+                    why = [l.strip() for l in verify.stdout.splitlines()
+                           if l.strip().startswith("X ")]
+                    print(f"  {label:<16} FAIL  structure: "
+                          f"{why[0][2:] if why else verify.stdout.strip()[-200:]}")
+                    for extra in why[1:3]:
+                        print(f"  {'':<16}       {extra[2:]}")
+                    failures += 1
+                    continue
+                tables = next((l.strip() for l in verify.stdout.splitlines()
+                               if "switch tables" in l), "")
+                if rebuilt:
+                    print(f"  {label:<16} ok    {rebuilt.strip()}  |  {tables}")
+                    rebuilt_any = True
+                else:
+                    print(f"  {label:<16} ok    no table this engine reads; "
+                          f"{refused} body/bodies refused rather than moved")
 
     if not checked:
         print("nothing could be built - the test did not run")

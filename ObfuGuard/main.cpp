@@ -217,6 +217,9 @@ std::string build_output_path(const std::string& input_path, const std::string& 
         return 1;
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    if (r.tables_rebuilt)
+        std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
+                  << r.table_entries << " case(s), each case entering the dispatcher.\n";
     std::cout << "Wrote " << out << "\n";
     return 0;
 }
