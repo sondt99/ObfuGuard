@@ -26,6 +26,8 @@ struct ElfCffReport {
     std::size_t rejected_indirect = 0;
     std::size_t rejected_rel8 = 0;
     std::size_t rejected_interior_entry = 0;
+    std::size_t tables_rebuilt = 0;   // switch dispatches recovered
+    std::size_t table_entries = 0;
     std::string error;
     std::vector<std::pair<uint64_t, uint64_t>> moves;
 };
