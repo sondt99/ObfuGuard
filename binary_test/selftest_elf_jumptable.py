@@ -155,6 +155,9 @@ def main() -> int:
     ap.add_argument("--compiler", default="g++")
     args = ap.parse_args()
 
+    # The tool is run with its own directory as the working directory, so a
+    # relative path would be resolved against that and not against here.
+    args.tool = args.tool.resolve()
     if not args.tool.is_file():
         print(f"no tool at {args.tool}", file=sys.stderr)
         return 2
