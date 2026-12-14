@@ -183,7 +183,14 @@ jobs:
         # cases nobody exercised jump into the fill -- so this builds switches
         # whose every case IS exercised, at four optimisation shapes, and
         # compares the whole output.
-        run: python3 binary_test/selftest_elf_jumptable.py --tool ./build/ObfuGuard
+        run: |
+          set -uo pipefail
+          # verify_elf.py reads program headers and .eh_frame, which needs
+          # pyelftools. Nothing in CI needed it before: the ELF checks had
+          # only ever been run by hand.
+          python3 -m pip install --quiet capstone pyelftools
+          python3 binary_test/selftest_elf_jumptable.py --tool ./build/ObfuGuard
+        shell: bash
 
       - name: OBFUGUARD_SEED must pin the output
         # Both engines are random by design, so a failure seen once could not be
