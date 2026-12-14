@@ -222,8 +222,12 @@ def main() -> int:
                 [sys.executable, str(HERE / "verify_elf.py"), str(target), str(obf)],
                 capture_output=True, text=True, timeout=600)
             if verify.returncode != 0:
+                why = [l.strip()[2:] for l in verify.stdout.splitlines()
+                       if l.strip().startswith("X ")]
                 print(f"  {name:<10} FAIL  structure: "
-                      f"{verify.stdout.strip().splitlines()[-1] if verify.stdout.strip() else ''}")
+                      f"{why[0] if why else verify.stdout.strip()[-200:]}")
+                for extra in why[1:3]:
+                    print(f"  {'':<10}       {extra}")
                 failures += 1
                 continue
             tables = next((l.strip() for l in verify.stdout.splitlines()
