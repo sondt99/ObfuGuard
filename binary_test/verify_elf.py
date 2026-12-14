@@ -314,31 +314,193 @@ def check_relocations(orig: Elf, obf: Elf, res: Result) -> None:
 
 
 def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
+    """Every direct branch in a relocated body must still name mapped memory.
+
+    Only the bodies are decoded, not the whole appended section. The section
+    also holds alignment padding and the switch tables rebuilt beside the
+    bodies that read them, and decoding those as instructions invents
+    branches to addresses no image ever maps.
+    """
     if capstone is None:
         res.warn("capstone not installed - branch check skipped")
         return
     new_code = new_executable_sections(orig, obf)
     if not new_code:
         return
+    moves = recover_moves(orig, obf, new_code)
+    if not moves:
+        return
+    sizes = dict(orig.fdes())
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     md.detail = True
     mapped = [(s["addr"], s["addr"] + s["size"]) for s in obf.sections.values() if s["addr"]]
     is_mapped = lambda a: any(lo <= a < hi for lo, hi in mapped)
 
     checked = bad = 0
-    for name, s in new_code.items():
-        blob = obf.data[s["offset"]:s["offset"] + s["size"]]
-        for ins in md.disasm(blob, s["addr"]):
-            if ins.group(capstone.x86.X86_GRP_JUMP) or ins.group(capstone.x86.X86_GRP_CALL):
-                for op in ins.operands:
-                    if op.type == capstone.x86.X86_OP_IMM:
-                        checked += 1
-                        if not is_mapped(op.imm):
-                            bad += 1
-                            if bad <= 10:
-                                res.fail(f"{name}: branch at {ins.address:#x} targets "
-                                         f"{op.imm:#x}, which is not mapped")
+    for old, new_addr in sorted(moves.items()):
+        size = sizes.get(old)
+        if not size:
+            continue
+        blob = obf.bytes_at(new_addr, size)
+        if blob is None:
+            continue
+        for ins in md.disasm(blob, new_addr):
+            if not (ins.group(capstone.x86.X86_GRP_JUMP)
+                    or ins.group(capstone.x86.X86_GRP_CALL)):
+                continue
+            for op in ins.operands:
+                if op.type == capstone.x86.X86_OP_IMM:
+                    checked += 1
+                    if not is_mapped(op.imm):
+                        bad += 1
+                        if bad <= 10:
+                            res.fail(f"branch at {ins.address:#x} targets "
+                                     f"{op.imm:#x}, which is not mapped")
     res.note(f"direct branches in relocated code: {checked}")
+
+
+_WIDE = {}
+for _q, _parts in {
+    "rax": "al ah ax eax", "rbx": "bl bh bx ebx", "rcx": "cl ch cx ecx",
+    "rdx": "dl dh dx edx", "rsi": "sil si esi", "rdi": "dil di edi",
+    "rbp": "bpl bp ebp", "rsp": "spl sp esp",
+}.items():
+    _WIDE[_q] = _q
+    for _p in _parts.split():
+        _WIDE[_p] = _q
+for _i in range(8, 16):
+    _WIDE[f"r{_i}"] = f"r{_i}"
+    for _s in ("b", "w", "d"):
+        _WIDE[f"r{_i}{_s}"] = f"r{_i}"
+
+
+def _wide(md, reg):
+    name = md.reg_name(reg) or ""
+    return _WIDE.get(name, name)
+
+
+def _switch_idiom(md, insns, j):
+    """(table base, entry count) for the dispatch ending at insns[j], else None.
+
+    Written against the instructions rather than against the engine, on
+    purpose: if the two agree about where a table is and how long it runs,
+    that is two readings of the same bytes, not one reading twice.
+    """
+    x86 = capstone.x86
+    jreg = _wide(md, insns[j].operands[0].reg)
+    treg = ireg = None
+    lea = None
+    saw_add = saw_load = False
+    for k in range(j - 1, max(j - 13, -1), -1):
+        ins = insns[k]
+        ops = ins.operands
+        if not saw_add:
+            if (ins.id == x86.X86_INS_ADD and len(ops) == 2
+                    and ops[0].type == x86.X86_OP_REG and _wide(md, ops[0].reg) == jreg
+                    and ops[1].type == x86.X86_OP_REG):
+                treg, saw_add = _wide(md, ops[1].reg), True
+            continue
+        if not saw_load:
+            if (ins.id == x86.X86_INS_MOVSXD and len(ops) == 2
+                    and ops[0].type == x86.X86_OP_REG and _wide(md, ops[0].reg) == jreg
+                    and ops[1].type == x86.X86_OP_MEM
+                    and _wide(md, ops[1].mem.base) == treg
+                    and ops[1].mem.scale == 4 and ops[1].mem.disp == 0
+                    and ops[1].mem.index != 0):
+                ireg, saw_load = _wide(md, ops[1].mem.index), True
+            continue
+        if (ins.id == x86.X86_INS_LEA and len(ops) == 2
+                and ops[0].type == x86.X86_OP_REG and _wide(md, ops[0].reg) == treg
+                and ops[1].type == x86.X86_OP_MEM
+                and md.reg_name(ops[1].mem.base) == "rip"):
+            lea = (k, ins.address + ins.size + ops[1].mem.disp)
+            break
+    if lea is None or not saw_load:
+        return None
+    for k in range(lea[0] - 1, max(lea[0] - 13, -1), -1):
+        ins = insns[k]
+        ops = ins.operands
+        if ins.id != x86.X86_INS_CMP or len(ops) != 2:
+            continue
+        if ops[0].type != x86.X86_OP_REG or _wide(md, ops[0].reg) != ireg:
+            continue
+        if ops[1].type != x86.X86_OP_IMM:
+            continue
+        nxt = insns[k + 1].id if k + 1 < len(insns) else None
+        if nxt not in (x86.X86_INS_JA, x86.X86_INS_JAE):
+            return None
+        return (lea[1], ops[1].imm + (1 if nxt == x86.X86_INS_JA else 0))
+    return None
+
+
+def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
+    """Every switch in relocated code must dispatch into that same body.
+
+    A table rebuilt at the wrong base, or one read short, still produces a
+    binary that loads and that runs every case the smoke test happens to
+    reach. The cases it does not reach jump into whatever follows.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - jump table check skipped")
+        return
+    new_code = new_executable_sections(orig, obf)
+    if not new_code:
+        return
+    moves = recover_moves(orig, obf, new_code)
+    if not moves:
+        return
+    sizes = dict(orig.fdes())
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    x86 = capstone.x86
+
+    tables = cases = bad = 0
+    for old, new in sorted(moves.items()):
+        size = sizes.get(old)
+        if not size:
+            continue
+        blob = obf.bytes_at(new, size)
+        if blob is None:
+            continue
+        insns = list(md.disasm(blob, new))
+        bounds = {i.address for i in insns}
+        for j, ins in enumerate(insns):
+            if ins.id != x86.X86_INS_JMP or len(ins.operands) != 1:
+                continue
+            op = ins.operands[0]
+            if op.type == x86.X86_OP_MEM and md.reg_name(op.mem.base) == "rip":
+                continue                      # reads its target out of data
+            if op.type != x86.X86_OP_REG:
+                continue
+            found = _switch_idiom(md, insns, j)
+            if found is None:
+                bad += 1
+                if bad <= 10:
+                    res.fail(f"body moved to {new:#x} keeps an indirect jump at "
+                             f"{ins.address:#x} that no recovered table explains")
+                continue
+            base, count = found
+            tables += 1
+            raw = obf.bytes_at(base, 4 * count)
+            if raw is None or len(raw) != 4 * count:
+                bad += 1
+                res.fail(f"table for {new:#x} at {base:#x} runs past the image")
+                continue
+            for k in range(count):
+                (d,) = struct.unpack_from("<i", raw, 4 * k)
+                t = base + d
+                cases += 1
+                if not (new <= t < new + size):
+                    bad += 1
+                    if bad <= 10:
+                        res.fail(f"table for the body at {new:#x} sends case {k} to "
+                                 f"{t:#x}, outside the body")
+                elif t not in bounds:
+                    bad += 1
+                    if bad <= 10:
+                        res.fail(f"table for the body at {new:#x} sends case {k} to "
+                                 f"{t:#x}, which is not an instruction boundary")
+    res.note(f"switch tables in relocated code: {tables}, cases: {cases}")
 
 
 def verify_pair(original: Path, obfuscated: Path) -> Result:
@@ -357,6 +519,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_eh_frame_hdr(obf, res)
     check_relocations(orig, obf, res)
     check_branches(orig, obf, res)
+    check_jump_tables(orig, obf, res)
     return res
 
 

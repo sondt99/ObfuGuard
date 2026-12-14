@@ -25,6 +25,8 @@ struct ElfJunkReport {
     std::size_t rejected_indirect = 0;
     std::size_t rejected_not_pure_code = 0;
     std::size_t rejected_interior_entry = 0;
+    std::size_t tables_rebuilt = 0;    // switch dispatches recovered
+    std::size_t table_entries = 0;
     std::string error;
     // old -> new, for the gate and for diagnosing a move that goes wrong.
     std::vector<std::pair<uint64_t, uint64_t>> moves;
@@ -54,10 +56,12 @@ struct ElfJunkReport {
 //     section                               of stubs that callers enter at
 //                                           every 16-byte offset, not just
 //                                           the first
-//   * an indirect jump                    - a switch table holds addresses
-//                                           inside the body, and nothing in
-//                                           the instruction says where the
-//                                           table is
+//   * an indirect jump this cannot account for - a switch dispatch is read
+//                                           back out of the instructions
+//                                           around it and its table rebuilt
+//                                           beside the moved body; a jump
+//                                           through a register that does not
+//                                           come from one is still refused
 [[nodiscard]] ElfJunkReport elf_inject_junk(const std::string& in_path,
                                             const std::string& out_path,
                                             const ElfJunkOptions& opts = {});

@@ -4,6 +4,7 @@
 #include "elf_junk.h"
 
 #include "elf_index.h"
+#include "elf_jumptable.h"
 #include "elf_writer.h"
 
 #include <algorithm>
@@ -24,12 +25,20 @@ void put32(std::vector<uint8_t>& v, std::size_t at, int32_t value) {
 
 bool fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
-// Moves one body by `delta`. Everything inside it keeps its relative distance
-// and needs no change; only what points out of the body does.
 enum class FixResult { Ok, ShortBranchLeaves, DisplacementTooFar, Undecodable, IndirectJump, NotCode };
 
+// Moves one body by `delta`. Everything inside it keeps its relative distance
+// and needs no change; only what points out of the body does.
+//
+// A switch is the exception. Its table lives in read-only data, holds deltas
+// from itself to each case, and so keeps naming the bytes the body used to
+// occupy. The table is rebuilt at `table_va` -- the caller places that
+// immediately after the moved body -- and the instruction that loads it is
+// repointed at the copy, which leaves the original table untouched for
+// whatever else may read it.
 FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
-                   uint64_t old_va, int64_t delta) {
+                   uint64_t old_va, int64_t delta, uint64_t table_va,
+                   std::vector<uint8_t>& tables) {
     const uint64_t lo = old_va, hi = old_va + body.size();
     cs_insn* insn = nullptr;
     const std::size_t n = cs_disasm(cs, body.data(), body.size(), old_va, 0, &insn);
@@ -53,6 +62,32 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
         return std::binary_search(boundaries.begin(), boundaries.end(), a);
     };
 
+    // Every indirect jump is settled before a byte is edited, because a body
+    // with one this cannot account for must be left alone entirely.
+    std::vector<JumpTable> jts;
+    std::vector<std::size_t> table_disp;   // disp32 offsets the loop must not touch
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!cs_insn_group(cs, &insn[i], X86_GRP_JUMP)) continue;
+        const cs_x86& x = insn[i].detail->x86;
+        if (x.op_count != 1 || x.operands[0].type == X86_OP_IMM) continue;
+        // `jmp *[rip+disp]` reads its destination out of memory the body does
+        // not own -- a PLT slot, a vtable entry, a function pointer -- so the
+        // ordinary displacement fixup below is the whole of what it needs.
+        if (x.operands[0].type == X86_OP_MEM &&
+            x.operands[0].mem.base == X86_REG_RIP &&
+            x.operands[0].mem.index == X86_REG_INVALID)
+            continue;
+        JumpTable jt;
+        if (x.operands[0].type != X86_OP_REG ||
+            recover_jump_table(cs, w, insn, n, i, lo, hi, boundaries, jt) !=
+                JumpTableResult::Found) {
+            cs_free(insn, n);
+            return FixResult::IndirectJump;
+        }
+        table_disp.push_back(jt.lea_disp_at);
+        jts.push_back(std::move(jt));
+    }
+
     FixResult result = FixResult::Ok;
     uint64_t covered = 0;
     for (std::size_t i = 0; i < n && result == FixResult::Ok; ++i) {
@@ -63,15 +98,6 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
 
         const bool is_branch = cs_insn_group(cs, &in, X86_GRP_JUMP) ||
                                cs_insn_group(cs, &in, X86_GRP_CALL);
-        // An indirect jump is usually a switch reading a table of addresses
-        // that point INTO this body. Those stay pointing at the old bytes,
-        // which the trampoline has overwritten, and the table is not
-        // identifiable from the instruction alone. Refuse the body.
-        if (cs_insn_group(cs, &in, X86_GRP_JUMP) && x.op_count == 1 &&
-            x.operands[0].type != X86_OP_IMM) {
-            result = FixResult::IndirectJump;
-            break;
-        }
         if (is_branch && x.op_count == 1 && x.operands[0].type == X86_OP_IMM) {
             const uint64_t target = static_cast<uint64_t>(x.operands[0].imm);
             if (target >= lo && target < hi) {
@@ -106,15 +132,41 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
             // left exactly those instructions unpatched, and a tetris build
             // died on the first one it reached.
             if (x.encoding.disp_offset == 0) { result = FixResult::NotCode; break; }
+            const std::size_t where = at + x.encoding.disp_offset;
+            if (std::find(table_disp.begin(), table_disp.end(), where) != table_disp.end())
+                continue;                       // repointed at the rebuilt table below
             const uint64_t target = in.address + in.size + static_cast<uint64_t>(x.disp);
             if (!w.is_mapped(target)) { result = FixResult::NotCode; break; }
             const int64_t adjusted = static_cast<int64_t>(x.disp) - delta;
             if (!fits_i32(adjusted)) { result = FixResult::DisplacementTooFar; break; }
-            put32(body, at + x.encoding.disp_offset, static_cast<int32_t>(adjusted));
+            put32(body, where, static_cast<int32_t>(adjusted));
         }
     }
+    if (result == FixResult::Ok && covered != body.size()) result = FixResult::Undecodable;
+
+    // Rebuild each table where the moved body can reach it, with entries
+    // measured from the copy rather than the original.
+    uint64_t next_table = table_va;
+    for (const JumpTable& jt : jts) {
+        if (result != FixResult::Ok) break;
+        const uint64_t at_va = next_table;
+        for (uint64_t t : jt.targets) {
+            const int64_t e = static_cast<int64_t>(t) + delta - static_cast<int64_t>(at_va);
+            if (!fits_i32(e)) { result = FixResult::DisplacementTooFar; break; }
+            const int32_t v = static_cast<int32_t>(e);
+            const auto* p = reinterpret_cast<const uint8_t*>(&v);
+            tables.insert(tables.end(), p, p + 4);
+        }
+        if (result != FixResult::Ok) break;
+        next_table += 4 * jt.targets.size();
+        const int64_t d = static_cast<int64_t>(at_va) -
+                          (static_cast<int64_t>(jt.lea_addr) + delta +
+                           static_cast<int64_t>(jt.lea_size));
+        if (!fits_i32(d)) { result = FixResult::DisplacementTooFar; break; }
+        put32(body, jt.lea_disp_at, static_cast<int32_t>(d));
+    }
+
     cs_free(insn, n);
-    if (result == FixResult::Ok && covered != body.size()) return FixResult::Undecodable;
     if (result != FixResult::Ok) return result;
 
     // Read the result back as the processor will see it. Every rule above is
@@ -133,7 +185,11 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
             if (x.operands[k].type == X86_OP_MEM && x.operands[k].mem.base == X86_REG_RIP) {
                 const uint64_t t = after[i].address + after[i].size +
                                    static_cast<uint64_t>(x.disp);
-                if (!w.is_mapped(t)) { verdict = FixResult::NotCode; break; }
+                // The rebuilt tables are not mapped yet -- the section
+                // holding them is added once every body has been placed --
+                // so they are checked against the range they will occupy.
+                const bool in_tables = t >= table_va && t < table_va + tables.size();
+                if (!in_tables && !w.is_mapped(t)) { verdict = FixResult::NotCode; break; }
             }
         }
         if (verdict != FixResult::Ok) break;
@@ -240,7 +296,12 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
 
         const uint64_t new_va = code_va + region.size();
         const int64_t delta = static_cast<int64_t>(new_va) - static_cast<int64_t>(e.start);
-        const FixResult fr = fix_body(cs, w, body, e.start, delta);
+        // A rebuilt switch table sits just past the body it belongs to, on a
+        // four-byte boundary. No FDE covers those bytes, so nothing reads
+        // them as code, and the original table in .rodata is left alone.
+        const uint64_t table_va = (new_va + body.size() + 3) & ~uint64_t{3};
+        std::vector<uint8_t> tables;
+        const FixResult fr = fix_body(cs, w, body, e.start, delta, table_va, tables);
         if (fr == FixResult::ShortBranchLeaves) { ++rep.rejected_short_branch; continue; }
         if (fr == FixResult::DisplacementTooFar) { ++rep.rejected_displacement; continue; }
         if (fr == FixResult::Undecodable) { ++rep.rejected_encoding; continue; }
@@ -248,6 +309,12 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
         if (fr == FixResult::NotCode) { ++rep.rejected_not_pure_code; continue; }
 
         region.insert(region.end(), body.begin(), body.end());
+        if (!tables.empty()) {
+            region.resize((region.size() + 3) & ~std::size_t{3}, 0xCC);
+            region.insert(region.end(), tables.begin(), tables.end());
+            ++rep.tables_rebuilt;
+            rep.table_entries += tables.size() / 4;
+        }
         region.resize((region.size() + 15) & ~std::size_t{15}, 0xCC);
         moves.push_back({&e, std::move(body), new_va});
     }
