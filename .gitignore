@@ -8,6 +8,9 @@
 # (.github/workflows/release.yml), never as commits.
 ObfuGuard/x64/
 x64/
+# CMake builds out of tree, and both CI and the docs use ./build.
+build/
+cmake-build-*/
 
 # Build intermediates, wherever they appear
 *.tlog

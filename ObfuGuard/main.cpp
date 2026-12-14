@@ -230,6 +230,9 @@ std::string build_output_path(const std::string& input_path, const std::string& 
         return 1;
     }
     std::cout << "Relocated " << r.moved << " of " << r.eligible << " eligible body/bodies.\n";
+    if (r.tables_rebuilt)
+        std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
+                  << r.table_entries << " case(s), beside the bodies that read them.\n";
     const std::size_t refused = r.rejected_handler + r.rejected_encoding +
                                 r.rejected_short_branch + r.rejected_displacement +
                                 r.rejected_size + r.rejected_not_code +
