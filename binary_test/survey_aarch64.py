@@ -39,11 +39,6 @@ try:
     from capstone import arm64_const as A
 except ImportError:
     sys.exit("capstone is not installed")
-try:
-    from elftools.elf.elffile import ELFFile
-    from elftools.dwarf.callframe import FDE, CIE
-except ImportError:
-    sys.exit("pyelftools is not installed")
 
 EM_AARCH64 = 183
 
@@ -120,6 +115,14 @@ class Body:
 
 
 def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
+    # Imported here rather than at the top so that --self-test, which reads no
+    # image, needs nothing but capstone.
+    try:
+        from elftools.elf.elffile import ELFFile
+        from elftools.dwarf.callframe import FDE
+    except ImportError:
+        sys.exit("pyelftools is not installed")
+
     with open(path, "rb") as f:
         e = ELFFile(f)
         if e.header["e_machine"] != "EM_AARCH64" and e.header["e_machine"] != EM_AARCH64:
