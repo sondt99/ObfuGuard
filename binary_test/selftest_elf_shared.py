@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Thai Son Dinh (sondt)
+"""A shared library must still load and answer the same after obfuscation.
+
+A .so is not an executable with a different extension. It has no entry point
+-- e_entry is 0 in every one measured, including all four ABIs the Android
+NDK emits -- it is reached through dlopen and a symbol lookup rather than by
+being run, and it is mapped next to a host process that is already there.
+
+Each of those broke something. The engines found .text by asking which
+section contained the entry point, so with no entry point every function in
+every library was refused: not one body was ever moved in a .so. The appended
+segment was aligned to 4 KB, which a device with 16 KB pages will not map.
+
+So this builds libraries rather than programs, loads them the way a program
+would, and calls every export over its whole input range. A library that was
+damaged in a way the loader tolerates still dlopens and still answers most
+calls correctly; it is the exhaustive call that catches it.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+# Shaped like a library an app would ship: a dense switch, a key check, a
+# checksum, a table of names, and JNI entry points over the top of them.
+LIBRARY = r"""
+#include <stdint.h>
+#include <string.h>
+
+int og_opcode(int op, int a, int b) {
+    switch (op) {
+    case 0:  return a + b;
+    case 1:  return a - b;
+    case 2:  return a * b;
+    case 3:  return b ? a / b : -1;
+    case 4:  return b ? a % b : -1;
+    case 5:  return a & b;
+    case 6:  return a | b;
+    case 7:  return a ^ b;
+    case 8:  return a << (b & 31);
+    case 9:  return a >> (b & 31);
+    case 10: return a < b;
+    case 11: return a > b;
+    case 12: return a == b;
+    case 13: return -a;
+    case 14: return a ? b : -b;
+    case 15: return (a + b) * (a - b);
+    case 16: return a * a + b * b;
+    case 17: return (a > b) ? a : b;
+    case 18: return (a < b) ? a : b;
+    case 19: return a + 2 * b;
+    case 20: return 3 * a - b;
+    case 21: return (a ^ b) + (a & b);
+    case 22: return (a | b) - (a ^ b);
+    case 23: return a / 2 + b / 2;
+    case 24: return (a % 7) * (b % 5);
+    case 25: return a + b + 42;
+    default: return 0;
+    }
+}
+
+int og_check_key(const char* key) {
+    if (!key) return 0;
+    size_t n = strlen(key);
+    if (n != 16) return 0;
+    uint32_t h = 0x811c9dc5u;
+    for (size_t i = 0; i < n; ++i) { h ^= (uint8_t)key[i]; h *= 0x01000193u; }
+    return (h & 0xffff) == 0x2f1d;
+}
+
+int og_run(int seed, int rounds) {
+    int acc = seed;
+    for (int i = 0; i < rounds; ++i)
+        acc = og_opcode(i % 26, acc, i + 1) & 0x7fffffff;
+    return acc;
+}
+
+uint32_t og_crc32(const unsigned char* p, size_t n) {
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= p[i];
+        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xedb88320u & (-(int32_t)(c & 1)));
+    }
+    return ~c;
+}
+
+static const char* const kNames[] = { "alpha", "beta", "gamma", "delta", "epsilon" };
+const char* og_name(int i) { return (i >= 0 && i < 5) ? kNames[i] : "none"; }
+
+/* The JNI surface, declared by hand so no jni.h is needed to build this. */
+int og_JNI_OnLoad_impl(void) { return 0x00010006; }
+
+int Java_com_example_obfuguard_Native_opcode(void* env, void* cls, int op, int a, int b) {
+    (void)env; (void)cls; return og_opcode(op, a, b);
+}
+int Java_com_example_obfuguard_Native_checkKey(void* env, void* cls, const char* k) {
+    (void)env; (void)cls; return og_check_key(k);
+}
+int Java_com_example_obfuguard_Native_run(void* env, void* cls, int s, int r) {
+    (void)env; (void)cls; return og_run(s, r);
+}
+"""
+
+# Loads one library by path and calls everything in it. dladdr is asked where
+# the symbol came from because dlopen matches an already-loaded SONAME before
+# it looks at the path: without that check a damaged library could be scored
+# against the output of a healthy one still mapped in this process.
+DRIVER = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 2;
+    void* h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
+    int (*opcode)(int,int,int)                    = dlsym(h, "og_opcode");
+    int (*check)(const char*)                     = dlsym(h, "og_check_key");
+    int (*run)(int,int)                           = dlsym(h, "og_run");
+    uint32_t (*crc)(const unsigned char*, size_t) = dlsym(h, "og_crc32");
+    const char* (*name)(int)                      = dlsym(h, "og_name");
+    int (*onload)(void)                           = dlsym(h, "og_JNI_OnLoad_impl");
+    int (*jni_op)(void*,void*,int,int,int)        = dlsym(h, "Java_com_example_obfuguard_Native_opcode");
+    int (*jni_key)(void*,void*,const char*)       = dlsym(h, "Java_com_example_obfuguard_Native_checkKey");
+    int (*jni_run)(void*,void*,int,int)           = dlsym(h, "Java_com_example_obfuguard_Native_run");
+    if (!opcode || !check || !run || !crc || !name || !onload ||
+        !jni_op || !jni_key || !jni_run) { fprintf(stderr, "dlsym failed\n"); return 4; }
+
+    Dl_info di;
+    if (!dladdr((void*)opcode, &di) || !di.dli_fname || !strstr(di.dli_fname, argv[1])) {
+        fprintf(stderr, "loaded %s, not %s\n", di.dli_fname ? di.dli_fname : "?", argv[1]);
+        return 5;
+    }
+
+    printf("onload %08x\n", onload());
+    for (int op = -2; op <= 28; ++op)
+        for (int a = -3; a <= 9; ++a)
+            for (int b = -3; b <= 9; ++b)
+                printf("op %d %d %d = %d\n", op, a, b, opcode(op, a, b));
+    const char* keys[] = { "", "short", "0123456789abcdef", "ABCDEFGHIJKLMNOP",
+                           "aaaaaaaaaaaaaaaa", "ObfuGuardKey1234", NULL };
+    for (int i = 0; keys[i]; ++i)
+        printf("key %s = %d %d\n", keys[i], check(keys[i]), jni_key(NULL, NULL, keys[i]));
+    printf("key NULL = %d\n", check(NULL));
+    for (int s = -5; s <= 5; ++s)
+        for (int r = 0; r <= 60; ++r)
+            printf("run %d %d = %d\n", s, r, run(s, r));
+    unsigned char buf[256];
+    for (int i = 0; i < 256; ++i) buf[i] = (unsigned char)(i * 7 + 3);
+    for (size_t n = 0; n <= 256; ++n) printf("crc %zu = %08x\n", n, crc(buf, n));
+    for (int i = -2; i <= 7; ++i) printf("name %d = %s\n", i, name(i));
+    for (int op = 0; op < 26; ++op)
+        printf("jni %d = %d %d\n", op, jni_op(NULL, NULL, op, 11, 4), jni_run(NULL, NULL, op, 33));
+    dlclose(h);
+    return 0;
+}
+"""
+
+
+def load_segments(path: Path) -> tuple[int, list[tuple[int, int, int, int]]]:
+    """(e_entry, [(type, offset, vaddr, align)]) straight out of the headers."""
+    b = path.read_bytes()
+    entry, phoff = struct.unpack_from("<QQ", b, 0x18)
+    phentsize, phnum = struct.unpack_from("<HH", b, 0x36)
+    out = []
+    for i in range(phnum):
+        o = phoff + i * phentsize
+        p_type, = struct.unpack_from("<I", b, o)
+        p_offset, p_vaddr = struct.unpack_from("<QQ", b, o + 0x08)
+        p_align, = struct.unpack_from("<Q", b, o + 0x30)
+        out.append((p_type, p_offset, p_vaddr, p_align))
+    return entry, out
+
+
+def mapping_fault(before: Path, after: Path) -> str:
+    """Why the loader would refuse the output, or "" if it would not.
+
+    A segment is mappable when its file offset and its address agree modulo
+    the page size. Android builds every segment to 16 KB and a device with
+    16 KB pages will not load a library that is only 4 KB congruent, so the
+    output has to be at least as strict as the input it came from.
+    """
+    _, old = load_segments(before)
+    _, new = load_segments(after)
+    want = max((a for t, _, _, a in old if t == 1 and a), default=0x1000)
+    for t, off, va, align in new:
+        if t != 1:
+            continue
+        if align < want:
+            return f"a LOAD segment asks for {align:#x} where the input asked for {want:#x}"
+        if (off - va) % want:
+            return (f"a LOAD segment at offset {off:#x} address {va:#x} is not "
+                    f"congruent modulo {want:#x}")
+    return ""
+
+
+def obfuscate(tool: Path, target: Path, engine: str) -> tuple[Path | None, str]:
+    menu = "2" if engine == "junk" else "1"
+    proc = subprocess.run([str(tool)], input=f"{menu}\n{target}\n", capture_output=True,
+                          text=True, timeout=600, cwd=str(tool.parent))
+    out = target.with_name(f"{target.stem}_{engine}{target.suffix}")
+    return (out if out.is_file() else None), proc.stdout + proc.stderr
+
+
+def drive(driver: Path, lib: Path) -> tuple[int, str]:
+    r = subprocess.run([str(driver), str(lib)], capture_output=True, text=True, timeout=300)
+    return r.returncode, r.stdout + r.stderr
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tool", required=True, type=Path, help="the built ObfuGuard")
+    ap.add_argument("--compiler", default="cc")
+    args = ap.parse_args()
+    # The tool runs with its own directory as the working directory, so a
+    # relative path would be resolved against that one and not against here.
+    args.tool = args.tool.resolve()
+
+    shapes = [
+        ("O2", ["-O2"]),
+        ("O1", ["-O1"]),
+        ("O3", ["-O3"]),
+        ("Os", ["-Os"]),
+        # What the NDK emits, and what a 16 KB-page device requires.
+        ("O2-16k", ["-O2", "-Wl,-z,max-page-size=16384"]),
+    ]
+
+    failures = checked = 0
+    moved_any = False
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "lib.c").write_text(LIBRARY)
+        (d / "drv.c").write_text(DRIVER)
+        driver = d / "drv"
+        if subprocess.run([args.compiler, "-O1", "-o", str(driver), str(d / "drv.c"), "-ldl"],
+                          capture_output=True).returncode != 0:
+            print("the driver would not build - the test did not run")
+            return 2
+
+        for label, flags in shapes:
+            lib = d / f"lib{label.replace('-', '_')}.so"
+            if subprocess.run([args.compiler, "-fPIC", "-shared", *flags, "-o", str(lib),
+                               str(d / "lib.c")], capture_output=True).returncode != 0:
+                print(f"  {label:<16} skip  this compiler would not build it")
+                continue
+
+            entry, _ = load_segments(lib)
+            if entry != 0:
+                print(f"  {label:<16} FAIL  a shared library with an entry point "
+                      f"({entry:#x}) - this test is not testing what it claims")
+                failures += 1
+                continue
+
+            want_code, want_out = drive(driver, lib)
+            if want_code != 0:
+                print(f"  {label:<16} FAIL  the library does not work before "
+                      f"obfuscation (exit {want_code})")
+                failures += 1
+                continue
+
+            for engine in ("junk", "cff"):
+                name = f"{label}/{engine}"
+                obf, log = obfuscate(args.tool, lib, engine)
+                if obf is None:
+                    print(f"  {name:<16} FAIL  the tool wrote nothing: "
+                          f"{log.strip().splitlines()[-1] if log.strip() else 'no output'}")
+                    failures += 1
+                    continue
+                checked += 1
+                # The tool's prompt has no newline after it, so its first
+                # line of report shares a line with "Enter input ... path: ".
+                m = next((re.search(r"(Relocated|Flattened) .*", l) for l in log.splitlines()
+                          if "Relocated " in l or "Flattened " in l), None)
+                moved = m.group(0).strip() if m else ""
+                if moved:
+                    moved_any = True
+
+                fault = mapping_fault(lib, obf)
+                if fault:
+                    print(f"  {name:<16} FAIL  {fault}")
+                    failures += 1
+                    continue
+
+                got_code, got_out = drive(driver, obf)
+                if got_code != want_code or got_out != want_out:
+                    first = next((i for i, (x, y) in enumerate(
+                        zip(want_out.splitlines(), got_out.splitlines())) if x != y), None)
+                    where = f", first difference on line {first + 1}" if first is not None else ""
+                    print(f"  {name:<16} FAIL  exit {want_code} -> {got_code}{where}")
+                    if got_out.strip() and got_code != 0:
+                        print(f"  {'':<16}       {got_out.strip().splitlines()[0][:120]}")
+                    failures += 1
+                    continue
+
+                verify = subprocess.run(
+                    [sys.executable, str(HERE / "verify_elf.py"), str(lib), str(obf)],
+                    capture_output=True, text=True, timeout=600)
+                if verify.returncode != 0:
+                    why = [l.strip() for l in verify.stdout.splitlines()
+                           if l.strip().startswith("X ")]
+                    print(f"  {name:<16} FAIL  structure: "
+                          f"{why[0][2:] if why else verify.stdout.strip()[-200:]}")
+                    for extra in why[1:3]:
+                        print(f"  {'':<16}       {extra[2:]}")
+                    failures += 1
+                    continue
+                print(f"  {name:<16} ok    {moved or 'nothing eligible'}")
+
+    if not checked:
+        print("nothing could be built - the test did not run")
+        return 2
+    if not moved_any:
+        print("\nno library had a single body moved - this proves nothing")
+        return 1
+    print(f"\n{checked} library/engine pair(s) checked, {failures} failing.")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

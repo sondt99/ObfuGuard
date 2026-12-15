@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -59,13 +60,13 @@ public:
     // trampoline that replaces a body that moved.
     bool patch(uint64_t vaddr, const std::vector<uint8_t>& bytes);
 
-    // True when [vaddr, vaddr+size) lies in the section holding the entry
-    // point. The PE engines learned to ask this the hard way; on ELF the
-    // first thing it keeps out is the PLT, whose single FDE covers a run of
-    // 16-byte stubs that callers jump into at every offset but the first.
+    // True when [vaddr, vaddr+size) lies in the program's own code section.
+    // The PE engines learned to ask this the hard way; on ELF the first thing
+    // it keeps out is the PLT, whose single FDE covers a run of 16-byte stubs
+    // that callers jump into at every offset but the first.
     [[nodiscard]] bool in_primary_code(uint64_t vaddr, uint64_t size) const;
 
-    // The section holding the entry point, as (address, bytes).
+    // That same section, as (address, bytes).
     [[nodiscard]] bool primary_code(uint64_t& addr, std::vector<uint8_t>& bytes) const;
 
     // True when this address falls inside something the image maps.
@@ -85,6 +86,8 @@ public:
     [[nodiscard]] uint64_t max_vaddr() const noexcept { return max_vaddr_; }
 
 private:
+    static constexpr std::size_t kNoSection = static_cast<std::size_t>(-1);
+
     struct SectionRec {
         std::string name;
         uint32_t type = 0;
@@ -94,6 +97,17 @@ private:
     };
 
     bool parse();
+
+    // Decides, once, which section the engines may move code out of.
+    //
+    // An executable has an entry point and it lands in .text, so the entry
+    // point names the section and nothing else has to. A shared library has
+    // no entry point -- e_entry is 0 in every .so measured, including all
+    // four Android ABIs the NDK emits -- so there the name is what is left to
+    // go on. Asking the entry point first keeps executables deciding exactly
+    // as they did before.
+    void resolve_primary_code();
+
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
 
     bool ok_ = false;
@@ -105,6 +119,11 @@ private:
     uint64_t append_offset_ = 0;        // and where it starts in the file
     uint64_t entry_ = 0;
     uint64_t max_vaddr_ = 0;
+    // What the loader will be asked to map on, taken from the image rather
+    // than assumed: Android builds every segment to 16 KB and a device with
+    // 16 KB pages cannot map a segment that is only 4 KB congruent.
+    uint64_t load_align_ = 0;
+    std::size_t primary_ = kNoSection;
     uint64_t shstrndx_ = 0;
     uint64_t new_eh_frame_hdr_ = 0;
 };
