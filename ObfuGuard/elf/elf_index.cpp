@@ -144,13 +144,17 @@ const char* to_string(CfiClass c) noexcept {
     }
 }
 
-bool looks_like_elf64(const std::string& path) {
+ElfKind sniff_elf(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
+    if (!in) return ElfKind::NotElf;
     uint8_t magic[5] = {};
     in.read(reinterpret_cast<char*>(magic), 5);
-    return in.gcount() == 5 && magic[0] == 0x7F && magic[1] == 'E' &&
-           magic[2] == 'L' && magic[3] == 'F' && magic[4] == 2;  // ELFCLASS64
+    if (in.gcount() != 5 || magic[0] != 0x7F || magic[1] != 'E' ||
+        magic[2] != 'L' || magic[3] != 'F')
+        return ElfKind::NotElf;
+    if (magic[4] == 2) return ElfKind::Elf64;   // ELFCLASS64
+    if (magic[4] == 1) return ElfKind::Elf32;   // ELFCLASS32
+    return ElfKind::NotElf;
 }
 
 ElfIndex::ElfIndex(const std::string& path) {

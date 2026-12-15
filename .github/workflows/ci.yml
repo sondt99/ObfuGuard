@@ -192,6 +192,17 @@ jobs:
           python3 binary_test/selftest_elf_jumptable.py --tool ./build/ObfuGuard
         shell: bash
 
+      - name: A shared library must still load and answer the same
+        # A .so has no entry point, and the engines used to find .text by
+        # asking which section held one: with none, every function in every
+        # library was refused and not a single body had ever been moved in a
+        # .so. The appended segment was also aligned to 4 KB, which a 16 KB
+        # page device will not map -- an Android library built that way does
+        # not load at all. This builds libraries instead of programs, dlopens
+        # them, and calls every export over its whole input range.
+        run: python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard
+        shell: bash
+
       - name: OBFUGUARD_SEED must pin the output
         # Both engines are random by design, so a failure seen once could not be
         # reproduced and CI could not diff anything. Every run now prints the

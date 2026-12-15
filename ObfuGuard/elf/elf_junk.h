@@ -52,8 +52,8 @@ struct ElfJunkReport {
 //                                          offset after it
 //   * a displacement that no longer fits - a RIP-relative operand adjusted by
 //                                          the move must still fit in int32
-//   * anything outside the entry point's  - the PLT's single FDE covers a run
-//     section                               of stubs that callers enter at
+//   * anything outside the program's own - the PLT's single FDE covers a run
+//     code section                          of stubs that callers enter at
 //                                           every 16-byte offset, not just
 //                                           the first
 //   * an indirect jump this cannot account for - a switch dispatch is read

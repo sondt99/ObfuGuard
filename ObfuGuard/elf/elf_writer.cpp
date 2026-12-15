@@ -40,7 +40,21 @@ constexpr uint32_t SHT_PROGBITS = 1, SHT_NOBITS = 8;
 constexpr uint64_t SHF_ALLOC = 0x2, SHF_EXEC = 0x4;
 constexpr uint64_t PAGE = 0x1000;
 
+// An image may ask to be mapped on something coarser than a 4 KB page, and
+// Android asks for 16 KB: a device with 16 KB pages refuses a library whose
+// segments are only 4 KB congruent, which is the whole of that compatibility
+// break.
+//
+// Capped at 64 KB, the largest page size any machine in use actually has. A
+// linker that asks for 2 MB is asking for huge pages, which is a performance
+// hint and not a mapping requirement, and honouring it would pad the output
+// by up to 2 MB of nothing. Being congruent modulo 64 KB is congruent modulo
+// every real page size below it.
+constexpr uint64_t MAX_LOAD_ALIGN = 0x10000;   // 64 KB
+
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+
+[[nodiscard]] bool is_power_of_two(uint64_t v) { return v && (v & (v - 1)) == 0; }
 
 } // namespace
 
@@ -71,8 +85,12 @@ bool ElfWriter::parse() {
     for (uint16_t i = 0; i < eh.phnum; ++i) {
         Phdr ph{};
         std::memcpy(&ph, data_.data() + eh.phoff + static_cast<uint64_t>(i) * eh.phentsize, sizeof(ph));
-        if (ph.type == PT_LOAD) max_vaddr_ = std::max(max_vaddr_, ph.vaddr + ph.memsz);
+        if (ph.type != PT_LOAD) continue;
+        max_vaddr_ = std::max(max_vaddr_, ph.vaddr + ph.memsz);
+        if (is_power_of_two(ph.align) && ph.align <= MAX_LOAD_ALIGN)
+            load_align_ = std::max(load_align_, ph.align);
     }
+    if (load_align_ < PAGE) load_align_ = PAGE;
 
     if (eh.shoff == 0 || eh.shnum == 0) { error_ = "no section headers"; return false; }
     const uint64_t sh_end = eh.shoff + static_cast<uint64_t>(eh.shnum) * eh.shentsize;
@@ -97,7 +115,23 @@ bool ElfWriter::parse() {
         r.addralign = sh.addralign; r.entsize = sh.entsize;
         sections_.push_back(std::move(r));
     }
+    resolve_primary_code();
     return true;
+}
+
+void ElfWriter::resolve_primary_code() {
+    for (std::size_t i = 0; i < sections_.size(); ++i) {
+        const SectionRec& s = sections_[i];
+        if (!s.addr || s.nobits()) continue;
+        if (entry_ && entry_ >= s.addr && entry_ < s.addr + s.size) { primary_ = i; return; }
+    }
+    for (std::size_t i = 0; i < sections_.size(); ++i) {
+        const SectionRec& s = sections_[i];
+        if (s.name == ".text" && s.addr && !s.nobits() && (s.flags & SHF_EXEC)) {
+            primary_ = i;
+            return;
+        }
+    }
 }
 
 bool ElfWriter::file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const {
@@ -118,11 +152,12 @@ uint64_t ElfWriter::add_section(const std::string& name,
         // The appended region starts on a page boundary in the file, and at a
         // page-aligned address past everything the image already maps, so the
         // two are congruent modulo the page size -- which is what mmap needs.
-        append_offset_ = align_up(data_.size(), PAGE);
-        append_vaddr_ = align_up(max_vaddr_ + PAGE, PAGE);
+        // The page size is the image's own: rounding both to it leaves both at
+        // zero modulo it, so the congruence holds whatever it turns out to be.
+        append_offset_ = align_up(data_.size(), load_align_);
+        append_vaddr_ = align_up(max_vaddr_ + load_align_, load_align_);
     }
     const uint64_t off_in_region = align_up(appended_.size(), 16);
-    (void)0;
     appended_.resize(off_in_region);
     appended_.insert(appended_.end(), content.begin(), content.end());
 
@@ -139,7 +174,8 @@ uint64_t ElfWriter::add_section(const std::string& name,
 }
 
 uint64_t ElfWriter::next_section_vaddr(uint64_t align) const {
-    const uint64_t base = append_vaddr_ ? append_vaddr_ : align_up(max_vaddr_ + PAGE, PAGE);
+    const uint64_t base = append_vaddr_ ? append_vaddr_
+                                       : align_up(max_vaddr_ + load_align_, load_align_);
     return base + align_up(appended_.size(), align);
 }
 
@@ -152,26 +188,19 @@ bool ElfWriter::patch(uint64_t vaddr, const std::vector<uint8_t>& bytes) {
 }
 
 bool ElfWriter::in_primary_code(uint64_t vaddr, uint64_t size) const {
-    for (const SectionRec& s : sections_) {
-        if (!s.addr || s.type == SHT_NOBITS) continue;
-        if (entry_ >= s.addr && entry_ < s.addr + s.size)
-            return vaddr >= s.addr && vaddr + size <= s.addr + s.size;
-    }
-    return false;
+    if (primary_ == kNoSection) return false;
+    const SectionRec& s = sections_[primary_];
+    return vaddr >= s.addr && vaddr + size <= s.addr + s.size;
 }
 
 bool ElfWriter::primary_code(uint64_t& addr, std::vector<uint8_t>& bytes) const {
-    for (const SectionRec& s : sections_) {
-        if (!s.addr || s.nobits()) continue;
-        if (entry_ >= s.addr && entry_ < s.addr + s.size) {
-            if (s.offset + s.size > data_.size()) return false;
-            addr = s.addr;
-            bytes.assign(data_.begin() + static_cast<std::ptrdiff_t>(s.offset),
-                         data_.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
-            return true;
-        }
-    }
-    return false;
+    if (primary_ == kNoSection) return false;
+    const SectionRec& s = sections_[primary_];
+    if (s.offset + s.size > data_.size()) return false;
+    addr = s.addr;
+    bytes.assign(data_.begin() + static_cast<std::ptrdiff_t>(s.offset),
+                 data_.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
+    return true;
 }
 
 bool ElfWriter::is_mapped(uint64_t vaddr) const {
@@ -217,7 +246,7 @@ bool ElfWriter::save(const std::string& path) {
             ph.offset = append_offset_;
             ph.vaddr = ph.paddr = append_vaddr_;
             ph.filesz = ph.memsz = appended_.size();
-            ph.align = PAGE;
+            ph.align = load_align_;
             std::memcpy(out.data() + at, &ph, sizeof(ph));
             converted = true;
         }
