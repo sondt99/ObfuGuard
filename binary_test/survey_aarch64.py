@@ -82,6 +82,81 @@ def target_of(ins) -> int | None:
     return None
 
 
+# capstone's regs_access says `cmp x16, x8` WRITES x16. It does not -- cmp is
+# `subs xzr, x16, x8`, which writes NZCV and nothing else. Reading it the
+# wrong way ends the walk below at an instruction that defined nothing, and
+# calls an indirect branch safe on the strength of it.
+READ_ONLY_FIRST = {"cmp", "cmn", "tst", "ccmp", "ccmn"}
+LOADS = ("ldr", "ldp", "ldur", "ldax", "ldar", "ldtr")
+# Exactly what the engine stops a backward walk at. Spelled out rather than
+# matched on a leading "b", which would also catch bti, bic and bfi and make
+# this survey report fewer safe branches than the engine actually allows.
+STOPPERS = {"b", "bl", "br", "blr", "ret", "cbz", "cbnz", "tbz", "tbnz",
+            "eret", "braa", "brab", "braaz", "brabz",
+            "blraa", "blrab", "blraaz", "blrabz", "retaa", "retab",
+            "eretaa", "eretab"}
+
+
+def _canon(reg: str) -> str:
+    """w8 and x8 are one register: writing the low half defines the whole."""
+    return "x" + reg[1:] if reg and reg[0] == "w" else reg
+
+
+def _writes(ins, reg: str) -> bool:
+    if ins.mnemonic in READ_ONLY_FIRST:
+        return False
+    try:
+        _, written = ins.regs_access()
+    except Exception:
+        return True
+    return any(_canon(ins.reg_name(r) or "") == reg for r in written)
+
+
+def safe_indirect(seen, idx, lo, hi, targets) -> bool:
+    """Can moving the body leave this indirect branch alone?
+
+    Yes when the address came from memory -- a vtable slot, a GOT entry, a
+    pointer in a struct -- because the load finds the same value wherever the
+    loading instruction sits. Yes when the base is an adr naming a byte INSIDE
+    the body, which is the dense-switch dispatch: the table holds offsets from
+    that byte, and base and cases move together.
+
+    The walk has to stay on a stretch that certainly ran, or it reports a
+    definition from a path never taken. It stops at any branch, and at any
+    instruction something else can jump to. This is the same rule the engine
+    applies in ObfuGuard/elf/elf_arm64.cpp; the two are kept in step so this
+    survey predicts what the engine will actually do.
+    """
+    ops = seen[idx].operands
+    if not ops or ops[0].type != A.ARM64_OP_REG:
+        return False
+    want = _canon(seen[idx].reg_name(ops[0].reg) or "")
+    for j in range(idx - 1, max(-1, idx - 26), -1):
+        ins = seen[j]
+        if ins.mnemonic in STOPPERS or ins.mnemonic.startswith("b."):
+            return False
+        if ins.address in targets:
+            return False
+        if not _writes(ins, want):
+            continue
+        m, o = ins.mnemonic, ins.operands
+        if any(m.startswith(x) for x in LOADS):
+            return True
+        if not o or o[0].type != A.ARM64_OP_REG or \
+                _canon(ins.reg_name(o[0].reg) or "") != want:
+            return False
+        if m == "adr":
+            t = o[-1].imm if o[-1].type == A.ARM64_OP_IMM else -1
+            return lo <= t < hi
+        if m == "adrp":
+            return False
+        if m in ("add", "mov", "orr") and len(o) >= 2 and o[1].type == A.ARM64_OP_REG:
+            want = _canon(ins.reg_name(o[1].reg) or "")
+            continue
+        return False
+    return False
+
+
 class Body:
     """One function, and everything about it that bears on moving it."""
 
@@ -92,7 +167,7 @@ class Body:
         self.adrp = 0
         self.indirect = 0
         self.indirect_call = 0
-        self.switch_idiom = 0
+        self.indirect_safe = 0     # indirect branches moving cannot disturb
         self.bti = self.pac = 0
         self.scratch = False           # the body uses x16 or x17 itself
         self.insns = 0
@@ -104,15 +179,13 @@ class Body:
     def verdict(self) -> str:
         if self.blocked:
             return self.blocked
-        if self.indirect > self.switch_idiom:
+        if self.indirect > self.indirect_safe:
             return "indirect branch not recognised"
         needs = []
         if any(k for k in self.external if REACH.get(k, 0) < (1 << 20) + 1 and k not in ("b", "bl")):
             needs.append("veneers")
         if self.adrp:
             needs.append("adrp")
-        if self.switch_idiom:
-            needs.append("switch table")
         return " + ".join(needs) if needs else "moves as it is"
 
 
@@ -195,6 +268,18 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
             b.scratch = any(SCRATCH & (set(i.regs_access()[0]) | set(i.regs_access()[1]))
                             for i in seen)
 
+            # Every address something in this body jumps to. Reaching one of
+            # them while walking back from an indirect branch means control
+            # could have arrived there from elsewhere, so what came before it
+            # did not necessarily run.
+            targets = set()
+            for x in seen:
+                if x.group(A.ARM64_GRP_JUMP):
+                    for o in reversed(x.operands):
+                        if o.type == A.ARM64_OP_IMM:
+                            targets.add(o.imm)
+                            break
+
             for i, ins in enumerate(seen):
                 m = ins.mnemonic
                 if m == "bti":
@@ -210,12 +295,8 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
                     continue
                 elif m in ("br", "braa", "brab", "braaz", "brabz"):
                     b.indirect += 1
-                    # The shape clang emits for a dense switch: a table of
-                    # byte offsets picked up by adr, indexed, scaled, jumped.
-                    window = seen[max(0, i - 6):i]
-                    mn = [w.mnemonic for w in window]
-                    if any(x.startswith("ldr") for x in mn) and "adr" in mn and "add" in mn:
-                        b.switch_idiom += 1
+                    if safe_indirect(seen, i, b.start, b.end, targets):
+                        b.indirect_safe += 1
                     continue
                 k = kind_of(ins)
                 if not k:

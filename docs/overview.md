@@ -104,6 +104,11 @@ accepts functions that need no unwind data at all.
 - Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a
   rebuilt unwind table would be read by nothing, so such an image is refused
   rather than written without a usable description  
+- Not a whole-program transform. A body is moved or flattened only when every
+  reference in it can be shown to still mean the same thing afterwards. On
+  aarch64 the question that decides most of the remainder is where an indirect
+  branch gets its address: proven to come from memory, or from a label inside
+  the same body, it moves; unproven, it is left alone  
 - Not a Mach-O tool  
 - Not a guarantee against skilled reverse engineers  
 
