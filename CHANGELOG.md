@@ -5,10 +5,145 @@ Format follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-> **Build status:** the C++ changes below were written and reviewed statically.
-> No MSVC/Windows SDK/vcpkg toolchain was available in the environment they were
-> authored in, so they have **not been compiled or run**. Build and run
-> `binary_test/match_check.py` plus `binary_test/verify_pe.py` before release.
+> **Build status:** the tool builds and runs on both hosts, and CI proves it
+> rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and
+> vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the
+> behavioural oracle over the corpus.
+
+### Added (ELF: a second container)
+
+- **`ObfuGuard/elf/` — four engines, one pair per format.** `elf_index` walks
+  `.eh_frame` directly, CIE and FDE, the augmentation string and the
+  `DW_EH_PE` pointer encodings a position-independent image uses for nearly
+  everything, and classifies each entry the way `UnwindIndex` classifies a
+  `RUNTIME_FUNCTION`. No `<elf.h>`: the structures are declared in the repo so
+  the same file compiles on the Windows build. A Linux binary used to be told
+  "Not a valid PE file (Missing MZ signature)", which is true and useless.
+
+  Validated against pyelftools over 200 generated Linux binaries, 128258 FDEs.
+  The numbers are why the port was worth making: **99.8%** of ELF bodies carry
+  no handler against 65.7% on PE, chained unwind does not exist, and **0 of
+  128258** funclets sit inside a parent's range — the case that broke 64 of 75
+  PE programs. DWARF CFI is position-independent by construction, so moving a
+  body and re-pointing its FDE keeps the description correct.
+
+- **`elf/elf_jumptable.*` rebuilds a switch table beside the body that reads
+  it.** A table's entries are deltas from the table, the table stays behind in
+  read-only data, and so every case goes on naming bytes the trampoline has
+  just overwritten. Refusing every body with an indirect jump cost **88424
+  bodies — 42% of everything otherwise eligible** over the 282-binary corpus.
+  The entry count comes from the range check the compiler already wrote down,
+  not from reading entries until one stops looking plausible, and every entry
+  must land inside the body on an instruction boundary or the whole body is
+  disqualified. Measured: **119971 bodies relocated before, 188778 after**,
+  0 failing.
+
+- **Flattening accepts a function that dispatches through a switch.** Each case
+  becomes a block reached through a stub performing the ordinary transition,
+  because a case arriving directly would bring whatever the switch comparison
+  left behind. Two invariants are checked rather than assumed, since both fail
+  quietly: a stub landing anywhere but where the layout reserved it leaves the
+  table pointing into the middle of an instruction, and a case whose block has
+  no id dispatches on zero, matches no arm and spins forever — on the case
+  nobody tested. Measured: **functions flattened 1927 → 17722**, 0 failing.
+
+- **A shared library is obfuscated, and mapped on a 16 KB page.** Both engines
+  refused every function of every `.so`, and nothing in the reports said so:
+  `in_primary_code` found `.text` by asking which section held `e_entry`, and a
+  library has none — `e_entry` is 0 in every `.so` measured, all four Android
+  NDK ABIs included. The section is resolved by entry point when there is one
+  and by name when there is not. The appended segment's alignment now comes
+  from the image's own program headers, capped at 64 KB, because a device with
+  16 KB pages will not map a library that is only 4 KB congruent.
+
+### Added (aarch64)
+
+- **Both ELF engines read aarch64.** `elf/elf_arm64*` is the instruction layer;
+  the container work turned out identical on both machines and is shared
+  through `elf/elf_unwind.*` rather than written twice. What differs is that a
+  displacement cannot be widened in place: `b`/`bl` reach 128 MB, `b.cond` and
+  `adr` 1 MB, `tbz` 32 KB, and every instruction is four bytes — so only
+  references that *leave* a body must reach further. `adrp` always changes, and
+  a wrong one yields a pointer into the neighbouring page rather than a fault,
+  so `fix_body` records what each PC-relative instruction named, rewrites, then
+  re-decodes at the new address and requires every one to name that same
+  address again. An immediate in the wrong field decodes as a different target,
+  not as a decode failure, and nothing else would catch it.
+
+  Flattening has no red zone to use — AAPCS64 leaves nothing below SP — but it
+  has `x16` and `x17`, which the ABI reserves for linker veneers: a function
+  using neither lends both, so the state and the saved NZCV need no stack, no
+  store, and SP never moves. Measured: **90.3% of 11212 bodies** leave both
+  free. Real Android arm64 libraries move **72–82%** of their bodies, and a
+  cross-compiled program at four optimisation levels produces output identical
+  to the original over 1500 lines under qemu.
+
+- **An aarch64 body moves through its indirect branch, when its address can be
+  proven.** Refusing every `br` was the same over-caution that once refused
+  every `blr`. `classify_indirect` walks back to whatever defined the register,
+  stopping at any branch and at any instruction something else can jump to —
+  without that it can report a definition from a path never taken, and
+  tightening it took the provable share from 93% to a real 71%. Measured over
+  8586 bodies in seven libraries: **65%** of indirect branches read a run-time
+  pointer, **6%** take a base from an `adr` inside the same body. Yields:
+  `libclang_rt.asan` 1086 → **1210**, `libomp` 1297 → **1416**,
+  `libc++_shared` 1094 → **1201**.
+
+### Fixed (ELF)
+
+- **Filling a moved body's range erased functions.** An FDE's range is not a
+  promise that it holds one function, and `has_inner_entry` sees only those
+  with an FDE of their own: in a static glibc binary `_dl_tlsdesc_undefweak`
+  sits inside the FDE at `0x4637f9` with none, so the fill replaced it with
+  `int3`; on aarch64 the same shape erased `__wrap_main` out of `_start`. All
+  three engines now write only the trampoline. `verify_elf.py` grew a
+  structural check for it, because behaviour testing cannot find it.
+- **A statically linked program was written with an unwind table nothing
+  reads.** It has no `PT_GNU_EH_FRAME`, so `retarget_eh_frame_hdr` quietly did
+  nothing and every engine ignored the result: the output looked described and
+  was not. Refused now, with the reason, before any work is done.
+- **`bti c` where `bti j` stood would fault a tail call.** The trampoline keeps
+  the body's own landing pad instead of choosing one.
+- **`cfi_last_rule_offset` read `advance_loc` as bytes** — right by accident on
+  x86-64, where the code alignment factor is 1, and wrong by four on aarch64.
+- **The verification pass in `fix_body` skipped `Form::None` but not
+  `Form::Indirect`**, so a `br` consumed a `Ref` belonging to another
+  instruction and every later one was compared against the wrong entry, then
+  reported as bytes that are not code.
+- **capstone reports `cmp x16, x8` as writing `x16`.** It does not: `cmp` is
+  `subs xzr, x16, x8`, which writes NZCV and nothing else.
+
+### Added (ELF and aarch64 verification)
+
+- `binary_test/verify_elf.py` — the ELF structural verifier, written before the
+  engine it judges. It reads the aarch64 trampoline and the BTI landing pad in
+  front of it as well as the x86 `jmp rel32`; before that it recovered no moved
+  bodies on aarch64 and reported a green it had not earned.
+- `binary_test/sweep_elf.py` — the engine over a corpus, each binary re-run and
+  re-read, because ELF has already produced defects only one of those could see.
+- `binary_test/selftest_elf_jumptable.py` — switches whose every case *is*
+  exercised, compared on whole output: a table rebuilt at the wrong base still
+  starts, still runs `main`, and breaks on the cases nobody exercised.
+- `binary_test/selftest_elf_shared.py` — a `.so` must still `dlopen` and answer
+  the same over every export's whole input range.
+- `binary_test/survey_aarch64.py` — what an aarch64 engine faces, counted by
+  reading and writing nothing. `--self-test` needs no cross-toolchain, which is
+  why it runs on every pull request.
+- `binary_test/selftest_elf_aarch64.py` — both engines, four optimisation
+  levels, a `dlopen`ed library, and the refusals, including an indirect branch
+  written by hand in assembly because neither gcc nor clang emits that shape.
+- `binary_test/sweep_aarch64.py` — sixty generated programs across eight code
+  shapes, because variety is what finds a bad encoder. Turning every
+  `msr nzcv, x17` into a nop changes the answer in **12 of 38** generated
+  programs, and in none of the four optimisation levels of the single program
+  the self-test builds.
+
+### Changed
+
+- `capstone[core,x86]` → `capstone[core,x86,arm64]` in every install line. The
+  vcpkg port declares no default features, so leaving `arm64` out does not fail
+  the build — it produces a working binary that reads PE and x86-64 ELF and
+  refuses every aarch64 image.
 
 ### Fixed (build blocker — affects every v4.x tag)
 

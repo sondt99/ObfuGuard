@@ -2,7 +2,7 @@
 
 ## What is ObfuGuard?
 
-**ObfuGuard** is a **post-compilation** binary obfuscation tool for **Windows PE** files. It rewrites machine code in a finished executable so static analysis and decompilation become harder, while the program’s external behavior should stay the same.
+**ObfuGuard** is a **post-compilation** binary obfuscation tool for **Windows PE** and **64-bit ELF** images. It rewrites machine code in a finished executable so static analysis and decompilation become harder, while the program’s external behavior should stay the same.
 
 It is **not** a source-level obfuscator. Inputs are:
 
@@ -26,7 +26,7 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 
 ### 1. Control Flow Flattening (CFF)
 
-- **64-bit PE only**  
+- **64-bit only**: PE x86-64, ELF x86-64, ELF aarch64  
 - Builds basic blocks, shuffles them, routes execution through a **dispatcher** driven by a state in `rax`/`eax`  
 - Preserves CPU flags around blocks with `pushfq` / `popfq` (full 64-bit RFLAGS)  
 - Relocates flattened code into a new section **`.0Cff`**  
@@ -35,7 +35,7 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 
 ### 2. Junk code injection (trampoline)
 
-- **64-bit PE only** (current release)  
+- **64-bit only**: PE x86-64, ELF x86-64, ELF aarch64  
 
 - Moves function bodies into **new PE sections**  
 - At the original RVA: optional junk + **`jmp rel32`** to the new body  
@@ -43,9 +43,9 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 - **Auto** mode: all eligible functions (size + blacklist), largest first, section-limited  
 - **Manual** mode: interactive multi-select by index  
 
-## Shared pipeline
+## Pipelines
 
-Both modes share the same discovery path:
+The two PE engines share one discovery path:
 
 ```
 PE path
@@ -57,14 +57,32 @@ PE path
   → output PE
 ```
 
-The safety gates reject functions that cannot be moved soundly regardless of
+The two ELF engines have their own, and share none of the above — no PDB, no
+`pe64`, no `apply_safety_gates`:
+
+```
+ELF path
+  → ObfuGuard::ElfIndex      (program headers, symbol table, .eh_frame FDEs)
+  → ObfuGuard::ElfWriter     (append-only: new sections, PT_NOTE → PT_LOAD)
+  → elf_cff / elf_junk       (x86-64)   or
+    elf_arm64_cff / _junk    (aarch64, through the elf_arm64 instruction layer)
+  → ObfuGuard::rebuild_unwind  (.eh_frame + .eh_frame_hdr beside the new code)
+  → output ELF
+```
+
+Each ELF engine carries its own gates and reports its own count per refusal
+reason, so a run says not just how many bodies it left alone but why.
+
+The PE safety gates reject functions that cannot be moved soundly regardless of
 their name or size — see [Safety gates](../README.md#safety-gates). They are the
 reason obfuscated coverage is lower than the filtered function count.
 
-Junk mode additionally rebuilds the exception directory after writing the
-output, so relocated bodies carry their own `RUNTIME_FUNCTION` entries. CFF
-cannot do this — flattening invalidates the prolog unwind codes — so it only
-accepts functions that need no unwind data at all.
+Both PE engines rebuild the exception directory after writing the output, so
+relocated bodies carry their own `RUNTIME_FUNCTION` entries. Flattening cannot
+carry prolog unwind codes over verbatim, so it instead keeps the dispatcher's
+state inside the frame the function already allocates and widens
+`UWOP_ALLOC_SMALL` to match; `OBFUGUARD_CFF_FRAME=0` restores the stricter rule,
+where only functions needing no unwind data at all are flattened.
 
 | Filter rule | Behavior |
 |-------------|----------|
@@ -76,20 +94,22 @@ accepts functions that need no unwind data at all.
 
 ## Architecture support
 
-| Feature | PE32 (x86) | PE32+ (x64) |
-|---------|------------|-------------|
-| CFF | No | Yes |
-| Junk + trampoline | No (blocked; needs PE32 discovery) | Yes |
-| Manual PE map (`pe64`) | No | Yes |
-| LIEF PE rewrite | No | Junk path |
+| Feature | PE32 (x86) | PE32+ (x86-64) | ELF64 x86-64 | ELF64 aarch64 | ELF32 |
+|---|---|---|---|---|---|
+| CFF | No | Yes | Yes | Yes | No, named and refused |
+| Junk + trampoline | No (blocked; needs PE32 discovery) | Yes | Yes | Yes | No, named and refused |
+| Shared libraries (`.so`) | — | — | Yes | Yes | No |
+| Statically linked | — | — | No: no `PT_GNU_EH_FRAME` | No: no `PT_GNU_EH_FRAME` | No |
+| Manual PE map (`pe64`) | No | Yes | — | — | — |
+| LIEF PE rewrite | No | Junk path | — | — | — |
 
 ## Dependencies
 
 | Library | Used by |
 |---------|---------|
-| [Zydis](https://github.com/zyantific/zydis) | CFF disassembly |
+| [Zydis](https://github.com/zyantific/zydis) | PE CFF disassembly |
 | [AsmJit](https://github.com/asmjit/asmjit) | CFF-related codegen support |
-| [Capstone](https://github.com/capstone-engine/capstone) | Junk disasm / reloc |
+| [Capstone](https://github.com/capstone-engine/capstone) | PE junk disasm / reloc, and all four ELF engines (x86-64 and aarch64) |
 | [Keystone](https://github.com/keystone-engine/keystone) | Junk assembly |
 | [LIEF](https://github.com/lief-project/LIEF) | Junk PE rewrite |
 | DbgHelp (Windows SDK) | PDB enumeration |

@@ -24,18 +24,18 @@ Paths may be entered with surrounding quotes (Windows drag-and-drop).
 
 ## Prerequisites for every run
 
-1. **Input PE** — valid PE file you are allowed to modify  
-2. **PDB** — symbols for that PE (embedded CodeView path or `same-name.pdb` beside the EXE)  
+1. **Input binary** — a 64-bit PE, or a 64-bit ELF (x86-64 or aarch64, executable or `.so`), that you are allowed to modify  
+2. **PDB** — *optional, and only on the PE path.* With one, functions keep their real names and the name blacklist works. Without one, bounds come from the exception directory and names are synthetic `sub_<rva>`, so the blacklist matches nothing; every structural gate still applies, because none of them look at names  
 3. **Architecture**  
-   - Mode 1 (CFF): **64-bit only**  
-   - Mode 2 (junk): **64-bit only** (32-bit is rejected until PE32 discovery exists)
+   - PE: **x86-64 only**, both modes — a PE32 is rejected early  
+   - ELF: **x86-64 and aarch64**, both modes. An ELF32 (Android `armeabi-v7a`/`x86`, 32-bit Linux) is refused by name, and a statically linked program is refused for having no `PT_GNU_EH_FRAME`
 
 ## Mode 1 — Control Flow Flattening
 
 ### Steps
 
 1. Select `1`.  
-2. Enter the path to a **64-bit** PE.  
+2. Enter the path to a **64-bit** PE, or to a 64-bit ELF. An ELF is routed to its own engine — aarch64 and x86-64 have separate ones — and writes `<stem>_cff<ext>` rather than `<stem>.cff.exe`.  
 3. ObfuGuard will:
    - Detect architecture (rejects non-x64)  
    - Discover functions via `FunctionDiscovery`  
@@ -49,10 +49,11 @@ Paths may be entered with surrounding quotes (Windows drag-and-drop).
 
 ```
 === Control Flow Flattening Mode ===
-Enter PE file path for CFF: C:\work\target.exe
+Enter PE or ELF file path for CFF: C:\work\target.exe
 Control Flow Flattening Mode: Detected 64-bit PE
-Successfully analyzed 180 functions.
+Successfully analyzed 180 function(s) from the PDB.
 Eligible for CFF after filtering: 42 function(s).
+Safety gates (CFF): 38 of 42 function(s) remain.
 Running Control Flow Flattening Mode (524288 byte section reservation)
 
 Successfully control-flow-flattened 42 function(s).
@@ -62,9 +63,30 @@ Control Flow Flattening mode completed in 0.85 seconds.
 
 ### What is skipped
 
+Name and size filters run first:
+
 - Functions on the blacklist (or with leading `_` / `` ` ``)  
 - Functions smaller than the minimum size  
-- Functions flagged as containing jump tables  
+
+Then four structural gates, which reject far more and are the reason a run
+often reports a small fraction of what it analysed (`common/eligibility.cpp`):
+
+- **Unwind class** — a function whose `UNWIND_INFO` cannot be honoured at a new
+  address. For CFF this is the dominant refusal, unless the dispatcher's state
+  fits in the frame the function already allocates (see `OBFUGUARD_CFF_FRAME`)  
+- **Base relocations** — a body containing a relocation site, because nothing
+  clones its `.reloc` entries  
+- **Indirect `jmp`** — a jump table or a register tail call, whose destination
+  cannot be rewritten. On PE the function is skipped; the ELF x86-64 engines
+  recover the table instead and rebuild it  
+- **Inbound non-entry branch** — something branches into the middle of the
+  body, and only the entry keeps a trampoline  
+
+Junk adds one more: a body past `MAX_FUNC_SCAN_SIZE` (8192 bytes) is refused up
+front, so it does not consume one of the section slots.
+
+`OBFUGUARD_UNWIND_POLICY=permissive` disables the gates and prints a warning.
+It exists for measurement, not for shipping.
 
 ### Output artifacts
 
@@ -79,7 +101,7 @@ Control Flow Flattening mode completed in 0.85 seconds.
 ### Steps
 
 1. Select `2`.  
-2. Enter PE path (**64-bit**).  
+2. Enter the path to a 64-bit PE, or to a 64-bit ELF — the prompt reads `Enter input PE or ELF file path:`.  
 3. Choose sub-mode:
 
 ```
@@ -127,7 +149,7 @@ big:std::filesystem::exists
 
 - Plain lines → always excluded  
 - `big:Name` → excluded only when the PE is larger than **350 KB**  
-- If the file is not found, built-in defaults apply  
+- Built-in defaults are **always** loaded. A blacklist file **adds** to them; it cannot remove an entry  
 
 ## Verifying results
 

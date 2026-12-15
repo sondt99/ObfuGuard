@@ -13,7 +13,7 @@
 
 ## Important Notice
 
-ObfuGuard is a **binary obfuscation research tool**. It modifies PE executable files at the machine code level. Please be aware of the following:
+ObfuGuard is a **binary obfuscation research tool**. It modifies Windows PE and Linux ELF binaries at the machine code level — PE on x86-64, ELF on x86-64 and aarch64, executables and shared libraries alike. Please be aware of the following:
 
 - Only use ObfuGuard on binaries you own or have explicit permission to modify
 - Obfuscated binaries may trigger antivirus/EDR false positives due to structural changes (new sections, relocated code, entry point modification)
@@ -43,7 +43,9 @@ If you discover a security vulnerability in ObfuGuard, please report it responsi
 
 ### Binary Integrity
 
-ObfuGuard modifies PE structure extensively. The following changes are expected and not considered vulnerabilities:
+ObfuGuard modifies binary structure extensively. The following changes are expected and not considered vulnerabilities.
+
+**On PE:**
 
 - New PE sections (`.0Cff` for flattened code, one per relocated function in
   junk mode, and `.0Pdata` for the rebuilt exception directory)
@@ -54,6 +56,22 @@ ObfuGuard modifies PE structure extensively. The following changes are expected 
 The entry point is **not** currently modified: the encoding path exists but the
 CLI passes `obfuscate_entry_point = false` until the custom entry stub is wired.
 `.0Dev` is only ever *read* (it is recognised in existing input), never created.
+
+**On ELF:**
+
+- A new section holding the relocated or flattened code (`.0cff` or `.0junk`),
+  appended past every existing one — nothing is moved and no existing offset is
+  rewritten
+- A rebuilt unwind pair, `.0ehfrm` and `.0ehhdr`, with the image's
+  `PT_GNU_EH_FRAME` repointed at the new header. The original `.eh_frame` is
+  left in place and simply stops being the one the unwinder reads
+- One added `PT_LOAD` segment, converted from a spare `PT_NOTE` entry so the
+  program header table need not grow. Its alignment is taken from the image's
+  own headers rather than assumed, so a device with 16 KB pages can still map
+  the result
+- A five-byte `jmp rel32` (x86-64) or a `br` through `x16` (aarch64) written
+  over the start of each moved body. The rest of the original bytes are left
+  untouched
 
 ### PDB File Handling
 

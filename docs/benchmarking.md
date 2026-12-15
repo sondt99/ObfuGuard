@@ -19,7 +19,9 @@ pip install -r requirements.txt
 
 Typical packages: `angr`, `capstone`, `psutil`, `matplotlib` (see `requirements.txt` for the pinned set).
 
-Scripts often assume binaries under `../binary_test/` and may use absolute paths in older CSV workflows — adjust paths at the top of each script if needed.
+Every script resolves its paths relative to `benchmark/`: the collectors walk `../binary_test`, the plotters read their CSV from the current directory. Run them from inside `benchmark/` and nothing needs editing.
+
+The suite is **PE-only**. It pairs each `<name>.exe` with `<name>.cff.exe` and `<name>.junk.exe`, and disassembles as x86-64. ELF outputs are named `<stem>_cff` and `<stem>_junk`, so they are not picked up at all — an ELF run produces an empty CSV rather than an error. Use `binary_test/verify_elf.py` and the ELF self-tests for those.
 
 ## Scripts
 
@@ -31,7 +33,9 @@ Compares original vs obfuscated PE metrics (file size, branch density, cyclomati
 python benchmark.py
 ```
 
-Outputs: CSV tables such as `benchmark_comparison_all.csv` (names may vary by version).
+Outputs `benchmark_comparison_all.csv`.
+
+> **The `benchmark_*.csv` files committed to this repository predate three metric corrections and must not be cited.** Regenerate them first. See *Known-bad columns in the committed CSVs* in [`benchmark/README.md`](../benchmark/README.md).
 
 ### Runtime — `benchmark_runtime.py`
 

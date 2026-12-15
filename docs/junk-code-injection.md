@@ -7,7 +7,9 @@ Junk injection increases instruction noise and scatters real logic into **new PE
 1. **Copied** (with relative fixups) into a dedicated section  
 2. **Hooked** at the original RVA with a **trampoline** (`jmp` to the new VA), padded with neutral junk / multi-byte NOPs  
 
-**Support:** **64-bit PE only** (current builds) · LIEF + Capstone + Keystone · modules: `junkcode/`, `common/`
+**Support:** this page documents the **PE (x86-64)** engine — `junkcode/`, `common/`, LIEF + Capstone + Keystone.
+
+Two further relocation engines exist for ELF, reached through the same menu option 2: `elf/elf_junk.cpp` (x86-64) and `elf/elf_arm64_junk.cpp` (aarch64). They append their own sections and rebuild `.eh_frame` rather than `.pdata`.
 
 PoC screenshots: `PoC/junkcode/`.
 
@@ -66,7 +68,9 @@ big:std::filesystem::exists
 | `Name` | Always skip |
 | `big:Name` | Skip only if PE size > **350 KB** |
 
-Search order (first hit wins for loading extras): CWD, `ObfuGuard/blacklist_default.txt`, next to target PE. If none load, **built-in** CRT/runtime sets are used.
+Search order, first file contributing at least one entry wins: CWD, `ObfuGuard/blacklist_default.txt`, `../ObfuGuard/blacklist_default.txt`, beside the target binary, the target's `ObfuGuard/` subdirectory, and the directory holding the ObfuGuard executable itself.
+
+The **built-in** CRT/runtime sets are not a fallback: they are always loaded first, and a file **adds** to them. No file can remove a built-in entry.
 
 **Heuristics (always):**
 
@@ -153,6 +157,14 @@ Both receive a pre-discovered `vector<ObfuGuard::FunctionInfo>` so PDB is not re
 | Logging | Default: one summary line per function (not full hex dumps) |
 
 ## Related sources
+
+| Path | Role |
+|------|------|
+| `ObfuGuard/common/eligibility.*` | The four structural gates, run before the injector |
+| `ObfuGuard/elf/elf_junk.*` | ELF x86-64 relocation + trampoline |
+| `ObfuGuard/elf/elf_arm64_junk.*` | aarch64 relocation + trampoline |
+
+### PE sources
 
 | Path | Role |
 |------|------|

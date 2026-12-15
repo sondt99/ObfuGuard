@@ -4,9 +4,11 @@
 
 ### What is ObfuGuard?
 
-A Windows **PE post-link obfuscator** with two modes: **control-flow flattening** and **junk + trampoline** relocation, both x64-only.
+A post-link obfuscator with two modes — **control-flow flattening** and **junk + trampoline** relocation — behind four engines: two for Windows PE (x86-64 only) and two for Linux ELF (x86-64 and aarch64, executables and `.so`). ELF32 is named and refused, and so is a statically linked program, which has no `PT_GNU_EH_FRAME`.
 
 What distinguishes it is that it will not emit a binary whose exception handling it has broken. Moving compiled code invalidates the x64 unwind data in `.pdata`; ObfuGuard classifies each function's `UNWIND_INFO` before touching it, skips what cannot be honoured at a new address, and rebuilds the exception directory for the bodies it does relocate.
+
+On ELF the same rule runs against `.eh_frame`: each FDE is classified, a body with a personality routine is left alone, and a rebuilt `.eh_frame`/`.eh_frame_hdr` pair is written with `PT_GNU_EH_FRAME` repointed at it. An image with no `PT_GNU_EH_FRAME` is refused outright, because nothing would read the rebuilt table.
 
 A **PDB** is preferred, because it supplies the function names the blacklist matches on. Without one, boundaries come from the exception directory instead.
 
@@ -31,7 +33,9 @@ You can chain modes, but the second pass still needs accurate symbols/RVAs. A fi
 
 ### Is Linux supported for the tool itself?
 
-**Building/running `ObfuGuard.exe` targets Windows + MSVC.** The repo and Python helpers can live on Linux, but PE mutation requires a Windows environment.
+Yes. `CMakeLists.txt` builds the tool with g++ or clang, and CI proves it on every push rather than claiming it.
+
+The one genuinely Windows-only dependency is DbgHelp, used by `pdbparser` to read PDBs. Off Windows that translation unit is excluded and function bounds come from the exception directory instead, so names are synthetic `sub_<rva>` and the name blacklist is inert there. The structural gates do not use names and are unaffected. PE mutation itself is byte manipulation and needs no Windows at all; the ELF engines run on either host.
 
 ---
 
@@ -94,7 +98,7 @@ A filter treated **any** underscore as dangerous. That is fixed: only **leading*
 cd path\to\vcpkg
 .\bootstrap-vcpkg.bat
 .\vcpkg integrate install
-.\vcpkg install capstone:x64-windows keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+.\vcpkg install "capstone[core,x86,arm64]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
 ```
 
 ### Missing headers / link errors
@@ -115,7 +119,7 @@ Copy Capstone, Keystone, LIEF, AsmJit, Zydis (and fmt/spdlog if needed) next to 
 
 ### “Control Flow Flattening only supports 64-bit”
 
-You passed a 32-bit PE. Rebuild the target as x64 — both CFF and junk modes require PE32+ in this release.
+You passed a 32-bit PE. Rebuild the target as x64. Both modes need a 64-bit input: PE32+, or a 64-bit ELF on x86-64 or aarch64. A 32-bit ELF is refused earlier still, by its own check, so an Android `armeabi-v7a` library is told it is 32-bit rather than told it is not a PE.
 
 ### “No eligible functions”
 

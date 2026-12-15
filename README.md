@@ -1,8 +1,8 @@
 # ObfuGuard
 
-**Windows PE binary obfuscation tool** for research and software protection.
+**Binary obfuscation tool** for research and software protection: Windows PE (x86-64) and 64-bit ELF (x86-64 and aarch64).
 
-ObfuGuard transforms compiled **64-bit** Portable Executable files at the machine-code level. It increases reverse-engineering cost while aiming to preserve program behavior.
+ObfuGuard transforms compiled **64-bit** binaries at the machine-code level — Windows PE32+ on x86-64, and ELF64 on x86-64 and aarch64, executables and shared libraries alike. It increases reverse-engineering cost while aiming to preserve program behavior.
 
 What separates it from a plain code mover is that it refuses to produce a binary it cannot keep **exception-safe**. Relocating compiled code silently invalidates the x64 unwind data that `.pdata` describes; ObfuGuard classifies every function's `UNWIND_INFO` first, skips what cannot be honoured at a new address, and rebuilds the exception directory so each relocated body keeps its own `RUNTIME_FUNCTION`.
 
@@ -12,7 +12,7 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 |---|---|
 | **Version** | 4.2.0 |
 | **License** | MIT |
-| **Target** | Windows PE32+ (x64) |
+| **Target** | Windows PE32+ (x86-64); ELF64 on x86-64 and aarch64, executables and `.so`. ELF32 (Android `armeabi-v7a`, 32-bit Linux) and statically linked ELF images are named and refused. |
 | **Build** | Windows (MSVC v143 / VS 2022) **and Linux** (g++/clang + CMake). See [Installation](docs/installation.md). |
 | **Linux caveat** | PDB reading needs DbgHelp, so off Windows function bounds come from the exception directory instead and names are synthetic — which makes the name blacklist inert there. The four structural gates do not use names and are unaffected. |
 | **Author** | [sondt99](https://github.com/sondt99) |
@@ -21,10 +21,12 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 
 ## Features
 
-| Mode | What it does | PE arch |
+| Mode | What it does | Targets |
 |------|----------------|---------|
-| **Control Flow Flattening (CFF)** | Basic blocks → shuffled dispatcher state machine (`rax` / flags preserved) | **64-bit only** |
-| **Junk Code + Trampoline** | Relocate functions to new sections; trampoline + neutral junk at original RVA | **64-bit** |
+| **Control Flow Flattening (CFF)** | Basic blocks → shuffled dispatcher state machine (flags preserved: the red zone on x86-64, `x16`/`x17` on aarch64) | PE x86-64 · ELF x86-64 · ELF aarch64 |
+| **Junk Code + Trampoline** | Relocate functions to new sections; trampoline + neutral junk at the original address | PE x86-64 · ELF x86-64 · ELF aarch64 |
+
+There are four engines, one pair per format. The PE engines are x86-64 only; both ELF engines read x86-64 and aarch64.
 
 Also included:
 
@@ -39,8 +41,9 @@ Also included:
 
 ## Requirements
 
-The **target** is always a Windows PE32+ binary. The **host** does not have to be
-Windows: a PE is a file format, not an operating system, and everything here
+The **target** is a Windows PE32+ binary or a 64-bit ELF image. The **host** has
+to match neither: a PE and an ELF are file formats, not operating systems, and
+everything here
 reads and writes bytes. ObfuGuard builds and runs on Linux, and CI proves it on
 every push rather than claiming it.
 
@@ -48,8 +51,9 @@ every push rather than claiming it.
 |---|---|---|
 | Toolchain | Visual Studio 2022, MSVC v143 | g++ or clang with C++20, CMake |
 | Libraries | vcpkg (`x64-windows`) | vcpkg (`x64-linux`), or distro packages |
-| Target input | `.exe` **+ matching `.pdb`** when you have one | `.exe` alone — **no PDB needed** |
+| Target input | `.exe` **+ matching `.pdb`** when you have one, or any 64-bit ELF | `.exe` alone — **no PDB needed** — or any 64-bit ELF |
 | Function discovery | DbgHelp reads the PDB, so functions keep their real names | the exception directory (`.pdata`), so names are synthetic `sub_<rva>` |
+| ELF discovery | the symbol table and `.eh_frame` — no PDB, no DbgHelp, same on either host | the same |
 | Output | an obfuscated `.exe` beside the input | byte-for-byte the same `.exe`, under the same `OBFUGUARD_SEED` |
 
 DbgHelp is the one genuinely Windows-only dependency, and `CMakeLists.txt`
@@ -61,7 +65,7 @@ image itself and is unaffected.
 
 ```powershell
 # Windows
-vcpkg install capstone:x64-windows keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+vcpkg install 'capstone[core,x86,arm64]:x64-windows' keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
 ```
 
 ```bash
@@ -83,9 +87,9 @@ printf '2\n/path/to/target.exe\n1\n' | ./build/ObfuGuard   # junk / trampoline
 
 | Library | Role |
 |---------|------|
-| Zydis | Disassembly (CFF) |
+| Zydis | Disassembly (PE CFF) |
 | AsmJit | Code generation helpers (CFF) |
-| Capstone | Disassembly + reloc (junk) |
+| Capstone | Disassembly + reloc (PE junk, and all four ELF engines: x86-64 and aarch64) |
 | Keystone | Assemble junk snippets |
 | LIEF | PE rewrite (junk) |
 | DbgHelp | PDB symbols (Windows SDK) |
@@ -133,8 +137,8 @@ Select obfuscation mode:
 ```
 
 1. Choose **1** (CFF) or **2** (junk).  
-2. Enter the path to the PE (quotes allowed for drag-and-drop).  
-3. For junk mode, choose **auto** or **manual** function selection.  
+2. Enter the path to the PE or ELF image (quotes allowed for drag-and-drop).  
+3. For junk mode on a **PE**, choose **auto** or **manual** function selection. The ELF engines run straight through and never ask.  
 4. Output is written next to the input:
    - CFF → `name.cff.exe`  
    - Junk → `name.junk.exe`
@@ -316,12 +320,17 @@ ObfuGuard/
 │   ├── blacklist_default.txt
 │   ├── common/                # discovery, filtering, safety gates, .pdata rebuild
 │   ├── pe/                    # pe64 manual PE map + section create
+│   ├── elf/                   # the ELF half: elf_index, elf_writer, elf_unwind,
+│   │                          # elf_jumptable, elf_cff, elf_junk (x86-64),
+│   │                          # elf_arm64, elf_arm64_cff, elf_arm64_junk (aarch64)
 │   ├── pdbparser/             # DbgHelp PDB
 │   ├── obfuscatecff/          # CFF engine
 │   ├── cfflattening/          # Flattening algorithm
 │   ├── junkcode/              # TrampolineInjector + JunkCodeManager
 │   └── func2rva/              # Interactive RVA helpers
-├── binary_test/               # ~60 programs + auto_test / match_check
+├── binary_test/               # 74 programs + auto_test / match_check,
+│                              # verify_pe / verify_elf and the ELF sweeps
+├── CMakeLists.txt             # the Linux build, and an alternative on Windows
 ├── benchmark/                 # Static / runtime / RE-time scripts
 ├── docs/                      # Full documentation
 ├── PoC/                       # Screenshots

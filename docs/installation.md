@@ -2,14 +2,15 @@
 
 ## Prerequisites
 
-ObfuGuard builds and runs on **Windows and Linux**. The *target* is a Windows
-PE32+ binary either way — that is a file format, not a host.
+ObfuGuard builds and runs on **Windows and Linux**, and targets two formats:
+a Windows PE32+ binary, or an ELF64 image that is x86-64 or aarch64. Neither
+target is tied to the host you build on — they are file formats.
 
 | Requirement | Windows | Linux |
 |-------------|---------|-------|
 | Toolchain | Visual Studio 2022, MSVC v143, C++20 | g++ 11+ or clang 14+, C++20 |
 | Build system | `ObfuGuard.sln` (or CMake) | CMake 3.21+ |
-| Libraries | Zydis, Capstone (x86), Keystone, LIEF, asmjit — via vcpkg | the same five, via vcpkg |
+| Libraries | Zydis, Capstone (x86 and arm64), Keystone, LIEF, asmjit — via vcpkg | the same five, via vcpkg |
 | PDB reading | DbgHelp, from the Windows SDK | **not available** — see below |
 
 ### The one real difference: function names
@@ -73,7 +74,8 @@ g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. \
     ObfuGuard/common/pdata_builder.cpp \
     ObfuGuard/common/function_filter.cpp \
     ObfuGuard/common/pdata_functions.cpp \
-    ObfuGuard/common/function_discovery.cpp
+    ObfuGuard/common/function_discovery.cpp \
+    ObfuGuard/func2rva/func2rva.cpp
 ```
 
 This is what the `portable-compile` CI job runs, and it finishes in seconds
@@ -101,7 +103,7 @@ cd vcpkg
 ## Dependencies
 
 ```powershell
-vcpkg install capstone:x64-windows
+vcpkg install "capstone[core,x86,arm64]:x64-windows"   # see the note above
 vcpkg install keystone:x64-windows
 vcpkg install lief:x64-windows
 vcpkg install asmjit:x64-windows

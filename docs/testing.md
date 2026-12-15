@@ -2,13 +2,13 @@
 
 ## Overview
 
-ObfuGuard ships **74** C++ programs under `binary_test/`, each with:
+ObfuGuard ships **77** hand-written C++ programs under `binary_test/`, plus 200 generated ones under `binary_test/generated/`, each with:
 
 - Original `name.exe`  
 - Matching `name.pdb`  
 - Prebuilt `name.cff.exe` / `name.junk.exe` (optional; regenerate with scripts)  
 
-Two independent checks run over the corpus:
+Several independent checks run over the corpus:
 
 | Script | What it proves | What it cannot see |
 |--------|----------------|--------------------|
@@ -61,7 +61,7 @@ binary_test/
 │   ├── helloworld.cff.exe
 │   └── helloworld.junk.exe
 ├── factorial/
-└── ... (~60 directories)
+└── ... (77 program directories, plus generated/)
 ```
 
 > Older corpus directories ship `.exe` + `.pdb` only -- no source. Programs added
@@ -189,7 +189,7 @@ field the tool must trust before it can read anything.
 | `e_lfanew` | 7 | past EOF, negative, zero, unaligned, inside the DOS header |
 | COFF header | 7 | zero sections, 0xFFFF sections, `SizeOfOptionalHeader` of 0 or 0xFFFF, i386, ARM64 |
 | optional header | 16 | PE32 magic, `SizeOfImage` zero/tiny/max/unaligned, alignment of 0 or 0x1234, entry point past the image |
-| section table | 13 | `VirtualAddress` of 1, in the headers, past the image, unaligned, overflowing 32 bits; raw pointer past EOF; two sections at one VA |
+| section table | 12 | `VirtualAddress` of 1, in the headers, past the image, unaligned, overflowing 32 bits; raw pointer past EOF; two sections at one VA |
 | data directories | 12 | each of EXPORT/IMPORT/EXCEPTION/BASERELOC/DEBUG/TLS pointed past the image, and given a 4 GB size |
 | `.pdata` contents | 5 | all `0xFF`, Begin after End, UNWIND_INFO past the image, descending entries |
 
@@ -246,7 +246,7 @@ stops it starting at all.
 
 ### `stress_synthetic_pe.py`
 
-Fourteen legal PE32+ images built to order, each sitting on a limit the 63
+Fourteen legal PE32+ images built to order, each sitting on a limit the 77
 compiler-produced programs never approach, run through both engines. Runs on
 Windows too -- the limits live in shared code, so the answer must match.
 
@@ -431,7 +431,7 @@ It writes the chained corpus laid out as a corpus of its own — `<name>/<name>.
 beside the chained result, named for the engine that ran last — so
 `match_check.ps1` can run it on a Windows host knowing nothing about chaining.
 
-Measured over the 74 programs, both working orders, seed pinned:
+Measured over the 74 programs the corpus then held, both working orders, seed pinned:
 
 | | chained | refused | unsound | behaviour on Windows |
 |---|---|---|---|---|
@@ -568,6 +568,64 @@ When a program has no `inputs/` directory the shared `binary_test/input.txt` is
 used. Adding an input that drives the *error* path is usually worth more than
 another happy-path case: that is where obfuscation damage hides.
 
+## The ELF harnesses
+
+The ELF engines have their own gates, because an ELF failure does not look
+like a PE one. There is no `.pdata` to check; there is `.eh_frame`, a sorted
+search table the unwinder binary-searches, and a `PT_GNU_EH_FRAME` that has to
+point at it.
+
+```bash
+# one pair, or a whole corpus
+python3 binary_test/verify_elf.py original obfuscated
+python3 binary_test/verify_elf.py --suite --corpus <dir>
+
+# the engine over a corpus, each binary re-run AND re-read
+python3 binary_test/sweep_elf.py --tool ./build/ObfuGuard --engine junk <binaries...>
+
+# a switch must still reach every one of its cases
+python3 binary_test/selftest_elf_jumptable.py --tool ./build/ObfuGuard
+
+# a .so must still dlopen and answer the same
+python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard
+```
+
+`verify_elf.py` is the structural half, written before the engine it judges:
+untouched sections byte-identical, an FDE at every moved body's new address, a
+sorted search table that goes on counting what it contains, no relocation
+pointing into a body that moved, every direct branch in relocated code landing
+on a mapped address, and every `STT_FUNC` symbol still holding its first eight
+bytes. That last one exists because an engine once filled a moved body's whole
+FDE range, and an FDE's range is not a promise that it holds one function.
+
+`sweep_elf.py` re-runs and re-reads each binary, because the ELF work has
+already produced defects only one of those could see: a mis-sized displacement
+every structural check passed and the processor rejected, and a cold fragment
+that ran fine until something jumped into the middle of it. It compares
+behaviour using two copies under the same basename in different directories,
+so a program that prints `argv[0]` — `grep` does — does not report its own
+name as a difference.
+
+The last two exist because passing is cheap in the wrong way. A jump table
+rebuilt at the wrong base still starts, still runs `main`, and answers
+correctly for every case the program happens to take, so
+`selftest_elf_jumptable.py` builds switches whose every case *is* exercised
+and compares whole output rather than an exit code. A library damaged in a way
+the loader tolerates still opens and still answers most calls, so
+`selftest_elf_shared.py` `dlopen`s it the way a program would and calls every
+export across its whole input range.
+
+Two more scripts build the wide corpus rather than check it:
+`generate_corpus.py` writes 200 large, varied programs into
+`binary_test/generated/` — 60 to 1200 functions each, frame sizes spanning
+`UWOP_ALLOC_SMALL` to `UWOP_ALLOC_LARGE`, jump tables, vtables, funclets,
+ICF-foldable twins — kept out of `binary_test/*/` so every gate's directory
+scan does not grow by two hundred. `build_generated.ps1` builds them with MSVC
+in parallel, one working directory per build, because two hundred programs at
+three to five seconds each is a quarter of an hour serially.
+`.github/workflows/corpus.yml` runs both weekly and on demand; it is not part
+of CI and is not meant to be.
+
 ## The aarch64 harnesses
 
 Both ELF engines read aarch64 as well as x86-64, and the aarch64 half needs
@@ -629,7 +687,7 @@ a block -- changes the answer in 12 of 38 generated programs. It changed
 nothing at all in the self-test's single program until that program was given
 a dense switch, which is what every one of those twelve had.
 
-## Structural verification
+## Structural verification (PE)
 
 ```powershell
 # one pair
@@ -703,15 +761,19 @@ Exit code is 0 only when every check passes.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` has three jobs that run on every push, fastest first.
+`.github/workflows/ci.yml` has six jobs. Two run on every push and pull
+request; the four heavy ones are manual — `gh workflow run ci.yml --ref
+<branch>` — because a quarter-hour feedback loop is not a feedback loop.
+Fastest first.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
-| `harness` | Linux | ~10 s | the Python tooling byte-compiles, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
-| `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
+| `harness` | Linux | ~10 s | **automatic.** The Python tooling byte-compiles, `survey_aarch64.py --self-test` proves the aarch64 arithmetic before any image is read, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
+| `portable-compile` | Linux | ~10 s | **automatic.** `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
 | `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
-| `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, and drives all three games through a real pty |
-| `build` | Windows | ~8 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 74 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, both engines are chained over the whole corpus, and all three games open a real window that is still drawing |
+| `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, drives all three games through a real pty, proves a switch still reaches every case after its body moves, that a shared library still loads and answers the same, that an aarch64 program and library survive both engines, and that sixty generated aarch64 programs do too |
+| `build` | Windows | ~8 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 77 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, both engines are chained over the whole corpus, and all three games open a real window that is still drawing |
+| `audit-committed` | Linux | ~1 min | manual, and only with the `audit_committed_artifacts` input: `verify_pe.py --suite` over whatever `.exe` files a working tree happens to hold |
 
 Neither job can run a Windows PE that Linux produced. That is the one question
 CI does not answer, and `match_check.ps1` on a Windows VM is how it gets
