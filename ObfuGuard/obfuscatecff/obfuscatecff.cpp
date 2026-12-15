@@ -46,20 +46,20 @@ namespace {
 }
 
 // Initialize obfuscatecff with pe64 object
-obfuscatecff::obfuscatecff(pe64* pe)
+obfuscatecff::obfuscatecff(pe64* pe_image)
     : function_iterator(0), total_size_used(0) // initialize members to 0
 {
 	// instruction_id is static (see obfuscatecff.h); reset it so ids restart at 0
 	// for every run rather than accumulating across instances.
 	instruction_id = 0;
-	this->pe = pe;
+	this->pe = pe_image;
 	if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
 		throw std::runtime_error("failed to init decoder");
 	if (!ZYAN_SUCCESS(ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL)))
 		throw std::runtime_error("failed to init formatter");
 }
 
-void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& functions) {
+void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms) {
 
 	auto text_section = this->pe->get_section(".text");
 
@@ -73,7 +73,7 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& func
 
 	std::unordered_set<uint32_t> visited_rvas;
 
-	for (const auto& function : functions) {
+	for (const auto& function : syms) {
 		if (!function.obfuscate)
 			continue;
 		if (visited_rvas.count(function.offset))
@@ -118,8 +118,12 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& func
 			new_function.instructions.push_back(new_instruction);
 			offset += new_instruction.zyinstr.info.length;
 
-			uint64_t inst_index = new_function.instructions.size() - 1;
-			this->runtime_addr_track[new_instruction.runtime_address].inst_index = inst_index;
+			// Bounded by the decoded body: every instruction is at least one
+			// byte, so the count cannot outrun what an int indexes. int is
+			// deliberate -- the read path guards on inst_index < 0.
+			const uint64_t inst_index = new_function.instructions.size() - 1;
+			this->runtime_addr_track[new_instruction.runtime_address].inst_index =
+				static_cast<int>(inst_index);
 			runtime_addresses.push_back(new_instruction.runtime_address);
 
 			new_function.inst_id_index[new_instruction.inst_id] = inst_index;
@@ -233,7 +237,7 @@ bool obfuscatecff::find_inst_at_dst(uint64_t target_addr, instruction_t** out_in
 		return false;
 
 	// Return pointer to corresponding instruction
-	*out_instruction = &(*out_function)->instructions[track_info.inst_index];
+	*out_instruction = &(*out_function)->instructions[static_cast<std::size_t>(track_info.inst_index)];
 	return true;
 }
 
@@ -268,7 +272,7 @@ void obfuscatecff::remove_jumptables() {
 
 				// Calculate the actual address that this instruction references
 				int32_t rel_offset = ObfuGuard::load_le<int32_t>(&instr.raw_bytes[instr.relative.offset]);
-				uint64_t resolved_address = instr.runtime_address + rel_offset + instr.zyinstr.info.length;
+				uint64_t resolved_address = instr.runtime_address + ObfuGuard::as_offset(rel_offset) + instr.zyinstr.info.length;
 
 				// If address points to beginning of file buffer, mark this function as having jumptable
 				if (resolved_address == reinterpret_cast<uint64_t>(this->pe->get_buffer()->data())) {
@@ -315,13 +319,13 @@ bool obfuscatecff::analyze_functions() {
 
 						switch (instruction->relative.size) {
 						case 8:
-							original_data += ObfuGuard::load_le<int8_t>(&instruction->raw_bytes.data()[instruction->relative.offset]);
+							original_data += ObfuGuard::as_offset(ObfuGuard::load_le<int8_t>(&instruction->raw_bytes.data()[instruction->relative.offset]));
 							break;
 						case 16:
-							original_data += ObfuGuard::load_le<int16_t>(&instruction->raw_bytes.data()[instruction->relative.offset]);
+							original_data += ObfuGuard::as_offset(ObfuGuard::load_le<int16_t>(&instruction->raw_bytes.data()[instruction->relative.offset]));
 							break;
 						case 32:
-							original_data += ObfuGuard::load_le<int32_t>(&instruction->raw_bytes.data()[instruction->relative.offset]);
+							original_data += ObfuGuard::as_offset(ObfuGuard::load_le<int32_t>(&instruction->raw_bytes.data()[instruction->relative.offset]));
 							break;
 						}
 						instruction->location_of_data = original_data;
@@ -377,8 +381,8 @@ void obfuscatecff::rebuild_inst_id_index(function_t& func) {
 // find instruction based on instruction id and function id
 bool obfuscatecff::find_instruction_by_id(int funcid, int instid, instruction_t* inst) const {
 
-	auto func = std::find_if(this->functions.begin(), this->functions.end(), [&](const obfuscatecff::function_t& func) {
-		return func.func_id == funcid;
+	auto func = std::find_if(this->functions.begin(), this->functions.end(), [&](const obfuscatecff::function_t& candidate) {
+		return candidate.func_id == funcid;
 		});
 	if (func == this->functions.end())
 		return false;
@@ -578,7 +582,7 @@ bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
 
 						switch (instruction_ptr->relative.size) {
 						case 8: {
-							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::load_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
+							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::as_offset(ObfuGuard::load_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset])) + instruction_ptr->zyinstr.info.length;
 							const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(instruction_ptr->relocated_address) - instruction_ptr->zyinstr.info.length;
 							if (!fits_int8(delta)) {
 								std::cerr << "Error [CFF]: rel8 branch displacement " << delta
@@ -589,12 +593,12 @@ bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
 							break;
 						}
 						case 16: {
-							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::load_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
+							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::as_offset(ObfuGuard::load_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset])) + instruction_ptr->zyinstr.info.length;
 							ObfuGuard::store_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int16_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 							break;
 						}
 						case 32: {
-							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::load_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset]) + instruction_ptr->zyinstr.info.length;
+							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::as_offset(ObfuGuard::load_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset])) + instruction_ptr->zyinstr.info.length;
 							ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
 							break;
 						}
@@ -856,16 +860,16 @@ uint32_t obfuscatecff::get_added_size() const {
 	return this->total_size_used;
 }
 
-std::vector<obfuscatecff::instruction_t>obfuscatecff::instructions_from_jit(uint8_t* code, uint32_t size) { // translate assembly instructions from just-in-time (jit) compilation
+std::vector<obfuscatecff::instruction_t>obfuscatecff::instructions_from_jit(uint8_t* jit_code, uint32_t jit_size) { // translate assembly instructions from just-in-time (jit) compilation
 
 	std::vector<instruction_t>instr;
 
 	uint32_t offset = 0;
 	ZydisDisassembledInstruction zyinstruction{};
-	while (ZYAN_SUCCESS(ZydisDisassembleIntel(ZYDIS_MACHINE_MODE_LONG_64, reinterpret_cast<ZyanU64>(code + offset), reinterpret_cast<const void*>(code + offset), size - offset, &zyinstruction))) {
+	while (ZYAN_SUCCESS(ZydisDisassembleIntel(ZYDIS_MACHINE_MODE_LONG_64, reinterpret_cast<ZyanU64>(jit_code + offset), reinterpret_cast<const void*>(jit_code + offset), jit_size - offset, &zyinstruction))) {
 
 		instruction_t new_instruction{};
-		new_instruction.load(-1, zyinstruction, reinterpret_cast<uint64_t>(code + offset));
+		new_instruction.load(-1, zyinstruction, reinterpret_cast<uint64_t>(jit_code + offset));
 		instr.push_back(new_instruction);
 		offset += new_instruction.zyinstr.info.length;
 	}
@@ -956,11 +960,11 @@ void obfuscatecff::instruction_t::load(int funcid, const std::vector<uint8_t>& r
 	this->load_relative_info();
 }
 
-void obfuscatecff::instruction_t::load(int funcid, ZydisDisassembledInstruction zyinstruction, uint64_t runtime_address) { // load instruction from zydis disassembled instruction and runtime address
+void obfuscatecff::instruction_t::load(int funcid, ZydisDisassembledInstruction zyinstruction, uint64_t address) { // load instruction from zydis disassembled instruction and runtime address
 	this->inst_id = instruction_id++;
 	this->zyinstr = zyinstruction;
 	this->func_id = funcid;
-	this->raw_bytes.resize(this->zyinstr.info.length); memcpy(this->raw_bytes.data(), reinterpret_cast<void*>(runtime_address), this->zyinstr.info.length);
+	this->raw_bytes.resize(this->zyinstr.info.length); memcpy(this->raw_bytes.data(), reinterpret_cast<void*>(address), this->zyinstr.info.length);
 	this->load_relative_info();
 }
 

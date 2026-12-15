@@ -344,7 +344,7 @@ bool select_functions_interactive(
         out_names.clear();
         std::cout << "\nSelected functions:" << std::endl;
         for (int choice : choices) {
-            const auto& f = all_functions[choice - 1];
+            const auto& f = all_functions[static_cast<size_t>(choice - 1)];
             out_rvas.push_back(f.rva);
             out_names.push_back(f.name);
             std::cout << "  " << choice << ". " << f.name

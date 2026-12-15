@@ -3,6 +3,7 @@
 
 #include "junkcode.h"
 #include "../constants.h"
+#include "../common/byte_access.h"
 
 #include <iostream>
 #include <fstream>
@@ -358,9 +359,11 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                     }
                     else if (op->type == X86_OP_MEM && is_64_bit) {
                         if (op->mem.base == X86_REG_RIP) {
-                            int32_t original_disp = op->mem.disp;
+                            // capstone types mem.disp as int64_t; a RIP-relative
+                            // displacement is encoded in 32 bits, so it always fits.
+                            const int32_t original_disp = static_cast<int32_t>(op->mem.disp);
                             uint64_t old_instr_va = insn[0].address;
-                            uint64_t old_target_data_va = old_instr_va + insn[0].size + original_disp;
+                            uint64_t old_target_data_va = old_instr_va + insn[0].size + ObfuGuard::as_offset(original_disp);
                             uint64_t new_instr_va = new_func_base_va + current_copied_offset;
                             int64_t new_disp64 = static_cast<int64_t>(old_target_data_va) -
                                 static_cast<int64_t>(new_instr_va + insn[0].size);
@@ -400,9 +403,11 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                 for (uint8_t i = 0; i < insn[0].detail->x86.op_count; ++i) {
                     const cs_x86_op* op = &(insn[0].detail->x86.operands[i]);
                     if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP) {
-                        int32_t original_disp = op->mem.disp;
+                        // capstone types mem.disp as int64_t; a RIP-relative
+                        // displacement is encoded in 32 bits, so it always fits.
+                        const int32_t original_disp = static_cast<int32_t>(op->mem.disp);
                         uint64_t old_instr_va = insn[0].address;
-                        uint64_t old_target_data_va = old_instr_va + insn[0].size + original_disp;
+                        uint64_t old_target_data_va = old_instr_va + insn[0].size + ObfuGuard::as_offset(original_disp);
                         uint64_t new_instr_va = new_func_base_va + current_copied_offset;
                         int64_t new_disp64 = static_cast<int64_t>(old_target_data_va) -
                             static_cast<int64_t>(new_instr_va + insn[0].size);

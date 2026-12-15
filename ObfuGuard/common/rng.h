@@ -38,7 +38,10 @@ public:
     Rng() : Rng(0) {}
 
     // Raw draw. Specified by the standard for mt19937, hence portable.
-    uint32_t next() { return engine_(); }
+    // mt19937::result_type is uint_fast32_t, which is 64 bits wide on LP64 --
+    // but the engine is defined to produce values below 2^32, so the narrowing
+    // is exact. Saying so keeps the promise visible on both hosts.
+    uint32_t next() { return static_cast<uint32_t>(engine_()); }
 
     // Uniform in [0, bound). Rejection sampling on a power-of-two mask: the
     // obvious `next() % bound` is biased whenever bound is not a power of two,
