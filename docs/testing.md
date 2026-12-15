@@ -568,6 +568,52 @@ When a program has no `inputs/` directory the shared `binary_test/input.txt` is
 used. Adding an input that drives the *error* path is usually worth more than
 another happy-path case: that is where obfuscation damage hides.
 
+## The aarch64 harnesses
+
+Both ELF engines read aarch64 as well as x86-64, and the aarch64 half needs
+checks the PE harnesses have no equivalent of, because the failure modes are
+different. On a fixed-width machine an immediate written into the wrong field
+does not fail to decode: it decodes as a different address. And a flattener
+that gets a dispatcher wrong usually does not produce wrong output -- it
+produces none, because the state matches no arm and control goes round for
+ever.
+
+```bash
+# the engines' arithmetic, before any image is read
+python3 binary_test/survey_aarch64.py --self-test
+
+# both engines, four optimisation levels, a dlopened library, and the
+# refusals: ten assembled instructions' worth of answers, then real ones
+python3 binary_test/selftest_elf_aarch64.py --tool ./build/ObfuGuard
+
+# sixty generated programs across eight code shapes
+python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
+```
+
+Each skips cleanly, and says so, when `aarch64-linux-gnu-gcc` and
+`qemu-aarch64` are not installed. `survey_aarch64.py --self-test` needs
+neither, which is why it runs in the Python harness job on every pull request
+while the other two run only where the tool is built.
+
+Three of these checks exist because a gate that had quietly stopped detecting
+anything still printed a green result:
+
+- **`verify_elf.py` knew only the x86 `jmp rel32`.** On aarch64 it recovered no
+  moved bodies and checked nothing, while reporting `0 failing`. It reads the
+  aarch64 trampoline now, including the BTI landing pad in front of it.
+- **Running and verifying both pass on a body that was merely copied.** The
+  self-test counts `msr nzcv, x17` in the output and requires at least one per
+  function the tool said it flattened.
+- **Each engine must show it did something.** Verified by making the flattener
+  report zero and watching the run fail.
+
+`sweep_aarch64.py` exists because variety is what finds a bad encoder, and the
+measurement says so rather than the argument. Turning every `msr nzcv, x17`
+into a nop -- the dispatcher forgetting to put the flags back before entering
+a block -- changes the answer in 12 of 38 generated programs. It changed
+nothing at all in the self-test's single program until that program was given
+a dense switch, which is what every one of those twelve had.
+
 ## Structural verification
 
 ```powershell
