@@ -86,6 +86,11 @@ class Elf:
                 "nobits": s["sh_type"] in ("SHT_NOBITS", 8),
             }
         self.entry = self.file.header["e_entry"]
+        self.machine = self.file.header["e_machine"]
+
+    @property
+    def is_arm64(self) -> bool:
+        return self.machine in ("EM_AARCH64", 183)
 
     def section_of(self, addr: int):
         for name, s in self.sections.items():
@@ -255,18 +260,55 @@ def recover_moves(orig: Elf, obf: Elf, new_code) -> dict:
     inside = lambda a: any(lo <= a < hi for lo, hi in ranges)
     moves = {}
     for start, size in orig.fdes():
-        if size < 5:
-            continue
-        head = obf.bytes_at(start, 5)
-        if head is None or head[0] != 0xE9:
-            continue
-        if obf.bytes_at(start, 5) == orig.bytes_at(start, 5):
-            continue
-        (rel,) = struct.unpack_from("<i", head, 1)
-        target = start + 5 + rel
-        if inside(target):
+        target = _arm64_trampoline(obf, orig, start, size) if obf.is_arm64 \
+            else _x86_trampoline(obf, orig, start, size)
+        if target is not None and inside(target):
             moves[start] = target
     return moves
+
+
+def _x86_trampoline(obf: Elf, orig: Elf, start: int, size: int):
+    """jmp rel32, five bytes."""
+    if size < 5:
+        return None
+    head = obf.bytes_at(start, 5)
+    if head is None or head[0] != 0xE9:
+        return None
+    if head == orig.bytes_at(start, 5):
+        return None
+    (rel,) = struct.unpack_from("<i", head, 1)
+    return start + 5 + rel
+
+
+def _arm64_trampoline(obf: Elf, orig: Elf, start: int, size: int):
+    """b imm26, four bytes, after an optional bti landing pad.
+
+    A function something reaches with an indirect branch begins with a bti,
+    and the trampoline has to keep one or the processor faults on the way in.
+    """
+    if size < 4:
+        return None
+    at = start
+    head = obf.bytes_at(at, 4)
+    if head is None:
+        return None
+    (w,) = struct.unpack_from("<I", head, 0)
+    if (w & 0xFFFFFF3F) == 0xD503241F:          # bti
+        if size < 8:
+            return None
+        at += 4
+        head = obf.bytes_at(at, 4)
+        if head is None:
+            return None
+        (w,) = struct.unpack_from("<I", head, 0)
+    if (w >> 26) != 0b000101:                   # b
+        return None
+    if obf.bytes_at(at, 4) == orig.bytes_at(at, 4):
+        return None
+    imm = w & 0x03FFFFFF
+    if imm & (1 << 25):
+        imm -= 1 << 26
+    return at + imm * 4
 
 
 def check_unwind_coverage(orig: Elf, obf: Elf, res: Result) -> None:
@@ -358,7 +400,14 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
               if any(lo <= a < hi for lo, hi in spans)]
     if not bodies:
         return
-    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    if obf.is_arm64:
+        md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+        grp_jump, grp_call = capstone.arm64.ARM64_GRP_JUMP, capstone.arm64.ARM64_GRP_CALL
+        op_imm = capstone.arm64.ARM64_OP_IMM
+    else:
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        grp_jump, grp_call = capstone.x86.X86_GRP_JUMP, capstone.x86.X86_GRP_CALL
+        op_imm = capstone.x86.X86_OP_IMM
     md.detail = True
     mapped = [(s["addr"], s["addr"] + s["size"]) for s in obf.sections.values() if s["addr"]]
     is_mapped = lambda a: any(lo <= a < hi for lo, hi in mapped)
@@ -369,11 +418,13 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
         if blob is None:
             continue
         for ins in md.disasm(blob, new_addr):
-            if not (ins.group(capstone.x86.X86_GRP_JUMP)
-                    or ins.group(capstone.x86.X86_GRP_CALL)):
+            if not (ins.group(grp_jump) or ins.group(grp_call)):
                 continue
-            for op in ins.operands:
-                if op.type == capstone.x86.X86_OP_IMM:
+            # On aarch64 tbz and tbnz carry a bit number ahead of the label,
+            # so only the last immediate is an address.
+            operands = list(reversed(ins.operands))[:1] if obf.is_arm64 else ins.operands
+            for op in operands:
+                if op.type == op_imm:
                     checked += 1
                     if not is_mapped(op.imm):
                         bad += 1
@@ -481,6 +532,13 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
     binary that loads and that runs every case the smoke test happens to
     reach. The cases it does not reach jump into whatever follows.
     """
+    if obf.is_arm64:
+        # The idiom below is the x86-64 one: lea of an int32 table, movslq,
+        # add, jmp. aarch64 indexes a byte table through adr and ldrb, and no
+        # engine here rebuilds one yet -- every body holding one is refused,
+        # which check_branches already covers.
+        res.note("aarch64: switch tables are refused rather than rebuilt, nothing to check")
+        return
     if capstone is None:
         res.warn("capstone not installed - jump table check skipped")
         return
@@ -582,6 +640,47 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
     res.note(f"switch tables in relocated code: {tables}, cases: {cases}")
 
 
+def check_functions_survive(orig: Elf, obf: Elf, res: Result) -> None:
+    """No function may be overwritten by a trampoline meant for another.
+
+    An FDE's range is not a promise that it holds one function. In a static
+    glibc binary the FDE at 0x4637f9 runs 25 bytes and _dl_tlsdesc_undefweak
+    sits at 0x463800 inside it with no FDE of its own; on aarch64 the FDE for
+    _start covers __wrap_main the same way. Both are reached through a
+    pointer, so neither shows up as a branch anything can follow, and an
+    engine that fills a moved body's whole range erases them.
+
+    Behaviour testing does not catch this: _dl_tlsdesc_undefweak only runs for
+    an undefined weak TLS symbol. So it is checked structurally -- every
+    function symbol that is not itself the start of a moved body must still
+    have the bytes it had.
+    """
+    starts = {a for a, _ in orig.fdes()}
+    syms = []
+    for sec in orig.file.iter_sections():
+        if sec.header["sh_type"] != "SHT_SYMTAB":
+            continue
+        for sym in sec.iter_symbols():
+            if sym["st_info"]["type"] == "STT_FUNC" and sym["st_value"]:
+                syms.append((sym["st_value"], sym.name))
+    if not syms:
+        res.note("no symbol table: functions inside another's range cannot be checked")
+        return
+    checked = 0
+    for addr, name in syms:
+        if addr in starts:
+            continue                       # its own trampoline is allowed there
+        a = orig.bytes_at(addr, 8)
+        b = obf.bytes_at(addr, 8)
+        if a is None or b is None:
+            continue
+        checked += 1
+        if a != b:
+            res.fail(f"{name} at {addr:#x} was overwritten; it has no FDE of its own "
+                     f"and sits inside another function's described range")
+    res.note(f"functions without an FDE, checked for being overwritten: {checked}")
+
+
 def verify_pair(original: Path, obfuscated: Path) -> Result:
     res = Result()
     if ELFFile is None:
@@ -594,6 +693,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
         return res
     check_addresses_stable(orig, obf, res)
     check_untouched(orig, obf, res)
+    check_functions_survive(orig, obf, res)
     check_unwind_coverage(orig, obf, res)
     check_eh_frame_hdr(obf, res)
     check_relocations(orig, obf, res)

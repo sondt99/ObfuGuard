@@ -85,6 +85,7 @@ bool ElfWriter::parse() {
     for (uint16_t i = 0; i < eh.phnum; ++i) {
         Phdr ph{};
         std::memcpy(&ph, data_.data() + eh.phoff + static_cast<uint64_t>(i) * eh.phentsize, sizeof(ph));
+        if (ph.type == PT_GNU_EH_FRAME) has_eh_frame_hdr_ = true;
         if (ph.type != PT_LOAD) continue;
         max_vaddr_ = std::max(max_vaddr_, ph.vaddr + ph.memsz);
         if (is_power_of_two(ph.align) && ph.align <= MAX_LOAD_ALIGN)
@@ -217,6 +218,7 @@ std::vector<uint8_t> ElfWriter::read(uint64_t vaddr, uint64_t size) const {
 }
 
 bool ElfWriter::retarget_eh_frame_hdr(uint64_t vaddr) {
+    if (!has_eh_frame_hdr_) return false;
     new_eh_frame_hdr_ = vaddr;
     return true;
 }
