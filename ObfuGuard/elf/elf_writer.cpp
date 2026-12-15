@@ -335,15 +335,26 @@ bool ElfWriter::relative_pointer_inside(uint64_t lo, uint64_t hi) const {
     const uint32_t want = (machine_ == 0xB7) ? R_AARCH64_RELATIVE : R_X86_64_RELATIVE;
 
     struct Rela { uint64_t offset, info, addend; };
+    // The size is the file's, not this compiler's: an entsize that disagrees
+    // means these are not the entries this reads, and the section is skipped.
+    constexpr uint64_t kRelaSize = 24;
+    static_assert(sizeof(Rela) == kRelaSize, "Elf64_Rela is three 8-byte fields");
+
     for (const SectionRec& s : sections_) {
-        if (s.type != SHT_RELA || s.entsize != sizeof(Rela) || s.nobits()) continue;
+        if (s.type != SHT_RELA || s.entsize != kRelaSize || s.nobits()) continue;
+        // Both halves matter. The first keeps the start inside the file; the
+        // second is written as a subtraction so a huge sh_size cannot wrap.
         if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
-        const std::size_t count = static_cast<std::size_t>(s.size / sizeof(Rela));
+
+        const std::size_t base = static_cast<std::size_t>(s.offset);
+        const std::size_t count = static_cast<std::size_t>(s.size / kRelaSize);
         for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t at = base + i * kRelaSize;   // a byte offset, not an index
             Rela r{};
-            std::memcpy(&r, data_.data() + s.offset + i * sizeof(Rela), sizeof(Rela));
+            std::memcpy(&r, data_.data() + at, kRelaSize);
             if (static_cast<uint32_t>(r.info & 0xFFFFFFFFu) != want) continue;
-            // Strictly inside: the first byte is the function itself.
+            // Strictly inside: the first byte is the function itself, and a
+            // pointer to it is ordinary -- a vtable slot, an &f taken.
             if (r.addend > lo && r.addend < hi) return true;
         }
     }
