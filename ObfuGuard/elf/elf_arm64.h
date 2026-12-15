@@ -29,6 +29,20 @@ namespace ObfuGuard::arm64 {
 // function -- so the forms that cannot reach are also the forms that do not
 // need to.
 //
+// What stops the rest is not a form that cannot be repaired but WHERE the
+// repaired code lands. Moved bodies go in one region appended after the
+// image, so a body from the start of .text travels furthest. In
+// libc++_shared.so that is 0.82 MB, and an adr in such a body naming
+// something a few hundred KB the other way then needs 1.1 MB against a reach
+// of 1.0 MB -- the single reason every body this engine still refuses for
+// reach is refused. A body from the END of .text moves only 0.13 MB and
+// keeps every reference it had.
+//
+// So the ceiling is placement, not encoding, and lifting it means putting
+// code within 1 MB of where it started. This writer appends and never
+// relocates the image, deliberately, which is what makes that a design
+// question rather than a patch.
+//
 // adrp is the exception, and it is the common case: 32030 of them in that
 // measurement. It names a 4 KB page relative to the page the instruction
 // itself sits in, so moving the instruction changes what it computes even
