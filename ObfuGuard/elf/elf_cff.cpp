@@ -5,6 +5,7 @@
 
 #include "elf_index.h"
 #include "elf_jumptable.h"
+#include "elf_unwind.h"
 #include "elf_writer.h"
 
 #include <algorithm>
@@ -64,64 +65,6 @@ void emit(std::vector<uint8_t>& v, const uint8_t* p, std::size_t n) {
     v.insert(v.end(), p, p + n);
 }
 
-// How far into the body the last CFI rule applies. Anything beyond that
-// offset may be reordered; anything at or before it may not.
-bool last_rule_offset(const std::vector<uint8_t>& fde, uint32_t cfi_at, uint64_t& out) {
-    if (cfi_at == 0 || cfi_at >= fde.size()) return false;
-    std::size_t i = cfi_at;
-    uint64_t loc = 0, last = 0;
-    auto uleb = [&](uint64_t& v) {
-        v = 0; unsigned shift = 0;
-        while (i < fde.size()) {
-            const uint8_t b = fde[i++];
-            v |= static_cast<uint64_t>(b & 0x7F) << shift;
-            if (!(b & 0x80)) return true;
-            shift += 7;
-            if (shift > 63) return false;
-        }
-        return false;
-    };
-    while (i < fde.size()) {
-        const uint8_t op = fde[i++];
-        const uint8_t high = op & 0xC0;
-        if (high == 0x40) { loc += (op & 0x3F); continue; }         // advance_loc
-        if (high == 0x80) { uint64_t t; if (!uleb(t)) return false; last = loc; continue; }
-        if (high == 0xC0) { last = loc; continue; }                 // restore
-        switch (op) {
-        case 0x00: break;                                           // nop
-        case 0x01: i += 8; last = loc; break;                       // set_loc
-        case 0x02: if (i >= fde.size()) return false; loc += fde[i++]; break;
-        case 0x03: if (i + 1 >= fde.size()) return false;
-                   loc += static_cast<uint64_t>(fde[i]) | (static_cast<uint64_t>(fde[i + 1]) << 8);
-                   i += 2; break;
-        case 0x04: if (i + 3 >= fde.size()) return false;
-                   loc += static_cast<uint64_t>(fde[i]) | (static_cast<uint64_t>(fde[i + 1]) << 8) |
-                          (static_cast<uint64_t>(fde[i + 2]) << 16) |
-                          (static_cast<uint64_t>(fde[i + 3]) << 24);
-                   i += 4; break;
-        case 0x0A: case 0x0B:                                       // remember/restore_state
-            last = loc; break;
-        case 0x06: case 0x07: case 0x08: case 0x0D: case 0x0E: case 0x13: case 0x2E: {
-            uint64_t a; if (!uleb(a)) return false; last = loc; break;
-        }
-        case 0x05: case 0x09: case 0x0C: case 0x11: case 0x12: case 0x14: case 0x15: {
-            uint64_t a, b; if (!uleb(a) || !uleb(b)) return false; last = loc; break;
-        }
-        case 0x0F: case 0x10: case 0x16: {                          // expressions
-            uint64_t a, len;
-            if (op == 0x0F) { if (!uleb(len)) return false; }
-            else { if (!uleb(a) || !uleb(len)) return false; }
-            i += static_cast<std::size_t>(len);
-            last = loc;
-            break;
-        }
-        default:
-            return false;                                           // unknown: fail closed
-        }
-    }
-    out = last;
-    return true;
-}
 
 struct Block {
     uint64_t start = 0;          // original address of the first instruction
@@ -143,8 +86,25 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
     ElfIndex idx(in_path);
     if (!idx.ok()) { rep.error = idx.error(); return rep; }
+    if (idx.machine() != EM_X86_64) {
+        rep.error = "flattening emits x86-64 instructions, and this image is not "
+                    "x86-64; the junk/trampoline engine is the one that reads aarch64";
+        return rep;
+    }
     ElfWriter w(in_path);
     if (!w.ok()) { rep.error = w.error(); return rep; }
+
+    // The unwinder reaches the search table through PT_GNU_EH_FRAME and
+    // nothing else, so an image with no such segment cannot be given a
+    // description for code that has moved. A statically linked program is
+    // the case that matters: it has none, and finds .eh_frame through
+    // linker symbols instead.
+    if (!w.has_eh_frame_hdr()) {
+        rep.error = "this image has no PT_GNU_EH_FRAME, so a rebuilt unwind table "
+                    "would be read by nothing: statically linked programs find "
+                    ".eh_frame through linker symbols instead";
+        return rep;
+    }
 
     csh cs = 0;
     if (cs_open(CS_ARCH_X86, CS_MODE_64, &cs) != CS_ERR_OK) {
@@ -199,7 +159,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
         const std::vector<uint8_t> fde_bytes = w.read(e.fde_vaddr, e.fde_bytes);
         uint64_t last_rule = 0;
-        if (fde_bytes.size() != e.fde_bytes || !last_rule_offset(fde_bytes, e.cfi_at, last_rule)) {
+        if (fde_bytes.size() != e.fde_bytes || !cfi_last_rule_offset(fde_bytes, e.cfi_at, e.cie_code_align, last_rule)) {
             ++rep.rejected_shape;
             continue;
         }
@@ -625,65 +585,28 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
     if (done.empty()) { rep.error = "no body was eligible"; return rep; }
     w.add_section(".0cff", region, /*executable=*/true);
 
-    const uint64_t eh_va = w.next_section_vaddr(16);
-    std::vector<uint8_t> eh;
-    std::map<uint64_t, uint64_t> cie_at;
-    for (const Flat& m : done) {
-        if (cie_at.count(m.fde->cie_vaddr)) continue;
-        const std::vector<uint8_t> cie = w.read(m.fde->cie_vaddr, m.fde->cie_bytes);
-        if (cie.size() != m.fde->cie_bytes) continue;
-        cie_at[m.fde->cie_vaddr] = eh.size();
-        eh.insert(eh.end(), cie.begin(), cie.end());
+    // The same rebuilding the junk engine needs, with one difference: a
+    // flattened body is longer than the one it replaces, so its FDE has to be
+    // told the new range or the unwinder stops describing it part-way.
+    std::vector<MovedBody> described;
+    described.reserve(done.size());
+    for (const Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size});
+    if (!rebuild_unwind(w, idx, described)) {
+        rep.error = "the unwind description could not be rebuilt";
+        return rep;
     }
-    struct TableEntry { int64_t pc, fde; };
-    std::vector<TableEntry> table;
+
+
+    // Only the five bytes the jump occupies are overwritten. Filling the rest
+    // of the body used to seem free, because an FDE's range was taken to hold
+    // one function -- it does not. In a static glibc binary the FDE at
+    // 0x4637f9 covers _dl_tlsdesc_undefweak at 0x463800, which has no FDE of
+    // its own, so nothing here can see it and the fill erased a function the
+    // TLS machinery calls through a pointer. The tail is unreachable when the
+    // FDE really did describe one function, and still correct when it did not.
     for (const Flat& m : done) {
-        auto it = cie_at.find(m.fde->cie_vaddr);
-        if (it == cie_at.end()) continue;
-        std::vector<uint8_t> fde = w.read(m.fde->fde_vaddr, m.fde->fde_bytes);
-        if (fde.size() != m.fde->fde_bytes) continue;
-        const uint64_t off = eh.size();
-        put32(fde, 4, static_cast<int32_t>((off + 4) - it->second));
-        const int64_t rel = static_cast<int64_t>(m.new_va) -
-                            static_cast<int64_t>(eh_va + off + m.fde->initial_loc_at);
-        if (!fits_i32(rel)) continue;
-        put32(fde, m.fde->initial_loc_at, static_cast<int32_t>(rel));
-        // The flattened body is longer than the one it replaces, and the
-        // range has to say so or the unwinder stops describing it part-way.
-        put32(fde, m.fde->initial_loc_at + 4, static_cast<int32_t>(m.new_size));
-        eh.insert(eh.end(), fde.begin(), fde.end());
-        table.push_back({static_cast<int64_t>(m.new_va), static_cast<int64_t>(eh_va + off)});
-    }
-    w.add_section(".0ehfrm", eh, /*executable=*/false);
-
-    for (const FdeEntry& e : idx.entries())
-        table.push_back({static_cast<int64_t>(e.start), static_cast<int64_t>(e.fde_vaddr)});
-    std::sort(table.begin(), table.end(),
-              [](const TableEntry& a, const TableEntry& b) { return a.pc < b.pc; });
-
-    const uint64_t hdr_va = w.next_section_vaddr(16);
-    // Sized first, then filled: built from a four-element initialiser list and
-    // resized afterwards, the compiler keeps reasoning about the original
-    // bounds and warns about every write past them.
-    std::vector<uint8_t> hdr(12, 0);
-    hdr[0] = 1;                            // version
-    hdr[1] = DW_EH_PE_pcrel_sdata4;        // eh_frame_ptr encoding
-    hdr[2] = 0x03;                         // fde_count: udata4
-    hdr[3] = 0x3B;                         // table: datarel | sdata4
-    put32(hdr, 4, static_cast<int32_t>(static_cast<int64_t>(eh_va) - static_cast<int64_t>(hdr_va + 4)));
-    const uint32_t count = static_cast<uint32_t>(table.size());
-    std::memcpy(hdr.data() + 8, &count, 4);
-    for (const TableEntry& t : table) {
-        const std::size_t at = hdr.size();
-        hdr.resize(at + 8);
-        put32(hdr, at, static_cast<int32_t>(t.pc - static_cast<int64_t>(hdr_va)));
-        put32(hdr, at + 4, static_cast<int32_t>(t.fde - static_cast<int64_t>(hdr_va)));
-    }
-    w.add_section(".0ehhdr", hdr, /*executable=*/false);
-    w.retarget_eh_frame_hdr(hdr_va);
-
-    for (const Flat& m : done) {
-        std::vector<uint8_t> tramp(static_cast<std::size_t>(m.fde->size), 0xCC);
+        if (m.fde->size < 5) continue;
+        std::vector<uint8_t> tramp(5, 0);
         tramp[0] = 0xE9;
         const int64_t rel = static_cast<int64_t>(m.new_va) -
                             (static_cast<int64_t>(m.fde->start) + 5);

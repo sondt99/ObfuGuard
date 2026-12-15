@@ -169,6 +169,10 @@
     <ClCompile Include="elf\elf_index.cpp" />
     <ClCompile Include="elf\elf_writer.cpp" />
     <ClCompile Include="elf\elf_jumptable.cpp" />
+    <ClCompile Include="elf\elf_unwind.cpp" />
+    <ClCompile Include="elf\elf_arm64.cpp" />
+    <ClCompile Include="elf\elf_arm64_junk.cpp" />
+    <ClCompile Include="elf\elf_arm64_cff.cpp" />
     <ClCompile Include="elf\elf_junk.cpp" />
     <ClCompile Include="elf\elf_cff.cpp" />
     <ClCompile Include="func2rva\func2rva.cpp" />
@@ -195,6 +199,10 @@
     <ClInclude Include="elf\elf_index.h" />
     <ClInclude Include="elf\elf_writer.h" />
     <ClInclude Include="elf\elf_jumptable.h" />
+    <ClInclude Include="elf\elf_unwind.h" />
+    <ClInclude Include="elf\elf_arm64.h" />
+    <ClInclude Include="elf\elf_arm64_junk.h" />
+    <ClInclude Include="elf\elf_arm64_cff.h" />
     <ClInclude Include="elf\elf_junk.h" />
     <ClInclude Include="elf\elf_cff.h" />
     <ClInclude Include="cfflattening\cfflattening.h" />

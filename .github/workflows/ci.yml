@@ -143,7 +143,7 @@ jobs:
             ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
           fi
           ./vcpkg/vcpkg install --triplet x64-linux \
-            'capstone[core,x86]' keystone lief asmjit zydis
+            'capstone[core,x86,arm64]' keystone lief asmjit zydis
         shell: bash
 
       - name: Save vcpkg binary cache
@@ -212,6 +212,29 @@ jobs:
         # not load at all. This builds libraries instead of programs, dlopens
         # them, and calls every export over its whole input range.
         run: python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard
+        shell: bash
+
+      - name: An aarch64 program and library must still do the same thing
+        # Both aarch64 engines, at four optimisation levels, plus the Android
+        # shape: a .so that is dlopened and called over its whole input range.
+        # A mis-encoded adrp yields a pointer into the wrong page rather than
+        # a crash, so this compares whole output under a real emulator rather
+        # than exit codes. It also holds two refusals that have no other home:
+        # a static program has no PT_GNU_EH_FRAME, so a rebuilt unwind table
+        # would be read by nothing and both engines have to say so.
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user
+          python3 binary_test/selftest_elf_aarch64.py --tool ./build/ObfuGuard
+        shell: bash
+
+      - name: Many shapes of aarch64 program must survive both engines
+        # The flattener emits instructions rather than only moving them, and
+        # a mis-encoded immediate decodes as a different address instead of
+        # failing to decode. One program at four optimisation levels does not
+        # reach enough shapes to find that; sixty generated ones do.
+        run: python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
         shell: bash
 
       - name: OBFUGUARD_SEED must pin the output
@@ -363,13 +386,15 @@ jobs:
 
       - name: Install dependencies
         # LIEF dominates this step; the cache above is what keeps it tolerable.
-        # capstone[x86]: the vcpkg port declares NO default-features, so every
-        # architecture is opt-in. A plain capstone:x64-windows builds a library
-        # with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH --
-        # which is exactly how junk mode failed. keystone has no features at all.
+        # capstone[x86,arm64]: the vcpkg port declares NO default-features, so
+        # every architecture is opt-in. A plain capstone:x64-windows builds a
+        # library with cs_support(CS_ARCH_X86) false, and cs_open returns
+        # CS_ERR_ARCH -- which is exactly how junk mode failed. arm64 is there
+        # for the aarch64 engine, which fails the same way without it.
+        # keystone has no features at all.
         run: |
           ./vcpkg/vcpkg.exe install `
-            capstone[x86]:x64-windows `
+            capstone[x86,arm64]:x64-windows `
             keystone:x64-windows `
             lief:x64-windows `
             asmjit:x64-windows `

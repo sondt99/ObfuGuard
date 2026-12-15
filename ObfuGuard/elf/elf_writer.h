@@ -78,7 +78,17 @@ public:
     // Points PT_GNU_EH_FRAME at a new .eh_frame_hdr. The unwinder reaches the
     // search table through that header and nothing else, so a rebuilt table
     // can live in appended memory instead of being squeezed into the old one.
+    //
+    // False when the image has no such segment, and then nothing is changed.
+    // A statically linked program is the case that matters: it has none, its
+    // unwinder finds .eh_frame through linker-defined symbols instead, and a
+    // rebuilt table would sit in the file being read by nothing at all. That
+    // is worse than refusing, because the output looks described and is not.
     bool retarget_eh_frame_hdr(uint64_t vaddr);
+
+    // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any
+    // work is done rather than after.
+    [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }
 
     bool save(const std::string& path);
 
@@ -123,6 +133,7 @@ private:
     // than assumed: Android builds every segment to 16 KB and a device with
     // 16 KB pages cannot map a segment that is only 4 KB congruent.
     uint64_t load_align_ = 0;
+    bool has_eh_frame_hdr_ = false;
     std::size_t primary_ = kNoSection;
     uint64_t shstrndx_ = 0;
     uint64_t new_eh_frame_hdr_ = 0;

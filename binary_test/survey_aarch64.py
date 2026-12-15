@@ -91,8 +91,10 @@ class Body:
         self.external = collections.Counter()   # kind -> count, leaving the body
         self.adrp = 0
         self.indirect = 0
+        self.indirect_call = 0
         self.switch_idiom = 0
         self.bti = self.pac = 0
+        self.scratch = False           # the body uses x16 or x17 itself
         self.insns = 0
 
     @property
@@ -112,6 +114,9 @@ class Body:
         if self.switch_idiom:
             needs.append("switch table")
         return " + ".join(needs) if needs else "moves as it is"
+
+
+SCRATCH = frozenset()   # filled in once capstone is imported
 
 
 def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
@@ -151,6 +156,9 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
 
         md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
         md.detail = True
+        global SCRATCH
+        SCRATCH = frozenset({capstone.arm64.ARM64_REG_X16, capstone.arm64.ARM64_REG_X17,
+                             capstone.arm64.ARM64_REG_W16, capstone.arm64.ARM64_REG_W17})
 
         bodies: list[Body] = []
         for start, size, has_personality in starts:
@@ -179,6 +187,13 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
                 b.blocked = "decode did not cover the body"
                 continue
             b.insns = len(seen)
+            # Flattening needs two registers that stay free across a jump to
+            # the dispatcher and back: x16 takes the state, x17 the saved
+            # NZCV. AAPCS64 reserves both for a linker's veneers, so a body
+            # that names neither lends them for nothing -- no stack, no store,
+            # and SP never moves, which is what keeps every CFI rule true.
+            b.scratch = any(SCRATCH & (set(i.regs_access()[0]) | set(i.regs_access()[1]))
+                            for i in seen)
 
             for i, ins in enumerate(seen):
                 m = ins.mnemonic
@@ -186,7 +201,14 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
                     b.bti += 1
                 elif m in ("paciasp", "pacibsp", "autiasp", "autibsp"):
                     b.pac += 1
-                elif m in ("br", "blr", "braa", "brab", "blraa", "blrab"):
+                elif m in ("blr", "blraa", "blrab", "blraaz", "blrabz"):
+                    # An indirect CALL needs nothing. The address it jumps to
+                    # was computed at run time, and the only part of that
+                    # computation which depends on where the code sits is an
+                    # adrp, which is repaired like any other.
+                    b.indirect_call += 1
+                    continue
+                elif m in ("br", "braa", "brab", "braaz", "brabz"):
                     b.indirect += 1
                     # The shape clang emits for a dense switch: a table of
                     # byte offsets picked up by adr, indexed, scaled, jumped.
@@ -267,7 +289,7 @@ def main() -> int:
 
     verdicts: collections.Counter[str] = collections.Counter()
     kinds: collections.Counter[str] = collections.Counter()
-    total = bti = pac = 0
+    total = bti = pac = calls = scratch = 0
     looked_at = 0
 
     for p in args.images:
@@ -289,6 +311,8 @@ def main() -> int:
             kinds["adrp"] += b.adrp
             bti += b.bti
             pac += b.pac
+            calls += b.indirect_call
+            scratch += 1 if b.scratch else 0
         if not args.quiet:
             movable = sum(1 for b in bodies if not b.blocked)
             print(f"{p.name:<34} {len(bodies):>6} bodies, {movable:>6} not blocked outright")
@@ -309,7 +333,11 @@ def main() -> int:
                  else f"+/-{r >> 20} MB" if r and r >= (1 << 20) else f"+/-{r >> 10} KB")
         print(f"    {k:<12} {n:>8}  {reach}")
 
-    print(f"\n  BTI landing pads: {bti}, pointer-authentication pairs: {pac}")
+    print(f"\n  BTI landing pads: {bti}, pointer-authentication pairs: {pac}, "
+          f"indirect calls: {calls} (these need nothing)")
+    readable = total - scratch
+    print(f"  bodies leaving x16 and x17 free, which is what a dispatcher needs: "
+          f"{readable} of {total} ({100 * readable / max(total, 1):.1f}%)")
     if bti or pac:
         print("    emitted code reached by an indirect branch needs its own bti,")
         print("    and paciasp/autiasp have to stay balanced across any rewrite")
