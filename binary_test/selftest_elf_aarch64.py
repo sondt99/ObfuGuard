@@ -89,6 +89,33 @@ int bucket(int v) {
     return 12;
 }
 
+/* A dense switch over a value forced into range, each arm doing real work.
+   This is here for one reason: without it the dispatcher's flag handling is
+   not tested at all. Turning every `msr nzcv, x17` into a nop -- the
+   dispatcher forgetting to put NZCV back -- changed nothing in this program
+   at any optimisation level until this function was added, and changes the
+   answer at -O1 and -O2 now. Every one of the twelve generated programs that
+   caught the same forging had a switch of this shape in it. */
+int spread(int x) {
+    int acc = 0;
+    for (int k = 0; k < 9; ++k) {
+        switch (((x + k) % 11 + 11) % 11) {
+        case 0: acc += x * 2;              break;
+        case 1: acc -= x + 3;              break;
+        case 2: acc ^= x << 1;             break;
+        case 3: acc += (x > k) ? 5 : -5;   break;
+        case 4: acc -= x / (k + 1);        break;
+        case 5: acc += x % (k + 2);        break;
+        case 6: acc ^= x * 3 - k;          break;
+        case 7: acc += (x < k) ? 7 : -7;   break;
+        case 8: acc -= x ^ k;              break;
+        case 9: acc += x + k * 2;          break;
+        default: acc -= 1;                 break;
+        }
+    }
+    return acc;
+}
+
 int main(void) {
     for (int op = -1; op <= 11; ++op)
         for (int a = -2; a <= 6; ++a)
@@ -102,6 +129,7 @@ int main(void) {
         for (int r = 0; r <= 40; ++r) printf("run %d %d = %d\n", s, r, run(s, r));
     for (int n = 0; n <= 22; ++n) printf("fib %d = %d\n", n, fib(n));
     for (int v = -150; v <= 150; v += 7) printf("bucket %d = %d\n", v, bucket(v));
+    for (int v = -60; v <= 60; ++v) printf("spread %d = %d\n", v, spread(v));
     puts("done");
     return 3;
 }
@@ -151,6 +179,33 @@ int run(int seed, int rounds) {
     for (int i = 0; i < rounds; ++i) acc = opcode(i % 10, acc, i + 1) & 0x7fffffff;
     return acc;
 }
+
+/* A dense switch over a value forced into range, each arm doing real work.
+   This is here for one reason: without it the dispatcher's flag handling is
+   not tested at all. Turning every `msr nzcv, x17` into a nop -- the
+   dispatcher forgetting to put NZCV back -- changed nothing in this program
+   at any optimisation level until this function was added, and changes the
+   answer at -O1 and -O2 now. Every one of the twelve generated programs that
+   caught the same forging had a switch of this shape in it. */
+int spread(int x) {
+    int acc = 0;
+    for (int k = 0; k < 9; ++k) {
+        switch (((x + k) % 11 + 11) % 11) {
+        case 0: acc += x * 2;              break;
+        case 1: acc -= x + 3;              break;
+        case 2: acc ^= x << 1;             break;
+        case 3: acc += (x > k) ? 5 : -5;   break;
+        case 4: acc -= x / (k + 1);        break;
+        case 5: acc += x % (k + 2);        break;
+        case 6: acc ^= x * 3 - k;          break;
+        case 7: acc += (x < k) ? 7 : -7;   break;
+        case 8: acc -= x ^ k;              break;
+        case 9: acc += x + k * 2;          break;
+        default: acc -= 1;                 break;
+        }
+    }
+    return acc;
+}
 """
 
 DRIVER_SOURCE = r"""
@@ -167,7 +222,11 @@ int main(int argc, char** argv) {
     uint32_t (*crc)(const unsigned char*, unsigned) = dlsym(h, "crc");
     int (*bucket)(int) = dlsym(h, "bucket");
     int (*run)(int, int) = dlsym(h, "run");
-    if (!opcode || !nm || !crc || !bucket || !run) { puts("dlsym failed"); return 8; }
+    int (*spread)(int) = dlsym(h, "spread");
+    if (!opcode || !nm || !crc || !bucket || !run || !spread) {
+        puts("dlsym failed");
+        return 8;
+    }
 
     for (int op = -1; op <= 11; ++op)
         for (int a = -2; a <= 6; ++a)
@@ -180,6 +239,7 @@ int main(int argc, char** argv) {
     for (int s = -3; s <= 3; ++s)
         for (int r = 0; r <= 40; ++r) printf("run %d %d = %d\n", s, r, run(s, r));
     for (int v = -150; v <= 150; v += 7) printf("bucket %d = %d\n", v, bucket(v));
+    for (int v = -60; v <= 60; ++v) printf("spread %d = %d\n", v, spread(v));
     puts("done");
     return 3;
 }
