@@ -53,7 +53,7 @@ jobs:
         shell: pwsh
 
       - name: Install dependencies
-        run: .\vcpkg\vcpkg.exe install --triplet x64-windows 'capstone[core,x86]' keystone lief asmjit zydis
+        run: .\vcpkg\vcpkg.exe install --triplet x64-windows 'capstone[core,x86,arm64]' keystone lief asmjit zydis
         shell: pwsh
 
       - name: Build ObfuGuard

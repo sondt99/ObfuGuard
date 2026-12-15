@@ -38,9 +38,12 @@ jobs:
           key: vcpkg-release-${{ runner.os }}-${{ hashFiles('.github/workflows/release.yml') }}
           restore-keys: vcpkg-release-${{ runner.os }}-
 
-      # capstone[x86]: the vcpkg port declares NO default-features, so every
-      # architecture is opt-in. A plain capstone:x64-windows builds a library
-      # with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH.
+      # capstone[x86,arm64]: the vcpkg port declares NO default-features, so
+      # every architecture is opt-in. A plain capstone:x64-windows builds a
+      # library with cs_support(CS_ARCH_X86) false, and cs_open returns
+      # CS_ERR_ARCH. arm64 belongs here too: without it the released binary
+      # reads PE and x86-64 ELF and refuses every aarch64 image, which is a
+      # shipped tool quietly missing half of what the ELF engines do.
       - name: Set up vcpkg and dependencies
         run: |
           # Gate on the bootstrap product, not the directory: whatever the cache
@@ -52,7 +55,7 @@ jobs:
             ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
           }
           ./vcpkg/vcpkg.exe install `
-            capstone[x86]:x64-windows `
+            capstone[x86,arm64]:x64-windows `
             keystone:x64-windows `
             lief:x64-windows `
             asmjit:x64-windows `

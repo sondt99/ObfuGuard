@@ -39,7 +39,7 @@ host, which was previously impossible.
 git clone --depth 1 https://github.com/microsoft/vcpkg.git
 ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
 ./vcpkg/vcpkg install --triplet x64-linux \
-    'capstone[core,x86]' keystone lief asmjit zydis
+    'capstone[core,x86,arm64]' keystone lief asmjit zydis
 
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
@@ -48,9 +48,12 @@ cmake --build build -j"$(nproc)"
 ./build/ObfuGuard
 ```
 
-`capstone[core,x86]` is not optional: the vcpkg port declares no default
-features, so a plain `capstone` builds a library where `cs_support(CS_ARCH_X86)`
-is false and `cs_open` returns `CS_ERR_ARCH`.
+`capstone[core,x86,arm64]` is not optional, and neither half of it is: the
+vcpkg port declares no default features, so every architecture is opt-in. A
+plain `capstone` builds a library where `cs_support(CS_ARCH_X86)` is false and
+`cs_open` returns `CS_ERR_ARCH`. Leaving out `arm64` builds one that reads
+x86-64 and then refuses every aarch64 image at the same call -- the binary
+works, and the half of the ELF engines that needs aarch64 does not.
 
 The same CMake file works on Windows if you prefer it to the solution; pass the
 vcpkg toolchain the same way.
