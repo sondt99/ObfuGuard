@@ -18,6 +18,13 @@ each compared instruction for instruction by running it.
 Every program prints its whole answer over a 81-value input range and exits
 with a code derived from the total, so a difference anywhere shows up.
 
+How much that variety buys, measured rather than assumed: turning every
+`msr nzcv, x17` in a flattened program into a nop -- which is the dispatcher
+forgetting to put the flags back -- changes the answer in 12 of 38 generated
+programs, and in none of the four optimisation levels of the one program
+selftest_elf_aarch64.py builds. A whole half of the dispatcher is untested
+without this.
+
 Needs an aarch64 cross-compiler and qemu-aarch64; without them it skips
 rather than reporting a pass it did not earn.
 """
@@ -71,6 +78,21 @@ SHAPES = [
 ]
 
 
+def run(argv: list[str], limit: int):
+    """Run it, and treat never finishing as an answer rather than a crash.
+
+    A flattener that gets a dispatcher wrong does not usually produce wrong
+    output -- it produces no output, because the state it sets matches no arm
+    and control goes round again, or round the same block for ever. Letting
+    TimeoutExpired escape would end the whole sweep with a traceback instead
+    of naming the one program that hung.
+    """
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def program(seed: int) -> str:
     r = random.Random(seed)
     picks = [SHAPES[r.randrange(len(SHAPES))] for _ in range(r.randint(5, 12))]
@@ -95,6 +117,8 @@ def main() -> int:
     ap.add_argument("--compiler", default="aarch64-linux-gnu-gcc")
     ap.add_argument("--qemu", default="qemu-aarch64")
     ap.add_argument("--sysroot", default=SYSROOT)
+    ap.add_argument("--timeout", type=int, default=120,
+                    help="seconds before a run counts as hung")
     ap.add_argument("--keep", type=Path, default=None,
                     help="where to leave a program whose output changed")
     args = ap.parse_args()
@@ -122,9 +146,8 @@ def main() -> int:
                               capture_output=True).returncode != 0:
                 skipped += 1
                 continue
-            want = subprocess.run([qemu, "-L", args.sysroot, str(prog)],
-                                  capture_output=True, text=True, timeout=600)
-            if want.returncode < 0:
+            want = run([qemu, "-L", args.sysroot, str(prog)], args.timeout)
+            if want is None or want.returncode < 0:
                 skipped += 1
                 continue
 
@@ -140,17 +163,22 @@ def main() -> int:
                 if m:
                     tally[suffix][1] += int(m.group(1))
                 out.chmod(0o755)
-                got = subprocess.run([qemu, "-L", args.sysroot, str(out)],
-                                     capture_output=True, text=True, timeout=600)
-                if got.returncode == want.returncode and got.stdout == want.stdout:
+                got = run([qemu, "-L", args.sysroot, str(out)], args.timeout)
+                if got is None:
+                    tally[suffix][2] += 1
+                    bad.append(f"p{s:03d}{suffix} ({opt}): never finished, where the "
+                               f"original took well under {args.timeout}s")
+                elif got.returncode != want.returncode or got.stdout != want.stdout:
+                    tally[suffix][2] += 1
+                    first = next((i for i, (x, y) in enumerate(
+                        zip(want.stdout.splitlines(), got.stdout.splitlines()))
+                        if x != y), None)
+                    bad.append(f"p{s:03d}{suffix} ({opt}): exit {want.returncode} -> "
+                               f"{got.returncode}" +
+                               (f", first difference on line {first + 1}" if first is not None
+                                else ", output is the same length and matches"))
+                else:
                     continue
-                tally[suffix][2] += 1
-                first = next((i for i, (x, y) in enumerate(
-                    zip(want.stdout.splitlines(), got.stdout.splitlines())) if x != y), None)
-                bad.append(f"p{s:03d}{suffix} ({opt}): exit {want.returncode} -> "
-                           f"{got.returncode}" +
-                           (f", first difference on line {first + 1}" if first is not None
-                            else ", output is the same length and matches"))
                 if args.keep:
                     args.keep.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(d, args.keep / f"p{s:03d}", dirs_exist_ok=True)

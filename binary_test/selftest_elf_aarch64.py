@@ -190,6 +190,19 @@ def tool_for(name: str) -> str | None:
     return shutil.which(name)
 
 
+def run(argv: list[str], limit: int = 600):
+    """Run it, and treat never finishing as an answer rather than a crash.
+
+    A dispatcher whose state matches no arm does not produce wrong output, it
+    produces none: control goes round again for ever. That is a failure to
+    report, not a traceback to end the run with.
+    """
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -226,8 +239,12 @@ def main() -> int:
                 print(f"  {label:<10} skip  this compiler would not build it")
                 continue
 
-            want = subprocess.run([qemu, "-L", args.sysroot, str(prog)],
-                                  capture_output=True, text=True, timeout=600)
+            want = run([qemu, "-L", args.sysroot, str(prog)])
+            if want is None:
+                print(f"  {label:<10} FAIL  the program does not finish before "
+                      f"obfuscation")
+                failures += 1
+                continue
             if want.returncode != 3:
                 print(f"  {label:<10} FAIL  the program does not work before obfuscation "
                       f"(exit {want.returncode})")
@@ -258,8 +275,12 @@ def main() -> int:
                 if m:
                     moved[suffix] += int(m.group(1))
 
-                got = subprocess.run([qemu, "-L", args.sysroot, str(obf)],
-                                     capture_output=True, text=True, timeout=600)
+                got = run([qemu, "-L", args.sysroot, str(obf)])
+                if got is None:
+                    print(f"  {name:<10} FAIL  never finished, where the original "
+                          f"ran straight through")
+                    failures += 1
+                    continue
                 if got.returncode != want.returncode or got.stdout != want.stdout:
                     first = next((i for i, (x, y) in enumerate(
                         zip(want.stdout.splitlines(), got.stdout.splitlines())) if x != y), None)
@@ -316,9 +337,12 @@ def main() -> int:
         built = built and subprocess.run([cc, "-O2", "-o", str(drv), str(d / "drv.c"), "-ldl"],
                                          capture_output=True).returncode == 0
         if built:
-            base = subprocess.run([qemu, "-L", args.sysroot, str(drv), str(lib)],
-                                  capture_output=True, text=True, timeout=600)
-            if base.returncode != 3:
+            base = run([qemu, "-L", args.sysroot, str(drv), str(lib)])
+            if base is None:
+                print("  shared     FAIL  the library does not finish before obfuscation")
+                failures += 1
+                base = None
+            elif base.returncode != 3:
                 print(f"  shared     FAIL  the library does not work before obfuscation "
                       f"(exit {base.returncode})")
                 failures += 1
@@ -342,8 +366,12 @@ def main() -> int:
                     m = re.search(verb + r" (\d+) of", log)
                     if m:
                         moved[suffix] += int(m.group(1))
-                    got = subprocess.run([qemu, "-L", args.sysroot, str(drv), str(out)],
-                                         capture_output=True, text=True, timeout=600)
+                    got = run([qemu, "-L", args.sysroot, str(drv), str(out)])
+                    if got is None:
+                        print(f"  {name:<10} FAIL  never finished, where the original "
+                              f"ran straight through")
+                        failures += 1
+                        continue
                     if got.returncode != base.returncode or got.stdout != base.stdout:
                         first = next((i for i, (x, y) in enumerate(
                             zip(base.stdout.splitlines(), got.stdout.splitlines()))
