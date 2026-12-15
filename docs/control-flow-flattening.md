@@ -2,9 +2,11 @@
 
 ## Overview
 
-Control Flow Flattening rewrites a function so natural edges between basic blocks disappear. Blocks are **shuffled** and reconnected only through a **central dispatcher** driven by a state variable (`eax` / low part of `rax`). Decompilers then show nested `while`/`if` state checks instead of clean if/else structure.
+Control Flow Flattening rewrites a function so natural edges between basic blocks disappear. Blocks are **shuffled** and reconnected only through a **central dispatcher** driven by a state variable (`eax` / low part of `rax` on x86-64; `x16` on aarch64). Decompilers then show nested `while`/`if` state checks instead of clean if/else structure.
 
-**Support:** 64-bit PE only · module: `obfuscatecff/` + `cfflattening/` · section name: **`.0Cff`**
+**Support:** this page documents the **PE (x86-64)** engine — `obfuscatecff/` + `cfflattening/`, section **`.0Cff`**.
+
+Two further flattening engines exist, and they are not ports of this one: `elf/elf_cff.cpp` keeps the dispatcher state and flags in the System V red zone, and `elf/elf_arm64_cff.cpp` keeps the state in `x16` and the saved NZCV in `x17` — AAPCS64 has no red zone, but it reserves those two registers, so a function using neither lends both and SP never moves.
 
 ## Before / after (concept)
 
@@ -37,7 +39,7 @@ CRT, tiny functions, and blacklisted names are **not** flattened (avoids breakin
 
 ```cpp
 pe64 pe(binary_path);
-// size ≈ sum(func.size * 4) + overhead, clamped to [DEFAULT_SECTION_SIZE, CFF_SECTION_SIZE]
+// size ≈ sum(func.size * CFF_EXPANSION_FACTOR (20) + 256), clamped to [DEFAULT_SECTION_SIZE, CFF_SECTION_SIZE]
 auto* section = pe.create_section(".0Cff", estimated_bytes,
     IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE);
 ```
@@ -114,7 +116,12 @@ struct instruction_t {
 
 | Topic | Behavior |
 |-------|----------|
-| Jump tables | Function skipped |
+| Jump tables | Function skipped (this engine). The ELF x86-64 engine recovers the table and rebuilds it so each case enters the dispatcher; one entry that does not land on an instruction inside the body disqualifies the whole body |
+| Unwind class | A function whose `UNWIND_INFO` cannot be honoured at a new address is refused, unless the dispatcher's state fits inside the frame it already allocates (`common/frame_slot.*`) |
+| Base relocations | A body containing a relocation site is refused: nothing clones its `.reloc` entries |
+| Indirect `jmp` | Refused — the destination cannot be rewritten |
+| Inbound non-entry branch | Refused — only the entry keeps a trampoline |
+| `OBFUGUARD_UNWIND_POLICY=permissive` | Disables every gate above and warns. For measurement, not for shipping |
 | Stack / exceptions | Flattening changes layout; SEH-heavy code may misbehave |
 | Self-modifying / integrity checks | May fail after rewrite |
 | Section growth | Validated against max image size and section count |
@@ -127,7 +134,11 @@ struct instruction_t {
 | `ObfuGuard/main.cpp` | CLI CFF mode |
 | `ObfuGuard/obfuscatecff/*` | Engine orchestration |
 | `ObfuGuard/cfflattening/*` | Flatten algorithm |
-| `ObfuGuard/constants.h` | `CFF_SECTION_*`, alignments |
+| `ObfuGuard/constants.h` | `CFF_SECTION_*`, `CFF_EXPANSION_FACTOR`, alignments |
+| `ObfuGuard/common/frame_slot.*` | Can the dispatcher borrow 16 bytes of the function's own frame? |
+| `ObfuGuard/common/eligibility.*` | The four structural gates, and the report saying what each refused |
+| `ObfuGuard/elf/elf_cff.*` | ELF x86-64 flattening — state in the System V red zone |
+| `ObfuGuard/elf/elf_arm64_cff.*` | aarch64 flattening — state in `x16`, saved NZCV in `x17`, SP never moves |
 
 ## See also
 

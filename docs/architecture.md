@@ -6,12 +6,12 @@
 ObfuGuard/
 ├── ObfuGuard.sln
 ├── ObfuGuard/                      # Tool (C++20)
-│   ├── main.cpp                    # CLI, PE arch detect, mode routing
+│   ├── main.cpp                    # CLI, ELF/PE sniff, arch detect, routing to four engines
 │   ├── constants.h                 # Named limits and section names
 │   ├── blacklist_default.txt       # Optional blacklist seed file
 │   ├── common/
 │   │   ├── pe_format.h             # PE32+ layouts off Windows (+ size asserts)
-│   │   ├── function_info.h         # FunctionInfo { name, pdb_offset, rva, size }
+│   │   ├── function_info.h         # FunctionInfo { name, pdb_offset, rva, size, frame_slot_* }
 │   │   ├── function_discovery.*    # PDB when available, else .pdata
 │   │   ├── pdata_functions.*       # function bounds from the exception directory
 │   │   ├── function_filter.*       # blacklist, size filter, interactive select
@@ -19,14 +19,27 @@ ObfuGuard/
 │   │   ├── branch_target_index.*   # inbound non-entry branches, indirect jumps
 │   │   ├── reloc_index.*           # base relocation sites inside function bodies
 │   │   ├── eligibility.*           # composes all four gates, reports what/why
-│   │   └── pdata_builder.*         # rebuilds the exception directory after junk
+│   │   ├── pdata_builder.*         # rebuilds the exception directory, both PE engines
+│   │   ├── frame_slot.*            # can CFF borrow 16 bytes of the function's own frame?
+│   │   ├── rng.*                   # one seeded stream per decision (OBFUGUARD_SEED)
+│   │   └── byte_access.h           # bounds-checked reads out of a mapped image
 │   ├── pe/                         # pe64: VA-mapped PE, create_section, save
+│   ├── elf/                        # The ELF half: four engines, two architectures
+│   │   ├── elf_index.*             # ELF64 sniff, e_machine, .eh_frame/FDE index
+│   │   ├── elf_writer.*            # append-only sections, PT_NOTE -> PT_LOAD
+│   │   ├── elf_unwind.*            # rebuilds .eh_frame/.eh_frame_hdr for moved bodies
+│   │   ├── elf_jumptable.*         # recovers a switch table from the code around it
+│   │   ├── elf_cff.*               # x86-64 flattening (state in the red zone)
+│   │   ├── elf_junk.*              # x86-64 relocation + trampoline
+│   │   ├── elf_arm64.*             # aarch64 instruction layer: branches, adrp, BTI
+│   │   ├── elf_arm64_cff.*         # aarch64 flattening (state in x16, NZCV in x17)
+│   │   └── elf_arm64_junk.*        # aarch64 relocation + trampoline
 │   ├── pdbparser/                  # DbgHelp Sym* API (Windows only)
 │   ├── obfuscatecff/               # CFF engine
 │   ├── cfflattening/               # Flatten algorithm + x86_opcodes
 │   ├── junkcode/                   # TrampolineInjector, JunkCodeManager
 │   └── func2rva/                   # RVAResolver (alias FunctionInfo)
-├── binary_test/                    # ~60 sample programs + scripts
+├── binary_test/                    # 77 sample programs + generated/ + scripts
 ├── benchmark/                      # Evaluation Python scripts
 ├── docs/                           # This documentation
 ├── PoC/                            # Screenshots
@@ -76,9 +89,37 @@ ObfuGuard/
            *.cff.exe                     *.junk.exe
 ```
 
-CFF has no `.pdata` stage: flattening rewrites the instruction stream, so the
-prolog unwind codes describe code that no longer exists. Its gate instead limits
-flattening to functions that need no unwind data.
+Both PE engines end in a `.pdata` stage. Flattening cannot carry prolog unwind
+codes over verbatim, so a function with a frame is admitted only when the
+dispatcher's state fits inside the frame it already allocates
+(`common/frame_slot.*`); the rebuild then emits a widened `UNWIND_INFO` for it
+through `MovedFunction::unwind_override`. `OBFUGUARD_CFF_FRAME=0` restores the
+stricter rule, where only functions needing no unwind data are flattened.
+
+The two ELF engines share none of that path — no PDB, no `pe64`, no
+`apply_safety_gates`:
+
+```
+ELF input
+      │
+      ▼
+ObfuGuard::ElfIndex          program headers, symbol table, .eh_frame FDEs
+      │                      (refuses ELF32, and anything with no PT_GNU_EH_FRAME)
+      ▼
+ObfuGuard::ElfWriter         append-only: new sections, PT_NOTE -> PT_LOAD
+      │
+      ├── x86-64 ──► elf_cff / elf_junk        (+ elf_jumptable)
+      └── aarch64 ─► elf_arm64_cff / _junk     (through elf_arm64)
+      │
+      ▼
+ObfuGuard::rebuild_unwind    .0ehfrm + .0ehhdr, PT_GNU_EH_FRAME repointed
+      │
+      ▼
+ <stem>_cff<ext>  /  <stem>_junk<ext>
+```
+
+Each ELF engine carries its own gates and reports a count per refusal reason,
+so a run says not only how many bodies it left alone but why.
 
 ## Module responsibilities
 
@@ -86,7 +127,8 @@ flattening to functions that need no unwind data.
 
 - Banner and menu (`0` / `1` / `2`)  
 - File existence checks; strip quotes from paths  
-- Lightweight PE magic / machine detection for menu routing  
+- ELF64 sniff and `e_machine` check first, then PE magic / machine detection; an ELF32 is refused by name rather than reported as a missing MZ signature  
+- **ELF path:** `ElfIndex` → `ElfWriter` → one of four engines → `rebuild_unwind`  
 - **CFF path:** discovery → filter → `pe64` → `obfuscatecff` → save  
 - **Junk path:** discovery → auto/manual → `JunkCodeManager`  
 

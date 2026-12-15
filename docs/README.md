@@ -1,14 +1,14 @@
 # ObfuGuard Documentation
 
-Official documentation for **ObfuGuard** — a Windows PE post-link obfuscation tool (Control Flow Flattening and junk-code trampolines).
+Official documentation for **ObfuGuard** — a post-link binary obfuscation tool for Windows PE (x86-64) and 64-bit ELF (x86-64 and aarch64) — Control Flow Flattening and junk-code trampolines, one engine pair per format.
 
-**Current line:** v4.2.0 · C++20 · MSVC · Release|x64  
+**Current line:** v4.2.0 · C++20 · MSVC (VS 2022) or g++/clang + CMake · Release|x64  
 
 ## Contents
 
 | Document | Description |
 |----------|-------------|
-| [Overview](overview.md) | Purpose, features, supported PE formats |
+| [Overview](overview.md) | Purpose, features, supported PE and ELF formats |
 | [Installation](installation.md) | VS 2022, vcpkg, build, runtime DLLs |
 | [User Guide](user-guide.md) | Interactive CLI for CFF and junk modes |
 | [Control Flow Flattening](control-flow-flattening.md) | CFF algorithm and PE layout |
@@ -23,13 +23,13 @@ Official documentation for **ObfuGuard** — a Windows PE post-link obfuscation 
 
 ```powershell
 # Dependencies (once)
-vcpkg install capstone:x64-windows keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+vcpkg install "capstone[core,x86,arm64]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
 
 # Build ObfuGuard.sln → Release | x64
 .\x64\Release\ObfuGuard.exe
 ```
 
-You need a **64-bit PE + PDB** for both modes. 32-bit input is rejected.
+You need a **64-bit PE** or a **64-bit ELF**. A PDB is optional: without one, PE function bounds come from the exception directory and names are synthetic. 32-bit input — PE32 or ELF32 — is named and rejected.
 
 ## Related repo files
 

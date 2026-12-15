@@ -343,6 +343,72 @@ Returns `0` on success, non-zero on failure.
 
 ---
 
+## ELF path
+
+The ELF half shares no header with the PE half. `main.cpp` sniffs ELF64 first,
+reads `e_machine`, and routes to one of four engines.
+
+```cpp
+// elf_index.h -- read-only: program headers, symbols, .eh_frame
+class ElfIndex {
+    explicit ElfIndex(const std::string& path);
+    bool ok() const noexcept;
+    uint16_t machine() const noexcept;        // EM_X86_64 (62) or EM_AARCH64 (183)
+    const std::string& error() const noexcept;
+    const std::vector<FdeEntry>& fdes() const noexcept;
+};
+
+enum class CfiClass : uint8_t { Simple, Personality, Unreadable, ... };
+```
+
+```cpp
+// elf_writer.h -- append-only: no section moves, no offset is rewritten
+class ElfWriter {
+    explicit ElfWriter(const std::string& path);
+    uint64_t add_section(const std::string& name, const std::vector<uint8_t>& content, ...);
+    uint64_t next_section_vaddr(uint64_t align = 16) const;
+    bool patch(uint64_t vaddr, const std::vector<uint8_t>& bytes);
+    bool in_primary_code(uint64_t vaddr, uint64_t size) const;
+    bool relative_pointer_inside(uint64_t lo, uint64_t hi) const;  // a table of label addresses
+};
+```
+
+```cpp
+// elf_unwind.h -- shared by all four engines
+struct MovedBody { uint64_t old_start, new_start, size; };
+bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBody>& moved, ...);
+```
+
+The four entry points take the same shape — an options struct in, a report
+struct out, each report carrying a per-reason refusal count rather than one
+total:
+
+```cpp
+ElfCffReport        elf_flatten(const std::string& in, const std::string& out, const ElfCffOptions&);
+ElfJunkReport       elf_inject_junk(const std::string& in, const std::string& out, const ElfJunkOptions&);
+ElfArm64CffReport   elf_arm64_flatten(const std::string& in, const std::string& out, const ElfArm64CffOptions&);
+ElfArm64JunkReport  elf_arm64_inject_junk(const std::string& in, const std::string& out, const ElfArm64JunkOptions&);
+```
+
+`elf_jumptable.h` serves the x86-64 pair: `recover_jump_table` reconstructs a
+switch's table from the instructions around the indirect jump and returns a
+`JumpTableResult` saying whether it could, so a body is refused for a named
+reason rather than silently skipped.
+
+`elf_arm64.h` is the aarch64 instruction layer. The part worth knowing at the
+API level is `classify_indirect`, which decides whether a `br` can be moved by
+walking back to whatever defined its register:
+
+```cpp
+enum class IndirectKind { Unknown, FromMemory, BaseInBody };
+IndirectKind classify_indirect(csh cs, const cs_insn* insn, size_t n, size_t idx,
+                               uint64_t lo, uint64_t hi);
+```
+
+`FromMemory` reads a run-time pointer, which moving cannot disturb.
+`BaseInBody` takes its base from an `adr` naming a byte inside the same body,
+so base and cases move together. Anything else is `Unknown` and refused.
+
 ## Namespace `FuncToRVA`
 
 **Header:** `func2rva/func2rva.h`
