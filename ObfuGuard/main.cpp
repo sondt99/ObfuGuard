@@ -172,7 +172,8 @@ std::string build_output_path(const std::string& input_path, const std::string& 
 [[nodiscard]] bool refuse_elf32(const std::string& path) {
     if (ObfuGuard::sniff_elf(path) != ObfuGuard::ElfKind::Elf32) return false;
     std::cerr << "This is a 32-bit ELF image, not a PE.\n"
-                 "  Both ELF engines are x86-64 only, so nothing here can take it.\n"
+                 "  Both ELF engines read x86-64 and aarch64, and both are 64-bit, "
+                 "so nothing here can take it.\n"
                  "  Android armeabi-v7a and x86 libraries, and 32-bit Linux binaries, "
                  "all land here.\n";
     return true;

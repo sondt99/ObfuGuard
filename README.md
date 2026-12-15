@@ -66,7 +66,7 @@ vcpkg install capstone:x64-windows keystone:x64-windows lief:x64-windows asmjit:
 
 ```bash
 # Linux
-./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86]' keystone lief asmjit zydis
+./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm64]' keystone lief asmjit zydis
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
 cmake --build build -j"$(nproc)"
