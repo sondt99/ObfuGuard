@@ -204,23 +204,30 @@ std::string build_output_path(const std::string& input_path, const std::string& 
 [[nodiscard]] int run_arm64_cff(const std::string& path) {
     const std::string out = build_output_path(path, "_cff");
     const ObfuGuard::ElfArm64CffReport r = ObfuGuard::elf_arm64_flatten(path, out, {});
+    // Written once and used for both outcomes: a run that flattened most of a
+    // library is exactly when someone wants to know what happened to the
+    // rest, and printing it only on total failure hides it precisely then.
+    const auto why = [&](std::ostream& o) {
+        o << "  left alone: " << r.rejected_handler << " with an exception handler, "
+          << r.rejected_scratch << " using x16 or x17 themselves, "
+          << r.rejected_indirect << " reached through an indirect jump, "
+          << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+          << r.rejected_prologue_branch << " branching out of the prologue, "
+          << r.rejected_blocks << " with too few blocks, "
+          << r.rejected_interior_entry << " entered below the top, "
+          << r.rejected_inner_reference << " naming their own bytes, "
+          << r.rejected_literal_pool << " holding data among the instructions, "
+          << r.rejected_reach << " with a reference that could not reach, "
+          << r.rejected_shape << " of a shape this does not emit.\n";
+    };
     if (r.flattened == 0) {
         std::cerr << "No function could be flattened"
                   << (r.error.empty() ? "" : ": " + r.error) << "\n";
-        std::cerr << "  left alone: " << r.rejected_handler << " with an exception handler, "
-                  << r.rejected_scratch << " using x16 or x17 themselves, "
-                  << r.rejected_indirect << " reached through an indirect jump, "
-                  << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
-                  << r.rejected_prologue_branch << " branching out of the prologue, "
-                  << r.rejected_blocks << " with too few blocks, "
-                  << r.rejected_interior_entry << " entered below the top, "
-                  << r.rejected_inner_reference << " naming their own bytes, "
-                  << r.rejected_literal_pool << " holding data among the instructions, "
-                  << r.rejected_reach << " with a reference that could not reach, "
-                  << r.rejected_shape << " of a shape this does not emit.\n";
+        why(std::cerr);
         return 1;
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    if (r.eligible > r.flattened || r.rejected_scratch || r.rejected_handler) why(std::cout);
     std::cout << "Wrote " << out << "\n";
     return 0;
 }
