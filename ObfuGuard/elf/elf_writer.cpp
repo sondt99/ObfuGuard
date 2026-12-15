@@ -36,7 +36,7 @@ constexpr uint32_t PT_LOAD = 1;
 constexpr uint32_t PT_NOTE = 4;
 constexpr uint32_t PT_GNU_EH_FRAME = 0x6474E550;
 constexpr uint32_t PF_X = 1, PF_R = 4;
-constexpr uint32_t SHT_PROGBITS = 1, SHT_NOBITS = 8;
+constexpr uint32_t SHT_PROGBITS = 1, SHT_NOBITS = 8, SHT_RELA = 4;
 constexpr uint64_t SHF_ALLOC = 0x2, SHF_EXEC = 0x4;
 constexpr uint64_t PAGE = 0x1000;
 
@@ -75,6 +75,7 @@ bool ElfWriter::parse() {
         return false;
     }
     entry_ = eh.entry;
+    machine_ = eh.machine;
     shstrndx_ = eh.shstrndx;
 
     if (eh.phoff == 0 || eh.phnum == 0) { error_ = "no program headers"; return false; }
@@ -323,6 +324,30 @@ bool ElfWriter::save(const std::string& path) {
     if (!o) { error_ = "cannot write " + path; return false; }
     o.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
     return o.good();
+}
+
+bool ElfWriter::relative_pointer_inside(uint64_t lo, uint64_t hi) const {
+    // The one relocation that stores a plain address with no symbol: the
+    // loader adds the load bias to the addend and writes it down. Every other
+    // kind names a symbol, and a symbol names a function's start.
+    constexpr uint32_t R_X86_64_RELATIVE = 8;
+    constexpr uint32_t R_AARCH64_RELATIVE = 1027;
+    const uint32_t want = (machine_ == 0xB7) ? R_AARCH64_RELATIVE : R_X86_64_RELATIVE;
+
+    struct Rela { uint64_t offset, info, addend; };
+    for (const SectionRec& s : sections_) {
+        if (s.type != SHT_RELA || s.entsize != sizeof(Rela) || s.nobits()) continue;
+        if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
+        const std::size_t count = static_cast<std::size_t>(s.size / sizeof(Rela));
+        for (std::size_t i = 0; i < count; ++i) {
+            Rela r{};
+            std::memcpy(&r, data_.data() + s.offset + i * sizeof(Rela), sizeof(Rela));
+            if (static_cast<uint32_t>(r.info & 0xFFFFFFFFu) != want) continue;
+            // Strictly inside: the first byte is the function itself.
+            if (r.addend > lo && r.addend < hi) return true;
+        }
+    }
+    return false;
 }
 
 } // namespace ObfuGuard

@@ -246,6 +246,81 @@ int main(int argc, char** argv) {
 """
 
 
+# A switch whose table holds offsets from THE TABLE rather than from a byte
+# inside the function. Moving the body leaves the table where it was while
+# every case moves with the code, so the sum names the wrong instruction.
+#
+# Neither gcc nor clang emits this shape on aarch64 -- both pick a base
+# inside the function, which is why moving their switches is safe and why
+# this one has to be written by hand. Without it the engine could trust every
+# indirect branch and no test here would notice: forging exactly that passes
+# the whole suite, because an engine that leaves the original bytes in place
+# makes even a stale table land on code that still works. What it does not
+# leave behind is the FDE, so the landing site is no longer described to any
+# unwinder. That is the damage, and refusing is what prevents it.
+DANGEROUS_ASM = """
+    .arch armv8-a
+    .text
+    .globl  pick
+    .type   pick, %function
+pick:
+    .cfi_startproc
+    cmp     w0, #3
+    b.hi    .Ldef
+    adrp    x1, .Ltab
+    add     x1, x1, :lo12:.Ltab
+    ldrsw   x2, [x1, w0, uxtw #2]
+    adrp    x1, .Ltab
+    add     x1, x1, :lo12:.Ltab
+    add     x1, x1, x2
+    br      x1
+.Lc0:
+    mov     w0, #10
+    nop
+    nop
+    ret
+.Lc1:
+    mov     w0, #20
+    nop
+    nop
+    ret
+.Lc2:
+    mov     w0, #30
+    nop
+    nop
+    ret
+.Lc3:
+    mov     w0, #40
+    nop
+    nop
+    ret
+.Ldef:
+    mov     w0, #99
+    ret
+    .cfi_endproc
+    .size   pick, .-pick
+
+    .section .rodata
+    .align  2
+.Ltab:
+    .word   .Lc0 - .Ltab
+    .word   .Lc1 - .Ltab
+    .word   .Lc2 - .Ltab
+    .word   .Lc3 - .Ltab
+"""
+
+DANGEROUS_DRIVER = """
+#include <stdio.h>
+int pick(int);
+int main(void) {
+    int t = 0;
+    for (int i = -1; i <= 4; ++i) { int v = pick(i); printf("%d -> %d\\n", i, v); t += v; }
+    printf("t %d\\n", t);
+    return t % 7;
+}
+"""
+
+
 def tool_for(name: str) -> str | None:
     return shutil.which(name)
 
@@ -476,6 +551,47 @@ def main() -> int:
                 else:
                     print(f"  {name:<10} ok    refused, and said why")
                     checked += 1
+
+        # The indirect branch an engine must not trust. Both engines have to
+        # leave this one alone, and say that an indirect branch is why.
+        (d / "bad.S").write_text(DANGEROUS_ASM)
+        (d / "baddrv.c").write_text(DANGEROUS_DRIVER)
+        bad = d / "bad"
+        if subprocess.run([cc, "-O2", "-o", str(bad), str(d / "baddrv.c"), str(d / "bad.S")],
+                          capture_output=True).returncode == 0:
+            before = run([qemu, "-L", args.sysroot, str(bad)])
+            for menu, suffix, _ in ENGINES:
+                name = f"unsafe br {suffix.lstrip('_')[0]}"
+                out = bad.with_name(bad.name + suffix)
+                if out.exists():
+                    out.unlink()
+                proc = subprocess.run([str(args.tool)], input=f"{menu}\n{bad}\n",
+                                      capture_output=True, text=True, timeout=900,
+                                      cwd=str(args.tool.parent))
+                log = proc.stdout + proc.stderr
+                refused = re.search(r"(\d+) (?:with an indirect branch|"
+                                    r"reached through an indirect jump)", log)
+                if not refused or int(refused.group(1)) < 1:
+                    print(f"  {name:<10} FAIL  the engine did not refuse a single "
+                          f"indirect branch in a program written to need refusing")
+                    failures += 1
+                    continue
+                # Refusing is not enough on its own: it has to still work.
+                if out.is_file():
+                    out.chmod(0o755)
+                    after = run([qemu, "-L", args.sysroot, str(out)])
+                    if before is None or after is None or \
+                            after.returncode != before.returncode or \
+                            after.stdout != before.stdout:
+                        print(f"  {name:<10} FAIL  refused the branch and broke the "
+                              f"program anyway")
+                        failures += 1
+                        continue
+                checked += 1
+                print(f"  {name:<10} ok    left {refused.group(1)} alone, "
+                      f"and the rest still runs")
+        else:
+            print("  unsafe br  skip  this toolchain would not assemble it")
 
     if not checked:
         print("nothing could be built - the test did not run")

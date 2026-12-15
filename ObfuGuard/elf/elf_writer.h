@@ -86,6 +86,28 @@ public:
     // is worse than refusing, because the output looks described and is not.
     bool retarget_eh_frame_hdr(uint64_t vaddr);
 
+    // True when a relative relocation stores a pointer strictly INSIDE
+    // [lo, hi) rather than at its first byte.
+    //
+    // A pointer at a function's start is ordinary: a vtable slot, a static
+    // initialiser list, an address taken with &f. 3209 of them across seven
+    // real aarch64 libraries. A pointer into the MIDDLE of a function is a
+    // different thing -- a table of label addresses, which is what a C
+    // computed goto compiles to, read back with a load and entered with a br.
+    //
+    // Flattening such a function lays its blocks out in a new order while the
+    // table goes on naming the old addresses, so it has to be refused. None
+    // of those seven libraries holds one, which is why this is insurance
+    // rather than a measured cost.
+    //
+    // What it does not see: the same table in a program that is not position
+    // independent, where the addresses are written into the file and no
+    // relocation describes them. Finding those would mean reading the table,
+    // which means knowing which bytes are one -- the problem this avoids by
+    // asking the loader's own record instead. A shared library, which is what
+    // this engine is aimed at, always has that record.
+    [[nodiscard]] bool relative_pointer_inside(uint64_t lo, uint64_t hi) const;
+
     // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any
     // work is done rather than after.
     [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }
@@ -134,6 +156,7 @@ private:
     // 16 KB pages cannot map a segment that is only 4 KB congruent.
     uint64_t load_align_ = 0;
     bool has_eh_frame_hdr_ = false;
+    uint16_t machine_ = 0;
     std::size_t primary_ = kNoSection;
     uint64_t shstrndx_ = 0;
     uint64_t new_eh_frame_hdr_ = 0;
