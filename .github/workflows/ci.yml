@@ -38,6 +38,17 @@ jobs:
       - name: Byte-compile every harness script
         run: python -m compileall -q binary_test benchmark
 
+      - name: The aarch64 survey must read aarch64 correctly
+        # survey_aarch64.py writes nothing and builds nothing: it counts what
+        # an aarch64 engine would face, so the decision to write one is made on
+        # numbers. Its one real failure mode is reading an operand wrongly,
+        # which yields a plausible wrong number instead of a crash -- tbz and
+        # tbnz carry a bit position before the label, and taking the first
+        # immediate overstated the work threefold until it was caught. This
+        # checks ten assembled instructions against known answers, and needs
+        # neither a build nor an aarch64 toolchain.
+        run: python binary_test/survey_aarch64.py --self-test
+
       - name: Self-test the structural verifier
         # verify_pe.py is the regression gate for the two failure modes that
         # match_check.py cannot see. A gate that has quietly stopped detecting
@@ -201,17 +212,6 @@ jobs:
         # not load at all. This builds libraries instead of programs, dlopens
         # them, and calls every export over its whole input range.
         run: python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard
-        shell: bash
-
-      - name: The aarch64 survey must read aarch64 correctly
-        # survey_aarch64.py writes nothing and builds nothing: it counts what
-        # an aarch64 engine would face, so that the decision to write one is
-        # made on numbers. Its one real failure mode is reading an operand
-        # wrongly, which yields a plausible wrong number instead of a crash --
-        # tbz and tbnz carry a bit position before the label. This checks ten
-        # assembled instructions against known answers, and needs no aarch64
-        # toolchain to do it.
-        run: python3 binary_test/survey_aarch64.py --self-test
         shell: bash
 
       - name: OBFUGUARD_SEED must pin the output
