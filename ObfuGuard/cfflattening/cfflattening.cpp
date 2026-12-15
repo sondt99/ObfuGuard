@@ -455,7 +455,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		// leaving RSP permanently 8 bytes low for the rest of the function.
 		if (func->instructions.size() <= dispatcher_size)
 			continue;
-		auto last_inst = std::find_if(func->instructions.begin() + dispatcher_size,
+		auto last_inst = std::find_if(func->instructions.begin() + static_cast<std::ptrdiff_t>(dispatcher_size),
 			func->instructions.end(),
 			[&](const obfuscatecff::instruction_t& inst) {
 				return inst.inst_id == last_orig.inst_id;
@@ -480,26 +480,26 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 				auto fallthrough_transition = create_dispatcher_transition(next_block_iter->block_id);
 				last_inst = func->instructions.insert(last_inst + 1,
 					fallthrough_transition.begin(), fallthrough_transition.end());
-				last_inst += fallthrough_transition.size() - 1;
+				last_inst += static_cast<std::ptrdiff_t>(fallthrough_transition.size()) - 1;
 
 				auto branch_transition = create_dispatcher_transition(dst_block_iter->block_id);
 				last_inst = func->instructions.insert(last_inst + 1,
 					branch_transition.begin(), branch_transition.end());
-				last_inst += branch_transition.size() - 1;
+				last_inst += static_cast<std::ptrdiff_t>(branch_transition.size()) - 1;
 
-				auto conditional_inst = last_inst - (fallthrough_transition.size() + branch_transition.size());
+				auto conditional_inst = last_inst - static_cast<std::ptrdiff_t>(fallthrough_transition.size() + branch_transition.size());
 				conditional_inst->relative.target_inst_id =
-					(last_inst - branch_transition.size() + 1)->inst_id;
+					(last_inst - static_cast<std::ptrdiff_t>(branch_transition.size()) + 1)->inst_id;
 			}
 			else {
 				// No fall-through: only branch transition; rewrite jcc to always go via dispatcher
 				auto branch_transition = create_dispatcher_transition(dst_block_iter->block_id);
 				last_inst = func->instructions.insert(last_inst + 1,
 					branch_transition.begin(), branch_transition.end());
-				last_inst += branch_transition.size() - 1;
-				auto conditional_inst = last_inst - branch_transition.size();
+				last_inst += static_cast<std::ptrdiff_t>(branch_transition.size()) - 1;
+				auto conditional_inst = last_inst - static_cast<std::ptrdiff_t>(branch_transition.size());
 				conditional_inst->relative.target_inst_id =
-					(last_inst - branch_transition.size() + 1)->inst_id;
+					(last_inst - static_cast<std::ptrdiff_t>(branch_transition.size()) + 1)->inst_id;
 			}
 		}
 		// Unconditional JMP: single target via dispatcher

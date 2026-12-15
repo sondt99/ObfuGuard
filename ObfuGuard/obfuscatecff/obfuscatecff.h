@@ -89,7 +89,7 @@ public:
 
         void load_relative_info(); // Get relative jump information from Zydis instruction
         void load(int funcid, const std::vector<uint8_t>& raw_data); // Load from raw bytes
-        void load(int funcid, ZydisDisassembledInstruction zyinstruction, uint64_t runtime_address);
+        void load(int funcid, ZydisDisassembledInstruction zyinstruction, uint64_t address);
         void reload();
         void print();
     };
@@ -102,8 +102,8 @@ public:
         uint32_t offset;
         uint32_t size;
 
-        function_t(int func_id, const std::string& name, uint32_t offset, uint32_t size)
-            : func_id(func_id), name(name), offset(offset), size(size) {
+        function_t(int id, const std::string& fn_name, uint32_t fn_offset, uint32_t fn_size)
+            : func_id(id), name(fn_name), offset(fn_offset), size(fn_size) {
         };
 
         bool cff_flattening = true;   // requested
@@ -150,7 +150,7 @@ private:
     void compile(PIMAGE_SECTION_HEADER new_section);
 
     // Reverse translate generated machine code to instruction_t for further processing
-    std::vector<instruction_t> instructions_from_jit(uint8_t* code, uint32_t size);
+    std::vector<instruction_t> instructions_from_jit(uint8_t* jit_code, uint32_t jit_size);
 
     // Apply control flow flattening technique to a function
     bool apply_control_flow_flattening(std::vector<obfuscatecff::function_t>::iterator& func_iter);
@@ -165,9 +165,9 @@ private:
 #endif
 
 public:
-    obfuscatecff(pe64* pe);
+    obfuscatecff(pe64* pe_image);
 
-    void create_functions(const std::vector<pdbparser::sym_func>& functions);
+    void create_functions(const std::vector<pdbparser::sym_func>& syms);
 
     void run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point);
 

@@ -185,12 +185,12 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
                 return false; 
             }
             if (choice > 0 && static_cast<size_t>(choice) <= resolved_functions_list_.size()) {
-                out_rva = resolved_functions_list_[choice - 1].rva;
+                out_rva = resolved_functions_list_[static_cast<size_t>(choice - 1)].rva;
                
-                if (out_rva == 0 && !has_text_section_for_reference_ && resolved_functions_list_[choice - 1].pdb_offset != 0) {
+                if (out_rva == 0 && !has_text_section_for_reference_ && resolved_functions_list_[static_cast<size_t>(choice - 1)].pdb_offset != 0) {
                     std::cout << "Warning: Selected function has RVA 0, possibly because '.text' section was not found. Be cautious." << std::endl;
                 }
-                std::cout << "Selected: " << resolved_functions_list_[choice - 1].name
+                std::cout << "Selected: " << resolved_functions_list_[static_cast<size_t>(choice - 1)].name
                     << " (RVA: 0x" << std::hex << out_rva << std::dec << ")" << std::endl;
                 return true; 
             }
@@ -283,13 +283,13 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
             std::sort(choices.begin(), choices.end());
             choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
 
-            // Validate all choices and collect results
+            // Every entry was range-checked as it was parsed, so indexing is safe here.
             out_rvas.clear();
             out_names.clear();
 
             std::cout << "\nSelected functions:" << std::endl;
             for (int choice : choices) {
-                const auto& func_info = resolved_functions_list_[choice - 1];
+                const auto& func_info = resolved_functions_list_[static_cast<size_t>(choice - 1)];
                 out_rvas.push_back(func_info.rva);
                 out_names.push_back(func_info.name);
 

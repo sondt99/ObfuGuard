@@ -205,7 +205,7 @@ $env:OBFUGUARD_EXE = "D:\path\to\ObfuGuard.exe"
 | Symptom | Fix |
 |---------|-----|
 | Missing headers (Zydis, LIEF, …) | Install all five packages with `:x64-windows`; re-run `vcpkg integrate install` |
-| Unresolved external symbols | Match **x64** platform to vcpkg triplet; rebuild Release|x64 |
+| Unresolved external symbols | Match **x64** platform to vcpkg triplet; rebuild `Release\|x64` |
 | Missing DLL at run time | Copy vcpkg app-local DLLs next to `ObfuGuard.exe` |
 | PDB not found | Ensure `name.pdb` exists; rebuild target with `/Zi` |
 

@@ -36,4 +36,15 @@ inline void store_le(void* dst, T value) noexcept {
     std::memcpy(dst, &value, sizeof(T));
 }
 
+// A relative displacement is signed; the address it adjusts is not. Adding a
+// negative displacement has to walk backwards, which is modular arithmetic on
+// the unsigned value -- well defined, intended, and invisible unless it is
+// written down. Sign-extend first, then reinterpret: narrowing the address or
+// widening the displacement the other way round would both lose the sign.
+template <typename T>
+[[nodiscard]] constexpr uint64_t as_offset(T displacement) noexcept {
+    static_assert(std::is_integral_v<T>, "as_offset needs an integral displacement");
+    return static_cast<uint64_t>(static_cast<int64_t>(displacement));
+}
+
 }  // namespace ObfuGuard

@@ -22,7 +22,7 @@ ObfuGuard/
 │   │   ├── pdata_builder.*         # rebuilds the exception directory, both PE engines
 │   │   ├── frame_slot.*            # can CFF borrow 16 bytes of the function's own frame?
 │   │   ├── rng.*                   # one seeded stream per decision (OBFUGUARD_SEED)
-│   │   └── byte_access.h           # bounds-checked reads out of a mapped image
+│   │   └── byte_access.h           # unaligned load/store + signed-displacement arithmetic
 │   ├── pe/                         # pe64: VA-mapped PE, create_section, save
 │   ├── elf/                        # The ELF half: four engines, two architectures
 │   │   ├── elf_index.*             # ELF64 sniff, e_machine, .eh_frame/FDE index
