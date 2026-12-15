@@ -45,7 +45,6 @@ struct Elf64Section {
 #pragma pack(pop)
 
 constexpr uint16_t ET_DYN = 3;
-constexpr uint16_t EM_X86_64 = 62;
 
 // DW_EH_PE pointer encodings, the subset GCC and clang actually emit.
 constexpr uint8_t DW_EH_PE_omit    = 0xFF;
@@ -171,7 +170,11 @@ ElfIndex::ElfIndex(const std::string& path) {
         error_ = "not an ELF64 image";
         return;
     }
-    if (eh.machine != EM_X86_64) { error_ = "not x86-64"; return; }
+    // The machine is recorded, not judged. Nothing below this line reads
+    // instructions: .eh_frame describes where functions begin and end and how
+    // to unwind out of them, in a form that is the same on every machine. The
+    // engines ask what machine it is and refuse what they cannot write.
+    machine_ = eh.machine;
     pie_ = (eh.type == ET_DYN);
     entry_ = eh.entry;
 

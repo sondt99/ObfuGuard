@@ -5,12 +5,12 @@
 
 #include "elf_index.h"
 #include "elf_jumptable.h"
+#include "elf_unwind.h"
 #include "elf_writer.h"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <map>
 
 #include <capstone/capstone.h>
 
@@ -213,8 +213,24 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
 
     ElfIndex idx(in_path);
     if (!idx.ok()) { rep.error = idx.error(); return rep; }
+    if (idx.machine() != EM_X86_64) {
+        rep.error = "this engine reads x86-64, and this image is not x86-64";
+        return rep;
+    }
     ElfWriter w(in_path);
     if (!w.ok()) { rep.error = w.error(); return rep; }
+
+    // Asked first, because everything below is wasted without it. The
+    // unwinder reaches the search table through PT_GNU_EH_FRAME and nothing
+    // else, so an image with no such segment cannot be given a description
+    // for code that has moved -- a statically linked program is the case
+    // that matters, and it finds .eh_frame through linker symbols instead.
+    if (!w.has_eh_frame_hdr()) {
+        rep.error = "this image has no PT_GNU_EH_FRAME, so a rebuilt unwind table "
+                    "would be read by nothing: statically linked programs find "
+                    ".eh_frame through linker symbols instead";
+        return rep;
+    }
 
     csh cs = 0;
     if (cs_open(CS_ARCH_X86, CS_MODE_64, &cs) != CS_ERR_OK) {
@@ -326,91 +342,33 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
     }
     w.add_section(".0junk", region, /*executable=*/true);
 
-    // Then the unwind description, which has to name its own address too.
-    const uint64_t eh_va = w.next_section_vaddr(16);
-    std::vector<uint8_t> eh;
-    std::map<uint64_t, uint64_t> cie_at;        // original CIE vaddr -> offset in eh
-    for (const Move& m : moves) {
-        if (cie_at.count(m.fde->cie_vaddr)) continue;
-        std::vector<uint8_t> cie = w.read(m.fde->cie_vaddr, m.fde->cie_bytes);
-        if (cie.size() != m.fde->cie_bytes) continue;
-        const uint64_t off = eh.size();
-        if (m.fde->cie_has_personality && m.fde->personality_at) {
-            // Same address, new bytes: the pointer is relative to where it
-            // sits, and it has just moved.
-            const int64_t rel = static_cast<int64_t>(m.fde->personality_addr) -
-                                static_cast<int64_t>(eh_va + off + m.fde->personality_at);
-            if (!fits_i32(rel)) continue;
-            put32(cie, m.fde->personality_at, static_cast<int32_t>(rel));
-        }
-        cie_at[m.fde->cie_vaddr] = off;
-        eh.insert(eh.end(), cie.begin(), cie.end());
+    std::vector<MovedBody> described;
+    described.reserve(moves.size());
+    for (const Move& m : moves) described.push_back({m.fde, m.new_va});
+    if (!rebuild_unwind(w, idx, described)) {
+        rep.error = "the unwind description could not be rebuilt";
+        return rep;
     }
-
-    struct TableEntry { int64_t pc; int64_t fde; };
-    std::vector<TableEntry> table;
-    for (const Move& m : moves) {
-        auto it = cie_at.find(m.fde->cie_vaddr);
-        if (it == cie_at.end()) continue;
-        std::vector<uint8_t> fde = w.read(m.fde->fde_vaddr, m.fde->fde_bytes);
-        if (fde.size() != m.fde->fde_bytes) continue;
-        const uint64_t off = eh.size();
-        // The CIE pointer is how far back the CIE sits from the field itself.
-        put32(fde, 4, static_cast<int32_t>((off + 4) - it->second));
-        // initial_location is pcrel: the distance from the field to the body.
-        const int64_t rel = static_cast<int64_t>(m.new_va) -
-                            static_cast<int64_t>(eh_va + off + m.fde->initial_loc_at);
-        if (!fits_i32(rel)) continue;
-        put32(fde, m.fde->initial_loc_at, static_cast<int32_t>(rel));
-        if (m.fde->lsda_at && m.fde->lsda_addr) {
-            // The LSDA stays where it is -- its call-site table is written in
-            // offsets from the function's start and does not care that the
-            // function moved -- but the pointer to it is pcrel and does.
-            const int64_t lrel = static_cast<int64_t>(m.fde->lsda_addr) -
-                                 static_cast<int64_t>(eh_va + off + m.fde->lsda_at);
-            if (!fits_i32(lrel)) continue;
-            put32(fde, m.fde->lsda_at, static_cast<int32_t>(lrel));
-        }
-        eh.insert(eh.end(), fde.begin(), fde.end());
-        table.push_back({static_cast<int64_t>(m.new_va), static_cast<int64_t>(eh_va + off)});
-    }
-    w.add_section(".0ehfrm", eh, /*executable=*/false);
-
-    // Every body the image already described stays described: the old FDE now
-    // covers the trampoline, which is correct, and the table must still carry
-    // it or the unwinder loses those functions entirely.
-    for (const FdeEntry& e : idx.entries())
-        table.push_back({static_cast<int64_t>(e.start), static_cast<int64_t>(e.fde_vaddr)});
-    std::sort(table.begin(), table.end(),
-              [](const TableEntry& a, const TableEntry& b) { return a.pc < b.pc; });
-
-    const uint64_t hdr_va = w.next_section_vaddr(16);
-    std::vector<uint8_t> hdr;
-    hdr.push_back(1);                       // version
-    hdr.push_back(DW_EH_PE_pcrel_sdata4);   // eh_frame_ptr encoding
-    hdr.push_back(0x03);                    // fde_count: udata4
-    hdr.push_back(0x3B);                    // table: datarel | sdata4
-    hdr.resize(hdr.size() + 4);
-    put32(hdr, 4, static_cast<int32_t>(static_cast<int64_t>(eh_va) -
-                                       static_cast<int64_t>(hdr_va + 4)));
-    hdr.resize(hdr.size() + 4);
-    const uint32_t count = static_cast<uint32_t>(table.size());
-    std::memcpy(hdr.data() + 8, &count, 4);
-    for (const TableEntry& t : table) {
-        const int64_t pc = t.pc - static_cast<int64_t>(hdr_va);
-        const int64_t fd = t.fde - static_cast<int64_t>(hdr_va);
-        if (!fits_i32(pc) || !fits_i32(fd)) continue;
-        const std::size_t at = hdr.size();
-        hdr.resize(at + 8);
-        put32(hdr, at, static_cast<int32_t>(pc));
-        put32(hdr, at + 4, static_cast<int32_t>(fd));
-    }
-    w.add_section(".0ehhdr", hdr, /*executable=*/false);
-    w.retarget_eh_frame_hdr(hdr_va);
 
     // Only now the trampolines, so a failure above leaves the image whole.
+    //
+    // Only the five bytes the jump occupies are overwritten. Filling the rest
+    // of the body with int3 is what this used to do, and it is wrong: an
+    // FDE's range is not a promise that it holds one function, and
+    // has_inner_entry can only see the functions that have an FDE of their
+    // own. In a static glibc binary, the FDE at 0x4637f9 runs 25 bytes and
+    // _dl_tlsdesc_undefweak sits at 0x463800 inside it with no FDE -- so the
+    // fill erased a function the TLS descriptor machinery calls through a
+    // pointer. It survived the behavioural corpus because that path is only
+    // taken for an undefined weak TLS symbol, which none of those programs
+    // has. The same shape, on aarch64, erases __wrap_main out of _start.
+    //
+    // Leaving the tail alone costs nothing that matters: those bytes are
+    // unreachable when the FDE really did describe one function, and still
+    // correct when it did not.
     for (const Move& m : moves) {
-        std::vector<uint8_t> tramp(static_cast<std::size_t>(m.fde->size), 0xCC);
+        if (m.fde->size < 5) continue;
+        std::vector<uint8_t> tramp(5, 0);
         tramp[0] = 0xE9;
         const int64_t rel = static_cast<int64_t>(m.new_va) -
                             (static_cast<int64_t>(m.fde->start) + 5);

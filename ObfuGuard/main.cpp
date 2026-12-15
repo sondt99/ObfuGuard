@@ -21,6 +21,7 @@
 #include "pe/pe.h"
 #include "pdbparser/pdbparser.h"
 #include "obfuscatecff/obfuscatecff.h"
+#include "elf/elf_arm64_junk.h"
 #include "elf/elf_index.h"
 #include "elf/elf_junk.h"
 #include "elf/elf_cff.h"
@@ -195,6 +196,34 @@ std::string build_output_path(const std::string& input_path, const std::string& 
     if (r.tables_rebuilt)
         std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
                   << r.table_entries << " case(s), each case entering the dispatcher.\n";
+    std::cout << "Wrote " << out << "\n";
+    return 0;
+}
+
+[[nodiscard]] int run_arm64_junk(const std::string& path) {
+    const std::string out = build_output_path(path, "_junk");
+    const ObfuGuard::ElfArm64JunkReport r =
+        ObfuGuard::elf_arm64_inject_junk(path, out, ObfuGuard::ElfArm64JunkOptions{});
+    if (!r.error.empty()) {
+        std::cerr << "aarch64 junk injection failed: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << "Relocated " << r.moved << " of " << r.eligible << " eligible body/bodies.\n";
+    const std::size_t refused = r.rejected_handler + r.rejected_encoding + r.rejected_size +
+                                r.rejected_not_code + r.rejected_interior_entry +
+                                r.rejected_literal_pool + r.rejected_indirect +
+                                r.rejected_reach;
+    if (refused) {
+        std::cout << "Left alone (" << refused << "): "
+                  << r.rejected_handler << " with a personality routine, "
+                  << r.rejected_indirect << " with an indirect branch, "
+                  << r.rejected_reach << " with a reference that could not reach, "
+                  << r.rejected_literal_pool << " holding data among the instructions, "
+                  << r.rejected_not_code << " outside the program's own code section, "
+                  << r.rejected_interior_entry << " entered below the top, "
+                  << r.rejected_encoding << " described in a form this cannot re-point, "
+                  << r.rejected_size << " too small or overlapping.\n";
+    }
     std::cout << "Wrote " << out << "\n";
     return 0;
 }
@@ -423,7 +452,12 @@ int mode_trampoline_junkcode() {
         // or the other.
         std::string probe;
         if (!get_file_input("Enter input PE or ELF file path: ", probe)) return 1;
-        if (ObfuGuard::looks_like_elf64(probe)) return run_elf_junk(probe);
+        if (ObfuGuard::looks_like_elf64(probe)) {
+            ObfuGuard::ElfIndex probe_idx(probe);
+            if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_AARCH64)
+                return run_arm64_junk(probe);
+            return run_elf_junk(probe);
+        }
         if (refuse_elf32(probe)) return 1;
         input_pe_path = probe;
         if (!detect_pe_architecture(input_pe_path, is_64_bit)) {

@@ -143,8 +143,25 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
     ElfIndex idx(in_path);
     if (!idx.ok()) { rep.error = idx.error(); return rep; }
+    if (idx.machine() != EM_X86_64) {
+        rep.error = "flattening emits x86-64 instructions, and this image is not "
+                    "x86-64; the junk/trampoline engine is the one that reads aarch64";
+        return rep;
+    }
     ElfWriter w(in_path);
     if (!w.ok()) { rep.error = w.error(); return rep; }
+
+    // The unwinder reaches the search table through PT_GNU_EH_FRAME and
+    // nothing else, so an image with no such segment cannot be given a
+    // description for code that has moved. A statically linked program is
+    // the case that matters: it has none, and finds .eh_frame through
+    // linker symbols instead.
+    if (!w.has_eh_frame_hdr()) {
+        rep.error = "this image has no PT_GNU_EH_FRAME, so a rebuilt unwind table "
+                    "would be read by nothing: statically linked programs find "
+                    ".eh_frame through linker symbols instead";
+        return rep;
+    }
 
     csh cs = 0;
     if (cs_open(CS_ARCH_X86, CS_MODE_64, &cs) != CS_ERR_OK) {
@@ -680,10 +697,21 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         put32(hdr, at + 4, static_cast<int32_t>(t.fde - static_cast<int64_t>(hdr_va)));
     }
     w.add_section(".0ehhdr", hdr, /*executable=*/false);
-    w.retarget_eh_frame_hdr(hdr_va);
+    if (!w.retarget_eh_frame_hdr(hdr_va)) {
+        rep.error = "the rebuilt unwind table could not be pointed at";
+        return rep;
+    }
 
+    // Only the five bytes the jump occupies are overwritten. Filling the rest
+    // of the body used to seem free, because an FDE's range was taken to hold
+    // one function -- it does not. In a static glibc binary the FDE at
+    // 0x4637f9 covers _dl_tlsdesc_undefweak at 0x463800, which has no FDE of
+    // its own, so nothing here can see it and the fill erased a function the
+    // TLS machinery calls through a pointer. The tail is unreachable when the
+    // FDE really did describe one function, and still correct when it did not.
     for (const Flat& m : done) {
-        std::vector<uint8_t> tramp(static_cast<std::size_t>(m.fde->size), 0xCC);
+        if (m.fde->size < 5) continue;
+        std::vector<uint8_t> tramp(5, 0);
         tramp[0] = 0xE9;
         const int64_t rel = static_cast<int64_t>(m.new_va) -
                             (static_cast<int64_t>(m.fde->start) + 5);

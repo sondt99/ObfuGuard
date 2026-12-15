@@ -71,12 +71,19 @@ struct FdeEntry {
     CfiClass cls = CfiClass::Malformed;
 };
 
+// e_machine values the engines are written against. An image of any other
+// machine is read anyway -- .eh_frame says nothing about the instruction set
+// -- and refused by whichever engine was asked for it.
+inline constexpr uint16_t EM_X86_64 = 62;
+inline constexpr uint16_t EM_AARCH64 = 183;
+
 // Everything the engines need to know about one ELF64 image, read-only.
 class ElfIndex {
 public:
     explicit ElfIndex(const std::string& path);
 
     [[nodiscard]] bool ok() const noexcept { return ok_; }
+    [[nodiscard]] uint16_t machine() const noexcept { return machine_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
     [[nodiscard]] bool is_pie() const noexcept { return pie_; }
     [[nodiscard]] uint64_t entry() const noexcept { return entry_; }
@@ -95,6 +102,7 @@ public:
 private:
     bool ok_ = false;
     bool pie_ = false;
+    uint16_t machine_ = 0;
     uint64_t entry_ = 0;
     std::string error_;
     std::vector<FdeEntry> fdes_;

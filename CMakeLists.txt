@@ -48,6 +48,9 @@ set(OBFUGUARD_SOURCES
     ObfuGuard/elf/elf_index.cpp
     ObfuGuard/elf/elf_writer.cpp
     ObfuGuard/elf/elf_jumptable.cpp
+    ObfuGuard/elf/elf_unwind.cpp
+    ObfuGuard/elf/elf_arm64.cpp
+    ObfuGuard/elf/elf_arm64_junk.cpp
     ObfuGuard/elf/elf_junk.cpp
     ObfuGuard/elf/elf_cff.cpp
 )
