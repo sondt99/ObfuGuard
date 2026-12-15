@@ -98,7 +98,10 @@ accepts functions that need no unwind data at all.
 
 - Not a packer or crypter  
 - Not a virtualization / VM-protect engine  
-- Not a cross-platform ELF/Mach-O tool  
+- Not an any-architecture tool: both formats are x86-64 only. An ELF32 image
+  is named and refused, and so is an ELF64 one for another machine — an
+  Android `arm64-v8a` or `armeabi-v7a` library gets no further than that  
+- Not a Mach-O tool  
 - Not a guarantee against skilled reverse engineers  
 
 Always validate outputs with your own functional tests (see [testing.md](testing.md)).

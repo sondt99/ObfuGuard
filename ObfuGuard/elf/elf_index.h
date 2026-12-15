@@ -100,9 +100,20 @@ private:
     std::vector<FdeEntry> fdes_;
 };
 
-// Reads the first bytes of a file and says whether it is an ELF64 image. Used
-// by main() to pick an engine rather than reporting "Missing MZ signature" at
-// a Linux binary, which is true and useless.
-[[nodiscard]] bool looks_like_elf64(const std::string& path);
+// What the first bytes of a file say it is. Used by main() to pick an engine
+// rather than reporting "Missing MZ signature" at a Linux binary, which is
+// true and useless.
+//
+// Elf32 is told apart from NotElf because the two deserve different answers:
+// a 32-bit ELF is a Linux or Android binary this build cannot take, and
+// saying it lacks an MZ signature sends the reader looking for a problem that
+// is not there. armeabi-v7a, still a shipping Android ABI, lands here.
+enum class ElfKind { NotElf, Elf32, Elf64 };
+
+[[nodiscard]] ElfKind sniff_elf(const std::string& path);
+
+[[nodiscard]] inline bool looks_like_elf64(const std::string& path) {
+    return sniff_elf(path) == ElfKind::Elf64;
+}
 
 } // namespace ObfuGuard
