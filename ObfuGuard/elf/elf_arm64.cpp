@@ -261,4 +261,175 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
     return verdict;
 }
 
+
+// --------------------------------------------------------------------------
+// Flattening
+
+namespace {
+
+constexpr uint32_t kMrsNzcvX17 = 0xD53B4211u;   // mrs x17, nzcv
+constexpr uint32_t kMsrNzcvX17 = 0xD51B4211u;   // msr nzcv, x17
+
+// movz w16, #imm16
+uint32_t movz_w16(uint32_t imm16) {
+    return 0x52800000u | ((imm16 & 0xFFFFu) << 5) | 16u;
+}
+
+// cmp w16, #imm12  (subs wzr, w16, #imm12)
+uint32_t cmp_w16(uint32_t imm12) {
+    return 0x7100001Fu | ((imm12 & 0xFFFu) << 10) | (16u << 5);
+}
+
+// b.ne rel
+bool bne(int64_t rel, uint32_t& out) {
+    uint32_t w = 0x54000001u;                   // cond = NE
+    if (!set_imm19(w, rel)) return false;
+    out = w;
+    return true;
+}
+
+// b rel
+bool b_uncond(int64_t rel, uint32_t& out) {
+    uint32_t w = 0x14000000u;
+    if (!set_imm26(w, rel)) return false;
+    out = w;
+    return true;
+}
+
+void push_word(std::vector<uint8_t>& v, uint32_t w) {
+    const std::size_t at = v.size();
+    v.resize(at + kInsn);
+    put_word(v, at, w);
+}
+
+} // namespace
+
+uint32_t word_of(const std::vector<uint8_t>& body, std::size_t at) noexcept {
+    return word_at(body, at);
+}
+
+void set_word(std::vector<uint8_t>& body, std::size_t at, uint32_t w) noexcept {
+    put_word(body, at, w);
+}
+
+bool transition(uint64_t at, uint32_t state, uint64_t dispatch, std::vector<uint8_t>& out) {
+    if (state > kMaxState) return false;
+    uint32_t jump = 0;
+    // The b sits two instructions in, which is what it must measure from.
+    const int64_t rel = static_cast<int64_t>(dispatch) -
+                        static_cast<int64_t>(at + 2 * kInsn);
+    if (!b_uncond(rel, jump)) return false;
+    out.clear();
+    out.reserve(kTransitionLen);
+    push_word(out, kMrsNzcvX17);
+    push_word(out, movz_w16(state));
+    push_word(out, jump);
+    return true;
+}
+
+bool dispatch_arm(uint64_t at, uint32_t state, uint64_t next, uint64_t block,
+                  std::vector<uint8_t>& out) {
+    if (state > kMaxState) return false;
+    uint32_t skip = 0, enter = 0;
+    if (!bne(static_cast<int64_t>(next) - static_cast<int64_t>(at + kInsn), skip)) return false;
+    if (!b_uncond(static_cast<int64_t>(block) - static_cast<int64_t>(at + 3 * kInsn), enter))
+        return false;
+    out.clear();
+    out.reserve(kArmLen);
+    push_word(out, cmp_w16(state));
+    push_word(out, skip);
+    push_word(out, kMsrNzcvX17);
+    push_word(out, enter);
+    return true;
+}
+
+bool uses_scratch(csh cs, const cs_insn& in) noexcept {
+    auto is_scratch = [](unsigned r) {
+        return r == ARM64_REG_X16 || r == ARM64_REG_X17 ||
+               r == ARM64_REG_W16 || r == ARM64_REG_W17;
+    };
+    // Explicit operands first, then what the instruction touches without
+    // naming -- cs_regs_access reports both, but only when detail is on and
+    // the build knows this instruction, so the explicit pass is not redundant.
+    const cs_arm64& a = in.detail->arm64;
+    for (uint8_t i = 0; i < a.op_count; ++i) {
+        const cs_arm64_op& op = a.operands[i];
+        if (op.type == ARM64_OP_REG && is_scratch(op.reg)) return true;
+        if (op.type == ARM64_OP_MEM) {
+            if (op.mem.base && is_scratch(op.mem.base)) return true;
+            if (op.mem.index && is_scratch(op.mem.index)) return true;
+        }
+    }
+    cs_regs read{}, written{};
+    uint8_t nread = 0, nwritten = 0;
+    if (cs_regs_access(cs, &in, read, &nread, written, &nwritten) == CS_ERR_OK) {
+        for (uint8_t i = 0; i < nread; ++i)
+            if (is_scratch(read[i])) return true;
+        for (uint8_t i = 0; i < nwritten; ++i)
+            if (is_scratch(written[i])) return true;
+    }
+    return false;
+}
+
+Branch branch_of(const cs_insn& in, uint64_t& target) noexcept {
+    target = 0;
+    const char* m = in.mnemonic;
+    auto is = [&](const char* s) { return std::strcmp(m, s) == 0; };
+    if (is("br") || is("braa") || is("brab") || is("braaz") || is("brabz"))
+        return Branch::Indirect;
+    if (is("ret") || is("retaa") || is("retab")) return Branch::Return;
+    // eret and the exception-return family end a block too, and nothing this
+    // emits should ever meet one in user code.
+    if (is("eret") || is("eretaa") || is("eretab")) return Branch::Return;
+    const Form f = form_of(in);
+    if (f == Form::B || f == Form::Cond19 || f == Form::Test14) {
+        // A literal ldr is Cond19 as well, and names data rather than a block.
+        if (std::strncmp(m, "ldr", 3) == 0) return Branch::None;
+        if (!target_of(in, target)) return Branch::None;
+        if (is("bl")) return Branch::Call;
+        if (is("b")) return Branch::Uncond;
+        return Branch::Conditional;
+    }
+    return Branch::None;
+}
+
+bool set_branch_target(const cs_insn& in, uint64_t at, uint64_t to, uint32_t& word) noexcept {
+    const int64_t rel = static_cast<int64_t>(to) - static_cast<int64_t>(at);
+    switch (form_of(in)) {
+    case Form::B:      return set_imm26(word, rel);
+    case Form::Cond19: return set_imm19(word, rel);
+    case Form::Test14: return set_imm14(word, rel);
+    default:           return false;
+    }
+}
+
+bool is_pc_relative(const cs_insn& in) noexcept {
+    return form_of(in) != Form::None;
+}
+
+FixResult retarget(const cs_insn& in, uint64_t new_pc, uint32_t& word) noexcept {
+    const Form f = form_of(in);
+    if (f == Form::None) return FixResult::Ok;
+    if (f == Form::Indirect) return FixResult::IndirectBranch;
+    uint64_t target = 0;
+    if (!target_of(in, target)) return FixResult::Undecodable;
+
+    if (f == Form::Adrp) {
+        const int64_t pages = (static_cast<int64_t>(target) -
+                               static_cast<int64_t>(page_of(new_pc))) /
+                              static_cast<int64_t>(kPage);
+        return set_adr_imm(word, pages) ? FixResult::Ok : FixResult::OutOfRange;
+    }
+    const int64_t rel = static_cast<int64_t>(target) - static_cast<int64_t>(new_pc);
+    bool ok = false;
+    switch (f) {
+    case Form::B:      ok = set_imm26(word, rel); break;
+    case Form::Cond19: ok = set_imm19(word, rel); break;
+    case Form::Test14: ok = set_imm14(word, rel); break;
+    case Form::Adr:    ok = set_adr_imm(word, rel); break;
+    default:           ok = false; break;
+    }
+    return ok ? FixResult::Ok : FixResult::OutOfRange;
+}
+
 } // namespace ObfuGuard::arm64

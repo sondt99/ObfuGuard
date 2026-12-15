@@ -21,6 +21,7 @@
 #include "pe/pe.h"
 #include "pdbparser/pdbparser.h"
 #include "obfuscatecff/obfuscatecff.h"
+#include "elf/elf_arm64_cff.h"
 #include "elf/elf_arm64_junk.h"
 #include "elf/elf_index.h"
 #include "elf/elf_junk.h"
@@ -200,6 +201,30 @@ std::string build_output_path(const std::string& input_path, const std::string& 
     return 0;
 }
 
+[[nodiscard]] int run_arm64_cff(const std::string& path) {
+    const std::string out = build_output_path(path, "_cff");
+    const ObfuGuard::ElfArm64CffReport r = ObfuGuard::elf_arm64_flatten(path, out, {});
+    if (r.flattened == 0) {
+        std::cerr << "No function could be flattened"
+                  << (r.error.empty() ? "" : ": " + r.error) << "\n";
+        std::cerr << "  left alone: " << r.rejected_handler << " with an exception handler, "
+                  << r.rejected_scratch << " using x16 or x17 themselves, "
+                  << r.rejected_indirect << " reached through an indirect jump, "
+                  << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+                  << r.rejected_prologue_branch << " branching out of the prologue, "
+                  << r.rejected_blocks << " with too few blocks, "
+                  << r.rejected_interior_entry << " entered below the top, "
+                  << r.rejected_inner_reference << " naming their own bytes, "
+                  << r.rejected_literal_pool << " holding data among the instructions, "
+                  << r.rejected_reach << " with a reference that could not reach, "
+                  << r.rejected_shape << " of a shape this does not emit.\n";
+        return 1;
+    }
+    std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    std::cout << "Wrote " << out << "\n";
+    return 0;
+}
+
 [[nodiscard]] int run_arm64_junk(const std::string& path) {
     const std::string out = build_output_path(path, "_junk");
     const ObfuGuard::ElfArm64JunkReport r =
@@ -271,7 +296,12 @@ int mode_control_flow_flattening() {
     {
         std::string probe;
         if (!get_file_input("Enter PE or ELF file path for CFF: ", probe)) return 1;
-        if (ObfuGuard::looks_like_elf64(probe)) return run_elf_cff(probe);
+        if (ObfuGuard::looks_like_elf64(probe)) {
+            ObfuGuard::ElfIndex probe_idx(probe);
+            if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_AARCH64)
+                return run_arm64_cff(probe);
+            return run_elf_cff(probe);
+        }
         if (refuse_elf32(probe)) return 1;
         binary_path = probe;
         if (!detect_pe_architecture(binary_path, is_64_bit)) {

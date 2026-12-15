@@ -219,6 +219,7 @@ ElfIndex::ElfIndex(const std::string& path) {
     struct CieInfo { uint8_t fde_enc = 0x00; uint8_t lsda_enc = 0x00;
                      bool has_lsda = false; bool ok = false;
                      bool has_personality = false; uint64_t bytes = 0;
+                     uint64_t code_align = 1;
                      uint32_t personality_at = 0; uint8_t personality_enc = 0;
                      uint64_t personality_addr = 0; };
     std::vector<std::pair<std::size_t, CieInfo>> cies;
@@ -250,6 +251,7 @@ ElfIndex::ElfIndex(const std::string& path) {
                 while (r.byte(c) && c != 0) aug.push_back(static_cast<char>(c));
                 uint64_t code_align = 0; int64_t data_align = 0; uint64_t ra = 0;
                 bool good = r.uleb(code_align) && r.sleb(data_align);
+                if (good && code_align) info.code_align = code_align;
                 good = good && (version == 1 ? r.byte(reinterpret_cast<uint8_t&>(ra)) : r.uleb(ra));
                 if (good && !aug.empty() && aug[0] == 'z') {
                     uint64_t aug_len = 0;
@@ -303,6 +305,7 @@ ElfIndex::ElfIndex(const std::string& path) {
             e.cie_vaddr = ehframe.addr + cie_at;
             e.cie_bytes = info.bytes;
             e.cie_has_personality = info.has_personality;
+            e.cie_code_align = info.code_align;
             e.fde_enc = info.fde_enc;
             e.personality_at = info.personality_at;
             e.personality_enc = info.personality_enc;

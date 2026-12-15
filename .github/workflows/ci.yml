@@ -214,19 +214,27 @@ jobs:
         run: python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard
         shell: bash
 
-      - name: An aarch64 program must still do the same thing
-        # The aarch64 engine shares everything but the instruction layer with
-        # the x86-64 one, and that layer is where every displacement lives. A
-        # mis-encoded adrp yields a pointer into the wrong page rather than a
-        # crash, so this compares whole output rather than exit codes, under
-        # a real emulator. It also checks the refusal that has no other home:
+      - name: An aarch64 program and library must still do the same thing
+        # Both aarch64 engines, at four optimisation levels, plus the Android
+        # shape: a .so that is dlopened and called over its whole input range.
+        # A mis-encoded adrp yields a pointer into the wrong page rather than
+        # a crash, so this compares whole output under a real emulator rather
+        # than exit codes. It also holds two refusals that have no other home:
         # a static program has no PT_GNU_EH_FRAME, so a rebuilt unwind table
-        # would be read by nothing and the engine has to say so.
+        # would be read by nothing and both engines have to say so.
         run: |
           set -uo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user
           python3 binary_test/selftest_elf_aarch64.py --tool ./build/ObfuGuard
+        shell: bash
+
+      - name: Many shapes of aarch64 program must survive both engines
+        # The flattener emits instructions rather than only moving them, and
+        # a mis-encoded immediate decodes as a different address instead of
+        # failing to decode. One program at four optimisation levels does not
+        # reach enough shapes to find that; sixty generated ones do.
+        run: python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
         shell: bash
 
       - name: OBFUGUARD_SEED must pin the output

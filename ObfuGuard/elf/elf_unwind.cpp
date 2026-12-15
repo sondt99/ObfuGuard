@@ -23,6 +23,67 @@ bool fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
 } // namespace
 
+bool cfi_last_rule_offset(const std::vector<uint8_t>& fde, uint32_t cfi_at,
+                          uint64_t code_align, uint64_t& out) {
+    if (cfi_at == 0 || cfi_at >= fde.size() || code_align == 0) return false;
+    std::size_t i = cfi_at;
+    uint64_t loc = 0, last = 0;
+    auto uleb = [&](uint64_t& v) {
+        v = 0; unsigned shift = 0;
+        while (i < fde.size()) {
+            const uint8_t b = fde[i++];
+            v |= static_cast<uint64_t>(b & 0x7F) << shift;
+            if (!(b & 0x80)) return true;
+            shift += 7;
+            if (shift > 63) return false;
+        }
+        return false;
+    };
+    while (i < fde.size()) {
+        const uint8_t op = fde[i++];
+        const uint8_t high = op & 0xC0;
+        if (high == 0x40) { loc += (op & 0x3F); continue; }         // advance_loc
+        if (high == 0x80) { uint64_t t; if (!uleb(t)) return false; last = loc; continue; }
+        if (high == 0xC0) { last = loc; continue; }                 // restore
+        switch (op) {
+        case 0x00: break;                                           // nop
+        case 0x01: return false;                                    // set_loc: an
+                   // absolute address, which this does not track. Reporting an
+                   // offset it never computed would be worse than refusing.
+        case 0x02: if (i >= fde.size()) return false; loc += fde[i++]; break;
+        case 0x03: if (i + 1 >= fde.size()) return false;
+                   loc += static_cast<uint64_t>(fde[i]) | (static_cast<uint64_t>(fde[i + 1]) << 8);
+                   i += 2; break;
+        case 0x04: if (i + 3 >= fde.size()) return false;
+                   loc += static_cast<uint64_t>(fde[i]) | (static_cast<uint64_t>(fde[i + 1]) << 8) |
+                          (static_cast<uint64_t>(fde[i + 2]) << 16) |
+                          (static_cast<uint64_t>(fde[i + 3]) << 24);
+                   i += 4; break;
+        case 0x0A: case 0x0B:                                       // remember/restore_state
+            last = loc; break;
+        case 0x06: case 0x07: case 0x08: case 0x0D: case 0x0E: case 0x13: case 0x2E: {
+            uint64_t a; if (!uleb(a)) return false; last = loc; break;
+        }
+        case 0x05: case 0x09: case 0x0C: case 0x11: case 0x12: case 0x14: case 0x15: {
+            uint64_t a, b; if (!uleb(a) || !uleb(b)) return false; last = loc; break;
+        }
+        case 0x0F: case 0x10: case 0x16: {                          // expressions
+            uint64_t a, len;
+            if (op == 0x0F) { if (!uleb(len)) return false; }
+            else { if (!uleb(a) || !uleb(len)) return false; }
+            i += static_cast<std::size_t>(len);
+            last = loc;
+            break;
+        }
+        default:
+            return false;                                           // unknown: fail closed
+        }
+    }
+    // loc counted in code alignment units all the way down.
+    out = last * code_align;
+    return true;
+}
+
 bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBody>& moves) {
     if (moves.empty()) return false;
     // Asked before anything is written: without that segment the rebuilt
@@ -67,6 +128,10 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
                             static_cast<int64_t>(eh_va + off + m.fde->initial_loc_at);
         if (!fits_i32(rel)) continue;
         put32(fde, m.fde->initial_loc_at, static_cast<int32_t>(rel));
+        if (m.new_size) {
+            if (!fits_i32(static_cast<int64_t>(m.new_size))) continue;
+            put32(fde, m.fde->initial_loc_at + 4, static_cast<int32_t>(m.new_size));
+        }
         if (m.fde->lsda_at && m.fde->lsda_addr) {
             // The LSDA stays where it is -- its call-site table is written in
             // offsets from the function's start and does not care that the

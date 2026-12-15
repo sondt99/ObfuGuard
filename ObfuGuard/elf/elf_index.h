@@ -68,6 +68,11 @@ struct FdeEntry {
     uint8_t personality_enc = 0;
     uint64_t personality_addr = 0;
     bool cie_has_personality = false;
+    // The CIE's code alignment factor. Every advance_loc in the rules is in
+    // units of this, not of bytes: it is 1 on x86-64 and 4 on aarch64, so
+    // reading an offset into the body without it is wrong by a factor of four
+    // on every aarch64 image.
+    uint64_t cie_code_align = 1;
     CfiClass cls = CfiClass::Malformed;
 };
 

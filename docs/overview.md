@@ -99,9 +99,8 @@ accepts functions that need no unwind data at all.
 - Not a packer or crypter  
 - Not a virtualization / VM-protect engine  
 - Not an any-architecture tool. PE is x86-64 only. ELF is x86-64 and aarch64,
-  and on aarch64 only the junk/trampoline engine, not flattening. An ELF32
-  image is named and refused — an Android `armeabi-v7a` library gets no
-  further than that  
+  both engines on both. An ELF32 image is named and refused — an Android
+  `armeabi-v7a` library gets no further than that  
 - Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a
   rebuilt unwind table would be read by nothing, so such an image is refused
   rather than written without a usable description  

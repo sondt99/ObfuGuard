@@ -78,4 +78,82 @@ enum class FixResult {
 // The body's first instruction if it is a BTI landing pad, else 0.
 [[nodiscard]] uint32_t leading_bti(const std::vector<uint8_t>& body) noexcept;
 
+// ---------------------------------------------------------------------------
+// Flattening: what the dispatcher costs on this machine.
+//
+// The x86-64 flattener has nowhere free to keep the state and the flags, so
+// it writes them into the red zone -- the 128 bytes below RSP that System V
+// requires signal delivery to leave alone. AAPCS64 has no red zone. The
+// bytes below SP belong to nobody, and a signal handler may land on them.
+//
+// What it has instead is better. x16 and x17 are IP0 and IP1, reserved for
+// the veneers a linker inserts between a call and its target, and a function
+// that uses neither hands over two whole registers for nothing: x16 carries
+// the dispatcher state, x17 the saved NZCV. No stack, no store, no CFI rule
+// changes, and SP never moves -- so every rule the original FDE set is still
+// true at every point in the flattened body.
+//
+// Measured over 11212 bodies in seven real Android aarch64 libraries, 90.3%
+// leave both free. binary_test/survey_aarch64.py prints that number.
+//
+//   transition      mrs x17, nzcv      the flags, which a b.cond may still need
+//                   movz w16, #state
+//                   b dispatcher
+//   dispatcher arm  cmp w16, #state    clobbers the flags, which is why x17
+//                   b.ne next_arm
+//                   msr nzcv, x17
+//                   b block
+constexpr std::size_t kTransitionLen = 12;
+constexpr std::size_t kArmLen = 16;
+
+// cmp takes a 12-bit unsigned immediate, so that is as many blocks as one
+// instruction can tell apart. Nothing this emits comes near it.
+constexpr uint32_t kMaxState = 0xFFF;
+
+// Writes the three instructions that leave a block, at `at`, landing on the
+// dispatcher. False when the dispatcher is out of reach of a `b`.
+[[nodiscard]] bool transition(uint64_t at, uint32_t state, uint64_t dispatch,
+                              std::vector<uint8_t>& out);
+
+// Writes the four instructions that test one state and enter its block.
+// `next` is the arm to fall to when the state does not match.
+[[nodiscard]] bool dispatch_arm(uint64_t at, uint32_t state, uint64_t next, uint64_t block,
+                                std::vector<uint8_t>& out);
+
+// True when this instruction reads or writes x16 or x17 in any width, so the
+// function cannot lend them to a dispatcher.
+[[nodiscard]] bool uses_scratch(csh cs, const cs_insn& in) noexcept;
+
+// What a branch at `at` does, as the flattener needs to know it.
+enum class Branch {
+    None,          // not a branch
+    Uncond,        // b
+    Call,          // bl
+    Conditional,   // b.cond, cbz, cbnz, tbz, tbnz -- two successors
+    Return,        // ret, and anything else that ends a block without a target
+    Indirect,      // br: refused
+};
+
+// Classifies `in` and, for everything but None/Return/Indirect, hands back
+// the address it names.
+[[nodiscard]] Branch branch_of(const cs_insn& in, uint64_t& target) noexcept;
+
+// Re-encodes one PC-relative instruction that has moved to `new_pc` while the
+// address it names stayed put. `word` is read and written in place.
+[[nodiscard]] FixResult retarget(const cs_insn& in, uint64_t new_pc, uint32_t& word) noexcept;
+
+// Re-encodes the branch `in`, now sitting at `at`, to name `to` instead of
+// what it named before. False when `to` is beyond that form's reach -- which
+// for a tbz is 32 KB, so the flattener keeps its thunks adjacent.
+[[nodiscard]] bool set_branch_target(const cs_insn& in, uint64_t at, uint64_t to,
+                                     uint32_t& word) noexcept;
+
+// True when this instruction names an address at all -- a branch, an adr, an
+// adrp, or a literal load.
+[[nodiscard]] bool is_pc_relative(const cs_insn& in) noexcept;
+
+// The four bytes at `at` in `body`, and writing them back.
+[[nodiscard]] uint32_t word_of(const std::vector<uint8_t>& body, std::size_t at) noexcept;
+void set_word(std::vector<uint8_t>& body, std::size_t at, uint32_t w) noexcept;
+
 } // namespace ObfuGuard::arm64
