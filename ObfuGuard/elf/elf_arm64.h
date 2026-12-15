@@ -4,6 +4,7 @@
 #pragma once
 #include <capstone/capstone.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -28,6 +29,20 @@ namespace ObfuGuard::arm64 {
 // function -- so the forms that cannot reach are also the forms that do not
 // need to.
 //
+// What stops the rest is not a form that cannot be repaired but WHERE the
+// repaired code lands. Moved bodies go in one region appended after the
+// image, so a body from the start of .text travels furthest. In
+// libc++_shared.so that is 0.82 MB, and an adr in such a body naming
+// something a few hundred KB the other way then needs 1.1 MB against a reach
+// of 1.0 MB -- the single reason every body this engine still refuses for
+// reach is refused. A body from the END of .text moves only 0.13 MB and
+// keeps every reference it had.
+//
+// So the ceiling is placement, not encoding, and lifting it means putting
+// code within 1 MB of where it started. This writer appends and never
+// relocates the image, deliberately, which is what makes that a design
+// question rather than a patch.
+//
 // adrp is the exception, and it is the common case: 32030 of them in that
 // measurement. It names a 4 KB page relative to the page the instruction
 // itself sits in, so moving the instruction changes what it computes even
@@ -38,11 +53,51 @@ namespace ObfuGuard::arm64 {
 // those 12 bits do not change when the code moves. So the pair never has to
 // be matched up: the adrp alone carries everything needed to repair it.
 
+// Where an indirect branch gets its address, which is what decides whether
+// moving the code around it changes where it goes.
+//
+// Refusing every `br` was the same over-caution that once refused every
+// `blr`. Measured over 8586 bodies in seven real Android aarch64 libraries,
+// 696 hold a br, and 71% of those branches come from somewhere that moving
+// the body cannot disturb. binary_test/survey_aarch64.py applies this same
+// rule and prints the result: bodies that move with no machinery at all go
+// from 20.7% to 22.0% of 32492 once a br stops being refused on sight.
+//
+//   FromMemory    the address was loaded at run time -- a vtable slot, a GOT
+//                 entry, a function pointer in a struct. 65.4% of them. The
+//                 load reads the same place and finds the same value wherever
+//                 the instruction doing the loading happens to sit.
+//   BaseInBody    an `adr` naming a byte inside this body. 5.8%. This is the
+//                 switch dispatch: the table in .rodata holds offsets from
+//                 that byte, and when the whole body moves verbatim the base
+//                 and the cases move together, so the sum is unchanged.
+//                 Taking the body APART breaks it, so only moving is safe.
+//   Unknown       everything else, which stays refused.
+//
+// Nothing in that measurement computed its address from a base OUTSIDE the
+// body -- the shape that would genuinely need the table rebuilt. It is left
+// unimplemented rather than guessed at.
+enum class IndirectKind {
+    Unknown = 0,   // not proven safe: refuse
+    FromMemory,    // a run-time pointer; moving and flattening both keep it
+    BaseInBody,    // an adr inside the body; safe to move, not to take apart
+};
+
+// Walks back from the branch at `idx` to find what defined its register.
+//
+// The walk has to stay on a stretch that certainly ran just before the
+// branch, or it can report a definition from a path that was never taken. So
+// it stops at any branch -- which also ends it at a call, whose clobber of
+// the caller-saved registers would make an earlier definition meaningless --
+// and at any instruction something else in the body can jump to.
+[[nodiscard]] IndirectKind classify_indirect(csh cs, const cs_insn* insn, std::size_t n,
+                                             std::size_t idx, uint64_t lo, uint64_t hi) noexcept;
+
 enum class FixResult {
     Ok = 0,
     Undecodable,      // the bytes are not all instructions: a literal pool
     OutOfRange,       // a reference leaving the body cannot reach from the new address
-    IndirectBranch,   // br or blr, and no table this can account for
+    IndirectBranch,   // a br whose address this could not account for
     NotCode,          // a repaired reference points at nothing the image maps
 };
 

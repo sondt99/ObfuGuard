@@ -607,6 +607,21 @@ anything still printed a green result:
 - **Each engine must show it did something.** Verified by making the flattener
   report zero and watching the run fail.
 
+One of these checks could not be written in C at all. The indirect branch an
+engine must refuse -- a switch whose table holds offsets from the table rather
+than from a byte inside the function -- is a shape neither gcc nor clang
+emits on aarch64, so no generated program contains one. It is written by hand
+in assembly inside `selftest_elf_aarch64.py`, and both engines have to leave
+it alone and say an indirect branch is why.
+
+Without it the engines could trust every indirect branch and the suite would
+not notice: forging exactly that passes every other check. The reason is
+worth knowing. An engine that moves a body leaves the original bytes where
+they were, so even a stale jump table lands on code that still works. What it
+does not leave behind is the FDE, so that code is no longer described to any
+unwinder. The damage is to unwinding, not to the answer, which is why only a
+test aimed at the gate itself can see it.
+
 `sweep_aarch64.py` exists because variety is what finds a bad encoder, and the
 measurement says so rather than the argument. Turning every `msr nzcv, x17`
 into a nop -- the dispatcher forgetting to put the flags back before entering
