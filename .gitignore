@@ -51,6 +51,14 @@ binary_test/crash_addr.exe
 binary_test/crash_addr.obj
 binary_test/crash_addr.pdb
 
+# ---- Benchmark output ----
+# Measurements are GENERATED, not committed. Four CSVs used to live here with
+# columns the suite itself no longer computes that way (see benchmark/README.md,
+# "Known-bad columns"), and GitHub renders a CSV as a table, so a reader saw the
+# numbers and never the warning next to them. Regenerate instead of trusting a
+# file whose provenance is a commit date.
+benchmark/*.csv
+
 # ---- Runtime / scratch ----
 binary_test/app.log
 *.tmp

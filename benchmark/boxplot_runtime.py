@@ -1,8 +1,17 @@
-import pandas as pd
+import argparse
+
 import matplotlib.pyplot as plt
 
+import benchlib
+
 # 1. Read data from CSV file
-df = pd.read_csv('benchmark_runtime_only.csv')
+parser = argparse.ArgumentParser()
+args = benchlib.add_plot_arguments(parser, "benchmark_runtime_only.csv").parse_args()
+df = benchlib.load_results(args.csv)
+# One figure per container. The suite reads PE and ELF now, so "every row in
+# the file" stopped being a single population.
+df, fmt_label = benchlib.restrict_to_format(df, args.format)
+print(f"{len(df)} row(s), format: {fmt_label}")
 
 # 2. Label techniques in English
 technique_labels = {
@@ -22,7 +31,9 @@ plt.boxplot(
     [group1, group2],
     positions=[1, 1.6],
     widths=0.35,
-    labels=['Control Flow\nObfuscation', 'Junk Code\nInsertion'],
+    # No labels= here: matplotlib removed the argument in 3.11, and with
+    # manage_ticks=False it never did anything -- the plt.xticks() call
+    # below is what puts "CFF" and "JCI" under the boxes.
     manage_ticks=False,
     showfliers=False  # <-- Outliers hidden here
 )

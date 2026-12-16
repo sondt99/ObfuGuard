@@ -286,10 +286,10 @@ A seed that can be pinned is also a seed that can be *swept*. Every other gate
 judges one run, and that run used one seed, so "it works" was a claim about the
 seed space tested at a single point — and a user who sets nothing draws a
 random one. `binary_test/sweep_seeds.py` re-runs the gates once per seed:
-**32 seeds over all 74 programs and both engines on Linux, 4736 obfuscations,
-none failing**, every program's output distinct under all 32, and the same 32
-seeds checked again on Windows by running the binaries — **4800 comparisons of
-exit code, stdout and stderr, all matching**.
+**32 seeds over the 74 programs the corpus then held, both engines, on Linux:
+4736 obfuscations, none failing**, every program's output distinct under all 32,
+and the same 32 seeds checked again on Windows by running the binaries —
+**4800 comparisons of exit code, stdout and stderr, all matching**.
 
 ---
 
@@ -328,7 +328,7 @@ ObfuGuard/
 │   ├── cfflattening/          # Flattening algorithm
 │   ├── junkcode/              # TrampolineInjector + JunkCodeManager
 │   └── func2rva/              # Interactive RVA helpers
-├── binary_test/               # 74 programs + auto_test / match_check,
+├── binary_test/               # 77 programs + auto_test / match_check,
 │                              # verify_pe / verify_elf and the ELF sweeps
 ├── CMakeLists.txt             # the Linux build, and an alternative on Windows
 ├── benchmark/                 # Static / runtime / RE-time scripts

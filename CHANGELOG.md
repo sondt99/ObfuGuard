@@ -138,6 +138,106 @@ Format follows [Semantic Versioning](https://semver.org/).
   programs, and in none of the four optimisation levels of the single program
   the self-test builds.
 
+### Fixed (ELF outputs the loader would not start)
+
+- **Every ELF this tool wrote came back without its execute bit.** The writer
+  uses `std::ofstream`, which creates with `0666 & ~umask`, so an input marked
+  `rwxr-xr-x` produced an output marked `rw-rw-r--` and `./prog_junk` answered
+  `Permission denied` — on the one platform where that bit decides whether a
+  program can run at all. All four ELF entry points now mirror the input's
+  execute bits onto the output before reporting that they wrote it. Only bits
+  the input already had, and only added: a `.so` that was `0644` does not
+  become executable for having passed through here, and replacing the mode
+  outright would hand back a file the next run could not truncate.
+
+### Added (the benchmark suite reads ELF)
+
+- **`benchmark/benchlib.py`.** All three measurement scripts carried their own
+  copy of `if f.endswith(".exe")`, written when a PE was the only thing the
+  tool could read. Pointed at a directory of ELF binaries they wrote a CSV
+  header, found nothing to put under it, and printed a green tick — an empty
+  result that announces success, which is worse than a crash because it is
+  quotable. Discovery now lives in one place and goes by the file's first four
+  bytes, which is the only way to recognise a Linux executable with no
+  extension. A run that finds no pair exits non-zero.
+- **The disassembler comes from `project.arch`.** It was hard-wired to x86-64
+  in `benchmark.py` and `benchmark_time_pro.py`. Reading aarch64 with it does
+  not fail: capstone decodes the bytes as x86 and returns instructions, so
+  `branches`, `instructions` and `time_disasm` came out plausible and meant
+  nothing.
+- **The function-entry scan knows aarch64.** It was two x86-64 prologue byte
+  strings. aarch64 has no byte-identical prologue — `stp x29, x30, [sp, #-N]!`
+  carries a 7-bit immediate that varies with the frame size — so the scan
+  matches the encoding with the immediate masked out.
+- **`is_valid_function()` asked an ELF a question it cannot answer.** It read
+  the containing *segment's name*; cle gives a PE's sections to
+  `find_segment_containing()`, so the name was there, while an ELF's program
+  headers have no names at all. It now asks whether the memory is executable,
+  which is what was meant and what both formats can answer.
+- **`benchlib.py --self-test`, wired into CI.** A wrong discovery rule does not
+  raise; it measures a smaller corpus, or none, and the CSV still looks like a
+  result. The check writes magic headers into a temporary directory and asserts
+  the pairs that come back, plus the aarch64 mask against encodings from the
+  manual. Verified by mutation: restoring the `.exe` filter, pinning the
+  aarch64 immediate, or letting an empty corpus through each makes it fail.
+- **Nothing citable is left behind by a run that measured nothing.** The
+  corpus is discovered before the output file is opened, and a run that ends
+  with no rows deletes the CSVs it created. Refusing the run and then leaving
+  a header-only file on disk to be found later undoes the refusal.
+- **A binary this host cannot start is reported once, not thirteen times.**
+  `benchmark_runtime.py` probes each binary before the three warm-up and ten
+  measured runs, so an aarch64 image on an x86-64 host, or an ELF without its
+  execute bit, gives one line naming the reason instead of thirteen identical
+  ones and a fourteenth about there not being enough valid runs.
+- `--root` / `--out` on each collector and `--csv` / `--format` on each
+  plotter. The corpus path used to be the string `"../binary_test"` written
+  into `main()`. Rows carry a `Format` column, and a plotter handed a CSV with
+  both containers stops rather than pooling a PE result and an ELF one into
+  one box labelled by technique.
+
+### Fixed (binaries that quietly never made it into the CSV)
+
+- **`CS_ERR_SKIPDATA` dropped a whole binary's row.** `analyze_code_complexity()`
+  runs capstone with `skipdata` on, so a byte that does not decode comes back as
+  a pseudo-instruction with id 0, and asking it for its groups raises. The
+  exception left `analyze_binary_full()`, `main()` caught it, and the binary
+  was reported as one `[!] Error analyzing` line and left out. A `.text`
+  holding a jump table, a literal pool or injected junk was therefore not
+  measured — in exactly the binaries this suite exists to measure. Undecodable
+  bytes are now counted as neither instruction nor branch, and reported.
+- **`benchmark/requirements.txt` could not produce a working environment**, in
+  two ways that only appear on a fresh install. `angr==9.2.166` requires
+  `capstone==5.0.3` exactly, not as a floor, while the file pinned
+  `capstone==5.0.7`: pip ended in `ResolutionImpossible` on the first command
+  `benchmark/README.md` gives. Fixing that exposed the second: angr 9.2.166
+  asks only for `pycparser>=2.18`, so pip resolves pycparser 3.12, which made
+  `CLexer.filename` a read-only property — `angr/sim_type.py` assigns to it, so
+  `import angr` raised `AttributeError` even after a successful install. An
+  unbounded floor is not a pin. Moved to `angr==10.0.8` / `capstone==5.0.9`,
+  whose own metadata bounds pycparser (`~=3.11.0`), and which is the stack the
+  ELF work above was measured on. Needs Python ≥ 3.12, which is what angr
+  requires and what CI already runs. Verified by installing the file into an
+  empty virtualenv and running the suite out of it.
+
+### Fixed (no figure could be drawn at all)
+
+- **`plt.boxplot(labels=...)` in all three plot scripts.** matplotlib removed
+  the argument in 3.11, so every figure script raised `TypeError` on a current
+  install — the pinned 3.10.7 only deprecated it. With `manage_ticks=False` it
+  had never done anything in the first place; `plt.xticks()` is what puts "CFF"
+  and "JCI" under the boxes. Dropped rather than renamed, which works on both
+  the pinned version and the current one.
+
+### Removed (measurements that could be read without their warning)
+
+- **The four committed `benchmark_*.csv` files, 510 rows.** Their defects were
+  documented in `benchmark/README.md`, but GitHub renders a CSV as a table: a
+  reader opening the file saw the numbers and never the warning stored beside
+  them. The first data row showed the defect on its face —
+  `branches_diff -18.12%` next to `cyclomatic_complexity_diff -18.11%`, two
+  "independent" findings that were one series. `.gitignore` keeps their
+  replacements out; the suite regenerates them.
+
 ### Changed
 
 - `capstone[core,x86]` → `capstone[core,x86,arm64]` in every install line. The
