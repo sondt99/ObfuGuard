@@ -1,16 +1,31 @@
+import argparse
 import os
 import csv
 import statistics
 import time
 import logging
 import angr
-import capstone
+
+import benchlib
 
 # Hide logs to keep terminal clean
 for lib in ["angr", "cle", "pyvex"]:
     logging.getLogger(lib).setLevel(logging.CRITICAL)
 
-OUTPUT_CSV = "benchmark_time_compare.csv"
+DEFAULT_OUTPUT_CSV = "benchmark_time_compare.csv"
+DEFAULT_ROOT = "../binary_test"
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(
+        description="What an automated analyst spends on an original against its "
+                    "obfuscated variants (PE and ELF, x86-64 and aarch64)."
+    )
+    ap.add_argument("--root", default=DEFAULT_ROOT,
+                    help=f"directory to walk (default: {DEFAULT_ROOT})")
+    ap.add_argument("--out", default=DEFAULT_OUTPUT_CSV,
+                    help=f"CSV to write (default: {DEFAULT_OUTPUT_CSV})")
+    return ap.parse_args()
 
 # Each timing used to be a single unreplicated sample, so the headline
 # reverse-engineering-cost proxy (time_cfg) carried no measured variance at all --
@@ -20,15 +35,12 @@ OUTPUT_CSV = "benchmark_time_compare.csv"
 # OBFUGUARD_TIMING_REPEATS; a full CFGFast run dominates the cost, so keep it low.
 TIMING_REPEATS = max(1, int(os.environ.get("OBFUGUARD_TIMING_REPEATS", "3")))
 
-def get_text_section(project):
-    return next((s for s in project.loader.main_object.sections if s.name == ".text"), None)
-
 def analyze_timing_ms(path: str) -> dict:
     # WARM-UP RUN — not measured, just to set up cache
     try:
         project_warm = angr.Project(path, auto_load_libs=False)
         _ = project_warm.analyses.CFGFast(normalize=True)
-        text = get_text_section(project_warm)
+        text = benchlib.text_section(project_warm)
         if text:
             _ = project_warm.loader.memory.load(text.vaddr, text.memsize)
     except Exception:
@@ -50,14 +62,17 @@ def analyze_timing_ms(path: str) -> dict:
     # Disassemble .text. The timed region used to be just
     # `project.loader.memory.load(...)`, a memory-backer copy with no disassembler
     # in it at all, while boxplot_time.py labelled the column "Disassembly Time
-    # Difference (%)". The shipped CSV shows what that measured: 0.014 ms against
-    # 855 ms for time_cfg. Run a real linear sweep instead.
-    text = get_text_section(project)
+    # Difference (%)". The CSV that used to ship here showed what that really
+    # measured: 0.014 ms against 855 ms for time_cfg. Run a real linear sweep.
+    text = benchlib.text_section(project)
     t_dis0 = time.perf_counter()
     if text:
         code = project.loader.memory.load(text.vaddr, text.memsize)
-        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-        md.skipdata = True
+        # Hard-wired to x86-64 until the tool grew an aarch64 engine. The
+        # sweep did not fail on aarch64, it just measured how long capstone
+        # takes to decode aarch64 bytes as x86, which is not a disassembly of
+        # anything.
+        md = benchlib.disassembler_for(project)
         insn_count = 0
         for _insn in md.disasm(code, text.vaddr):
             insn_count += 1
@@ -75,25 +90,20 @@ def analyze_timing_ms(path: str) -> dict:
 def percent_diff(new, old):
     return 0.0 if old == 0 else (new - old) / old * 100.0
 
-def find_original_binaries(root):
-    for subdir, _, files in os.walk(root):
-        for f in files:
-            if f.endswith(".exe") and ".cff." not in f and ".junk." not in f:
-                yield os.path.join(subdir, f)
-
 def write_csv_header(path):
-    fieldnames = ["Original", "Variant", "Type"]
+    fieldnames = ["Original", "Variant", "Type", "Format"]
     metrics = ["time_load", "time_cfg", "time_disasm", "time_total"]
     for m in metrics:
         fieldnames += [f"{m}_orig", f"{m}_variant", f"{m}_diff(%)"]
     with open(path, "w", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=fieldnames).writeheader()
 
-def append_comparison_row(orig_path, variant_path, variant_type, base_metrics, variant_metrics):
+def append_comparison_row(out_path, pair, base_metrics, variant_metrics):
     row = {
-        "Original": os.path.basename(orig_path),
-        "Variant": os.path.basename(variant_path),
-        "Type": variant_type
+        "Original": os.path.basename(pair.original),
+        "Variant": os.path.basename(pair.variant),
+        "Type": pair.kind,
+        "Format": pair.fmt,
     }
     for key in ["time_load", "time_cfg", "time_disasm", "time_total"]:
         orig = base_metrics[key]
@@ -101,7 +111,7 @@ def append_comparison_row(orig_path, variant_path, variant_type, base_metrics, v
         row[f"{key}_orig"] = round(orig, 3)
         row[f"{key}_variant"] = round(var, 3)
         row[f"{key}_diff(%)"] = round(percent_diff(var, orig), 2)
-    with open(OUTPUT_CSV, "a", newline="", encoding="utf-8") as f:
+    with open(out_path, "a", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=row.keys()).writerow(row)
 
 def analyze_timing_median_ms(path: str, repeats: int = TIMING_REPEATS) -> dict:
@@ -111,28 +121,47 @@ def analyze_timing_median_ms(path: str, repeats: int = TIMING_REPEATS) -> dict:
 
 
 def main():
+    args = parse_args()
     print(f"Timing repeats per binary: {TIMING_REPEATS} (median reported)")
-    write_csv_header(OUTPUT_CSV)
-    for orig in find_original_binaries("../binary_test"):
-        try:
-            base_metrics = analyze_timing_median_ms(orig)
-        except Exception as e:
-            print(f"[!] Error analyzing original {orig}: {e}")
+    # Corpus first, output file second: the other order leaves an empty CSV
+    # behind when the run refuses.
+    pairs = benchlib.require_pairs(args.root)
+    print(f"{len(pairs)} pair(s) under {os.path.abspath(args.root)}")
+
+    write_csv_header(args.out)
+
+    written = 0
+    cache = {}
+    for pair in pairs:
+        # One original can have two variants; timing it twice costs a full
+        # CFGFast run and buys nothing.
+        if pair.original not in cache:
+            try:
+                cache[pair.original] = analyze_timing_median_ms(pair.original)
+            except Exception as e:
+                print(f"[!] Error analyzing original {pair.original}: {e}")
+                cache[pair.original] = None
+        base_metrics = cache[pair.original]
+        if base_metrics is None:
             continue
 
-        base_name, _ = os.path.splitext(orig)
-        for suffix, variant_type in [(".cff.exe", "cff"), (".junk.exe", "junk")]:
-            variant_path = base_name + suffix
-            if not os.path.exists(variant_path):
-                continue
-            try:
-                variant_metrics = analyze_timing_median_ms(variant_path)
-                append_comparison_row(orig, variant_path, variant_type, base_metrics, variant_metrics)
-                print(f"[✓] Comparison {os.path.basename(orig)} → {os.path.basename(variant_path)} completed.")
-            except Exception as e:
-                print(f"[!] Error analyzing {variant_path}: {e}")
+        try:
+            variant_metrics = analyze_timing_median_ms(pair.variant)
+        except Exception as e:
+            print(f"[!] Error analyzing {pair.variant}: {e}")
+            continue
 
-    print(f"\n✅ Completed. Results saved to: {OUTPUT_CSV}")
+        append_comparison_row(args.out, pair, base_metrics, variant_metrics)
+        written += 1
+        print(f"[✓] Comparison {os.path.basename(pair.original)} "
+              f"→ {os.path.basename(pair.variant)} completed.")
+
+    if written == 0:
+        benchlib.discard_empty(args.out)
+        raise SystemExit(
+            "Every pair failed to analyse; no CSV was kept. See the errors above."
+        )
+    print(f"\n✅ {written} row(s) saved to: {args.out}")
 
 if __name__ == "__main__":
     main()

@@ -1,3 +1,4 @@
+import argparse
 import os
 import csv
 import time
@@ -9,12 +10,29 @@ import psutil
 import sys
 from typing import List, Tuple, Optional
 
+import benchlib
+
 # Turn off logs
 logging.getLogger().setLevel(logging.CRITICAL)
 
 # Output files
-OUTPUT_CSV = "benchmark_runtime_only.csv"
-OUTPUT_DETAILED = "benchmark_runtime_detailed.csv"
+DEFAULT_OUTPUT_CSV = "benchmark_runtime_only.csv"
+DEFAULT_OUTPUT_DETAILED = "benchmark_runtime_detailed.csv"
+DEFAULT_ROOT = "../binary_test"
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(
+        description="Wall-clock cost of running an obfuscated program against "
+                    "its original (PE and ELF)."
+    )
+    ap.add_argument("--root", default=DEFAULT_ROOT,
+                    help=f"directory to walk (default: {DEFAULT_ROOT})")
+    ap.add_argument("--out", default=DEFAULT_OUTPUT_CSV,
+                    help=f"summary CSV (default: {DEFAULT_OUTPUT_CSV})")
+    ap.add_argument("--out-detailed", default=DEFAULT_OUTPUT_DETAILED,
+                    help=f"per-binary CSV (default: {DEFAULT_OUTPUT_DETAILED})")
+    return ap.parse_args()
 
 # Benchmark configuration
 class BenchmarkConfig:
@@ -86,6 +104,45 @@ def remove_outliers(values: List[float]) -> List[float]:
     
     return filtered
 
+def _run_kwargs() -> dict:
+    """Subprocess arguments shared by the probe and the measured runs."""
+    startupinfo = None
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+    return dict(
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        timeout=BenchmarkConfig.TIMEOUT_SECONDS,
+        startupinfo=startupinfo,
+        creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+    )
+
+
+def why_it_cannot_start(path: str) -> Optional[str]:
+    """One attempt, before thirteen of them, to find out whether this host can
+    start the binary at all.
+
+    Without it a binary this host cannot run is reported once per warm-up and
+    once per measurement -- thirteen identical lines, then a fourteenth saying
+    there were not enough valid runs. The two reasons worth separating from a
+    slow program are an ELF without its execute bit, and an aarch64 image on
+    an x86-64 host: neither is a measurement, and neither is a failure of the
+    thing being measured.
+    """
+    try:
+        subprocess.run([path], **_run_kwargs())
+    except subprocess.TimeoutExpired:
+        return None          # slow is not "cannot start"; let the real runs judge
+    except PermissionError:
+        return "not executable (chmod +x, or rebuild with a tool that sets the bit)"
+    except OSError as e:
+        return e.strerror or str(e)
+    return None
+
+
 def single_runtime_measurement(path: str) -> Tuple[float, bool]:
     """
     Measure runtime once
@@ -96,24 +153,9 @@ def single_runtime_measurement(path: str) -> Tuple[float, bool]:
     try:
         # Use perf_counter_ns for highest accuracy
         start_ns = time.perf_counter_ns()
-        
-        # Configure subprocess to reduce overhead
-        startupinfo = None
-        if os.name == 'nt':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-        
-        result = subprocess.run(
-            [path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            timeout=BenchmarkConfig.TIMEOUT_SECONDS,
-            startupinfo=startupinfo,
-            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-        )
-        
+
+        result = subprocess.run([path], **_run_kwargs())
+
         end_ns = time.perf_counter_ns()
         runtime_ms = (end_ns - start_ns) / 1_000_000.0
         
@@ -129,6 +171,19 @@ def single_runtime_measurement(path: str) -> Tuple[float, bool]:
     except subprocess.TimeoutExpired:
         restore_system_state()
         return -1, False
+    except PermissionError:
+        # Worth naming rather than folding into the handler below: ObfuGuard
+        # wrote every ELF with ofstream's default mode and no execute bit, so
+        # on Linux this is what a correctly obfuscated program looked like.
+        restore_system_state()
+        print(f"  [!] Not executable: {path} (chmod +x, or re-run a build that sets the bit)")
+        return -2, False
+    except OSError as e:
+        # Exec-format errors land here: an aarch64 binary on an x86-64 host
+        # cannot be timed, and saying so beats reporting it as a failed run.
+        restore_system_state()
+        print(f"  [!] Cannot start {os.path.basename(path)}: {e}")
+        return -2, False
     except Exception as e:
         restore_system_state()
         print(f"  [!] Error: {e}")
@@ -140,7 +195,12 @@ def benchmark_runtime_with_stats(path: str) -> Optional[dict]:
     Returns: dict with metrics or None if error
     """
     print(f"\n[*] Benchmarking: {os.path.basename(path)}")
-    
+
+    blocked = why_it_cannot_start(path)
+    if blocked:
+        print(f"  [!] Cannot start it: {blocked}")
+        return None
+
     # Warm-up runs
     print(f"  Warm-up ({BenchmarkConfig.WARMUP_RUNS} runs)...", end='', flush=True)
     for i in range(BenchmarkConfig.WARMUP_RUNS):
@@ -197,21 +257,15 @@ def benchmark_runtime_with_stats(path: str) -> Optional[dict]:
 def percent_diff(new, old):
     return 0.0 if old == 0 else (new - old) / old * 100.0
 
-def find_original_binaries(root="."):
-    for subdir, _, files in os.walk(root):
-        for f in files:
-            if f.endswith(".exe") and ".cff." not in f and ".junk." not in f:
-                yield os.path.join(subdir, f)
-
-def write_csv_headers():
+def write_csv_headers(out_path, detailed_path):
     """Create headers for both CSV files"""
     # Main CSV (summary)
     fieldnames_main = [
-        "Original", "Variant", "Type",
+        "Original", "Variant", "Type", "Format",
         "runtime_orig_mean", "runtime_variant_mean", "runtime_diff(%)",
         "orig_cv(%)", "variant_cv(%)"
     ]
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=fieldnames_main).writeheader()
 
     # Detailed CSV
@@ -219,10 +273,10 @@ def write_csv_headers():
         "Binary", "Type", "Mean", "Median", "StdDev", "Min", "Max",
         "CV(%)", "ValidRuns", "TotalRuns", "OutliersRemoved"
     ]
-    with open(OUTPUT_DETAILED, "w", newline="", encoding="utf-8") as f:
+    with open(detailed_path, "w", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=fieldnames_detail).writeheader()
 
-def append_detailed_stats(binary_path, binary_type, stats):
+def append_detailed_stats(detailed_path, binary_path, binary_type, stats):
     """Write detailed statistics"""
     row = {
         "Binary": os.path.basename(binary_path),
@@ -237,74 +291,86 @@ def append_detailed_stats(binary_path, binary_type, stats):
         "TotalRuns": stats['total_runs'],
         "OutliersRemoved": stats['outliers_removed']
     }
-    with open(OUTPUT_DETAILED, "a", newline="", encoding="utf-8") as f:
+    with open(detailed_path, "a", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=row.keys()).writerow(row)
 
-def append_comparison_row(orig_path, variant_path, variant_type, orig_stats, variant_stats):
+def append_comparison_row(out_path, pair, orig_stats, variant_stats):
     """Write comparison to main CSV"""
     row = {
-        "Original": os.path.basename(orig_path),
-        "Variant": os.path.basename(variant_path),
-        "Type": variant_type,
+        "Original": os.path.basename(pair.original),
+        "Variant": os.path.basename(pair.variant),
+        "Type": pair.kind,
+        "Format": pair.fmt,
         "runtime_orig_mean": round(orig_stats['mean'], 3),
         "runtime_variant_mean": round(variant_stats['mean'], 3),
         "runtime_diff(%)": round(percent_diff(variant_stats['mean'], orig_stats['mean']), 2),
         "orig_cv(%)": round(orig_stats['cv'], 2),
         "variant_cv(%)": round(variant_stats['cv'], 2)
     }
-    with open(OUTPUT_CSV, "a", newline="", encoding="utf-8") as f:
+    with open(out_path, "a", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=row.keys()).writerow(row)
 
 def main():
+    args = parse_args()
     print(f"=== Enhanced Runtime Benchmark ===")
     print(f"Warm-up runs: {BenchmarkConfig.WARMUP_RUNS}")
     print(f"Measurement runs: {BenchmarkConfig.MEASUREMENT_RUNS}")
     print(f"Outlier threshold: {BenchmarkConfig.OUTLIER_THRESHOLD} σ")
     print(f"CPU affinity: {BenchmarkConfig.CPU_AFFINITY}")
     print(f"High priority: {BenchmarkConfig.HIGH_PRIORITY}")
-    
+
     # System setup
     set_process_priority()
     set_cpu_affinity()
 
-    # Create CSV headers
-    write_csv_headers()
-    
-    # Benchmark
-    for orig in find_original_binaries("../binary_test"):
-        orig_stats = benchmark_runtime_with_stats(orig)
+    # Corpus first, output files second: the other order leaves two empty CSVs
+    # behind when the run refuses.
+    pairs = benchlib.require_pairs(args.root)
+    print(f"{len(pairs)} pair(s) under {os.path.abspath(args.root)}")
+
+    write_csv_headers(args.out, args.out_detailed)
+
+    written = 0
+    cache = {}
+    for pair in pairs:
+        if pair.original not in cache:
+            stats = benchmark_runtime_with_stats(pair.original)
+            cache[pair.original] = stats
+            if stats:
+                append_detailed_stats(args.out_detailed, pair.original, "original", stats)
+        orig_stats = cache[pair.original]
         if not orig_stats:
-            print(f"[!] Skipping {orig} due to benchmark error")
+            print(f"[!] Skipping {pair.original} due to benchmark error")
             continue
 
-        # Write detailed stats of original
-        append_detailed_stats(orig, "original", orig_stats)
-        
-        base_name, _ = os.path.splitext(orig)
-        for suffix, variant_type in [(".cff.exe", "cff"), (".junk.exe", "junk")]:
-            variant_path = base_name + suffix
-            if not os.path.exists(variant_path):
-                continue
-            
-            variant_stats = benchmark_runtime_with_stats(variant_path)
-            if not variant_stats:
-                print(f"[!] Skipping {variant_path} due to benchmark error")
-                continue
-            
-            # Write detailed stats of variant
-            append_detailed_stats(variant_path, variant_type, variant_stats)
+        variant_stats = benchmark_runtime_with_stats(pair.variant)
+        if not variant_stats:
+            print(f"[!] Skipping {pair.variant} due to benchmark error")
+            continue
 
-            # Write comparison
-            append_comparison_row(orig, variant_path, variant_type, orig_stats, variant_stats)
+        append_detailed_stats(args.out_detailed, pair.variant, pair.kind, variant_stats)
+        append_comparison_row(args.out, pair, orig_stats, variant_stats)
+        written += 1
 
-            # Display results
-            diff = percent_diff(variant_stats['mean'], orig_stats['mean'])
-            print(f"[✓] {variant_type.upper()}: {diff:+.2f}% "
-                  f"({orig_stats['mean']:.3f}ms → {variant_stats['mean']:.3f}ms)")
+        diff = percent_diff(variant_stats['mean'], orig_stats['mean'])
+        print(f"[✓] {pair.kind.upper()}: {diff:+.2f}% "
+              f"({orig_stats['mean']:.3f}ms → {variant_stats['mean']:.3f}ms)")
 
-    print(f"\n✅ Completed!")
-    print(f"📊 Summary results: {OUTPUT_CSV}")
-    print(f"📊 Detailed results: {OUTPUT_DETAILED}")
+    # Every binary refusing to start is the shape this suite hit on Linux for
+    # as long as the tool wrote ELF files with no execute bit. It used to end
+    # here with a tick.
+    if written == 0:
+        benchlib.discard_empty(args.out, args.out_detailed)
+        raise SystemExit(
+            "No pair produced a measurement; no CSV was kept.\n"
+            "  A corpus whose binaries this host cannot start measures nothing:\n"
+            "  look above for 'Cannot start it'. An aarch64 image needs an aarch64\n"
+            "  host (or qemu-user); nothing here can time it on x86-64."
+        )
+
+    print(f"\n✅ Completed: {written} comparison(s)")
+    print(f"📊 Summary results: {args.out}")
+    print(f"📊 Detailed results: {args.out_detailed}")
 
 if __name__ == "__main__":
     main()

@@ -2,11 +2,15 @@
 
 Measures what obfuscation costs at runtime and what it costs an analyst.
 
-> **The committed `benchmark_*.csv` files predate the metric corrections below and
-> should not be cited.** Regenerate them before using any number from this
-> directory. See *Known-bad columns in the committed CSVs*.
+> **Measurements are generated, not committed.** Four `benchmark_*.csv` files
+> used to live here, carrying columns the suite no longer computes that way.
+> GitHub renders a CSV as a table, so a reader saw 510 rows of numbers and never
+> the warning stored next to them. They are gone, and `.gitignore` keeps their
+> replacements out. Run the suite; what it writes is yours to cite.
 
 ## Running the suite
+
+Needs Python 3.12 or newer, which is what angr requires.
 
 ```bash
 pip install -r requirements.txt
@@ -18,8 +22,65 @@ python boxplot_time.py         # figures from benchmark_time_compare.csv
 python boxplot_runtime.py      # figures from benchmark_runtime_*.csv
 ```
 
-Each script walks `../binary_test`, pairs every `<name>.exe` with its `.cff.exe`
-and `.junk.exe` variants, and writes one row per comparison.
+Each measurement script takes `--root` (what to walk, default `../binary_test`)
+and `--out` (where to write). Each plotting script takes `--csv` and `--format`.
+
+```bash
+python benchmark.py --root ~/corpus/elf --out elf_static.csv
+python boxplot_tech.py --csv elf_static.csv --format elf
+```
+
+### What counts as a pair
+
+Discovery is in `benchlib.py` and goes by the file's first four bytes, not its
+name — a Linux executable usually has no extension, so an extension filter
+cannot see one. An **original** is any PE or ELF image whose stem does not
+already end in an obfuscation suffix; it is paired with whichever variants exist
+beside it:
+
+| Container | Original | Variants |
+|---|---|---|
+| PE | `prog.exe` | `prog.cff.exe`, `prog.junk.exe` |
+| ELF executable | `prog` | `prog_cff`, `prog_junk` |
+| ELF library | `libfoo.so` | `libfoo_cff.so`, `libfoo_junk.so` |
+
+Both naming schemes come from one function, `build_output_path()` in
+`main.cpp`, which splices the suffix between stem and extension.
+
+A run that finds no pair now **exits non-zero, says so, and leaves no file
+behind**. Until this was written, all three scripts recognised only `*.exe`:
+pointed at a directory of ELF binaries they wrote a CSV header, found nothing
+to put under it and printed a green tick. An empty result that announces
+success is worse than a crash, because it is quotable — so the corpus is
+discovered before the output is opened, and a run that ends with no rows
+deletes the CSVs it created.
+
+### Checking the discovery rules
+
+```bash
+python benchlib.py --self-test
+```
+
+A wrong discovery rule does not raise. It measures a smaller corpus, or none,
+and the CSV still looks like a result — which is how all three scripts came to
+recognise only `*.exe` and report success on an empty ELF run. The self-test
+writes magic headers into a temporary directory and asserts what comes back;
+it needs no binary, no build and no angr. CI runs it on every push, and it is
+verified by mutation: restoring the `.exe` filter, pinning the aarch64
+immediate, or letting an empty corpus through each makes it fail.
+
+### Scope, honestly
+
+* **ELF x86-64** — measured end to end on this suite.
+* **ELF aarch64** — `benchmark.py` and `benchmark_time_pro.py` read it (capstone
+  is selected from `project.arch`, and the function-entry scan matches the
+  aarch64 frame-setup encoding rather than an x86 byte string).
+  `benchmark_runtime.py` cannot time it on an x86-64 host, because the host
+  cannot start it; it reports that per binary instead of counting it as a
+  failed run.
+* **PE** — the naming rules are exercised, the analysis path is unchanged from
+  the version that produced the original results, but the corpus is built by
+  MSVC and is not committed, so the numbers come from a Windows host.
 
 ## Evaluation criteria
 
@@ -41,7 +102,7 @@ expansion, so the on-disk growth overstates the code actually emitted.
 | Column | Meaning |
 |---|---|
 | `branches` | Instructions in capstone's `JUMP` or `CALL` group, over a linear sweep of `.text`. |
-| `instructions` | Instructions decoded in that sweep. |
+| `instructions` | Instructions decoded in that sweep. Bytes that do not decode are reported and counted as neither instruction nor branch; until this was written, meeting one raised and dropped the binary's row entirely. |
 | `branch_density` | `branches / instructions`. |
 | `cyclomatic_complexity` | `E - N + 2P` over the recovered CFG: edges, nodes, and procedures. |
 | `functions`, `blocks`, `nodes`, `edges` | Recovered by angr, plus capstone-found functions angr missed. |
@@ -53,9 +114,10 @@ expansion, so the on-disk growth overstates the code actually emitted.
 reverse-engineering cost), `time_disasm` (a full linear sweep of `.text`), and
 `time_total`. Each is the **median of `OBFUGUARD_TIMING_REPEATS` runs** (default 3).
 
-## Known-bad columns in the committed CSVs
+## Metric defects fixed after the first measurements
 
-Three defects were fixed after those files were generated:
+If you still hold a CSV generated before these fixes, these columns in it are
+wrong. This is the reason none ship in the repository any more.
 
 1. **`branches`, `branch_density`, `cyclomatic_complexity`** — the branch set was
    an explicit mnemonic list holding `JE/JNE/JG/JGE/JL/JLE/JO/JNO/JP/JNP/JS/JNS`

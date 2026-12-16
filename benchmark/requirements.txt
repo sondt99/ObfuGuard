@@ -1,12 +1,30 @@
 # Pinned so benchmark numbers and the structural verifier are reproducible.
 # Regenerate with: pip install -U <pkg> && pip freeze | grep -i <pkg>
+#
+# Needs Python >= 3.12, which is what angr requires and what CI runs.
+#
+# This file was unusable before 2026-12-16, in two ways that only show up on a
+# fresh install:
+#
+#   1. It pinned capstone==5.0.7 beside angr==9.2.166, which requires
+#      capstone==5.0.3 exactly -- not a floor. pip ended in
+#      ResolutionImpossible on the first command benchmark/README.md gives.
+#   2. angr 9.2.166 asks only for `pycparser>=2.18`, so pip resolves pycparser
+#      3.12, which made CLexer.filename a read-only property. angr's
+#      sim_type.py assigns to it, so `import angr` raised AttributeError even
+#      when the install succeeded. An unbounded floor is not a pin.
+#
+# Both are fixed by the version below, whose own metadata bounds pycparser
+# (`~=3.11.0`) instead of leaving it open. Verified by installing this file
+# into an empty virtualenv and running the suite from it.
 
 # Static analysis: CFG metrics and the reverse-engineering-cost proxy
-angr==9.2.166
+angr==10.0.8
 
 # Disassembly: benchmark.py instruction/branch counts, and
-# binary_test/verify_pe.py branch-target checking
-capstone==5.0.7
+# binary_test/verify_pe.py branch-target checking.
+# angr requires this exact version; move the two together or not at all.
+capstone==5.0.9
 
 # Runtime benchmark: process timing and outlier statistics
 psutil==7.1.1

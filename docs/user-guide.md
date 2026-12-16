@@ -35,7 +35,7 @@ Paths may be entered with surrounding quotes (Windows drag-and-drop).
 ### Steps
 
 1. Select `1`.  
-2. Enter the path to a **64-bit** PE, or to a 64-bit ELF. An ELF is routed to its own engine — aarch64 and x86-64 have separate ones — and writes `<stem>_cff<ext>` rather than `<stem>.cff.exe`.  
+2. Enter the path to a **64-bit** PE, or to a 64-bit ELF. An ELF is routed to its own engine — aarch64 and x86-64 have separate ones — and writes `<stem>_cff<ext>` rather than `<stem>.cff.exe`. An ELF output carries the input's execute bits, so an executable in gives an executable out; a `0644` library stays `0644`.  
 3. ObfuGuard will:
    - Detect architecture (rejects non-x64)  
    - Discover functions via `FunctionDiscovery`  

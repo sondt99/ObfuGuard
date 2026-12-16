@@ -162,6 +162,43 @@ std::string build_output_path(const std::string& input_path, const std::string& 
 }
 
 
+// An ELF the loader refuses to start is not an obfuscated program, it is a
+// file. std::ofstream creates with 0666 & ~umask, so every ELF this tool wrote
+// came out rw-rw-r-- no matter how the input was marked, and ./prog_junk
+// answered "Permission denied" -- on the one platform where that bit is what
+// decides whether a program can run at all. On Windows there is no such bit
+// and nothing here does anything.
+//
+// Only the execute bits are copied, and only ones the input already had: a
+// library that was 0644 has no business becoming executable because it passed
+// through here, and replacing the mode outright would hand back a read-only
+// file that the next run could not truncate.
+void mirror_execute_bits(const std::string& in_path, const std::string& out_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::perms in_mode = fs::status(in_path, ec).permissions();
+    if (ec) return;
+
+    constexpr fs::perms kExec = fs::perms::owner_exec | fs::perms::group_exec |
+                                fs::perms::others_exec;
+    const fs::perms wanted = in_mode & kExec;
+    if (wanted == fs::perms::none) return;
+
+    fs::permissions(out_path, wanted, fs::perm_options::add, ec);
+    if (ec) {
+        std::cerr << "Warning: wrote " << out_path << " but could not mark it executable ("
+                  << ec.message() << "). Run chmod +x on it before trying to start it.\n";
+    }
+}
+
+// All four ELF engines close with the same line, so all four reported having
+// written a program that would not start. One place to say it is one place to
+// fix it.
+void announce_written(const std::string& in_path, const std::string& out_path) {
+    mirror_execute_bits(in_path, out_path);
+    std::cout << "Wrote " << out_path << "\n";
+}
+
 // Runs the ELF engine on a Linux target. The PE path below needs a PE; this
 // one is reached before any of it, because a different executable format is
 // not a malformed PE.
@@ -198,7 +235,7 @@ std::string build_output_path(const std::string& input_path, const std::string& 
     if (r.tables_rebuilt)
         std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
                   << r.table_entries << " case(s), each case entering the dispatcher.\n";
-    std::cout << "Wrote " << out << "\n";
+    announce_written(path, out);
     return 0;
 }
 
@@ -229,7 +266,7 @@ std::string build_output_path(const std::string& input_path, const std::string& 
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
     if (r.eligible > r.flattened || r.rejected_scratch || r.rejected_handler) why(std::cout);
-    std::cout << "Wrote " << out << "\n";
+    announce_written(path, out);
     return 0;
 }
 
@@ -257,7 +294,7 @@ std::string build_output_path(const std::string& input_path, const std::string& 
                   << r.rejected_encoding << " described in a form this cannot re-point, "
                   << r.rejected_size << " too small or overlapping.\n";
     }
-    std::cout << "Wrote " << out << "\n";
+    announce_written(path, out);
     return 0;
 }
 
@@ -287,7 +324,7 @@ std::string build_output_path(const std::string& input_path, const std::string& 
                   << r.rejected_displacement << " with a displacement that no longer fits, "
                   << r.rejected_size << " too small or overlapping.\n";
     }
-    std::cout << "Wrote " << out << "\n";
+    announce_written(path, out);
     return r.moved ? 0 : 1;
 }
 

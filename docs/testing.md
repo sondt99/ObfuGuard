@@ -768,7 +768,7 @@ Fastest first.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
-| `harness` | Linux | ~10 s | **automatic.** The Python tooling byte-compiles, `survey_aarch64.py --self-test` proves the aarch64 arithmetic before any image is read, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
+| `harness` | Linux | ~10 s | **automatic.** The Python tooling byte-compiles, `benchlib.py --self-test` proves the benchmark suite's corpus-discovery rules, `survey_aarch64.py --self-test` proves the aarch64 arithmetic before any image is read, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
 | `portable-compile` | Linux | ~10 s | **automatic.** `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
 | `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
 | `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, drives all three games through a real pty, proves a switch still reaches every case after its body moves, that a shared library still loads and answers the same, that an aarch64 program and library survive both engines, and that sixty generated aarch64 programs do too |
