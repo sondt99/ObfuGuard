@@ -195,6 +195,32 @@ Format follows [Semantic Versioning](https://semver.org/).
   both containers stops rather than pooling a PE result and an ELF one into
   one box labelled by technique.
 
+### Fixed (CI said less than its green tick implied)
+
+- **A commit could show two cancelled checks and four skipped ones with
+  nothing wrong in the tree.** The concurrency group was one per ref, so
+  firing the manual full run cancelled the push run for the same commit. The
+  group now includes the event, and `cancel-in-progress` is limited to pull
+  requests: superseding the tip of a PR is useful, cancelling a push to `main`
+  leaves that commit permanently marked unverified.
+- **The Windows and Linux build jobs ran only on `workflow_dispatch`**, and
+  five steps inside the Windows job were additionally skipped on a push. A
+  commit's green tick and a hand-triggered green tick therefore looked
+  identical while covering different work — the same failure this suite exists
+  to catch, in the suite itself. Every job and every step now runs on every
+  trigger. The full run is ~11 minutes and minutes are free on a public
+  repository; the five skipped steps cost 272 s of it. Artifact *upload* stays
+  manual, because storage is the part of a public repository that is billed.
+
+### Removed (a job that could not pass)
+
+- **`audit-committed`.** It ran `verify_pe.py --suite` over the `.exe` files
+  committed under `binary_test/`, of which there are none — `.gitignore`
+  excludes them, because the corpus is built from its `.cpp` sources rather
+  than committed. With no pairs found the verifier exits 1 by design, so the
+  job could only ever fail, and only if someone ticked an input box no one
+  ticks. Its `workflow_dispatch` input is gone with it.
+
 ### Fixed (binaries that quietly never made it into the CSV)
 
 - **`CS_ERR_SKIPDATA` dropped a whole binary's row.** `analyze_code_complexity()`

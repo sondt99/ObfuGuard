@@ -7,18 +7,20 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      audit_committed_artifacts:
-        description: "Also run verify_pe.py over the .exe files committed in binary_test/"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # The event is part of the group. With one group per ref, firing the manual
+  # run cancelled the push run for the same commit, and the commit was left
+  # showing two cancelled checks and four skipped ones -- a red tick for a
+  # tree where nothing was wrong.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Superseding matters on a pull request, where only the tip is interesting.
+  # A push to main is a commit someone may come back to; cancelling its run
+  # leaves that commit permanently marked as unverified.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Fast feedback that needs no Windows toolchain.
@@ -119,15 +121,6 @@ jobs:
     # and the only Windows-only dependency is DbgHelp, which CMakeLists.txt
     # excludes off Windows so discovery falls back to the exception directory.
     runs-on: ubuntu-latest
-    # Manual only. Testing happens on the machine that has the hardware for
-    # it: a Windows VM for running PEs, this machine for everything else. What
-    # stays automatic here is the part that is cheap and catches typos --
-    # byte-compiling the harness, the verifier's self-test, and compiling the
-    # portable modules under -Wall -Wextra -Werror.
-    #
-    # Run it when it is worth running:
-    #     gh workflow run ci.yml --ref <branch>
-    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
 
@@ -349,15 +342,6 @@ jobs:
   build:
     name: Build and verify (Windows)
     runs-on: windows-latest
-    # Manual only. Testing happens on the machine that has the hardware for
-    # it: a Windows VM for running PEs, this machine for everything else. What
-    # stays automatic here is the part that is cheap and catches typos --
-    # byte-compiling the harness, the verifier's self-test, and compiling the
-    # portable modules under -Wall -Wextra -Werror.
-    #
-    # Run it when it is worth running:
-    #     gh workflow run ci.yml --ref <branch>
-    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
 
@@ -423,10 +407,11 @@ jobs:
       - name: Obfuscate the freshly built test programs
         # auto_test.py is the corpus obfuscator. create_ObfuGuard_obfu.py, which
         # used to be invoked here, obfuscates x64/Release/ObfuGuard.exe itself and
-        # never touches binary_test/ -- so both gates below ran against the stale
-        # committed artifacts instead, which the audit-committed job exists to keep
-        # out of CI. --with-source restricts the run to the folders build_tests.ps1
-        # can actually rebuild, so a gate can only ever judge output of this build.
+        # never touches binary_test/ -- so both gates below ran against stale
+        # committed artifacts instead. --with-source restricts the run to the
+        # folders build_tests.ps1 can actually rebuild, so a gate can only ever
+        # judge output of this build. (.gitignore keeps built binaries out of
+        # the tree now, so there are no committed artifacts left to drift.)
         working-directory: binary_test
         env:
           OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
@@ -524,7 +509,13 @@ jobs:
         # pull_request" so a manual workflow_dispatch runs the full suite too:
         # the narrower form made a hand-triggered run quietly skip five steps,
         # which is the opposite of what someone triggering one by hand wants.
-        if: ${{ github.event_name != 'push' }}
+        # Every trigger runs this. It used to be skipped on a push, on the
+        # reasoning that it asks about the engine rather than about one merge
+        # -- true, and the cost of it was that a push's green tick and a manual
+        # run's green tick looked identical while covering different work.
+        # Minutes are free on a public repository; a check that means one thing
+        # is worth more than the 272 seconds the five skipped steps cost.
+        if: ${{ !cancelled() }}
         # The same synthetic images the Linux job builds. They are plain PE32+
         # with no platform dependency, and the limits they sit on -- the section
         # cap, the five-byte trampoline, header slack -- are in shared code, so
@@ -554,7 +545,7 @@ jobs:
         # against the original's exit code, stdout and stderr as well as being
         # structurally verified. --with-source keeps it to the folders
         # build_tests.ps1 just rebuilt.
-        if: ${{ github.event_name != 'push' && (!cancelled() && steps.obfuscate.outcome != 'skipped') }}
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         run: >
           python binary_test/sweep_seeds.py
           --tool x64\Release\ObfuGuard.exe
@@ -573,7 +564,7 @@ jobs:
         # chained unwind range, a handler funclet, 900 tiny functions -- are
         # spread across the corpus, not concentrated in that one. This is the
         # job that has a corpus: it built it a few steps ago.
-        if: ${{ github.event_name != 'push' && (!cancelled() && steps.obfuscate.outcome != 'skipped') }}
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         #
         # A chosen subset, not the whole corpus. Chaining all 74 cost 142 s of a
         # 450 s job -- a third of it -- to re-answer the same question 74 times.
@@ -603,7 +594,7 @@ jobs:
         # back: OBFUGUARD_CFF_FRAME=0 restores the old engine, which flattens
         # only functions with no frame to describe. Anyone who hits a problem
         # in the field reaches for that first, so it has to work.
-        if: ${{ github.event_name != 'push' && (!cancelled() && steps.obfuscate.outcome != 'skipped') }}
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         env:
           OBFUGUARD_CFF_FRAME: "0"
           OBFUGUARD_SEED: "20261213"
@@ -626,7 +617,7 @@ jobs:
         # real window procedure, and reads the pixels back off the window's own
         # DC -- so an obfuscated binary that can no longer put a picture on
         # screen fails here rather than passing everything.
-        if: ${{ github.event_name != 'push' && (!cancelled() && steps.obfuscate.outcome != 'skipped') }}
+        if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         run: >
           powershell -ExecutionPolicy Bypass -File binary_test/window_check.ps1
           -Root binary_test -ShotDir "${{ github.workspace }}\shots"
@@ -702,8 +693,7 @@ jobs:
     name: The same seed must give the same bytes on both hosts
     runs-on: ubuntu-latest
     needs: [linux-build, build]
-    # Needs both of the manual jobs, so it is manual too.
-    if: ${{ github.event_name == 'workflow_dispatch' && !cancelled() }}
+    if: ${{ !cancelled() }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -749,14 +739,3 @@ jobs:
           fi
         shell: bash
 
-  audit-committed:
-    name: Audit committed artifacts (manual)
-    if: github.event_name == 'workflow_dispatch' && inputs.audit_committed_artifacts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade pip capstone
-      - run: python binary_test/verify_pe.py --suite

@@ -761,19 +761,24 @@ Exit code is 0 only when every check passes.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` has six jobs. Two run on every push and pull
-request; the four heavy ones are manual — `gh workflow run ci.yml --ref
-<branch>` — because a quarter-hour feedback loop is not a feedback loop.
+`.github/workflows/ci.yml` has five jobs and **every one of them runs on every
+push and pull request**. `gh workflow run ci.yml --ref <branch>` re-runs the
+same five by hand; it does not unlock anything extra.
+
+Four of them used to be manual, and five steps inside the Windows job were
+skipped on a push, so a commit's green tick and a hand-triggered green tick
+looked identical while covering different work — the same failure mode this
+suite exists to catch. Minutes are free on a public repository and the full
+run is about eleven minutes, so the distinction bought nothing and is gone.
 Fastest first.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
-| `harness` | Linux | ~10 s | **automatic.** The Python tooling byte-compiles, `benchlib.py --self-test` proves the benchmark suite's corpus-discovery rules, `survey_aarch64.py --self-test` proves the aarch64 arithmetic before any image is read, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
-| `portable-compile` | Linux | ~10 s | **automatic.** `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
+| `harness` | Linux | ~10 s | The Python tooling byte-compiles, `benchlib.py --self-test` proves the benchmark suite's corpus-discovery rules, `survey_aarch64.py --self-test` proves the aarch64 arithmetic before any image is read, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
+| `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
 | `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
 | `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, drives all three games through a real pty, proves a switch still reaches every case after its body moves, that a shared library still loads and answers the same, that an aarch64 program and library survive both engines, and that sixty generated aarch64 programs do too |
 | `build` | Windows | ~8 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 77 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, both engines are chained over the whole corpus, and all three games open a real window that is still drawing |
-| `audit-committed` | Linux | ~1 min | manual, and only with the `audit_committed_artifacts` input: `verify_pe.py --suite` over whatever `.exe` files a working tree happens to hold |
 
 Neither job can run a Windows PE that Linux produced. That is the one question
 CI does not answer, and `match_check.ps1` on a Windows VM is how it gets
