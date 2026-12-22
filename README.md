@@ -41,11 +41,7 @@ Also included:
 
 ## Requirements
 
-The **target** is a Windows PE32+ binary or a 64-bit ELF image. The **host** has
-to match neither: a PE and an ELF are file formats, not operating systems, and
-everything here
-reads and writes bytes. ObfuGuard builds and runs on Linux, and CI proves it on
-every push rather than claiming it.
+The **target** is a Windows PE32+ binary or a 64-bit ELF image. The **host** has to match neither: a PE and an ELF are file formats, not operating systems, and everything here reads and writes bytes. ObfuGuard builds and runs on Linux, and CI proves it on every push rather than claiming it.
 
 | | Windows host | Linux host |
 |---|---|---|
@@ -56,10 +52,7 @@ every push rather than claiming it.
 | ELF discovery | the symbol table and `.eh_frame` — no PDB, no DbgHelp, same on either host | the same |
 | Output | an obfuscated `.exe` beside the input | byte-for-byte the same `.exe`, under the same `OBFUGUARD_SEED` |
 
-DbgHelp is the one genuinely Windows-only dependency, and `CMakeLists.txt`
-excludes it elsewhere. Losing it costs **names**, not capability: the name
-blacklist is inert on Linux, while every structural safety gate works from the
-image itself and is unaffected.
+DbgHelp is the one genuinely Windows-only dependency, and `CMakeLists.txt` excludes it elsewhere. Losing it costs **names**, not capability: the name blacklist is inert on Linux, while every structural safety gate works from the image itself and is unaffected.
 
 ### Libraries (vcpkg)
 
@@ -76,8 +69,7 @@ cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
 cmake --build build -j"$(nproc)"
 ```
 
-One binary in, one binary out, on either host — the menu takes its two answers
-on stdin, so it scripts:
+One binary in, one binary out, on either host — the menu takes its two answers on stdin, so it scripts:
 
 ```bash
 printf '1\n/path/to/target.exe\n'    | ./build/ObfuGuard   # control flow flattening
@@ -110,10 +102,7 @@ Full steps: [docs/installation.md](docs/installation.md).
 
 ### Prebuilt binaries
 
-Build output is **not committed**. Each tagged release carries a
-`ObfuGuard-<tag>-win-x64.zip` (tool + runtime DLLs + `blacklist_default.txt`)
-and a `SHA256SUMS.txt`, produced by
-[`.github/workflows/release.yml`](.github/workflows/release.yml):
+Build output is **not committed**. Each tagged release carries a `ObfuGuard-<tag>-win-x64.zip` (tool + runtime DLLs + `blacklist_default.txt`) and a `SHA256SUMS.txt`, produced by [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 > **Releases** → pick a tag → download the zip → verify the checksum.
 
@@ -193,10 +182,7 @@ Technical detail: [docs/control-flow-flattening.md](docs/control-flow-flattening
 
 ## Safety gates
 
-Moving compiled code is only sound when nothing else still points at where it
-used to be. Before either engine touches the image, four structural gates run.
-None of them look at a function's name, so they work whether or not a PDB was
-available:
+Moving compiled code is only sound when nothing else still points at where it used to be. Before either engine touches the image, four structural gates run. None of them look at a function's name, so they work whether or not a PDB was available:
 
 | Gate | Rejects | Why |
 |------|---------|-----|
@@ -207,13 +193,8 @@ available:
 
 Consequences differ per mode, because they move code differently:
 
-- **Junk/trampoline** copies the body verbatim, so prolog-only unwind data stays
-  valid for the copy. Those functions stay eligible, and after the output is
-  written the exception directory is rebuilt so each relocated body gets its own
-  `RUNTIME_FUNCTION` entry.
-- **CFF** rewrites the instruction stream, so prolog unwind codes describe code
-  that no longer exists. No rewrite is possible, so those functions are skipped —
-  which is why CFF coverage is much lower than junk coverage.
+- **Junk/trampoline** copies the body verbatim, so prolog-only unwind data stays valid for the copy. Those functions stay eligible, and after the output is written the exception directory is rebuilt so each relocated body gets its own `RUNTIME_FUNCTION` entry.
+- **CFF** rewrites the instruction stream, so prolog unwind codes describe code that no longer exists. No rewrite is possible, so those functions are skipped — which is why CFF coverage is much lower than junk coverage.
 
 The CLI prints what was skipped and why. To disable the gates for research:
 
@@ -221,34 +202,20 @@ The CLI prints what was skipped and why. To disable the gates for research:
 $env:OBFUGUARD_UNWIND_POLICY = "permissive"
 ```
 
-This restores the pre-gate behaviour and produces binaries that crash on any
-exception crossing a moved frame. See [CHANGELOG.md](CHANGELOG.md) for the
-measured coverage impact.
+This restores the pre-gate behaviour and produces binaries that crash on any exception crossing a moved frame. See [CHANGELOG.md](CHANGELOG.md) for the measured coverage impact.
 
 ### Flattening a function that has a frame
 
-Control-flow flattening used to refuse any function whose unwind data carries
-prolog codes, which is 98% of a real binary: on a 416-function image it
-flattened 4. The reason was narrower than it looked. The dispatcher kept its
-state with `push rax; pushfq`, which moves RSP, while the prolog unwind codes
-insist the frame is where the prologue left it -- so a stack walk arriving
-between two blocks would rebuild it 16 bytes off.
+Control-flow flattening used to refuse any function whose unwind data carries prolog codes, which is 98% of a real binary: on a 416-function image it flattened 4. The reason was narrower than it looked. The dispatcher kept its state with `push rax; pushfq`, which moves RSP, while the prolog unwind codes insist the frame is where the prologue left it -- so a stack walk arriving between two blocks would rebuild it 16 bytes off.
 
-The dispatcher now keeps that state inside the frame the function already
-allocates. `sub rsp, N` becomes `sub rsp, N+16`, the matching `add rsp, N`
-follows, `UWOP_ALLOC_SMALL` is widened to match, and the 16 new bytes sit at
-the top of the enlarged allocation -- which was below RSP before and therefore
-belonged to nobody. Every local keeps the displacement it had; only operands
-reaching *above* the frame, which are stack arguments and the return address,
-move with it.
+The dispatcher now keeps that state inside the frame the function already allocates. `sub rsp, N` becomes `sub rsp, N+16`, the matching `add rsp, N` follows, `UWOP_ALLOC_SMALL` is widened to match, and the 16 new bytes sit at the top of the enlarged allocation -- which was below RSP before and therefore belonged to nobody. Every local keeps the displacement it had; only operands reaching *above* the frame, which are stack arguments and the return address, move with it.
 
 |  | flattened |
 |---|---|
 | `game_tetris`, 416 functions | 4 → **250** |
 | `big_objects`, 1998 functions | 15 → **1444** |
 
-On by default. `OBFUGUARD_CFF_FRAME=0` restores the old engine, which flattens
-only functions with no frame to describe:
+On by default. `OBFUGUARD_CFF_FRAME=0` restores the old engine, which flattens only functions with no frame to describe:
 
 ```powershell
 $env:OBFUGUARD_CFF_FRAME = "0"
@@ -256,8 +223,7 @@ $env:OBFUGUARD_CFF_FRAME = "0"
 
 ### Repeating a run
 
-Both engines are random by design, so obfuscating the same input twice gives
-two different binaries. Every run prints the seed it used:
+Both engines are random by design, so obfuscating the same input twice gives two different binaries. Every run prints the seed it used:
 
 ```
 [seed] 17205349535359057394 (random; set OBFUGUARD_SEED to this value to repeat this run)
@@ -269,27 +235,11 @@ Setting that value back pins the output byte for byte:
 $env:OBFUGUARD_SEED = "17205349535359057394"   # or 0x... ; both parse
 ```
 
-Useful for diffing two builds, for shipping a reproducible binary, and above
-all for turning "it crashed once" into a file somebody can open.
+Useful for diffing two builds, for shipping a reproducible binary, and above all for turning "it crashed once" into a file somebody can open.
 
-The seed means the same thing on Linux and on Windows, and CI measures that
-rather than assuming it: both jobs obfuscate the same committed PE with the
-same seed and a third job fails the build if the hashes differ. Getting there
-took two fixes that nothing else would have found — `cfflattening` used
-`std::default_random_engine`, which is implementation-defined, and functions
-were ordered by size alone with an unstable `std::sort`, so the two toolchains
-relocated slightly different sets. `common/rng.h` is now `std::mt19937` with a
-bounded draw and a Fisher-Yates shuffle written out, because `std::shuffle` and
-`std::uniform_int_distribution` are not portable either.
+The seed means the same thing on Linux and on Windows, and CI measures that rather than assuming it: both jobs obfuscate the same committed PE with the same seed and a third job fails the build if the hashes differ. Getting there took two fixes that nothing else would have found — `cfflattening` used `std::default_random_engine`, which is implementation-defined, and functions were ordered by size alone with an unstable `std::sort`, so the two toolchains relocated slightly different sets. `common/rng.h` is now `std::mt19937` with a bounded draw and a Fisher-Yates shuffle written out, because `std::shuffle` and `std::uniform_int_distribution` are not portable either.
 
-A seed that can be pinned is also a seed that can be *swept*. Every other gate
-judges one run, and that run used one seed, so "it works" was a claim about the
-seed space tested at a single point — and a user who sets nothing draws a
-random one. `binary_test/sweep_seeds.py` re-runs the gates once per seed:
-**32 seeds over the 74 programs the corpus then held, both engines, on Linux:
-4736 obfuscations, none failing**, every program's output distinct under all 32,
-and the same 32 seeds checked again on Windows by running the binaries —
-**4800 comparisons of exit code, stdout and stderr, all matching**.
+A seed that can be pinned is also a seed that can be *swept*. Every other gate judges one run, and that run used one seed, so "it works" was a claim about the seed space tested at a single point — and a user who sets nothing draws a random one. `binary_test/sweep_seeds.py` re-runs the gates once per seed: **32 seeds over the 74 programs the corpus then held, both engines, on Linux: 4736 obfuscations, none failing**, every program's output distinct under all 32, and the same 32 seeds checked again on Windows by running the binaries — **4800 comparisons of exit code, stdout and stderr, all matching**.
 
 ---
 
@@ -371,8 +321,7 @@ python match_check.py              # exit code + stdout + stderr vs original
 python verify_pe.py --suite        # unwind coverage + branch-target safety
 ```
 
-`match_check.py` proves behaviour on the paths it executes; `verify_pe.py`
-proves structure the behavioural check cannot see. Run both.
+`match_check.py` proves behaviour on the paths it executes; `verify_pe.py` proves structure the behavioural check cannot see. Run both.
 
 Paths are repo-relative; override with `OBFUGUARD_EXE`. Details: [docs/testing.md](docs/testing.md).
 

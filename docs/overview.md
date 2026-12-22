@@ -57,8 +57,7 @@ PE path
   → output PE
 ```
 
-The two ELF engines have their own, and share none of the above — no PDB, no
-`pe64`, no `apply_safety_gates`:
+The two ELF engines have their own, and share none of the above — no PDB, no `pe64`, no `apply_safety_gates`:
 
 ```
 ELF path
@@ -70,19 +69,11 @@ ELF path
   → output ELF
 ```
 
-Each ELF engine carries its own gates and reports its own count per refusal
-reason, so a run says not just how many bodies it left alone but why.
+Each ELF engine carries its own gates and reports its own count per refusal reason, so a run says not just how many bodies it left alone but why.
 
-The PE safety gates reject functions that cannot be moved soundly regardless of
-their name or size — see [Safety gates](../README.md#safety-gates). They are the
-reason obfuscated coverage is lower than the filtered function count.
+The PE safety gates reject functions that cannot be moved soundly regardless of their name or size — see [Safety gates](../README.md#safety-gates). They are the reason obfuscated coverage is lower than the filtered function count.
 
-Both PE engines rebuild the exception directory after writing the output, so
-relocated bodies carry their own `RUNTIME_FUNCTION` entries. Flattening cannot
-carry prolog unwind codes over verbatim, so it instead keeps the dispatcher's
-state inside the frame the function already allocates and widens
-`UWOP_ALLOC_SMALL` to match; `OBFUGUARD_CFF_FRAME=0` restores the stricter rule,
-where only functions needing no unwind data at all are flattened.
+Both PE engines rebuild the exception directory after writing the output, so relocated bodies carry their own `RUNTIME_FUNCTION` entries. Flattening cannot carry prolog unwind codes over verbatim, so it instead keeps the dispatcher's state inside the frame the function already allocates and widens `UWOP_ALLOC_SMALL` to match; `OBFUGUARD_CFF_FRAME=0` restores the stricter rule, where only functions needing no unwind data at all are flattened.
 
 | Filter rule | Behavior |
 |-------------|----------|
@@ -118,17 +109,9 @@ where only functions needing no unwind data at all are flattened.
 
 - Not a packer or crypter  
 - Not a virtualization / VM-protect engine  
-- Not an any-architecture tool. PE is x86-64 only. ELF is x86-64 and aarch64,
-  both engines on both. An ELF32 image is named and refused — an Android
-  `armeabi-v7a` library gets no further than that  
-- Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a
-  rebuilt unwind table would be read by nothing, so such an image is refused
-  rather than written without a usable description  
-- Not a whole-program transform. A body is moved or flattened only when every
-  reference in it can be shown to still mean the same thing afterwards. On
-  aarch64 the question that decides most of the remainder is where an indirect
-  branch gets its address: proven to come from memory, or from a label inside
-  the same body, it moves; unproven, it is left alone  
+- Not an any-architecture tool. PE is x86-64 only. ELF is x86-64 and aarch64, both engines on both. An ELF32 image is named and refused — an Android `armeabi-v7a` library gets no further than that  
+- Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a rebuilt unwind table would be read by nothing, so such an image is refused rather than written without a usable description  
+- Not a whole-program transform. A body is moved or flattened only when every reference in it can be shown to still mean the same thing afterwards. On aarch64 the question that decides most of the remainder is where an indirect branch gets its address: proven to come from memory, or from a label inside the same body, it moves; unproven, it is left alone  
 - Not a Mach-O tool  
 - Not a guarantee against skilled reverse engineers  
 

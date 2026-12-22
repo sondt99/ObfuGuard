@@ -68,25 +68,16 @@ Name and size filters run first:
 - Functions on the blacklist (or with leading `_` / `` ` ``)  
 - Functions smaller than the minimum size  
 
-Then four structural gates, which reject far more and are the reason a run
-often reports a small fraction of what it analysed (`common/eligibility.cpp`):
+Then four structural gates, which reject far more and are the reason a run often reports a small fraction of what it analysed (`common/eligibility.cpp`):
 
-- **Unwind class** — a function whose `UNWIND_INFO` cannot be honoured at a new
-  address. For CFF this is the dominant refusal, unless the dispatcher's state
-  fits in the frame the function already allocates (see `OBFUGUARD_CFF_FRAME`)  
-- **Base relocations** — a body containing a relocation site, because nothing
-  clones its `.reloc` entries  
-- **Indirect `jmp`** — a jump table or a register tail call, whose destination
-  cannot be rewritten. On PE the function is skipped; the ELF x86-64 engines
-  recover the table instead and rebuild it  
-- **Inbound non-entry branch** — something branches into the middle of the
-  body, and only the entry keeps a trampoline  
+- **Unwind class** — a function whose `UNWIND_INFO` cannot be honoured at a new address. For CFF this is the dominant refusal, unless the dispatcher's state fits in the frame the function already allocates (see `OBFUGUARD_CFF_FRAME`)  
+- **Base relocations** — a body containing a relocation site, because nothing clones its `.reloc` entries  
+- **Indirect `jmp`** — a jump table or a register tail call, whose destination cannot be rewritten. On PE the function is skipped; the ELF x86-64 engines recover the table instead and rebuild it  
+- **Inbound non-entry branch** — something branches into the middle of the body, and only the entry keeps a trampoline  
 
-Junk adds one more: a body past `MAX_FUNC_SCAN_SIZE` (8192 bytes) is refused up
-front, so it does not consume one of the section slots.
+Junk adds one more: a body past `MAX_FUNC_SCAN_SIZE` (8192 bytes) is refused up front, so it does not consume one of the section slots.
 
-`OBFUGUARD_UNWIND_POLICY=permissive` disables the gates and prints a warning.
-It exists for measurement, not for shipping.
+`OBFUGUARD_UNWIND_POLICY=permissive` disables the gates and prints a warning. It exists for measurement, not for shipping.
 
 ### Output artifacts
 

@@ -1,310 +1,102 @@
 # Changelog
 
-All notable changes to ObfuGuard are documented in this file.
-Format follows [Semantic Versioning](https://semver.org/).
+All notable changes to ObfuGuard are documented in this file. Format follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-> **Build status:** the tool builds and runs on both hosts, and CI proves it
-> rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and
-> vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the
-> behavioural oracle over the corpus.
+> **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
 ### Added (ELF: a second container)
 
-- **`ObfuGuard/elf/` — four engines, one pair per format.** `elf_index` walks
-  `.eh_frame` directly, CIE and FDE, the augmentation string and the
-  `DW_EH_PE` pointer encodings a position-independent image uses for nearly
-  everything, and classifies each entry the way `UnwindIndex` classifies a
-  `RUNTIME_FUNCTION`. No `<elf.h>`: the structures are declared in the repo so
-  the same file compiles on the Windows build. A Linux binary used to be told
-  "Not a valid PE file (Missing MZ signature)", which is true and useless.
+- **`ObfuGuard/elf/` — four engines, one pair per format.** `elf_index` walks `.eh_frame` directly, CIE and FDE, the augmentation string and the `DW_EH_PE` pointer encodings a position-independent image uses for nearly everything, and classifies each entry the way `UnwindIndex` classifies a `RUNTIME_FUNCTION`. No `<elf.h>`: the structures are declared in the repo so the same file compiles on the Windows build. A Linux binary used to be told "Not a valid PE file (Missing MZ signature)", which is true and useless.
 
-  Validated against pyelftools over 200 generated Linux binaries, 128258 FDEs.
-  The numbers are why the port was worth making: **99.8%** of ELF bodies carry
-  no handler against 65.7% on PE, chained unwind does not exist, and **0 of
-  128258** funclets sit inside a parent's range — the case that broke 64 of 75
-  PE programs. DWARF CFI is position-independent by construction, so moving a
-  body and re-pointing its FDE keeps the description correct.
+  Validated against pyelftools over 200 generated Linux binaries, 128258 FDEs. The numbers are why the port was worth making: **99.8%** of ELF bodies carry no handler against 65.7% on PE, chained unwind does not exist, and **0 of 128258** funclets sit inside a parent's range — the case that broke 64 of 75 PE programs. DWARF CFI is position-independent by construction, so moving a body and re-pointing its FDE keeps the description correct.
 
-- **`elf/elf_jumptable.*` rebuilds a switch table beside the body that reads
-  it.** A table's entries are deltas from the table, the table stays behind in
-  read-only data, and so every case goes on naming bytes the trampoline has
-  just overwritten. Refusing every body with an indirect jump cost **88424
-  bodies — 42% of everything otherwise eligible** over the 282-binary corpus.
-  The entry count comes from the range check the compiler already wrote down,
-  not from reading entries until one stops looking plausible, and every entry
-  must land inside the body on an instruction boundary or the whole body is
-  disqualified. Measured: **119971 bodies relocated before, 188778 after**,
-  0 failing.
+- **`elf/elf_jumptable.*` rebuilds a switch table beside the body that reads it.** A table's entries are deltas from the table, the table stays behind in read-only data, and so every case goes on naming bytes the trampoline has just overwritten. Refusing every body with an indirect jump cost **88424 bodies — 42% of everything otherwise eligible** over the 282-binary corpus. The entry count comes from the range check the compiler already wrote down, not from reading entries until one stops looking plausible, and every entry must land inside the body on an instruction boundary or the whole body is disqualified. Measured: **119971 bodies relocated before, 188778 after**, 0 failing.
 
-- **Flattening accepts a function that dispatches through a switch.** Each case
-  becomes a block reached through a stub performing the ordinary transition,
-  because a case arriving directly would bring whatever the switch comparison
-  left behind. Two invariants are checked rather than assumed, since both fail
-  quietly: a stub landing anywhere but where the layout reserved it leaves the
-  table pointing into the middle of an instruction, and a case whose block has
-  no id dispatches on zero, matches no arm and spins forever — on the case
-  nobody tested. Measured: **functions flattened 1927 → 17722**, 0 failing.
+- **Flattening accepts a function that dispatches through a switch.** Each case becomes a block reached through a stub performing the ordinary transition, because a case arriving directly would bring whatever the switch comparison left behind. Two invariants are checked rather than assumed, since both fail quietly: a stub landing anywhere but where the layout reserved it leaves the table pointing into the middle of an instruction, and a case whose block has no id dispatches on zero, matches no arm and spins forever — on the case nobody tested. Measured: **functions flattened 1927 → 17722**, 0 failing.
 
-- **A shared library is obfuscated, and mapped on a 16 KB page.** Both engines
-  refused every function of every `.so`, and nothing in the reports said so:
-  `in_primary_code` found `.text` by asking which section held `e_entry`, and a
-  library has none — `e_entry` is 0 in every `.so` measured, all four Android
-  NDK ABIs included. The section is resolved by entry point when there is one
-  and by name when there is not. The appended segment's alignment now comes
-  from the image's own program headers, capped at 64 KB, because a device with
-  16 KB pages will not map a library that is only 4 KB congruent.
+- **A shared library is obfuscated, and mapped on a 16 KB page.** Both engines refused every function of every `.so`, and nothing in the reports said so: `in_primary_code` found `.text` by asking which section held `e_entry`, and a library has none — `e_entry` is 0 in every `.so` measured, all four Android NDK ABIs included. The section is resolved by entry point when there is one and by name when there is not. The appended segment's alignment now comes from the image's own program headers, capped at 64 KB, because a device with 16 KB pages will not map a library that is only 4 KB congruent.
 
 ### Added (aarch64)
 
-- **Both ELF engines read aarch64.** `elf/elf_arm64*` is the instruction layer;
-  the container work turned out identical on both machines and is shared
-  through `elf/elf_unwind.*` rather than written twice. What differs is that a
-  displacement cannot be widened in place: `b`/`bl` reach 128 MB, `b.cond` and
-  `adr` 1 MB, `tbz` 32 KB, and every instruction is four bytes — so only
-  references that *leave* a body must reach further. `adrp` always changes, and
-  a wrong one yields a pointer into the neighbouring page rather than a fault,
-  so `fix_body` records what each PC-relative instruction named, rewrites, then
-  re-decodes at the new address and requires every one to name that same
-  address again. An immediate in the wrong field decodes as a different target,
-  not as a decode failure, and nothing else would catch it.
+- **Both ELF engines read aarch64.** `elf/elf_arm64*` is the instruction layer; the container work turned out identical on both machines and is shared through `elf/elf_unwind.*` rather than written twice. What differs is that a displacement cannot be widened in place: `b`/`bl` reach 128 MB, `b.cond` and `adr` 1 MB, `tbz` 32 KB, and every instruction is four bytes — so only references that *leave* a body must reach further. `adrp` always changes, and a wrong one yields a pointer into the neighbouring page rather than a fault, so `fix_body` records what each PC-relative instruction named, rewrites, then re-decodes at the new address and requires every one to name that same address again. An immediate in the wrong field decodes as a different target, not as a decode failure, and nothing else would catch it.
 
-  Flattening has no red zone to use — AAPCS64 leaves nothing below SP — but it
-  has `x16` and `x17`, which the ABI reserves for linker veneers: a function
-  using neither lends both, so the state and the saved NZCV need no stack, no
-  store, and SP never moves. Measured: **90.3% of 11212 bodies** leave both
-  free. Real Android arm64 libraries move **72–82%** of their bodies, and a
-  cross-compiled program at four optimisation levels produces output identical
-  to the original over 1500 lines under qemu.
+  Flattening has no red zone to use — AAPCS64 leaves nothing below SP — but it has `x16` and `x17`, which the ABI reserves for linker veneers: a function using neither lends both, so the state and the saved NZCV need no stack, no store, and SP never moves. Measured: **90.3% of 11212 bodies** leave both free. Real Android arm64 libraries move **72–82%** of their bodies, and a cross-compiled program at four optimisation levels produces output identical to the original over 1500 lines under qemu.
 
-- **An aarch64 body moves through its indirect branch, when its address can be
-  proven.** Refusing every `br` was the same over-caution that once refused
-  every `blr`. `classify_indirect` walks back to whatever defined the register,
-  stopping at any branch and at any instruction something else can jump to —
-  without that it can report a definition from a path never taken, and
-  tightening it took the provable share from 93% to a real 71%. Measured over
-  8586 bodies in seven libraries: **65%** of indirect branches read a run-time
-  pointer, **6%** take a base from an `adr` inside the same body. Yields:
-  `libclang_rt.asan` 1086 → **1210**, `libomp` 1297 → **1416**,
-  `libc++_shared` 1094 → **1201**.
+- **An aarch64 body moves through its indirect branch, when its address can be proven.** Refusing every `br` was the same over-caution that once refused every `blr`. `classify_indirect` walks back to whatever defined the register, stopping at any branch and at any instruction something else can jump to — without that it can report a definition from a path never taken, and tightening it took the provable share from 93% to a real 71%. Measured over 8586 bodies in seven libraries: **65%** of indirect branches read a run-time pointer, **6%** take a base from an `adr` inside the same body. Yields: `libclang_rt.asan` 1086 → **1210**, `libomp` 1297 → **1416**, `libc++_shared` 1094 → **1201**.
 
 ### Fixed (ELF)
 
-- **Filling a moved body's range erased functions.** An FDE's range is not a
-  promise that it holds one function, and `has_inner_entry` sees only those
-  with an FDE of their own: in a static glibc binary `_dl_tlsdesc_undefweak`
-  sits inside the FDE at `0x4637f9` with none, so the fill replaced it with
-  `int3`; on aarch64 the same shape erased `__wrap_main` out of `_start`. All
-  three engines now write only the trampoline. `verify_elf.py` grew a
-  structural check for it, because behaviour testing cannot find it.
-- **A statically linked program was written with an unwind table nothing
-  reads.** It has no `PT_GNU_EH_FRAME`, so `retarget_eh_frame_hdr` quietly did
-  nothing and every engine ignored the result: the output looked described and
-  was not. Refused now, with the reason, before any work is done.
-- **`bti c` where `bti j` stood would fault a tail call.** The trampoline keeps
-  the body's own landing pad instead of choosing one.
-- **`cfi_last_rule_offset` read `advance_loc` as bytes** — right by accident on
-  x86-64, where the code alignment factor is 1, and wrong by four on aarch64.
-- **The verification pass in `fix_body` skipped `Form::None` but not
-  `Form::Indirect`**, so a `br` consumed a `Ref` belonging to another
-  instruction and every later one was compared against the wrong entry, then
-  reported as bytes that are not code.
-- **capstone reports `cmp x16, x8` as writing `x16`.** It does not: `cmp` is
-  `subs xzr, x16, x8`, which writes NZCV and nothing else.
+- **Filling a moved body's range erased functions.** An FDE's range is not a promise that it holds one function, and `has_inner_entry` sees only those with an FDE of their own: in a static glibc binary `_dl_tlsdesc_undefweak` sits inside the FDE at `0x4637f9` with none, so the fill replaced it with `int3`; on aarch64 the same shape erased `__wrap_main` out of `_start`. All three engines now write only the trampoline. `verify_elf.py` grew a structural check for it, because behaviour testing cannot find it.
+- **A statically linked program was written with an unwind table nothing reads.** It has no `PT_GNU_EH_FRAME`, so `retarget_eh_frame_hdr` quietly did nothing and every engine ignored the result: the output looked described and was not. Refused now, with the reason, before any work is done.
+- **`bti c` where `bti j` stood would fault a tail call.** The trampoline keeps the body's own landing pad instead of choosing one.
+- **`cfi_last_rule_offset` read `advance_loc` as bytes** — right by accident on x86-64, where the code alignment factor is 1, and wrong by four on aarch64.
+- **The verification pass in `fix_body` skipped `Form::None` but not `Form::Indirect`**, so a `br` consumed a `Ref` belonging to another instruction and every later one was compared against the wrong entry, then reported as bytes that are not code.
+- **capstone reports `cmp x16, x8` as writing `x16`.** It does not: `cmp` is `subs xzr, x16, x8`, which writes NZCV and nothing else.
 
 ### Added (ELF and aarch64 verification)
 
-- `binary_test/verify_elf.py` — the ELF structural verifier, written before the
-  engine it judges. It reads the aarch64 trampoline and the BTI landing pad in
-  front of it as well as the x86 `jmp rel32`; before that it recovered no moved
-  bodies on aarch64 and reported a green it had not earned.
-- `binary_test/sweep_elf.py` — the engine over a corpus, each binary re-run and
-  re-read, because ELF has already produced defects only one of those could see.
-- `binary_test/selftest_elf_jumptable.py` — switches whose every case *is*
-  exercised, compared on whole output: a table rebuilt at the wrong base still
-  starts, still runs `main`, and breaks on the cases nobody exercised.
-- `binary_test/selftest_elf_shared.py` — a `.so` must still `dlopen` and answer
-  the same over every export's whole input range.
-- `binary_test/survey_aarch64.py` — what an aarch64 engine faces, counted by
-  reading and writing nothing. `--self-test` needs no cross-toolchain, which is
-  why it runs on every pull request.
-- `binary_test/selftest_elf_aarch64.py` — both engines, four optimisation
-  levels, a `dlopen`ed library, and the refusals, including an indirect branch
-  written by hand in assembly because neither gcc nor clang emits that shape.
-- `binary_test/sweep_aarch64.py` — sixty generated programs across eight code
-  shapes, because variety is what finds a bad encoder. Turning every
-  `msr nzcv, x17` into a nop changes the answer in **12 of 38** generated
-  programs, and in none of the four optimisation levels of the single program
-  the self-test builds.
+- `binary_test/verify_elf.py` — the ELF structural verifier, written before the engine it judges. It reads the aarch64 trampoline and the BTI landing pad in front of it as well as the x86 `jmp rel32`; before that it recovered no moved bodies on aarch64 and reported a green it had not earned.
+- `binary_test/sweep_elf.py` — the engine over a corpus, each binary re-run and re-read, because ELF has already produced defects only one of those could see.
+- `binary_test/selftest_elf_jumptable.py` — switches whose every case *is* exercised, compared on whole output: a table rebuilt at the wrong base still starts, still runs `main`, and breaks on the cases nobody exercised.
+- `binary_test/selftest_elf_shared.py` — a `.so` must still `dlopen` and answer the same over every export's whole input range.
+- `binary_test/survey_aarch64.py` — what an aarch64 engine faces, counted by reading and writing nothing. `--self-test` needs no cross-toolchain, which is why it runs on every pull request.
+- `binary_test/selftest_elf_aarch64.py` — both engines, four optimisation levels, a `dlopen`ed library, and the refusals, including an indirect branch written by hand in assembly because neither gcc nor clang emits that shape.
+- `binary_test/sweep_aarch64.py` — sixty generated programs across eight code shapes, because variety is what finds a bad encoder. Turning every `msr nzcv, x17` into a nop changes the answer in **12 of 38** generated programs, and in none of the four optimisation levels of the single program the self-test builds.
 
 ### Fixed (ELF outputs the loader would not start)
 
-- **Every ELF this tool wrote came back without its execute bit.** The writer
-  uses `std::ofstream`, which creates with `0666 & ~umask`, so an input marked
-  `rwxr-xr-x` produced an output marked `rw-rw-r--` and `./prog_junk` answered
-  `Permission denied` — on the one platform where that bit decides whether a
-  program can run at all. All four ELF entry points now mirror the input's
-  execute bits onto the output before reporting that they wrote it. Only bits
-  the input already had, and only added: a `.so` that was `0644` does not
-  become executable for having passed through here, and replacing the mode
-  outright would hand back a file the next run could not truncate.
+- **Every ELF this tool wrote came back without its execute bit.** The writer uses `std::ofstream`, which creates with `0666 & ~umask`, so an input marked `rwxr-xr-x` produced an output marked `rw-rw-r--` and `./prog_junk` answered `Permission denied` — on the one platform where that bit decides whether a program can run at all. All four ELF entry points now mirror the input's execute bits onto the output before reporting that they wrote it. Only bits the input already had, and only added: a `.so` that was `0644` does not become executable for having passed through here, and replacing the mode outright would hand back a file the next run could not truncate.
 
 ### Added (the benchmark suite reads ELF)
 
-- **`benchmark/benchlib.py`.** All three measurement scripts carried their own
-  copy of `if f.endswith(".exe")`, written when a PE was the only thing the
-  tool could read. Pointed at a directory of ELF binaries they wrote a CSV
-  header, found nothing to put under it, and printed a green tick — an empty
-  result that announces success, which is worse than a crash because it is
-  quotable. Discovery now lives in one place and goes by the file's first four
-  bytes, which is the only way to recognise a Linux executable with no
-  extension. A run that finds no pair exits non-zero.
-- **The disassembler comes from `project.arch`.** It was hard-wired to x86-64
-  in `benchmark.py` and `benchmark_time_pro.py`. Reading aarch64 with it does
-  not fail: capstone decodes the bytes as x86 and returns instructions, so
-  `branches`, `instructions` and `time_disasm` came out plausible and meant
-  nothing.
-- **The function-entry scan knows aarch64.** It was two x86-64 prologue byte
-  strings. aarch64 has no byte-identical prologue — `stp x29, x30, [sp, #-N]!`
-  carries a 7-bit immediate that varies with the frame size — so the scan
-  matches the encoding with the immediate masked out.
-- **`is_valid_function()` asked an ELF a question it cannot answer.** It read
-  the containing *segment's name*; cle gives a PE's sections to
-  `find_segment_containing()`, so the name was there, while an ELF's program
-  headers have no names at all. It now asks whether the memory is executable,
-  which is what was meant and what both formats can answer.
-- **`benchlib.py --self-test`, wired into CI.** A wrong discovery rule does not
-  raise; it measures a smaller corpus, or none, and the CSV still looks like a
-  result. The check writes magic headers into a temporary directory and asserts
-  the pairs that come back, plus the aarch64 mask against encodings from the
-  manual. Verified by mutation: restoring the `.exe` filter, pinning the
-  aarch64 immediate, or letting an empty corpus through each makes it fail.
-- **Nothing citable is left behind by a run that measured nothing.** The
-  corpus is discovered before the output file is opened, and a run that ends
-  with no rows deletes the CSVs it created. Refusing the run and then leaving
-  a header-only file on disk to be found later undoes the refusal.
-- **A binary this host cannot start is reported once, not thirteen times.**
-  `benchmark_runtime.py` probes each binary before the three warm-up and ten
-  measured runs, so an aarch64 image on an x86-64 host, or an ELF without its
-  execute bit, gives one line naming the reason instead of thirteen identical
-  ones and a fourteenth about there not being enough valid runs.
-- `--root` / `--out` on each collector and `--csv` / `--format` on each
-  plotter. The corpus path used to be the string `"../binary_test"` written
-  into `main()`. Rows carry a `Format` column, and a plotter handed a CSV with
-  both containers stops rather than pooling a PE result and an ELF one into
-  one box labelled by technique.
+- **`benchmark/benchlib.py`.** All three measurement scripts carried their own copy of `if f.endswith(".exe")`, written when a PE was the only thing the tool could read. Pointed at a directory of ELF binaries they wrote a CSV header, found nothing to put under it, and printed a green tick — an empty result that announces success, which is worse than a crash because it is quotable. Discovery now lives in one place and goes by the file's first four bytes, which is the only way to recognise a Linux executable with no extension. A run that finds no pair exits non-zero.
+- **The disassembler comes from `project.arch`.** It was hard-wired to x86-64 in `benchmark.py` and `benchmark_time_pro.py`. Reading aarch64 with it does not fail: capstone decodes the bytes as x86 and returns instructions, so `branches`, `instructions` and `time_disasm` came out plausible and meant nothing.
+- **The function-entry scan knows aarch64.** It was two x86-64 prologue byte strings. aarch64 has no byte-identical prologue — `stp x29, x30, [sp, #-N]!` carries a 7-bit immediate that varies with the frame size — so the scan matches the encoding with the immediate masked out.
+- **`is_valid_function()` asked an ELF a question it cannot answer.** It read the containing *segment's name*; cle gives a PE's sections to `find_segment_containing()`, so the name was there, while an ELF's program headers have no names at all. It now asks whether the memory is executable, which is what was meant and what both formats can answer.
+- **`benchlib.py --self-test`, wired into CI.** A wrong discovery rule does not raise; it measures a smaller corpus, or none, and the CSV still looks like a result. The check writes magic headers into a temporary directory and asserts the pairs that come back, plus the aarch64 mask against encodings from the manual. Verified by mutation: restoring the `.exe` filter, pinning the aarch64 immediate, or letting an empty corpus through each makes it fail.
+- **Nothing citable is left behind by a run that measured nothing.** The corpus is discovered before the output file is opened, and a run that ends with no rows deletes the CSVs it created. Refusing the run and then leaving a header-only file on disk to be found later undoes the refusal.
+- **A binary this host cannot start is reported once, not thirteen times.** `benchmark_runtime.py` probes each binary before the three warm-up and ten measured runs, so an aarch64 image on an x86-64 host, or an ELF without its execute bit, gives one line naming the reason instead of thirteen identical ones and a fourteenth about there not being enough valid runs.
+- `--root` / `--out` on each collector and `--csv` / `--format` on each plotter. The corpus path used to be the string `"../binary_test"` written into `main()`. Rows carry a `Format` column, and a plotter handed a CSV with both containers stops rather than pooling a PE result and an ELF one into one box labelled by technique.
 
 ### Fixed (CI said less than its green tick implied)
 
-- **A commit could show two cancelled checks and four skipped ones with
-  nothing wrong in the tree.** The concurrency group was one per ref, so
-  firing the manual full run cancelled the push run for the same commit. The
-  group now includes the event, and `cancel-in-progress` is limited to pull
-  requests: superseding the tip of a PR is useful, cancelling a push to `main`
-  leaves that commit permanently marked unverified.
-- **The Windows and Linux build jobs ran only on `workflow_dispatch`**, and
-  five steps inside the Windows job were additionally skipped on a push. A
-  commit's green tick and a hand-triggered green tick therefore looked
-  identical while covering different work — the same failure this suite exists
-  to catch, in the suite itself. Every job and every step now runs on every
-  trigger. The full run is ~11 minutes and minutes are free on a public
-  repository; the five skipped steps cost 272 s of it. Artifact *upload* stays
-  manual, because storage is the part of a public repository that is billed.
+- **A commit could show two cancelled checks and four skipped ones with nothing wrong in the tree.** The concurrency group was one per ref, so firing the manual full run cancelled the push run for the same commit. The group now includes the event, and `cancel-in-progress` is limited to pull requests: superseding the tip of a PR is useful, cancelling a push to `main` leaves that commit permanently marked unverified.
+- **The Windows and Linux build jobs ran only on `workflow_dispatch`**, and five steps inside the Windows job were additionally skipped on a push. A commit's green tick and a hand-triggered green tick therefore looked identical while covering different work — the same failure this suite exists to catch, in the suite itself. Every job and every step now runs on every trigger. The full run is ~11 minutes and minutes are free on a public repository; the five skipped steps cost 272 s of it. Artifact *upload* stays manual, because storage is the part of a public repository that is billed.
 
 ### Removed (a job that could not pass)
 
-- **`audit-committed`.** It ran `verify_pe.py --suite` over the `.exe` files
-  committed under `binary_test/`, of which there are none — `.gitignore`
-  excludes them, because the corpus is built from its `.cpp` sources rather
-  than committed. With no pairs found the verifier exits 1 by design, so the
-  job could only ever fail, and only if someone ticked an input box no one
-  ticks. Its `workflow_dispatch` input is gone with it.
+- **`audit-committed`.** It ran `verify_pe.py --suite` over the `.exe` files committed under `binary_test/`, of which there are none — `.gitignore` excludes them, because the corpus is built from its `.cpp` sources rather than committed. With no pairs found the verifier exits 1 by design, so the job could only ever fail, and only if someone ticked an input box no one ticks. Its `workflow_dispatch` input is gone with it.
 
 ### Fixed (binaries that quietly never made it into the CSV)
 
-- **`CS_ERR_SKIPDATA` dropped a whole binary's row.** `analyze_code_complexity()`
-  runs capstone with `skipdata` on, so a byte that does not decode comes back as
-  a pseudo-instruction with id 0, and asking it for its groups raises. The
-  exception left `analyze_binary_full()`, `main()` caught it, and the binary
-  was reported as one `[!] Error analyzing` line and left out. A `.text`
-  holding a jump table, a literal pool or injected junk was therefore not
-  measured — in exactly the binaries this suite exists to measure. Undecodable
-  bytes are now counted as neither instruction nor branch, and reported.
-- **`benchmark/requirements.txt` could not produce a working environment**, in
-  two ways that only appear on a fresh install. `angr==9.2.166` requires
-  `capstone==5.0.3` exactly, not as a floor, while the file pinned
-  `capstone==5.0.7`: pip ended in `ResolutionImpossible` on the first command
-  `benchmark/README.md` gives. Fixing that exposed the second: angr 9.2.166
-  asks only for `pycparser>=2.18`, so pip resolves pycparser 3.12, which made
-  `CLexer.filename` a read-only property — `angr/sim_type.py` assigns to it, so
-  `import angr` raised `AttributeError` even after a successful install. An
-  unbounded floor is not a pin. Moved to `angr==10.0.8` / `capstone==5.0.9`,
-  whose own metadata bounds pycparser (`~=3.11.0`), and which is the stack the
-  ELF work above was measured on. Needs Python ≥ 3.12, which is what angr
-  requires and what CI already runs. Verified by installing the file into an
-  empty virtualenv and running the suite out of it.
+- **`CS_ERR_SKIPDATA` dropped a whole binary's row.** `analyze_code_complexity()` runs capstone with `skipdata` on, so a byte that does not decode comes back as a pseudo-instruction with id 0, and asking it for its groups raises. The exception left `analyze_binary_full()`, `main()` caught it, and the binary was reported as one `[!] Error analyzing` line and left out. A `.text` holding a jump table, a literal pool or injected junk was therefore not measured — in exactly the binaries this suite exists to measure. Undecodable bytes are now counted as neither instruction nor branch, and reported.
+- **`benchmark/requirements.txt` could not produce a working environment**, in two ways that only appear on a fresh install. `angr==9.2.166` requires `capstone==5.0.3` exactly, not as a floor, while the file pinned `capstone==5.0.7`: pip ended in `ResolutionImpossible` on the first command `benchmark/README.md` gives. Fixing that exposed the second: angr 9.2.166 asks only for `pycparser>=2.18`, so pip resolves pycparser 3.12, which made `CLexer.filename` a read-only property — `angr/sim_type.py` assigns to it, so `import angr` raised `AttributeError` even after a successful install. An unbounded floor is not a pin. Moved to `angr==10.0.8` / `capstone==5.0.9`, whose own metadata bounds pycparser (`~=3.11.0`), and which is the stack the ELF work above was measured on. Needs Python ≥ 3.12, which is what angr requires and what CI already runs. Verified by installing the file into an empty virtualenv and running the suite out of it.
 
 ### Fixed (no figure could be drawn at all)
 
-- **`plt.boxplot(labels=...)` in all three plot scripts.** matplotlib removed
-  the argument in 3.11, so every figure script raised `TypeError` on a current
-  install — the pinned 3.10.7 only deprecated it. With `manage_ticks=False` it
-  had never done anything in the first place; `plt.xticks()` is what puts "CFF"
-  and "JCI" under the boxes. Dropped rather than renamed, which works on both
-  the pinned version and the current one.
+- **`plt.boxplot(labels=...)` in all three plot scripts.** matplotlib removed the argument in 3.11, so every figure script raised `TypeError` on a current install — the pinned 3.10.7 only deprecated it. With `manage_ticks=False` it had never done anything in the first place; `plt.xticks()` is what puts "CFF" and "JCI" under the boxes. Dropped rather than renamed, which works on both the pinned version and the current one.
 
 ### Removed (measurements that could be read without their warning)
 
-- **The four committed `benchmark_*.csv` files, 510 rows.** Their defects were
-  documented in `benchmark/README.md`, but GitHub renders a CSV as a table: a
-  reader opening the file saw the numbers and never the warning stored beside
-  them. The first data row showed the defect on its face —
-  `branches_diff -18.12%` next to `cyclomatic_complexity_diff -18.11%`, two
-  "independent" findings that were one series. `.gitignore` keeps their
-  replacements out; the suite regenerates them.
+- **The four committed `benchmark_*.csv` files, 510 rows.** Their defects were documented in `benchmark/README.md`, but GitHub renders a CSV as a table: a reader opening the file saw the numbers and never the warning stored beside them. The first data row showed the defect on its face — `branches_diff -18.12%` next to `cyclomatic_complexity_diff -18.11%`, two "independent" findings that were one series. `.gitignore` keeps their replacements out; the suite regenerates them.
 
 ### Changed
 
-- `capstone[core,x86]` → `capstone[core,x86,arm64]` in every install line. The
-  vcpkg port declares no default features, so leaving `arm64` out does not fail
-  the build — it produces a working binary that reads PE and x86-64 ELF and
-  refuses every aarch64 image.
+- `capstone[core,x86]` → `capstone[core,x86,arm64]` in every install line. The vcpkg port declares no default features, so leaving `arm64` out does not fail the build — it produces a working binary that reads PE and x86-64 ELF and refuses every aarch64 image.
 
 ### Fixed (build blocker — affects every v4.x tag)
 
-- **`obfuscatecff.cpp` did not compile.** `obfuscatecff::instruction_t::load()`
-  read `instruction_id`, a **non-static** member of the enclosing class. A nested
-  class has no enclosing object, so this is ill-formed (`[class.nest]`); MSVC
-  rejects it with C2597 and the project builds with `/permissive-` + `stdcpp20`.
-  It was declared `static int instruction_id;` when the module was created
-  (`41259c2`, 2025-06-23) and changed to a non-static member in `32d74cf`
-  (2026-08-02) — the **v4.0.0** commit.
+- **`obfuscatecff.cpp` did not compile.** `obfuscatecff::instruction_t::load()` read `instruction_id`, a **non-static** member of the enclosing class. A nested class has no enclosing object, so this is ill-formed (`[class.nest]`); MSVC rejects it with C2597 and the project builds with `/permissive-` + `stdcpp20`. It was declared `static int instruction_id;` when the module was created (`41259c2`, 2025-06-23) and changed to a non-static member in `32d74cf` (2026-08-02) — the **v4.0.0** commit.
 
-  Corroborating evidence: the last build output ever committed,
-  `x64/Release/ObfuGuard.exe`, is from 2025-06-25, before that change; every
-  `binary_test/` artifact predates it as well. **v4.0.0, v4.1.0 and v4.2.0 were
-  tagged from a tree that does not build**, which is why none of the defects
-  below had ever been observed at runtime.
+  Corroborating evidence: the last build output ever committed, `x64/Release/ObfuGuard.exe`, is from 2025-06-25, before that change; every `binary_test/` artifact predates it as well. **v4.0.0, v4.1.0 and v4.2.0 were tagged from a tree that does not build**, which is why none of the defects below had ever been observed at runtime.
 
-  The declaration is `static` again, defined beside `formatter`/`decoder` and
-  reset per instance in the constructor body.
+  The declaration is `static` again, defined beside `formatter`/`decoder` and reset per instance in the constructor body.
 
-- **`obfuscatecff.h` used `function_t` and `instruction_t` before declaring
-  them.** `std::vector<function_t> functions;` and every member declaration
-  taking an `instruction_t*` sat above the nested struct definitions. A member
-  function's parameter and return types are not in the class's complete-class
-  context — only bodies, default arguments and member initializers are — so this
-  is ill-formed, and it cascaded into roughly forty follow-on errors across
-  `obfuscatecff.cpp` and `cfflattening.cpp` (`C2511`, `C2671`, `C7732` …).
-  Confirmed pre-existing: CI run 48960636687, from before any of this work,
-  reports the identical `C2065: 'function_t': undeclared identifier` four lines
-  higher. The structs now sit above their first use.
+- **`obfuscatecff.h` used `function_t` and `instruction_t` before declaring them.** `std::vector<function_t> functions;` and every member declaration taking an `instruction_t*` sat above the nested struct definitions. A member function's parameter and return types are not in the class's complete-class context — only bodies, default arguments and member initializers are — so this is ill-formed, and it cascaded into roughly forty follow-on errors across `obfuscatecff.cpp` and `cfflattening.cpp` (`C2511`, `C2671`, `C7732` …). Confirmed pre-existing: CI run 48960636687, from before any of this work, reports the identical `C2065: 'function_t': undeclared identifier` four lines higher. The structs now sit above their first use.
 
-- **The LIEF `Builder` API in `junkcode.cpp` was two major versions stale.**
-  vcpkg installs 0.17.6, where there is no `Builder(Binary&)`, `build_imports()`
-  takes no argument, and `patch_imports()` does not exist at all. Replaced with
-  the 0.17 config struct at both call sites:
+- **The LIEF `Builder` API in `junkcode.cpp` was two major versions stale.** vcpkg installs 0.17.6, where there is no `Builder(Binary&)`, `build_imports()` takes no argument, and `patch_imports()` does not exist at all. Replaced with the 0.17 config struct at both call sites:
 
   ```cpp
   LIEF::PE::Builder::config_t cfg;
@@ -312,365 +104,149 @@ Format follows [Semantic Versioning](https://semver.org/).
   LIEF::PE::Builder builder(*binary_ptr, cfg);
   ```
 
-  `imports = false` is both the default and what both sites always wanted: junk
-  mode lays out new sections and never touches the import table.
+  `imports = false` is both the default and what both sites always wanted: junk mode lays out new sections and never touches the import table.
 
-  Three independent compile blockers so far, each hiding the next. This is what
-  four months without a build looks like.
+  Three independent compile blockers so far, each hiding the next. This is what four months without a build looks like.
 
 ### Fixed (each mode was unusable in its own way)
 
-- **Junk mode aborted on the first function containing an outbound `call`.**
-  Phase 1 passed a provisional base VA of `0`, so every outbound `rel32`
-  evaluated to roughly `image_base`, exceeded `INT32` range and tripped the
-  fail-closed branch — taking the whole run down. Introduced by two commits on
-  the same day: `9980834` added the phase, `47ce6bf` made out-of-range fatal.
-  Phase 1 now passes the function's own VA, reproducing the original
-  displacements exactly; only the encoded length matters at that stage.
-- **CFF skewed the stack by 8 bytes for the whole function** whenever the entry
-  basic block held a single instruction: the synthesized `push rax` carries the
-  entry's `inst_id`, so the block-reconfigure loop matched it and spliced a
-  transition into the dispatcher prologue — three pushes against one
-  `popfq; pop rax` on exit, every `[rsp+X]` argument shifted, and `ret`
-  returning to a saved RAX.
-- **`call` between two flattened functions encoded against address 0.** That
-  same `push rax` inherits `is_first_instruction` but `instruction_t::load()`
-  never sets `runtime_address`.
-- **The last dispatcher `jne` had no target**, kept `relative{0,0}` and was
-  resolved against function 0 / instruction 0 — an arbitrary branch, or a hard
-  throw when neither existed.
-- **Branch distances were computed into `signed int` from `uint64_t` addresses**,
-  wrapping multi-gigabyte differences back into `rel8`/`rel16` range and skipping
-  the widening.
-- **`fix_relative_jmps` recursed once per widening with a cap of depth 100.**
-  Flattening forces nearly every original `rel8` `jcc` to widen, so any function
-  with more than 100 conditional branches aborted the run. Driven to a fixed
-  point from `convert_relative_jmps` now.
-- **`find_inst_at_dst` indexed `functions` with `func_id`**, which is an
-  allocation counter, not a position — after the first skipped function the
-  lookup read the wrong function or past the end of the vector. (Regression
-  introduced by this project's own partial-decode fix.)
-- **Junk mode re-targeted only `0xE8`/`0xE9`.** Every `jcc rel8`, `jcc rel32`
-  and `jmp rel8` leaving the moved body was copied with a stale displacement.
-  All relative forms go through one path now, keyed on capstone's
-  `BRANCH_RELATIVE` group and `encoding.imm_offset`/`imm_size`.
-- **Junk mode tolerated a 16-byte shortfall** in the copied body while still
-  reporting the full PDB size back, so the trampoline junk-filled bytes that
-  were never copied and a function could lose its epilogue. Exact match required.
-- **One unrelocatable function killed a whole batch.** Per-function failures now
-  skip and report; the run fails only when nothing was injected.
+- **Junk mode aborted on the first function containing an outbound `call`.** Phase 1 passed a provisional base VA of `0`, so every outbound `rel32` evaluated to roughly `image_base`, exceeded `INT32` range and tripped the fail-closed branch — taking the whole run down. Introduced by two commits on the same day: `9980834` added the phase, `47ce6bf` made out-of-range fatal. Phase 1 now passes the function's own VA, reproducing the original displacements exactly; only the encoded length matters at that stage.
+- **CFF skewed the stack by 8 bytes for the whole function** whenever the entry basic block held a single instruction: the synthesized `push rax` carries the entry's `inst_id`, so the block-reconfigure loop matched it and spliced a transition into the dispatcher prologue — three pushes against one `popfq; pop rax` on exit, every `[rsp+X]` argument shifted, and `ret` returning to a saved RAX.
+- **`call` between two flattened functions encoded against address 0.** That same `push rax` inherits `is_first_instruction` but `instruction_t::load()` never sets `runtime_address`.
+- **The last dispatcher `jne` had no target**, kept `relative{0,0}` and was resolved against function 0 / instruction 0 — an arbitrary branch, or a hard throw when neither existed.
+- **Branch distances were computed into `signed int` from `uint64_t` addresses**, wrapping multi-gigabyte differences back into `rel8`/`rel16` range and skipping the widening.
+- **`fix_relative_jmps` recursed once per widening with a cap of depth 100.** Flattening forces nearly every original `rel8` `jcc` to widen, so any function with more than 100 conditional branches aborted the run. Driven to a fixed point from `convert_relative_jmps` now.
+- **`find_inst_at_dst` indexed `functions` with `func_id`**, which is an allocation counter, not a position — after the first skipped function the lookup read the wrong function or past the end of the vector. (Regression introduced by this project's own partial-decode fix.)
+- **Junk mode re-targeted only `0xE8`/`0xE9`.** Every `jcc rel8`, `jcc rel32` and `jmp rel8` leaving the moved body was copied with a stale displacement. All relative forms go through one path now, keyed on capstone's `BRANCH_RELATIVE` group and `encoding.imm_offset`/`imm_size`.
+- **Junk mode tolerated a 16-byte shortfall** in the copied body while still reporting the full PDB size back, so the trampoline junk-filled bytes that were never copied and a function could lose its epilogue. Exact match required.
+- **One unrelocatable function killed a whole batch.** Per-function failures now skip and report; the run fails only when nothing was injected.
 
 ### Added (two gates that did not exist)
 
-- **Junk mode had no jump-table guard at all.** `branch_target_index.h` said
-  indirect branches were "handled by the jump-table guard", but that guard is
-  `obfuscatecff::remove_jumptables()` — CFF-only. The MSVC x64 `switch` sequence
-  (`lea r9,[__ImageBase]` / `mov eax,[r9+rax*4+table]` / `add rax,r9` / `jmp rax`)
-  survives relocation intact, and the `lea` is correctly re-targeted, so `rax`
-  resolves to the **original** block address that `create_trampoline` just filled
-  with junk — a guaranteed crash the first time the switch is taken.
-  `BranchTargetIndex::has_indirect_jump()` now reports it and both engines reject
-  those functions. CFF's own gate was also made positive: it rejects any indirect
-  `JMP` rather than pattern-matching one compiler's table-setup idiom, which
-  missed absolute-address tables, `lea rX,[rip+table]`, tables reached through a
-  register, and tail calls. Indirect `CALL` stays allowed — it returns to the
-  following instruction, so relocation does not invalidate it.
-- **No base relocations were emitted for relocated bodies.** A moved body keeps
-  its preferred-base absolute addresses while the loader's `.reloc` entry still
-  points at the original site — which is now junk. Under ASLR, on by default for
-  every modern MSVC link, the junk gets fixed up and the live copy does not.
-  `common/reloc_index.*` parses `IMAGE_DIRECTORY_ENTRY_BASERELOC` and rejects any
-  function whose body contains a relocation site.
+- **Junk mode had no jump-table guard at all.** `branch_target_index.h` said indirect branches were "handled by the jump-table guard", but that guard is `obfuscatecff::remove_jumptables()` — CFF-only. The MSVC x64 `switch` sequence (`lea r9,[__ImageBase]` / `mov eax,[r9+rax*4+table]` / `add rax,r9` / `jmp rax`) survives relocation intact, and the `lea` is correctly re-targeted, so `rax` resolves to the **original** block address that `create_trampoline` just filled with junk — a guaranteed crash the first time the switch is taken. `BranchTargetIndex::has_indirect_jump()` now reports it and both engines reject those functions. CFF's own gate was also made positive: it rejects any indirect `JMP` rather than pattern-matching one compiler's table-setup idiom, which missed absolute-address tables, `lea rX,[rip+table]`, tables reached through a register, and tail calls. Indirect `CALL` stays allowed — it returns to the following instruction, so relocation does not invalidate it.
+- **No base relocations were emitted for relocated bodies.** A moved body keeps its preferred-base absolute addresses while the loader's `.reloc` entry still points at the original site — which is now junk. Under ASLR, on by default for every modern MSVC link, the junk gets fixed up and the live copy does not. `common/reloc_index.*` parses `IMAGE_DIRECTORY_ENTRY_BASERELOC` and rejects any function whose body contains a relocation site.
 
-  Measured across all 61 corpus binaries before choosing to reject rather than
-  clone: 2314 relocation sites, **1** inside executable code, **0 of 8781
-  functions rejected (0.00%)** — x64 code addresses data RIP-relatively, so the
-  sites live in `.rdata`/`.data`. The fail-closed gate costs nothing here and
-  closes a real corruption class. Cloning the entries to
-  `new_rva + (site - old_rva)` remains the complete fix, deferred until a
-  rebuilt `.reloc` can be tested on Windows.
+  Measured across all 61 corpus binaries before choosing to reject rather than clone: 2314 relocation sites, **1** inside executable code, **0 of 8781 functions rejected (0.00%)** — x64 code addresses data RIP-relatively, so the sites live in `.rdata`/`.data`. The fail-closed gate costs nothing here and closes a real corruption class. Cloning the entries to `new_rva + (site - old_rva)` remains the complete fix, deferred until a rebuilt `.reloc` can be tested on Windows.
 
 ### Fixed (gates that were not gating)
 
-- `UnwindIndex::classify()` returned `None` — "true leaf" — for any RVA interior
-  to another function's `RUNTIME_FUNCTION` range, so separated/cold code and
-  ICF-folded tails passed both gates. Added `is_inside_other_entry()`.
-- An exception directory that exists but cannot be read left `available_` false,
-  which both gates treat as "nothing to invalidate" — they **failed open**,
-  against the promise in `eligibility.h`. `malformed()` is now distinct from
-  absent and rejects under `Safe`.
-- `BranchTargetIndex` set `available_ = true` before scanning, so an index that
-  indexed nothing still advertised itself as an active gate. Derived from the
-  scanned count now, and an inactive gate says so in the report.
-- `FunctionDiscovery` continued with a warning when `.text` was missing, making
-  every RVA a raw PDB offset. Throws now.
+- `UnwindIndex::classify()` returned `None` — "true leaf" — for any RVA interior to another function's `RUNTIME_FUNCTION` range, so separated/cold code and ICF-folded tails passed both gates. Added `is_inside_other_entry()`.
+- An exception directory that exists but cannot be read left `available_` false, which both gates treat as "nothing to invalidate" — they **failed open**, against the promise in `eligibility.h`. `malformed()` is now distinct from absent and rejects under `Safe`.
+- `BranchTargetIndex` set `available_ = true` before scanning, so an index that indexed nothing still advertised itself as an active gate. Derived from the scanned count now, and an inactive gate says so in the report.
+- `FunctionDiscovery` continued with a warning when `.text` was missing, making every RVA a raw PDB offset. Throws now.
 
 ### Fixed (PDB identity)
 
-- The embedded CodeView path was preferred over the sibling `.pdb`, contradicting
-  the comment that had always said otherwise. Sibling first now.
-- `GUID`/`Age` were parsed and never compared. `SymLoadModuleEx` does not
-  validate identity for an explicit path, so a stale PDB from an earlier build
-  loaded silently and every offset came from the wrong binary. Verified via
-  `SymGetModuleInfo64` now; `codeviewInfo_t`, declared for this and never
-  referenced, is finally wired up.
-- The `TI_GET_ADDRESSOFFSET` fallback's return value was discarded, so an
-  unresolvable symbol became a function at `.text + 0` — and poisoned
-  `seen_offsets` so every later failure was dropped silently.
+- The embedded CodeView path was preferred over the sibling `.pdb`, contradicting the comment that had always said otherwise. Sibling first now.
+- `GUID`/`Age` were parsed and never compared. `SymLoadModuleEx` does not validate identity for an explicit path, so a stale PDB from an earlier build loaded silently and every offset came from the wrong binary. Verified via `SymGetModuleInfo64` now; `codeviewInfo_t`, declared for this and never referenced, is finally wired up.
+- The `TI_GET_ADDRESSOFFSET` fallback's return value was discarded, so an unresolvable symbol became a function at `.text + 0` — and poisoned `seen_offsets` so every later failure was dropped silently.
 
 ### Fixed (PE writer)
 
-- `save_to_disk` read `nt->OptionalHeader.SizeOfImage` **after** the move that
-  freed the buffer `nt` points into, to decide the output length.
-- `create_section` returned `get_section(name)`, a first-match lookup: running
-  the tool on its own output returned the **old** header, so the payload
-  overwrote the previous section. Duplicate names rejected; appended header
-  returned by index.
-- The new section's placement used the last header's `VirtualSize` alone. The
-  table need not be sorted by `VirtualAddress`, and the loader maps
-  `SizeOfRawData` when `VirtualSize` is 0 — so a last section with
-  `VirtualSize == 0` gave the new section the same `VirtualAddress`.
+- `save_to_disk` read `nt->OptionalHeader.SizeOfImage` **after** the move that freed the buffer `nt` points into, to decide the output length.
+- `create_section` returned `get_section(name)`, a first-match lookup: running the tool on its own output returned the **old** header, so the payload overwrote the previous section. Duplicate names rejected; appended header returned by index.
+- The new section's placement used the last header's `VirtualSize` alone. The table need not be sorted by `VirtualAddress`, and the loader maps `SizeOfRawData` when `VirtualSize` is 0 — so a last section with `VirtualSize == 0` gave the new section the same `VirtualAddress`.
 - `align()` wrapped silently on overflow.
-- `pdata_builder` read and wrote `DataDirectory[3]` without checking
-  `NumberOfRvaAndSizes`, converted RVAs past `SizeOfRawData` into the next
-  section's bytes, and left `CheckSum` as LIEF computed it for the pre-`.pdata`
-  image.
-- CFF wrote straight to its final path; a short write left a truncated but
-  plausibly executable `.cff.exe`. Staged through `.tmp` + rename now, as junk
-  mode already was.
+- `pdata_builder` read and wrote `DataDirectory[3]` without checking `NumberOfRvaAndSizes`, converted RVAs past `SizeOfRawData` into the next section's bytes, and left `CheckSum` as LIEF computed it for the pre-`.pdata` image.
+- CFF wrote straight to its final path; a short write left a truncated but plausibly executable `.cff.exe`. Staged through `.tmp` + rename now, as junk mode already was.
 
 ### Fixed (the gates could not fail)
 
-- **CI obfuscated the wrong binary.** The step named "Obfuscate the freshly built
-  test programs" ran `create_ObfuGuard_obfu.py`, which obfuscates
-  `x64/Release/ObfuGuard.exe` itself and never touches `binary_test/` — so both
-  gates judged the stale committed artifacts. Measured: **120 pairs checked, 120
-  failing**; the build job would have been red on every push. It runs
-  `auto_test.py --with-source` now, and all three harness scripts take
-  `--with-source` so a gate can only ever judge output of that same build.
-- **The vcpkg cache broke every run after the first.** It restored
-  `vcpkg/installed`, which creates `vcpkg/`; the next step tested for the
-  directory, skipped the clone, and called a bootstrap script that was never
-  checked out. Binary archives only now, gated on `vcpkg/vcpkg.exe`.
-- `verify_pe.py` counted unwind coverage **per section**, failing only at zero
-  entries — but CFF puts every relocated body in one `.0Cff`, so a single entry
-  marked the whole section covered. It recovers the old→new function mapping
-  from the trampolines and checks per function now.
-- `verify_pe.py` skipped `(0,0,0)` slots everywhere as padding. Only *leading*
-  zeros are harmless to `RtlLookupFunctionEntry`; a zero run after a live entry
-  breaks the ascending invariant — which is failure mode #1 in the file's own
-  docstring.
-- `verify_pe.py` matched `("jmp","call")` plus `bytes[0] in (0xE8,0xE9)`,
-  discarding every conditional branch — including the `jcc rel32` that
-  `shared_tail.cpp` was written to produce. Also: an unmapped branch target was
-  reported as fine, reads past `SizeOfRawData` returned the next section's bytes,
-  `.pdata` `End` was never bounds-checked, and relocated code was identified by
-  section **name**.
+- **CI obfuscated the wrong binary.** The step named "Obfuscate the freshly built test programs" ran `create_ObfuGuard_obfu.py`, which obfuscates `x64/Release/ObfuGuard.exe` itself and never touches `binary_test/` — so both gates judged the stale committed artifacts. Measured: **120 pairs checked, 120 failing**; the build job would have been red on every push. It runs `auto_test.py --with-source` now, and all three harness scripts take `--with-source` so a gate can only ever judge output of that same build.
+- **The vcpkg cache broke every run after the first.** It restored `vcpkg/installed`, which creates `vcpkg/`; the next step tested for the directory, skipped the clone, and called a bootstrap script that was never checked out. Binary archives only now, gated on `vcpkg/vcpkg.exe`.
+- `verify_pe.py` counted unwind coverage **per section**, failing only at zero entries — but CFF puts every relocated body in one `.0Cff`, so a single entry marked the whole section covered. It recovers the old→new function mapping from the trampolines and checks per function now.
+- `verify_pe.py` skipped `(0,0,0)` slots everywhere as padding. Only *leading* zeros are harmless to `RtlLookupFunctionEntry`; a zero run after a live entry breaks the ascending invariant — which is failure mode #1 in the file's own docstring.
+- `verify_pe.py` matched `("jmp","call")` plus `bytes[0] in (0xE8,0xE9)`, discarding every conditional branch — including the `jcc rel32` that `shared_tail.cpp` was written to produce. Also: an unmapped branch target was reported as fine, reads past `SizeOfRawData` returned the next section's bytes, `.pdata` `End` was never bounds-checked, and relocated code was identified by section **name**.
 - `verify_pe.py --suite` returned 0 when it discovered no pairs.
-- `build_tests.ps1` used `Get-ChildItem -Include` without a wildcard in `-Path`,
-  so `-Clean` and the `.obj`/`.ilk` cleanup matched nothing.
-- The three interactive selection loops spun forever on EOF — a hang, not a
-  failure, whenever stdin is a pipe, which is how the harness drives the tool.
+- `build_tests.ps1` used `Get-ChildItem -Include` without a wildcard in `-Path`, so `-Clean` and the `.obj`/`.ilk` cleanup matched nothing.
+- The three interactive selection loops spun forever on EOF — a hang, not a failure, whenever stdin is a pipe, which is how the harness drives the tool.
 
 ### Added
 
-- `binary_test/selftest_verify_pe.py` — eight synthetic PE cases with known
-  verdicts, so the oracle itself is checked. CI previously ran
-  `verify_pe.py --help`. Mutation-tested: reverting the interior-zero-slot check
-  makes it fail.
+- `binary_test/selftest_verify_pe.py` — eight synthetic PE cases with known verdicts, so the oracle itself is checked. CI previously ran `verify_pe.py --help`. Mutation-tested: reverting the interior-zero-slot check makes it fail.
 - `--with-source` on `auto_test.py`, `match_check.py` and `verify_pe.py`.
-- `CFF_EXPANSION_FACTOR` in `constants.h`: the `.0Cff` reservation was
-  `size * 4 + 256` against a worst case near 19x, so branch-dense input hit
-  "flattened code exceeds reserved section size".
+- `CFF_EXPANSION_FACTOR` in `constants.h`: the `.0Cff` reservation was `size * 4 + 256` against a worst case near 19x, so branch-dense input hit "flattened code exceeds reserved section size".
 - `component:common` label and scope option, missing since `common/` was created.
 
 ### Fixed (benchmark numbers)
 
-- The branch set omitted every **unsigned** conditional (`JA/JAE/JB/JBE`), which
-  dominates MSVC `/O2` output, and counted `RET` as a branch.
-- `cyclomatic_complexity` was literally `branches + 1`, drawn as a second
-  independent figure (`-18.12%` vs `-18.11%` in the shipped data). It is
-  `E - N + 2P` over the recovered CFG now.
-- `time_disasm` timed `loader.memory.load()` with no disassembler in it, while
-  the plot was labelled "Disassembly Time Difference (%)" — 0.014 ms against
-  855 ms for `time_cfg`.
-- Each `time_*` was a single unreplicated sample; median of
-  `OBFUGUARD_TIMING_REPEATS` runs now.
-- **The committed `benchmark_*.csv` files predate all of this and must be
-  regenerated before any number from them is cited.**
+- The branch set omitted every **unsigned** conditional (`JA/JAE/JB/JBE`), which dominates MSVC `/O2` output, and counted `RET` as a branch.
+- `cyclomatic_complexity` was literally `branches + 1`, drawn as a second independent figure (`-18.12%` vs `-18.11%` in the shipped data). It is `E - N + 2P` over the recovered CFG now.
+- `time_disasm` timed `loader.memory.load()` with no disassembler in it, while the plot was labelled "Disassembly Time Difference (%)" — 0.014 ms against 855 ms for `time_cfg`.
+- Each `time_*` was a single unreplicated sample; median of `OBFUGUARD_TIMING_REPEATS` runs now.
+- **The committed `benchmark_*.csv` files predate all of this and must be regenerated before any number from them is cited.**
 
 ### Fixed (robustness)
 
-- `pe64`'s constructor bounded the header layout against the **file** while every
-  later accessor reads through the `SizeOfImage`-sized VA buffer, so `get_nt()`
-  could return a pointer past the end of the allocation. Both bounds checked now.
-- `save_to_disk` narrowed the deliberately-64-bit `max_end` to `uint32_t`
-  **before** sanity-checking it, so a section end past 4 GiB wrapped into a small
-  valid-looking `SizeOfImage` and the tool wrote a few-KiB file for a multi-MiB
-  image and reported success.
-- `save_to_disk` never flushed or closed explicitly, so a disk-full error on the
-  final buffer surfaced at destructor time where it could not be reported.
-- `pdata_builder` failed outright when the section table needed more room than
-  `SizeOfHeaders`, and `save_pe()` then deleted a fully built binary. It grows
-  `SizeOfHeaders` when the first section's raw data leaves room, and names that
-  offset in the error when it does not. MSVC's default is 0x400 against up to 80
-  appended section headers, so this was reachable.
+- `pe64`'s constructor bounded the header layout against the **file** while every later accessor reads through the `SizeOfImage`-sized VA buffer, so `get_nt()` could return a pointer past the end of the allocation. Both bounds checked now.
+- `save_to_disk` narrowed the deliberately-64-bit `max_end` to `uint32_t` **before** sanity-checking it, so a section end past 4 GiB wrapped into a small valid-looking `SizeOfImage` and the tool wrote a few-KiB file for a multi-MiB image and reported success.
+- `save_to_disk` never flushed or closed explicitly, so a disk-full error on the final buffer surfaced at destructor time where it could not be reported.
+- `pdata_builder` failed outright when the section table needed more room than `SizeOfHeaders`, and `save_pe()` then deleted a fully built binary. It grows `SizeOfHeaders` when the first section's raw data leaves room, and names that offset in the error when it does not. MSVC's default is 0x400 against up to 80 appended section headers, so this was reachable.
 - `FunctionInfo` has default member initializers.
 - Dropped `PE_HEADER_SIZE`, referenced nowhere.
 
 ### Fixed (the regression targets themselves)
 
-- `shared_tail.cpp` accumulated into a signed `int` and did `acc << 3` with
-  `acc` up to `0x7FFFFFFF`, plus `acc += v` on top of that: signed overflow, i.e.
-  undefined behaviour. A regression target whose baseline is undefined cannot be
-  an oracle for anything. The accumulator is `std::uint32_t` now, so original and
-  obfuscated builds are required to agree on a specified answer.
-- It also reads its seeds from stdin, with `binary_test/shared_tail/inputs/`
-  supplying five fixtures — the first anywhere in the tree, so `match_check.py`'s
-  per-input path is finally exercised. The fixtures are deliberately kept well
-  inside `int` range, and that is checked rather than assumed.
-- All three test programs were compiled and run under
-  `g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=undefined,address`: clean, with
-  each fixture producing a distinct deterministic result.
+- `shared_tail.cpp` accumulated into a signed `int` and did `acc << 3` with `acc` up to `0x7FFFFFFF`, plus `acc += v` on top of that: signed overflow, i.e. undefined behaviour. A regression target whose baseline is undefined cannot be an oracle for anything. The accumulator is `std::uint32_t` now, so original and obfuscated builds are required to agree on a specified answer.
+- It also reads its seeds from stdin, with `binary_test/shared_tail/inputs/` supplying five fixtures — the first anywhere in the tree, so `match_check.py`'s per-input path is finally exercised. The fixtures are deliberately kept well inside `int` range, and that is checked rather than assumed.
+- All three test programs were compiled and run under `g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=undefined,address`: clean, with each fixture producing a distinct deterministic result.
 
 ### Changed (how the project describes itself)
 
-The GitHub About was the thesis title — "Research and Development of Software
-Protection Tool Based on Control Flow Obfuscation Techniques for PE Binary
-Files" — which no longer says what the tool does or what distinguishes it. It
-now reads:
+The GitHub About was the thesis title — "Research and Development of Software Protection Tool Based on Control Flow Obfuscation Techniques for PE Binary Files" — which no longer says what the tool does or what distinguishes it. It now reads:
 
-> Post-link obfuscator for Windows x64 PE binaries. Control-flow flattening and
-> junk/trampoline relocation, gated so relocated code stays exception-safe:
-> UNWIND_INFO is classified before anything moves, and .pdata is rebuilt for
-> every body that does.
+> Post-link obfuscator for Windows x64 PE binaries. Control-flow flattening and junk/trampoline relocation, gated so relocated code stays exception-safe: UNWIND_INFO is classified before anything moves, and .pdata is rebuilt for every body that does.
 
-Topics gained `control-flow-flattening`, `software-protection`, `pe-file`,
-`x86-64`, `cpp20` and `exception-handling`.
+Topics gained `control-flow-flattening`, `software-protection`, `pe-file`, `x86-64`, `cpp20` and `exception-handling`.
 
 The docs were brought in line with the same three facts:
-- **Exception safety is the headline**, not a footnote. README and FAQ now lead
-  with it.
-- **A PDB is preferred, not required.** Both files previously stated flatly that
-  one is needed; boundaries now come from the exception directory otherwise.
-- **Four gates, not two.** The README table gains the indirect-jump and
-  base-relocation gates, each with why it exists, and notes that none of the
-  four look at a function's name — so they work on the no-PDB path too.
+- **Exception safety is the headline**, not a footnote. README and FAQ now lead with it.
+- **A PDB is preferred, not required.** Both files previously stated flatly that one is needed; boundaries now come from the exception directory otherwise.
+- **Four gates, not two.** The README table gains the indirect-jump and base-relocation gates, each with why it exists, and notes that none of the four look at a function's name — so they work on the no-PDB path too.
 
-Also: `installation.md` documents the Linux `portable-compile` route and what it
-does and does not cover; `testing.md` describes all three CI jobs with their
-runtimes and says why two of them are Linux; `architecture.md` lists all ten
-`common/` modules; and `api-reference.md` documents `reloc_index.h`,
-`pdata_functions.h`, `pe_format.h`, the new `BranchTargetIndex::has_indirect_jump`
-and the widened `EligibilityReport`. Every path and filename quoted across
-README, docs/ and SECURITY.md was checked to exist.
+Also: `installation.md` documents the Linux `portable-compile` route and what it does and does not cover; `testing.md` describes all three CI jobs with their runtimes and says why two of them are Linux; `architecture.md` lists all ten `common/` modules; and `api-reference.md` documents `reloc_index.h`, `pdata_functions.h`, `pe_format.h`, the new `BranchTargetIndex::has_indirect_jump` and the widened `EligibilityReport`. Every path and filename quoted across README, docs/ and SECURITY.md was checked to exist.
 
 ### Fixed (documentation that contradicted the code)
 
-Thirteen factual errors, each verified against the source: the junk-mode
-regeneration command, x86 support claims in three files, the entry-point flag
-(`false`, not `true`), the trampoline layout (JMP first since 4.2.0), the minimum
-function size (5, not 6, in both paths), the `max_injectable` formula, the
-`x64/Release/` tracking note, `heap_dbf`, the label count, the `common/` module
-list and pipeline diagram, the four undocumented public headers in
-`api-reference.md`, `SECURITY.md`'s section and entry-point claims, and a bug
-template still asking for "v3.0".
+Thirteen factual errors, each verified against the source: the junk-mode regeneration command, x86 support claims in three files, the entry-point flag (`false`, not `true`), the trampoline layout (JMP first since 4.2.0), the minimum function size (5, not 6, in both paths), the `max_injectable` formula, the `x64/Release/` tracking note, `heap_dbf`, the label count, the `common/` module list and pipeline diagram, the four undocumented public headers in `api-reference.md`, `SECURITY.md`'s section and entry-point claims, and a bug template still asking for "v3.0".
 
 ### Fixed (correctness)
-- **Junk: intra-function `rel32` branches were redirected into destroyed code.**
-  `get_and_relocate_original_function_code` recomputed every `E8`/`E9`
-  displacement to the *old* absolute target, including branches whose target is
-  inside the function being moved. Since `create_trampoline` fills the whole
-  original body with junk, every long local jump landed in junk. The body is
-  copied with instruction lengths preserved, so these displacements are now left
-  untouched (source and target move by the same delta).
-  Verified on the committed `ObfuGuard.junk.exe`: 2 of 73 direct branches in
-  relocated code pointed at overwritten bytes (`0xf5f9`, `0x42664`).
-- **CFF: partial decode no longer silently truncates a function.**
-  `create_functions` stopped at the first undecodable byte but `compile()` still
-  overwrote the whole PDB-reported body, destroying the tail. The function is now
-  skipped and its stale `runtime_addr_track` entries are removed.
-- **CFF: `rel8`/`rel16` displacements are range-checked.** They were narrowed with
-  `static_cast`, silently redirecting control flow when flattening pushed a
-  short jump out of range.
+- **Junk: intra-function `rel32` branches were redirected into destroyed code.** `get_and_relocate_original_function_code` recomputed every `E8`/`E9` displacement to the *old* absolute target, including branches whose target is inside the function being moved. Since `create_trampoline` fills the whole original body with junk, every long local jump landed in junk. The body is copied with instruction lengths preserved, so these displacements are now left untouched (source and target move by the same delta). Verified on the committed `ObfuGuard.junk.exe`: 2 of 73 direct branches in relocated code pointed at overwritten bytes (`0xf5f9`, `0x42664`).
+- **CFF: partial decode no longer silently truncates a function.** `create_functions` stopped at the first undecodable byte but `compile()` still overwrote the whole PDB-reported body, destroying the tail. The function is now skipped and its stale `runtime_addr_track` entries are removed.
+- **CFF: `rel8`/`rel16` displacements are range-checked.** They were narrowed with `static_cast`, silently redirecting control flow when flattening pushed a short jump out of range.
 
 ### Added (safety gates)
-- `common/unwind_index.*` — parses `IMAGE_DIRECTORY_ENTRY_EXCEPTION` and
-  classifies each function's `UNWIND_INFO` (trivial / prolog-only / handler /
-  chained / malformed).
-- `common/branch_target_index.*` — records every direct branch target in known
-  code, so functions that are branched into at a **non-entry** address can be
-  rejected instead of corrupted (MSVC `/OPT:ICF` tail folding produces these).
-- `common/eligibility.*` — composes both gates per engine and reports what was
-  skipped and why.
-- Both modes now run the gates before touching the image. Measured impact on
-  `ObfuGuard.exe` (1357 unwind entries): only **1%** of functions are trivially
-  safe, while **58%** are prolog-only. CFF therefore rejects prolog-only
-  functions (flattening cannot carry prolog codes); junk mode accepts them
-  because the body is copied verbatim.
-- `OBFUGUARD_UNWIND_POLICY=permissive` restores the previous unchecked behaviour
-  for research use, with a warning.
+- `common/unwind_index.*` — parses `IMAGE_DIRECTORY_ENTRY_EXCEPTION` and classifies each function's `UNWIND_INFO` (trivial / prolog-only / handler / chained / malformed).
+- `common/branch_target_index.*` — records every direct branch target in known code, so functions that are branched into at a **non-entry** address can be rejected instead of corrupted (MSVC `/OPT:ICF` tail folding produces these).
+- `common/eligibility.*` — composes both gates per engine and reports what was skipped and why.
+- Both modes now run the gates before touching the image. Measured impact on `ObfuGuard.exe` (1357 unwind entries): only **1%** of functions are trivially safe, while **58%** are prolog-only. CFF therefore rejects prolog-only functions (flattening cannot carry prolog codes); junk mode accepts them because the body is copied verbatim.
+- `OBFUGUARD_UNWIND_POLICY=permissive` restores the previous unchecked behaviour for research use, with a warning.
 
 ### Added (verification)
-- `binary_test/verify_pe.py` — structural verifier for produced binaries:
-  `.pdata` ordering/bounds, unwind coverage of relocated code, and direct
-  branches that land on overwritten bytes. This is the regression gate for the
-  two defects a stdout comparison cannot see.
-- `binary_test/build_tests.ps1` — rebuilds the test corpus from source with the
-  PDBs ObfuGuard needs. The corpus previously shipped as `.exe` only.
-- Test programs with sources: `exception_throw`, `exception_nested` (unwinding
-  and catch funclets) and `shared_tail` (ICF-folded tails, long local jumps).
-- `match_check.py` now compares **stderr** as well as stdout and exit code and
-  names Windows crash codes. It will run every file in a program's `inputs/`
-  directory when one exists — **no such directory exists yet**, so every program
-  is currently tested with the single shared `input.txt`.
-- `.github/workflows/ci.yml` — Windows build + corpus build + behavioural and
-  structural checks; a fast Linux job byte-compiles the harness.
+- `binary_test/verify_pe.py` — structural verifier for produced binaries: `.pdata` ordering/bounds, unwind coverage of relocated code, and direct branches that land on overwritten bytes. This is the regression gate for the two defects a stdout comparison cannot see.
+- `binary_test/build_tests.ps1` — rebuilds the test corpus from source with the PDBs ObfuGuard needs. The corpus previously shipped as `.exe` only.
+- Test programs with sources: `exception_throw`, `exception_nested` (unwinding and catch funclets) and `shared_tail` (ICF-folded tails, long local jumps).
+- `match_check.py` now compares **stderr** as well as stdout and exit code and names Windows crash codes. It will run every file in a program's `inputs/` directory when one exists — **no such directory exists yet**, so every program is currently tested with the single shared `input.txt`.
+- `.github/workflows/ci.yml` — Windows build + corpus build + behavioural and structural checks; a fast Linux job byte-compiles the harness.
 
 ### Added (unwind coverage for relocated code)
-- `common/pdata_builder.*` — after junk mode writes the output, the exception
-  directory is rebuilt so every relocated body gets its own
-  `RUNTIME_FUNCTION {new_rva, new_rva + length, original UnwindInfoAddress}`.
-  This is sound because the body is copied byte-for-byte: `UNWIND_INFO` prolog
-  codes are offsets *within* the function, not absolute addresses.
-  Functions with `UNW_FLAG_EHANDLER` / `UNW_FLAG_UHANDLER` / `UNW_FLAG_CHAININFO`
-  are skipped — their scope tables store RVAs of the original body.
-- The combined table is sorted by `Begin` and checked for duplicate `Begin`
-  RVAs, because `RtlLookupFunctionEntry` binary-searches it and a duplicate
-  makes the result depend on probe order.
-- Works on the finished file rather than through LIEF, so it does not depend on
-  a particular LIEF version's data-directory API. Writes atomically via a
-  temporary file; on any failure the output is **deleted**, since a binary with
-  relocated code and no unwind data is worse than no output at all.
-- One section slot (`PE_RESERVED_PDATA_SECTIONS`) is now reserved in the
-  injection budget for the rebuilt directory.
-- The algorithm was prototyped in Python and validated against a real
-  `loop.junk.exe` before being written in C++: that run is what surfaced the
-  duplicate-`Begin` hazard now guarded against.
+- `common/pdata_builder.*` — after junk mode writes the output, the exception directory is rebuilt so every relocated body gets its own `RUNTIME_FUNCTION {new_rva, new_rva + length, original UnwindInfoAddress}`. This is sound because the body is copied byte-for-byte: `UNWIND_INFO` prolog codes are offsets *within* the function, not absolute addresses. Functions with `UNW_FLAG_EHANDLER` / `UNW_FLAG_UHANDLER` / `UNW_FLAG_CHAININFO` are skipped — their scope tables store RVAs of the original body.
+- The combined table is sorted by `Begin` and checked for duplicate `Begin` RVAs, because `RtlLookupFunctionEntry` binary-searches it and a duplicate makes the result depend on probe order.
+- Works on the finished file rather than through LIEF, so it does not depend on a particular LIEF version's data-directory API. Writes atomically via a temporary file; on any failure the output is **deleted**, since a binary with relocated code and no unwind data is worse than no output at all.
+- One section slot (`PE_RESERVED_PDATA_SECTIONS`) is now reserved in the injection budget for the rebuilt directory.
+- The algorithm was prototyped in Python and validated against a real `loop.junk.exe` before being written in C++: that run is what surfaced the duplicate-`Begin` hazard now guarded against.
 
 ### Known gaps
-- **CFF still cannot carry unwind data.** Flattening rewrites the instruction
-  stream, so prolog unwind codes describe code that no longer exists and no
-  rewrite is possible. CFF therefore only accepts functions that need no unwind
-  data (~1% of a typical binary). This is inherent to the technique, not a bug.
-- ~~The `.exe`/`.pdb` files committed under `binary_test/` cannot be rebuilt.~~
-  **Fixed.** All 63 corpus programs now ship a `.cpp`; the 240 committed
-  binaries (81 MB) are gone, and `build_tests.ps1` + `auto_test.py` reproduce
-  the whole corpus. (`create_ObfuGuard_obfu.py` is the self-obfuscation smoke
-  test and never touches `binary_test/`.)
+- **CFF still cannot carry unwind data.** Flattening rewrites the instruction stream, so prolog unwind codes describe code that no longer exists and no rewrite is possible. CFF therefore only accepts functions that need no unwind data (~1% of a typical binary). This is inherent to the technique, not a bug.
+- ~~The `.exe`/`.pdb` files committed under `binary_test/` cannot be rebuilt.~~ **Fixed.** All 63 corpus programs now ship a `.cpp`; the 240 committed binaries (81 MB) are gone, and `build_tests.ps1` + `auto_test.py` reproduce the whole corpus. (`create_ObfuGuard_obfu.py` is the self-obfuscation smoke test and never touches `binary_test/`.)
 
 ### Repository hygiene
-- Untracked MSBuild intermediates (`ObfuGuard/x64/**`: `.tlog`, `.obj`,
-  `vc143.pdb`, 62 files), `ObfuGuard.vcxproj.user` and `binary_test/app.log`.
+- Untracked MSBuild intermediates (`ObfuGuard/x64/**`: `.tlog`, `.obj`, `vc143.pdb`, 62 files), `ObfuGuard.vcxproj.user` and `binary_test/app.log`.
 - Removed `binary_exeption/heap_dbf`, a stray Linux ELF binary.
-- Rewrote `.gitignore`; it previously only listed an already-tracked path.
-  `x64/` and `ObfuGuard/x64/` are now ignored: the shipped tool and its vcpkg
-  DLLs ship as release assets (`.github/workflows/release.yml`), not as commits.
+- Rewrote `.gitignore`; it previously only listed an already-tracked path. `x64/` and `ObfuGuard/x64/` are now ignored: the shipped tool and its vcpkg DLLs ship as release assets (`.github/workflows/release.yml`), not as commits.
 - Added SPDX/copyright headers to all 19 C++ sources (UTF-8 BOMs preserved).
 - Pinned `benchmark/requirements.txt` (was the single unversioned token `angr`).
-- Corrected stale `pushf`/`popf` references in `README.md`,
-  `docs/overview.md` and `docs/control-flow-flattening.md`; the engine has used
-  `PUSHFQ`/`POPFQ` since 4.2.0.
+- Corrected stale `pushf`/`popf` references in `README.md`, `docs/overview.md` and `docs/control-flow-flattening.md`; the engine has used `PUSHFQ`/`POPFQ` since 4.2.0.
 
 ## [4.2.0] - 2026-08-10
 

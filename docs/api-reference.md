@@ -99,8 +99,7 @@ bool junk_unwind_allows(const UnwindIndex&, uint32_t rva, uint32_t size,
                         UnwindPolicy, std::string& reason);
 ```
 
-CFF rejects `PrologOnly`; junk accepts it, because the body is copied verbatim and
-`rebuild_exception_directory()` emits a matching entry for the new range.
+CFF rejects `PrologOnly`; junk accepts it, because the body is copied verbatim and `rebuild_exception_directory()` emits a matching entry for the new range.
 
 #### `common/branch_target_index.h`
 
@@ -118,16 +117,9 @@ public:
 
 Two gates from one scan of each function body.
 
-`has_external_inbound_target` catches functions branched into at a **non-entry**
-address — MSVC `/OPT:ICF` tail folding produces these.
+`has_external_inbound_target` catches functions branched into at a **non-entry** address — MSVC `/OPT:ICF` tail folding produces these.
 
-`has_indirect_jump` catches `jmp rax`, `jmp qword ptr [r9+rax*8]` and register
-tail calls, whose destination is computed at runtime from the original layout.
-Junk mode previously had no such gate at all — `obfuscatecff::remove_jumptables()`
-is CFF-only — so any function containing an MSVC x64 `switch` was relocated while
-its `.rdata` table still pointed at the junk-filled original blocks. Indirect
-`call` is deliberately **not** reported: it returns to the following instruction,
-so relocation does not invalidate it.
+`has_indirect_jump` catches `jmp rax`, `jmp qword ptr [r9+rax*8]` and register tail calls, whose destination is computed at runtime from the original layout. Junk mode previously had no such gate at all — `obfuscatecff::remove_jumptables()` is CFF-only — so any function containing an MSVC x64 `switch` was relocated while its `.rdata` table still pointed at the junk-filled original blocks. Indirect `call` is deliberately **not** reported: it returns to the following instruction, so relocation does not invalidate it.
 
 #### `common/eligibility.h`
 
@@ -164,11 +156,7 @@ public:
 };
 ```
 
-Rejects any function whose body contains a relocation site: the copy would keep
-preferred-base absolute addresses while the loader fixes up the original, now
-junk-filled, site. Cloning the entries to `new_rva + (site - old_rva)` is the
-complete fix and is deferred; across the test corpus the gate rejects 0 of 8781
-functions, because x64 code addresses data RIP-relatively.
+Rejects any function whose body contains a relocation site: the copy would keep preferred-base absolute addresses while the loader fixes up the original, now junk-filled, site. Cloning the entries to `new_rva + (site - old_rva)` is the complete fix and is deferred; across the test corpus the gate rejects 0 of 8781 functions, because x64 code addresses data RIP-relatively.
 
 #### `common/pdata_functions.h`
 
@@ -176,20 +164,11 @@ functions, because x64 code addresses data RIP-relatively.
 std::vector<FunctionInfo> functions_from_pdata(pe64& pe);
 ```
 
-Function discovery without a PDB. Every non-leaf x64 function has a
-`RUNTIME_FUNCTION` carrying `Begin` and `End`, which is address and size.
-Entries are deduped by start address keeping the largest range, so a
-catch/finally funclet never shadows its parent, and names are synthesised as
-`sub_<rva>` — which means name-based blacklisting is inert on this path.
-`FunctionDiscovery::names_are_real()` reports which source was used.
+Function discovery without a PDB. Every non-leaf x64 function has a `RUNTIME_FUNCTION` carrying `Begin` and `End`, which is address and size. Entries are deduped by start address keeping the largest range, so a catch/finally funclet never shadows its parent, and names are synthesised as `sub_<rva>` — which means name-based blacklisting is inert on this path. `FunctionDiscovery::names_are_real()` reports which source was used.
 
 #### `common/pe_format.h`
 
-PE32+ structures for compiling off Windows. Includes `<Windows.h>` on Windows;
-elsewhere declares `IMAGE_DOS_HEADER`, `IMAGE_NT_HEADERS64`,
-`IMAGE_SECTION_HEADER`, `IMAGE_BASE_RELOCATION` and friends from the PE/COFF
-specification, with `static_assert`s on every size and offset. Not an API
-shim — these are file-format layouts, identical whatever host parses them.
+PE32+ structures for compiling off Windows. Includes `<Windows.h>` on Windows; elsewhere declares `IMAGE_DOS_HEADER`, `IMAGE_NT_HEADERS64`, `IMAGE_SECTION_HEADER`, `IMAGE_BASE_RELOCATION` and friends from the PE/COFF specification, with `static_assert`s on every size and offset. Not an API shim — these are file-format layouts, identical whatever host parses them.
 
 #### `common/pdata_builder.h`
 
@@ -204,10 +183,7 @@ struct PdataRebuildStats { std::size_t original_entries, emitted,
                                                std::string& error);
 ```
 
-Junk mode only. Runs on the **finished file**, appends `.0Pdata` holding the
-original table plus one `RUNTIME_FUNCTION {new_rva, new_rva + size, original
-UnwindInfoAddress}` per moved body, repoints the directory, and writes atomically.
-Fails closed; the caller deletes the output on failure.
+Junk mode only. Runs on the **finished file**, appends `.0Pdata` holding the original table plus one `RUNTIME_FUNCTION {new_rva, new_rva + size, original UnwindInfoAddress}` per moved body, repoints the directory, and writes atomically. Fails closed; the caller deletes the output on failure.
 
 ---
 
@@ -274,11 +250,9 @@ uint32_t get_added_size() const;
 uint32_t get_flattened_function_count() const;   // functions actually flattened
 ```
 
-Nested types: `instruction_t`, `function_t` (instruction list, `inst_id_index`,
-`has_jumptables`, `was_flattened`).
+Nested types: `instruction_t`, `function_t` (instruction list, `inst_id_index`, `has_jumptables`, `was_flattened`).
 
-`get_flattened_function_count()` counts only functions `apply_control_flow_flattening()`
-reported success for — `main.cpp` treats a count of 0 as a failed run.
+`get_flattened_function_count()` counts only functions `apply_control_flow_flattening()` reported success for — `main.cpp` treats a count of 0 as a failed run.
 
 Flattening implementation: `cfflattening/cfflattening.cpp` (member of `obfuscatecff`).
 
@@ -345,8 +319,7 @@ Returns `0` on success, non-zero on failure.
 
 ## ELF path
 
-The ELF half shares no header with the PE half. `main.cpp` sniffs ELF64 first,
-reads `e_machine`, and routes to one of four engines.
+The ELF half shares no header with the PE half. `main.cpp` sniffs ELF64 first, reads `e_machine`, and routes to one of four engines.
 
 ```cpp
 // elf_index.h -- read-only: program headers, symbols, .eh_frame
@@ -379,9 +352,7 @@ struct MovedBody { uint64_t old_start, new_start, size; };
 bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBody>& moved, ...);
 ```
 
-The four entry points take the same shape — an options struct in, a report
-struct out, each report carrying a per-reason refusal count rather than one
-total:
+The four entry points take the same shape — an options struct in, a report struct out, each report carrying a per-reason refusal count rather than one total:
 
 ```cpp
 ElfCffReport        elf_flatten(const std::string& in, const std::string& out, const ElfCffOptions&);
@@ -390,14 +361,9 @@ ElfArm64CffReport   elf_arm64_flatten(const std::string& in, const std::string& 
 ElfArm64JunkReport  elf_arm64_inject_junk(const std::string& in, const std::string& out, const ElfArm64JunkOptions&);
 ```
 
-`elf_jumptable.h` serves the x86-64 pair: `recover_jump_table` reconstructs a
-switch's table from the instructions around the indirect jump and returns a
-`JumpTableResult` saying whether it could, so a body is refused for a named
-reason rather than silently skipped.
+`elf_jumptable.h` serves the x86-64 pair: `recover_jump_table` reconstructs a switch's table from the instructions around the indirect jump and returns a `JumpTableResult` saying whether it could, so a body is refused for a named reason rather than silently skipped.
 
-`elf_arm64.h` is the aarch64 instruction layer. The part worth knowing at the
-API level is `classify_indirect`, which decides whether a `br` can be moved by
-walking back to whatever defined its register:
+`elf_arm64.h` is the aarch64 instruction layer. The part worth knowing at the API level is `classify_indirect`, which decides whether a `br` can be moved by walking back to whatever defined its register:
 
 ```cpp
 enum class IndirectKind { Unknown, FromMemory, BaseInBody };
@@ -405,9 +371,7 @@ IndirectKind classify_indirect(csh cs, const cs_insn* insn, size_t n, size_t idx
                                uint64_t lo, uint64_t hi);
 ```
 
-`FromMemory` reads a run-time pointer, which moving cannot disturb.
-`BaseInBody` takes its base from an `adr` naming a byte inside the same body,
-so base and cases move together. Anything else is `Unknown` and refused.
+`FromMemory` reads a run-time pointer, which moving cannot disturb. `BaseInBody` takes its base from an `adr` naming a byte inside the same body, so base and cases move together. Anything else is `Unknown` and refused.
 
 ## Namespace `FuncToRVA`
 

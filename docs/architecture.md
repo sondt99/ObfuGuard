@@ -89,15 +89,9 @@ ObfuGuard/
            *.cff.exe                     *.junk.exe
 ```
 
-Both PE engines end in a `.pdata` stage. Flattening cannot carry prolog unwind
-codes over verbatim, so a function with a frame is admitted only when the
-dispatcher's state fits inside the frame it already allocates
-(`common/frame_slot.*`); the rebuild then emits a widened `UNWIND_INFO` for it
-through `MovedFunction::unwind_override`. `OBFUGUARD_CFF_FRAME=0` restores the
-stricter rule, where only functions needing no unwind data are flattened.
+Both PE engines end in a `.pdata` stage. Flattening cannot carry prolog unwind codes over verbatim, so a function with a frame is admitted only when the dispatcher's state fits inside the frame it already allocates (`common/frame_slot.*`); the rebuild then emits a widened `UNWIND_INFO` for it through `MovedFunction::unwind_override`. `OBFUGUARD_CFF_FRAME=0` restores the stricter rule, where only functions needing no unwind data are flattened.
 
-The two ELF engines share none of that path — no PDB, no `pe64`, no
-`apply_safety_gates`:
+The two ELF engines share none of that path — no PDB, no `pe64`, no `apply_safety_gates`:
 
 ```
 ELF input
@@ -118,8 +112,7 @@ ObfuGuard::rebuild_unwind    .0ehfrm + .0ehhdr, PT_GNU_EH_FRAME repointed
  <stem>_cff<ext>  /  <stem>_junk<ext>
 ```
 
-Each ELF engine carries its own gates and reports a count per refusal reason,
-so a run says not only how many bodies it left alone but why.
+Each ELF engine carries its own gates and reports a count per refusal reason, so a run says not only how many bodies it left alone but why.
 
 ## Module responsibilities
 

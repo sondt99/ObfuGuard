@@ -90,9 +90,7 @@ max_injectable = PE_MAX_SECTIONS - PE_SECTION_SAFETY_MARGIN
                  - current_sections
 ```
 
-`PE_RESERVED_PDATA_SECTIONS` keeps one slot free for `.0Pdata`, the rebuilt
-exception directory appended after injection (`common/pdata_builder.h`). The
-budget is therefore `96 - 10 - 5 - 1 = 80` minus the sections already present.
+`PE_RESERVED_PDATA_SECTIONS` keeps one slot free for `.0Pdata`, the rebuilt exception directory appended after injection (`common/pdata_builder.h`). The budget is therefore `96 - 10 - 5 - 1 = 80` minus the sections already present.
 
 Auto/smart inject takes the top N functions that fit.
 
@@ -126,8 +124,7 @@ At original VA (length = processed original size, capped by `MAX_TRAMPOLINE_PATC
 1. **`E9` + rel32** to the new body, at the function entry itself  
 2. Remaining bytes of the original body: junk / multi-byte NOPs  
 
-No junk is emitted *before* the jump: the entry has to stay flag-safe, so the
-trampoline is the first thing a caller executes (`junk_before_size = 0`).
+No junk is emitted *before* the jump: the entry has to stay flag-safe, so the trampoline is the first thing a caller executes (`junk_before_size = 0`).
 
 Junk patterns are self-canceling (e.g. `add r8, imm; sub r8, imm`, `rol`/`ror` pairs, `push`/`pop` pairs). Pool differs for 32-bit vs 64-bit.
 

@@ -21,15 +21,9 @@ Several independent checks run over the corpus:
 | `selftest_determinism.py` | **Reproducibility**: `OBFUGUARD_SEED` pins the output, and leaving it unset does not | Whether the output is *correct*, only whether it repeats |
 | `match_check.ps1` | **Behaviour, without Python**: the `match_check.py` oracle on a bare Windows box | Anything Windows cannot run |
 
-The structural check exists because the behavioural one is blind to the two
-defects that actually break obfuscated binaries in the field: relocated code
-with no `RUNTIME_FUNCTION` entry (fatal only when an exception or stack walk
-crosses it), and a branch that lands on a byte the obfuscator filled with junk
-(fatal only when that branch is taken). Both hide in code a smoke test never
-reaches, so a green `match_check.py` alone is not evidence of correctness.
+The structural check exists because the behavioural one is blind to the two defects that actually break obfuscated binaries in the field: relocated code with no `RUNTIME_FUNCTION` entry (fatal only when an exception or stack walk crosses it), and a branch that lands on a byte the obfuscator filled with junk (fatal only when that branch is taken). Both hide in code a smoke test never reaches, so a green `match_check.py` alone is not evidence of correctness.
 
-**Platform:** `match_check.py` needs Windows + a built `ObfuGuard.exe`.
-`verify_pe.py` is pure file analysis and runs anywhere (needs `capstone`).
+**Platform:** `match_check.py` needs Windows + a built `ObfuGuard.exe`. `verify_pe.py` is pure file analysis and runs anywhere (needs `capstone`).
 
 ## Layout
 
@@ -64,9 +58,7 @@ binary_test/
 └── ... (77 program directories, plus generated/)
 ```
 
-> Older corpus directories ship `.exe` + `.pdb` only -- no source. Programs added
-> from now on commit their `.cpp` so the corpus can be rebuilt; run
-> `build_tests.ps1` to produce the `.exe`/`.pdb` pairs.
+> Older corpus directories ship `.exe` + `.pdb` only -- no source. Programs added from now on commit their `.cpp` so the corpus can be rebuilt; run `build_tests.ps1` to produce the `.exe`/`.pdb` pairs.
 
 ## Sample programs (real directories)
 
@@ -85,8 +77,7 @@ binary_test/
 
 ### Regression targets
 
-These three exist to fail when the obfuscator breaks something a trivial console
-program would never notice:
+These three exist to fail when the obfuscator breaks something a trivial console program would never notice:
 
 | Program | Exercises | Breaks when |
 |---------|-----------|-------------|
@@ -96,12 +87,7 @@ program would never notice:
 
 ### Release-binary shapes
 
-The rest of the corpus demonstrates one language feature per program, so every
-one of them has the same shape: a few dozen functions, none tiny, none
-enormous, no SIMD, no threads, no vtables, no jump tables. A game is none of
-those, and neither is any real release binary. These eight exist for what they
-cost the obfuscator, not for what they compute. All are deterministic and run
-in under 0.1 s.
+The rest of the corpus demonstrates one language feature per program, so every one of them has the same shape: a few dozen functions, none tiny, none enormous, no SIMD, no threads, no vtables, no jump tables. A game is none of those, and neither is any real release binary. These eight exist for what they cost the obfuscator, not for what they compute. All are deterministic and run in under 0.1 s.
 
 | Program | The shape it brings | Why it is hard |
 |---------|--------------------|----------------|
@@ -179,9 +165,7 @@ python match_check.py
 
 ### `selftest_pe_reject.py`
 
-**67** PE32+ images, each wrong in one specific named way, run through both
-engines. The mutations are structure-aware rather than random: each aims at a
-field the tool must trust before it can read anything.
+**67** PE32+ images, each wrong in one specific named way, run through both engines. The mutations are structure-aware rather than random: each aims at a field the tool must trust before it can read anything.
 
 | Group | Cases | Examples |
 |-------|-------|----------|
@@ -197,30 +181,15 @@ field the tool must trust before it can read anything.
 python3 selftest_pe_reject.py ./build/ObfuGuard
 ```
 
-Two properties, not one. The tool may reject any image -- that is the point --
-but it may not die on a signal, hang, or trip a sanitizer. And when it decides
-an input *is* processable it writes a file, so that file has to be readable
-too.
+Two properties, not one. The tool may reject any image -- that is the point -- but it may not die on a signal, hang, or trip a sanitizer. And when it decides an input *is* processable it writes a file, so that file has to be readable too.
 
-The second property only works stated as a **difference**. A malformed input
-carries its own defects into the output: an image whose IMPORT directory points
-past the image produces an image whose IMPORT directory points past the image,
-and that is the tool faithfully copying a field. So each defect is keyed by its
-message with the numbers blanked, and only kinds absent from the input count.
-Of the 44 files produced from malformed inputs, none is broken in a way its
-input was not.
+The second property only works stated as a **difference**. A malformed input carries its own defects into the output: an image whose IMPORT directory points past the image produces an image whose IMPORT directory points past the image, and that is the tool faithfully copying a field. So each defect is keyed by its message with the numbers blanked, and only kinds absent from the input count. Of the 44 files produced from malformed inputs, none is broken in a way its input was not.
 
-`section_va_one` and `section_va_in_header` are regression tests for a crash
-found by fuzzing: the image mapper's bounds checks only asked whether a
-section's bytes would *fit* in the buffer, and a `VirtualAddress` of 1 fits --
-it just lands in the middle of the DOS header. The copy destroyed `e_lfanew`
-and the next `get_nt()` followed the wreckage off the end of the buffer. Build
-with `-fsanitize=address,undefined` to get the most out of this script.
+`section_va_one` and `section_va_in_header` are regression tests for a crash found by fuzzing: the image mapper's bounds checks only asked whether a section's bytes would *fit* in the buffer, and a `VirtualAddress` of 1 fits -- it just lands in the middle of the DOS header. The copy destroyed `e_lfanew` and the next `get_nt()` followed the wreckage off the end of the buffer. Build with `-fsanitize=address,undefined` to get the most out of this script.
 
 ### `stress_linux.py`
 
-47 cases attacking everything *around* the input: the path, the output
-directory, stdin, the memory limit, and concurrency.
+47 cases attacking everything *around* the input: the path, the output directory, stdin, the memory limit, and concurrency.
 
 | Group | Examples |
 |-------|----------|
@@ -234,21 +203,13 @@ directory, stdin, the memory limit, and concurrency.
 python3 stress_linux.py ./build/ObfuGuard
 ```
 
-It found three defects the first time it ran. A symlink loop, a path past
-`PATH_MAX` and a megabyte-long line all reached `std::filesystem`'s throwing
-overloads in `get_file_input()`, and neither mode function's `try` block nor
-`main()` was above them, so the process died on `std::terminate`. All three are
-reachable by typing at the prompt. See `ObfuGuard/main.cpp`.
+It found three defects the first time it ran. A symlink loop, a path past `PATH_MAX` and a megabyte-long line all reached `std::filesystem`'s throwing overloads in `get_file_input()`, and neither mode function's `try` block nor `main()` was above them, so the process died on `std::terminate`. All three are reachable by typing at the prompt. See `ObfuGuard/main.cpp`.
 
-`memory_capped_256mb` is skipped on a sanitizer build: ASan reserves tens of
-terabytes of address space for its shadow map before `main()`, so `ulimit -v`
-stops it starting at all.
+`memory_capped_256mb` is skipped on a sanitizer build: ASan reserves tens of terabytes of address space for its shadow map before `main()`, so `ulimit -v` stops it starting at all.
 
 ### `stress_synthetic_pe.py`
 
-Fourteen legal PE32+ images built to order, each sitting on a limit the 77
-compiler-produced programs never approach, run through both engines. Runs on
-Windows too -- the limits live in shared code, so the answer must match.
+Fourteen legal PE32+ images built to order, each sitting on a limit the 77 compiler-produced programs never approach, run through both engines. Runs on Windows too -- the limits live in shared code, so the answer must match.
 
 | Image | Why |
 |-------|-----|
@@ -268,21 +229,11 @@ Windows too -- the limits live in shared code, so the answer must match.
 python3 stress_synthetic_pe.py ./build/ObfuGuard
 ```
 
-Each case records both engines' outcome and why: `output` means a file that
-passes the full structural gate, `refused` means the tool declined and wrote
-nothing. `either` appears twice and only where the outcome turns on a tunable
-size estimate rather than a structural limit. The cap is read out of
-`ObfuGuard/constants.h` rather than written here, so the test cannot drift
-from the tool.
+Each case records both engines' outcome and why: `output` means a file that passes the full structural gate, `refused` means the tool declined and wrote nothing. `either` appears twice and only where the outcome turns on a tunable size estimate rather than a structural limit. The cap is read out of `ObfuGuard/constants.h` rather than written here, so the test cannot drift from the tool.
 
 ### `stress_chained.py`
 
-Every other suite hands the tool a PE a compiler made. This one hands it a PE
-*the tool* made: seventy-odd one-function sections, a rebuilt exception
-directory in `.0Pdata` rather than `.pdata`, trampolines where function
-entries used to be, and a section budget already mostly spent. Nothing in the
-corpus looks like that, and it is the one input shape the tool is guaranteed
-to meet in the field, because people chain passes.
+Every other suite hands the tool a PE a compiler made. This one hands it a PE *the tool* made: seventy-odd one-function sections, a rebuilt exception directory in `.0Pdata` rather than `.pdata`, trampolines where function entries used to be, and a section budget already mostly spent. Nothing in the corpus looks like that, and it is the one input shape the tool is guaranteed to meet in the field, because people chain passes.
 
 | Chain | Outcome | Why |
 |-------|---------|-----|
@@ -296,17 +247,11 @@ to meet in the field, because people chain passes.
 python3 stress_chained.py ./build/ObfuGuard
 ```
 
-Each stage is judged against the file it was *given*, not against the
-original: the question at each step is whether that step was sound, and
-`verify_pe.py`'s model is pairwise. The suite uses `binary_exeption/test_no_pdb.exe`
-plus up to two corpus binaries if they happen to be built, so it covers one
-shape on Linux CI and three on Windows.
+Each stage is judged against the file it was *given*, not against the original: the question at each step is whether that step was sound, and `verify_pe.py`'s model is pairwise. The suite uses `binary_exeption/test_no_pdb.exe` plus up to two corpus binaries if they happen to be built, so it covers one shape on Linux CI and three on Windows.
 
 ### `selftest_determinism.py`
 
-Both engines are random by design, so two runs over one input give two
-different binaries. `OBFUGUARD_SEED` pins the stream, and every run prints the
-seed it used so a failure can be replayed from its own log.
+Both engines are random by design, so two runs over one input give two different binaries. `OBFUGUARD_SEED` pins the stream, and every run prints the seed it used so a failure can be replayed from its own log.
 
 Four properties, because three of them can hold while the feature is useless:
 
@@ -321,115 +266,59 @@ Four properties, because three of them can hold while the feature is useless:
 python3 selftest_determinism.py ./build/ObfuGuard
 ```
 
-The seed means the same thing on both hosts, and the `fingerprint-match` job
-proves it: `linux-build` and `build` each obfuscate the same committed PE with
-the same seed, publish a SHA-256 per engine, and that job fails the build if
-they disagree. It is a gate rather than two numbers in two logs because the
-hosts disagreed twice, for unrelated reasons, and neither showed up any other
-way:
+The seed means the same thing on both hosts, and the `fingerprint-match` job proves it: `linux-build` and `build` each obfuscate the same committed PE with the same seed, publish a SHA-256 per engine, and that job fails the build if they disagree. It is a gate rather than two numbers in two logs because the hosts disagreed twice, for unrelated reasons, and neither showed up any other way:
 
-- `cfflattening` seeded a `std::default_random_engine`, which is
-  implementation-defined. `common/rng.h` is now `std::mt19937` with its own
-  bounded draw and Fisher-Yates shuffle, since `std::shuffle` and
-  `std::uniform_int_distribution` are not portable either.
-- `sort_functions_by_size_desc` compared on size alone. That is not a total
-  order, `std::sort` is not stable, and junk mode takes the first N off the
-  list — so **which** functions got relocated depended on the standard library.
-  432 of 94720 bytes apart, one relocated function. Ties now break on RVA.
+- `cfflattening` seeded a `std::default_random_engine`, which is implementation-defined. `common/rng.h` is now `std::mt19937` with its own bounded draw and Fisher-Yates shuffle, since `std::shuffle` and `std::uniform_int_distribution` are not portable either.
+- `sort_functions_by_size_desc` compared on size alone. That is not a total order, `std::sort` is not stable, and junk mode takes the first N off the list — so **which** functions got relocated depended on the standard library. 432 of 94720 bytes apart, one relocated function. Ties now break on RVA.
 
-CI deliberately does **not** pin a seed for the other suites: a fixed seed
-would stop them exploring. Reproducing a CI failure means copying the seed out
-of that run's log.
+CI deliberately does **not** pin a seed for the other suites: a fixed seed would stop them exploring. Reproducing a CI failure means copying the seed out of that run's log.
 
 ### `cff_unwind/` and the frame-slot engine
 
-`binary_test/cff_unwind/` was written before the engine it exists to judge, and
-that order was the point: an oracle written afterwards gets tuned until it
-passes. It drives exceptions and stack walks through relocated frames, counting
-destructors per frame — a frame unwound incorrectly does not run them, so it
-changes a printed number instead of crashing some of the time on some machines.
+`binary_test/cff_unwind/` was written before the engine it exists to judge, and that order was the point: an oracle written afterwards gets tuned until it passes. It drives exceptions and stack walks through relocated frames, counting destructors per frame — a frame unwound incorrectly does not run them, so it changes a printed number instead of crashing some of the time on some machines.
 
-What it guards: control-flow flattening used to refuse any function whose
-unwind data carries prolog codes, which is 98% of a real image. The dispatcher
-kept its state with `push rax; pushfq`, which moves RSP while those codes
-insist the frame has not moved. It now keeps that state inside the frame the
-function already allocates, so RSP never moves at all.
+What it guards: control-flow flattening used to refuse any function whose unwind data carries prolog codes, which is 98% of a real image. The dispatcher kept its state with `push rax; pushfq`, which moves RSP while those codes insist the frame has not moved. It now keeps that state inside the frame the function already allocates, so RSP never moves at all.
 
 |  | flattened |
 |---|---|
 | `game_tetris`, 416 functions | 4 → **250** |
 | `big_objects`, 1998 functions | 15 → **1444** |
 
-On by default; `OBFUGUARD_CFF_FRAME=0` restores the old engine, and CI tests
-that way back rather than the default, which every other step already covers.
+On by default; `OBFUGUARD_CFF_FRAME=0` restores the old engine, and CI tests that way back rather than the default, which every other step already covers.
 
-Two defects on the way there, both invisible to every structural check and both
-found by running the binaries on Windows:
+Two defects on the way there, both invisible to every structural check and both found by running the binaries on Windows:
 
-- the allocation was widened in the instruction and not in the unwind code, so
-  every flattened frame was described 16 bytes from where it is. `verify_pe.py`
-  gained `check_frame_allocation` — decode the prologue, read the code, compare
-  two numbers — *before* the fix, so it could fail on the binary that hung.
-- displacements were rewritten across the whole function, including the
-  prologue, where MSVC spills register parameters into the caller's home space
-  at addresses that do not move. `append_text` looped forever on a parameter it
-  had written to the wrong slot.
+- the allocation was widened in the instruction and not in the unwind code, so every flattened frame was described 16 bytes from where it is. `verify_pe.py` gained `check_frame_allocation` — decode the prologue, read the code, compare two numbers — *before* the fix, so it could fail on the binary that hung.
+- displacements were rewritten across the whole function, including the prologue, where MSVC spills register parameters into the caller's home space at addresses that do not move. `append_text` looped forever on a parameter it had written to the wrong slot.
 
 ### `sweep_seeds.py`
 
-Every other gate judges one run of the obfuscator, and that run used one seed.
-A user who does not set `OBFUGUARD_SEED` gets a random 64-bit one, so *"the tool
-works"* is a claim about the whole seed space, not about the seed CI happened to
-draw. A shuffle that is wrong one time in thirty passes thirty runs out of
-thirty-one and breaks a user's binary the first time they try it.
+Every other gate judges one run of the obfuscator, and that run used one seed. A user who does not set `OBFUGUARD_SEED` gets a random 64-bit one, so *"the tool works"* is a claim about the whole seed space, not about the seed CI happened to draw. A shuffle that is wrong one time in thirty passes thirty runs out of thirty-one and breaks a user's binary the first time they try it.
 
-This re-runs the structural verifier — and, where the binaries can execute, the
-behavioural oracle — over the whole corpus once per seed.
+This re-runs the structural verifier — and, where the binaries can execute, the behavioural oracle — over the whole corpus once per seed.
 
 ```bash
 python3 sweep_seeds.py --tool ./build/ObfuGuard --corpus binary_test --seeds 32
 python3 sweep_seeds.py --seed-list 16294208416658607535 --only game_tetris
 ```
 
-Seeds come from splitmix64 over the index, so `--seeds 16` means the same
-sixteen 64-bit values on every host and a failure reproduces from its index
-alone; feeding `0,1,2,…` straight in would be reproducible too, but every seed
-would sit in the bottom few bits of a space users draw from uniformly.
+Seeds come from splitmix64 over the index, so `--seeds 16` means the same sixteen 64-bit values on every host and a failure reproduces from its index alone; feeding `0,1,2,…` straight in would be reproducible too, but every seed would sit in the bottom few bits of a space users draw from uniformly.
 
-The sweep also sees a property no single-seed run can. Each output's digest is
-recorded per seed, and an engine whose digests never move is an engine that
-ignores the seed: it emits the same pattern for every user, which is the one
-thing an obfuscator must not do. Per-program invariance is legitimate — a
-program with nothing worth transforming has nothing to vary — so only a whole
-engine that never moves is a failure.
+The sweep also sees a property no single-seed run can. Each output's digest is recorded per seed, and an engine whose digests never move is an engine that ignores the seed: it emits the same pattern for every user, which is the one thing an obfuscator must not do. Per-program invariance is legitimate — a program with nothing worth transforming has nothing to vary — so only a whole engine that never moves is a failure.
 
-Which corpus a host sweeps is not the same question on both. `binary_test/`
-holds 180 `.exe` files on a developer's disk and **none at all in a fresh
-checkout** — they are build output, not tracked — so the Linux job sweeps the
-one PE this repository ships, deeply (24 seeds), via `--inputs`. The
-corpus-wide sweep belongs to the Windows job, which builds the corpus a few
-steps earlier in the same run.
+Which corpus a host sweeps is not the same question on both. `binary_test/` holds 180 `.exe` files on a developer's disk and **none at all in a fresh checkout** — they are build output, not tracked — so the Linux job sweeps the one PE this repository ships, deeply (24 seeds), via `--inputs`. The corpus-wide sweep belongs to the Windows job, which builds the corpus a few steps earlier in the same run.
 
-Each (seed, program) pair works in its own directory, with the input hardlinked
-rather than copied: the corpus's PDBs alone are 400 MB, and 32 seeds of copies
-would be 13 GB of writes to measure nothing.
+Each (seed, program) pair works in its own directory, with the input hardlinked rather than copied: the corpus's PDBs alone are 400 MB, and 32 seeds of copies would be 13 GB of writes to measure nothing.
 
 ### `chain_corpus.py`
 
-`stress_chained.py` proves a chained pass is *structurally* sound, over one
-binary, pairwise. What had never happened is **running** the result. A binary
-that survives cff and then junk has had its code moved twice, its exception
-directory rebuilt twice and its section table filled twice, and whether it
-still behaves like the program the compiler produced is a different question
-from whether each step was sound.
+`stress_chained.py` proves a chained pass is *structurally* sound, over one binary, pairwise. What had never happened is **running** the result. A binary that survives cff and then junk has had its code moved twice, its exception directory rebuilt twice and its section table filled twice, and whether it still behaves like the program the compiler produced is a different question from whether each step was sound.
 
 ```bash
 python3 chain_corpus.py --tool ./build/ObfuGuard --corpus corpus --out /tmp/chains
 ```
 
-It writes the chained corpus laid out as a corpus of its own — `<name>/<name>.exe`
-beside the chained result, named for the engine that ran last — so
-`match_check.ps1` can run it on a Windows host knowing nothing about chaining.
+It writes the chained corpus laid out as a corpus of its own — `<name>/<name>.exe` beside the chained result, named for the engine that ran last — so `match_check.ps1` can run it on a Windows host knowing nothing about chaining.
 
 Measured over the 74 programs the corpus then held, both working orders, seed pinned:
 
@@ -440,66 +329,38 @@ Measured over the 74 programs the corpus then held, both working orders, seed pi
 
 ### `selftest_terminal_games.py`
 
-The games pick their mode from `isatty(stdin)`. Every gate that has ever run
-them redirected stdin, so every gate took the deterministic self-test branch,
-and the interactive half — raw mode, the ANSI frame writer, the input decoder,
-the terminal restore on the way out — has never once been executed. A pty is
-the only way in.
+The games pick their mode from `isatty(stdin)`. Every gate that has ever run them redirected stdin, so every gate took the deterministic self-test branch, and the interactive half — raw mode, the ANSI frame writer, the input decoder, the terminal restore on the way out — has never once been executed. A pty is the only way in.
 
 ```bash
 python3 selftest_terminal_games.py --build
 ```
 
-Per game it asserts that frames arrive and keep arriving, that the picture
-changes while it runs (a frozen frame is a hang that draws), that `q` is
-honoured and the process exits 0, and that the cursor is shown again on the way
-out so the terminal is usable afterwards. Verified by mutation: pointed at
-programs that draw nothing, all four assertions fire.
+Per game it asserts that frames arrive and keep arriving, that the picture changes while it runs (a frozen frame is a hang that draws), that `q` is honoured and the process exits 0, and that the cursor is shown again on the way out so the terminal is usable afterwards. Verified by mutation: pointed at programs that draw nothing, all four assertions fire.
 
 ### `window_check.ps1`
 
-The Windows counterpart, and the half of each game no redirected-stdin gate can
-reach: `CreateWindowExW`, a message loop, and `StretchDIBits` straight onto the
-window DC every frame. A binary whose code has been moved can pass every
-structural check and still fail to put a picture on screen.
+The Windows counterpart, and the half of each game no redirected-stdin gate can reach: `CreateWindowExW`, a message loop, and `StretchDIBits` straight onto the window DC every frame. A binary whose code has been moved can pass every structural check and still fail to put a picture on screen.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File window_check.ps1 -Root binary_test -ShotDir shots
 ```
 
-It finds the window by its registered class, **not** by `MainWindowHandle` —
-these are console programs that also open a window, and that handle is the
-console's; using it captures a console window and reports a blank game. Then it
-posts keys at the real window procedure and reads pixels back **off the window's
-own DC**, not off the screen: on a headless VM the monitor reads back black, and
-a blanked monitor and a dead renderer look identical through `CopyFromScreen`.
+It finds the window by its registered class, **not** by `MainWindowHandle` — these are console programs that also open a window, and that handle is the console's; using it captures a console window and reports a blank game. Then it posts keys at the real window procedure and reads pixels back **off the window's own DC**, not off the screen: on a headless VM the monitor reads back black, and a blanked monitor and a dead renderer look identical through `CopyFromScreen`.
 
-Requirements per binary: the window exists with the class and title the source
-names, more than one colour in it, pixels that change between grabs, and
-`WM_CLOSE` honoured with exit 0. Verified by mutation: a corpus program wearing
-a game's name fails on "the process exited before showing one".
+Requirements per binary: the window exists with the class and title the source names, more than one colour in it, pixels that change between grabs, and `WM_CLOSE` honoured with exit 0. Verified by mutation: a corpus program wearing a game's name fails on "the process exited before showing one".
 
 ### `match_check.ps1`
 
-The behavioural oracle on a machine with no Python. Same comparison as
-`match_check.py` -- exit code, stdout and stderr, byte for byte, over every
-input, with Windows crash codes named -- in PowerShell 5.1.
+The behavioural oracle on a machine with no Python. Same comparison as `match_check.py` -- exit code, stdout and stderr, byte for byte, over every input, with Windows crash codes named -- in PowerShell 5.1.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File match_check.ps1 `
     -Root C:\corpus -SharedInput C:\corpus\input.txt
 ```
 
-This exists because of an asymmetry that cost real bugs. Linux can build the
-tool and check the **structure** of its output, and cannot run a Windows PE at
-all. So Linux-built output had never been executed anywhere. Carrying it to a
-Windows VM and running this script found six corpus programs that hung or fell
-silent while passing every structural gate -- a function split across chained
-`.pdata` ranges, relocated half at a time. See the `function_split_by_chained_unwind`
-case in `stress_synthetic_pe.py` for the regression that now pins it.
+This exists because of an asymmetry that cost real bugs. Linux can build the tool and check the **structure** of its output, and cannot run a Windows PE at all. So Linux-built output had never been executed anywhere. Carrying it to a Windows VM and running this script found six corpus programs that hung or fell silent while passing every structural gate -- a function split across chained `.pdata` ranges, relocated half at a time. See the `function_split_by_chained_unwind` case in `stress_synthetic_pe.py` for the regression that now pins it.
 
-A run that compares nothing exits 1: a green report from a harness that found
-no binaries looks exactly like success.
+A run that compares nothing exits 1: a green report from a harness that found no binaries looks exactly like success.
 
 ### `create_ObfuGuard_obfu.py`
 
@@ -564,16 +425,11 @@ binary_test/my_program/
     └── 03_error_path.txt
 ```
 
-When a program has no `inputs/` directory the shared `binary_test/input.txt` is
-used. Adding an input that drives the *error* path is usually worth more than
-another happy-path case: that is where obfuscation damage hides.
+When a program has no `inputs/` directory the shared `binary_test/input.txt` is used. Adding an input that drives the *error* path is usually worth more than another happy-path case: that is where obfuscation damage hides.
 
 ## The ELF harnesses
 
-The ELF engines have their own gates, because an ELF failure does not look
-like a PE one. There is no `.pdata` to check; there is `.eh_frame`, a sorted
-search table the unwinder binary-searches, and a `PT_GNU_EH_FRAME` that has to
-point at it.
+The ELF engines have their own gates, because an ELF failure does not look like a PE one. There is no `.pdata` to check; there is `.eh_frame`, a sorted search table the unwinder binary-searches, and a `PT_GNU_EH_FRAME` that has to point at it.
 
 ```bash
 # one pair, or a whole corpus
@@ -590,51 +446,17 @@ python3 binary_test/selftest_elf_jumptable.py --tool ./build/ObfuGuard
 python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard
 ```
 
-`verify_elf.py` is the structural half, written before the engine it judges:
-untouched sections byte-identical, an FDE at every moved body's new address, a
-sorted search table that goes on counting what it contains, no relocation
-pointing into a body that moved, every direct branch in relocated code landing
-on a mapped address, and every `STT_FUNC` symbol still holding its first eight
-bytes. That last one exists because an engine once filled a moved body's whole
-FDE range, and an FDE's range is not a promise that it holds one function.
+`verify_elf.py` is the structural half, written before the engine it judges: untouched sections byte-identical, an FDE at every moved body's new address, a sorted search table that goes on counting what it contains, no relocation pointing into a body that moved, every direct branch in relocated code landing on a mapped address, and every `STT_FUNC` symbol still holding its first eight bytes. That last one exists because an engine once filled a moved body's whole FDE range, and an FDE's range is not a promise that it holds one function.
 
-`sweep_elf.py` re-runs and re-reads each binary, because the ELF work has
-already produced defects only one of those could see: a mis-sized displacement
-every structural check passed and the processor rejected, and a cold fragment
-that ran fine until something jumped into the middle of it. It compares
-behaviour using two copies under the same basename in different directories,
-so a program that prints `argv[0]` — `grep` does — does not report its own
-name as a difference.
+`sweep_elf.py` re-runs and re-reads each binary, because the ELF work has already produced defects only one of those could see: a mis-sized displacement every structural check passed and the processor rejected, and a cold fragment that ran fine until something jumped into the middle of it. It compares behaviour using two copies under the same basename in different directories, so a program that prints `argv[0]` — `grep` does — does not report its own name as a difference.
 
-The last two exist because passing is cheap in the wrong way. A jump table
-rebuilt at the wrong base still starts, still runs `main`, and answers
-correctly for every case the program happens to take, so
-`selftest_elf_jumptable.py` builds switches whose every case *is* exercised
-and compares whole output rather than an exit code. A library damaged in a way
-the loader tolerates still opens and still answers most calls, so
-`selftest_elf_shared.py` `dlopen`s it the way a program would and calls every
-export across its whole input range.
+The last two exist because passing is cheap in the wrong way. A jump table rebuilt at the wrong base still starts, still runs `main`, and answers correctly for every case the program happens to take, so `selftest_elf_jumptable.py` builds switches whose every case *is* exercised and compares whole output rather than an exit code. A library damaged in a way the loader tolerates still opens and still answers most calls, so `selftest_elf_shared.py` `dlopen`s it the way a program would and calls every export across its whole input range.
 
-Two more scripts build the wide corpus rather than check it:
-`generate_corpus.py` writes 200 large, varied programs into
-`binary_test/generated/` — 60 to 1200 functions each, frame sizes spanning
-`UWOP_ALLOC_SMALL` to `UWOP_ALLOC_LARGE`, jump tables, vtables, funclets,
-ICF-foldable twins — kept out of `binary_test/*/` so every gate's directory
-scan does not grow by two hundred. `build_generated.ps1` builds them with MSVC
-in parallel, one working directory per build, because two hundred programs at
-three to five seconds each is a quarter of an hour serially.
-`.github/workflows/corpus.yml` runs both weekly and on demand; it is not part
-of CI and is not meant to be.
+Two more scripts build the wide corpus rather than check it: `generate_corpus.py` writes 200 large, varied programs into `binary_test/generated/` — 60 to 1200 functions each, frame sizes spanning `UWOP_ALLOC_SMALL` to `UWOP_ALLOC_LARGE`, jump tables, vtables, funclets, ICF-foldable twins — kept out of `binary_test/*/` so every gate's directory scan does not grow by two hundred. `build_generated.ps1` builds them with MSVC in parallel, one working directory per build, because two hundred programs at three to five seconds each is a quarter of an hour serially. `.github/workflows/corpus.yml` runs both weekly and on demand; it is not part of CI and is not meant to be.
 
 ## The aarch64 harnesses
 
-Both ELF engines read aarch64 as well as x86-64, and the aarch64 half needs
-checks the PE harnesses have no equivalent of, because the failure modes are
-different. On a fixed-width machine an immediate written into the wrong field
-does not fail to decode: it decodes as a different address. And a flattener
-that gets a dispatcher wrong usually does not produce wrong output -- it
-produces none, because the state matches no arm and control goes round for
-ever.
+Both ELF engines read aarch64 as well as x86-64, and the aarch64 half needs checks the PE harnesses have no equivalent of, because the failure modes are different. On a fixed-width machine an immediate written into the wrong field does not fail to decode: it decodes as a different address. And a flattener that gets a dispatcher wrong usually does not produce wrong output -- it produces none, because the state matches no arm and control goes round for ever.
 
 ```bash
 # the engines' arithmetic, before any image is read
@@ -648,44 +470,19 @@ python3 binary_test/selftest_elf_aarch64.py --tool ./build/ObfuGuard
 python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
 ```
 
-Each skips cleanly, and says so, when `aarch64-linux-gnu-gcc` and
-`qemu-aarch64` are not installed. `survey_aarch64.py --self-test` needs
-neither, which is why it runs in the Python harness job on every pull request
-while the other two run only where the tool is built.
+Each skips cleanly, and says so, when `aarch64-linux-gnu-gcc` and `qemu-aarch64` are not installed. `survey_aarch64.py --self-test` needs neither, which is why it runs in the Python harness job on every pull request while the other two run only where the tool is built.
 
-Three of these checks exist because a gate that had quietly stopped detecting
-anything still printed a green result:
+Three of these checks exist because a gate that had quietly stopped detecting anything still printed a green result:
 
-- **`verify_elf.py` knew only the x86 `jmp rel32`.** On aarch64 it recovered no
-  moved bodies and checked nothing, while reporting `0 failing`. It reads the
-  aarch64 trampoline now, including the BTI landing pad in front of it.
-- **Running and verifying both pass on a body that was merely copied.** The
-  self-test counts `msr nzcv, x17` in the output and requires at least one per
-  function the tool said it flattened.
-- **Each engine must show it did something.** Verified by making the flattener
-  report zero and watching the run fail.
+- **`verify_elf.py` knew only the x86 `jmp rel32`.** On aarch64 it recovered no moved bodies and checked nothing, while reporting `0 failing`. It reads the aarch64 trampoline now, including the BTI landing pad in front of it.
+- **Running and verifying both pass on a body that was merely copied.** The self-test counts `msr nzcv, x17` in the output and requires at least one per function the tool said it flattened.
+- **Each engine must show it did something.** Verified by making the flattener report zero and watching the run fail.
 
-One of these checks could not be written in C at all. The indirect branch an
-engine must refuse -- a switch whose table holds offsets from the table rather
-than from a byte inside the function -- is a shape neither gcc nor clang
-emits on aarch64, so no generated program contains one. It is written by hand
-in assembly inside `selftest_elf_aarch64.py`, and both engines have to leave
-it alone and say an indirect branch is why.
+One of these checks could not be written in C at all. The indirect branch an engine must refuse -- a switch whose table holds offsets from the table rather than from a byte inside the function -- is a shape neither gcc nor clang emits on aarch64, so no generated program contains one. It is written by hand in assembly inside `selftest_elf_aarch64.py`, and both engines have to leave it alone and say an indirect branch is why.
 
-Without it the engines could trust every indirect branch and the suite would
-not notice: forging exactly that passes every other check. The reason is
-worth knowing. An engine that moves a body leaves the original bytes where
-they were, so even a stale jump table lands on code that still works. What it
-does not leave behind is the FDE, so that code is no longer described to any
-unwinder. The damage is to unwinding, not to the answer, which is why only a
-test aimed at the gate itself can see it.
+Without it the engines could trust every indirect branch and the suite would not notice: forging exactly that passes every other check. The reason is worth knowing. An engine that moves a body leaves the original bytes where they were, so even a stale jump table lands on code that still works. What it does not leave behind is the FDE, so that code is no longer described to any unwinder. The damage is to unwinding, not to the answer, which is why only a test aimed at the gate itself can see it.
 
-`sweep_aarch64.py` exists because variety is what finds a bad encoder, and the
-measurement says so rather than the argument. Turning every `msr nzcv, x17`
-into a nop -- the dispatcher forgetting to put the flags back before entering
-a block -- changes the answer in 12 of 38 generated programs. It changed
-nothing at all in the self-test's single program until that program was given
-a dense switch, which is what every one of those twelve had.
+`sweep_aarch64.py` exists because variety is what finds a bad encoder, and the measurement says so rather than the argument. Turning every `msr nzcv, x17` into a nop -- the dispatcher forgetting to put the flags back before entering a block -- changes the answer in 12 of 38 generated programs. It changed nothing at all in the self-test's single program until that program was given a dense switch, which is what every one of those twelve had.
 
 ## Structural verification (PE)
 
@@ -699,78 +496,32 @@ python verify_pe.py --suite
 
 Checks performed:
 
-1. **PE structure** - section raw data within the file, `SizeOfImage` covers the
-   last section and is `SectionAlignment`-aligned.
-2. **`.pdata` validity** - entries sorted ascending by `Begin` (the unwinder
-   binary-searches the table), `End > Begin`, and both the entry and its
-   `UNWIND_INFO` mapped.
-3. **Unwind coverage** - every new executable section holding relocated code has
-   at least one `RUNTIME_FUNCTION` entry.
-4. **Branch targets** - no direct `E8`/`E9` branch in relocated code lands on a
-   byte that differs from the original image unless that address is a function
-   entry (where the trampoline/stub lives).
-5. **RIP-relative operands** - a displacement that moved with its instruction
-   must still resolve to the same absolute address.
-6. **Verbatim-copy equivalence** - a body reached by an entry trampoline to a
-   section base was copied, not rewritten, so it must decode to the same
-   program: same instruction count, same mnemonics, same lengths, and every
-   direct branch reaching the *same instruction* -- rebased when the original
-   target was inside the body, unchanged when it was outside. Checks 4 and 5
-   both skip past a stream that has diverged; this is the one that fails on it,
-   and the only one that catches an intra-function `rel32` copied without
-   adjustment, because such a branch still lands inside relocated code and is
-   therefore "valid" to check 4.
-7. **Base relocations** - the tool does not clone `.reloc` entries and relies
-   on its gate to refuse any function that needs one. No byte inside a
-   relocated copy may need a fixup the copy does not have, and the original
-   table may not lose entries. An uncloned fixup is silent on a binary that
-   loads at its preferred base and fatal on every ASLR build that gets rebased.
-8. **Data directories** - everything the loader reads before the entry point:
-   directories inside the image, an entry point in an executable section, and a
-   debug record that stays inside its own section. (`SECURITY` is exempt: alone
-   among the sixteen it holds a file offset, not an RVA.)
-9. **Chained-split functions** - a function described by several
-   `RUNTIME_FUNCTION`s (a primary plus continuations carrying
-   `UNW_FLAG_CHAININFO`) must be left entirely alone. It cannot move as one
-   block, and relocating the primary copies half a function and fills the rest
-   with junk. Measured against output from before the fix, this flags **52 of
-   the 63** programs the corpus then had; running them on Windows caught **6**.
-   The other 46 had the same damage on a path the test input never walked,
-   which is the argument for a structural gate stated in numbers.
+1. **PE structure** - section raw data within the file, `SizeOfImage` covers the last section and is `SectionAlignment`-aligned.
+2. **`.pdata` validity** - entries sorted ascending by `Begin` (the unwinder binary-searches the table), `End > Begin`, and both the entry and its `UNWIND_INFO` mapped.
+3. **Unwind coverage** - every new executable section holding relocated code has at least one `RUNTIME_FUNCTION` entry.
+4. **Branch targets** - no direct `E8`/`E9` branch in relocated code lands on a byte that differs from the original image unless that address is a function entry (where the trampoline/stub lives).
+5. **RIP-relative operands** - a displacement that moved with its instruction must still resolve to the same absolute address.
+6. **Verbatim-copy equivalence** - a body reached by an entry trampoline to a section base was copied, not rewritten, so it must decode to the same program: same instruction count, same mnemonics, same lengths, and every direct branch reaching the *same instruction* -- rebased when the original target was inside the body, unchanged when it was outside. Checks 4 and 5 both skip past a stream that has diverged; this is the one that fails on it, and the only one that catches an intra-function `rel32` copied without adjustment, because such a branch still lands inside relocated code and is therefore "valid" to check 4.
+7. **Base relocations** - the tool does not clone `.reloc` entries and relies on its gate to refuse any function that needs one. No byte inside a relocated copy may need a fixup the copy does not have, and the original table may not lose entries. An uncloned fixup is silent on a binary that loads at its preferred base and fatal on every ASLR build that gets rebased.
+8. **Data directories** - everything the loader reads before the entry point: directories inside the image, an entry point in an executable section, and a debug record that stays inside its own section. (`SECURITY` is exempt: alone among the sixteen it holds a file offset, not an RVA.)
+9. **Chained-split functions** - a function described by several `RUNTIME_FUNCTION`s (a primary plus continuations carrying `UNW_FLAG_CHAININFO`) must be left entirely alone. It cannot move as one block, and relocating the primary copies half a function and fills the rest with junk. Measured against output from before the fix, this flags **52 of the 63** programs the corpus then had; running them on Windows caught **6**. The other 46 had the same damage on a path the test input never walked, which is the argument for a structural gate stated in numbers.
 10. **Untouched sections** - no original section but `.text` may change.
 
 Exit code is 0 only when every check passes.
 
-> **The corpus is built, not committed.** Every `binary_test/<name>/` holds
-> `<name>.cpp`; run `build_tests.ps1` to produce the `.exe` + `.pdb` pairs, then
-> `auto_test.py` to obfuscate them. No binary under `binary_test/` is tracked,
-> so what the gates judge is always output of the build in front of you.
+> **The corpus is built, not committed.** Every `binary_test/<name>/` holds `<name>.cpp`; run `build_tests.ps1` to produce the `.exe` + `.pdb` pairs, then `auto_test.py` to obfuscate them. No binary under `binary_test/` is tracked, so what the gates judge is always output of the build in front of you.
 >
-> It was not always so: the repository used to ship 240 `.exe`/`.pdb` files
-> (81 MB) from a 2025 build, of which only three had sources. They failed the
-> structural checks, could not be regenerated, and nobody could say what they
-> were supposed to test. They are gone; the sources that replace them are
-> deterministic by construction, because `match_check.py` compares stdout.
+> It was not always so: the repository used to ship 240 `.exe`/`.pdb` files (81 MB) from a 2025 build, of which only three had sources. They failed the structural checks, could not be regenerated, and nobody could say what they were supposed to test. They are gone; the sources that replace them are deterministic by construction, because `match_check.py` compares stdout.
 >
-> `create_ObfuGuard_obfu.py` does *not* build the corpus: it obfuscates
-> `x64/Release/ObfuGuard.exe` itself and never walks `binary_test/`.
+> `create_ObfuGuard_obfu.py` does *not* build the corpus: it obfuscates `x64/Release/ObfuGuard.exe` itself and never walks `binary_test/`.
 >
-> `--with-source` on `auto_test.py`, `match_check.py` and `verify_pe.py`
-> restricts a run to folders that carry a source. It now matches everything,
-> and stays as the guard that keeps a gate from judging a stray binary.
+> `--with-source` on `auto_test.py`, `match_check.py` and `verify_pe.py` restricts a run to folders that carry a source. It now matches everything, and stays as the guard that keeps a gate from judging a stray binary.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` has five jobs and **every one of them runs on every
-push and pull request**. `gh workflow run ci.yml --ref <branch>` re-runs the
-same five by hand; it does not unlock anything extra.
+`.github/workflows/ci.yml` has five jobs and **every one of them runs on every push and pull request**. `gh workflow run ci.yml --ref <branch>` re-runs the same five by hand; it does not unlock anything extra.
 
-Four of them used to be manual, and five steps inside the Windows job were
-skipped on a push, so a commit's green tick and a hand-triggered green tick
-looked identical while covering different work — the same failure mode this
-suite exists to catch. Minutes are free on a public repository and the full
-run is about eleven minutes, so the distinction bought nothing and is gone.
-Fastest first.
+Four of them used to be manual, and five steps inside the Windows job were skipped on a push, so a commit's green tick and a hand-triggered green tick looked identical while covering different work — the same failure mode this suite exists to catch. Minutes are free on a public repository and the full run is about eleven minutes, so the distinction bought nothing and is gone. Fastest first.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
@@ -780,25 +531,12 @@ Fastest first.
 | `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, drives all three games through a real pty, proves a switch still reaches every case after its body moves, that a shared library still loads and answers the same, that an aarch64 program and library survive both engines, and that sixty generated aarch64 programs do too |
 | `build` | Windows | ~8 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 77 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, both engines are chained over the whole corpus, and all three games open a real window that is still drawing |
 
-Neither job can run a Windows PE that Linux produced. That is the one question
-CI does not answer, and `match_check.ps1` on a Windows VM is how it gets
-answered by hand; doing so once already found a defect every automated gate
-had passed.
+Neither job can run a Windows PE that Linux produced. That is the one question CI does not answer, and `match_check.ps1` on a Windows VM is how it gets answered by hand; doing so once already found a defect every automated gate had passed.
 
-The split between the last two is deliberate. Linux can build the tool and
-check the *structure* of what it emits, but it cannot run a Windows PE, so it
-cannot answer whether the output still behaves like the original. Windows
-answers that. Neither job alone is sufficient and together they cover both
-questions.
+The split between the last two is deliberate. Linux can build the tool and check the *structure* of what it emits, but it cannot run a Windows PE, so it cannot answer whether the output still behaves like the original. Windows answers that. Neither job alone is sufficient and together they cover both questions.
 
-The two fast Linux jobs exist because a 15-minute feedback loop is the wrong
-tool for a type error. Four of the five compile blockers found while this branch
-was developed would have been caught by `portable-compile` in seconds.
+The two fast Linux jobs exist because a 15-minute feedback loop is the wrong tool for a type error. Four of the five compile blockers found while this branch was developed would have been caught by `portable-compile` in seconds.
 
-In the `build` job the obfuscation step is `continue-on-error` with a final
-"Obfuscation result" step that fails the job. That is deliberate: when one engine
-fails, the gates still run against whatever the other produced, so a red run
-still reports something about the output instead of stopping at the first error.
+In the `build` job the obfuscation step is `continue-on-error` with a final "Obfuscation result" step that fails the job. That is deliberate: when one engine fails, the gates still run against whatever the other produced, so a red run still reports something about the output instead of stopping at the first error.
 
-Only folders holding `<name>/<name>.cpp` take part (`--with-source`), so a gate
-can only ever judge output of that same build, never the committed artifacts.
+Only folders holding `<name>/<name>.cpp` take part (`--with-source`), so a gate can only ever judge output of that same build, never the committed artifacts.

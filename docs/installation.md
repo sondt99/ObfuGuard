@@ -2,9 +2,7 @@
 
 ## Prerequisites
 
-ObfuGuard builds and runs on **Windows and Linux**, and targets two formats:
-a Windows PE32+ binary, or an ELF64 image that is x86-64 or aarch64. Neither
-target is tied to the host you build on — they are file formats.
+ObfuGuard builds and runs on **Windows and Linux**, and targets two formats: a Windows PE32+ binary, or an ELF64 image that is x86-64 or aarch64. Neither target is tied to the host you build on — they are file formats.
 
 | Requirement | Windows | Linux |
 |-------------|---------|-------|
@@ -15,22 +13,11 @@ target is tied to the host you build on — they are file formats.
 
 ### The one real difference: function names
 
-`pdbparser` is the only genuinely Windows-only part of the tool, because it
-reads PDBs through DbgHelp. CMake excludes it off Windows and
-`FunctionDiscovery` falls back to `functions_from_pdata()`, which reads function
-bounds straight out of the exception directory. Every non-leaf x64 function has
-a `RUNTIME_FUNCTION` carrying `Begin` and `End`, which is address and size — all
-the engines need.
+`pdbparser` is the only genuinely Windows-only part of the tool, because it reads PDBs through DbgHelp. CMake excludes it off Windows and `FunctionDiscovery` falls back to `functions_from_pdata()`, which reads function bounds straight out of the exception directory. Every non-leaf x64 function has a `RUNTIME_FUNCTION` carrying `Begin` and `End`, which is address and size — all the engines need.
 
-What you lose is **names**, which are synthesised as `sub_<rva>`. The blacklist
-matches on names, so on Linux it matches nothing and the tool says so when it
-starts. The four structural gates — unwind class, inbound branches, indirect
-jumps, base relocations — do not look at names and are unaffected; they are also
-the stronger protection of the two. `FunctionDiscovery::names_are_real()`
-reports which source was used.
+What you lose is **names**, which are synthesised as `sub_<rva>`. The blacklist matches on names, so on Linux it matches nothing and the tool says so when it starts. The four structural gates — unwind class, inbound branches, indirect jumps, base relocations — do not look at names and are unaffected; they are also the stronger protection of the two. `FunctionDiscovery::names_are_real()` reports which source was used.
 
-This also means a binary that ships **no PDB at all** can be processed on either
-host, which was previously impossible.
+This also means a binary that ships **no PDB at all** can be processed on either host, which was previously impossible.
 
 ---
 
@@ -49,22 +36,13 @@ cmake --build build -j"$(nproc)"
 ./build/ObfuGuard
 ```
 
-`capstone[core,x86,arm64]` is not optional, and neither half of it is: the
-vcpkg port declares no default features, so every architecture is opt-in. A
-plain `capstone` builds a library where `cs_support(CS_ARCH_X86)` is false and
-`cs_open` returns `CS_ERR_ARCH`. Leaving out `arm64` builds one that reads
-x86-64 and then refuses every aarch64 image at the same call -- the binary
-works, and the half of the ELF engines that needs aarch64 does not.
+`capstone[core,x86,arm64]` is not optional, and neither half of it is: the vcpkg port declares no default features, so every architecture is opt-in. A plain `capstone` builds a library where `cs_support(CS_ARCH_X86)` is false and `cs_open` returns `CS_ERR_ARCH`. Leaving out `arm64` builds one that reads x86-64 and then refuses every aarch64 image at the same call -- the binary works, and the half of the ELF engines that needs aarch64 does not.
 
-The same CMake file works on Windows if you prefer it to the solution; pass the
-vcpkg toolchain the same way.
+The same CMake file works on Windows if you prefer it to the solution; pass the vcpkg toolchain the same way.
 
 ### Compiling just the portable modules (no libraries needed)
 
-A full build needs the five vcpkg libraries, which take minutes to install the
-first time. The PE machinery and the safety gates need none of them, so when you
-are changing anything under `pe/` or `common/` you can get a compiler's opinion
-in seconds instead:
+A full build needs the five vcpkg libraries, which take minutes to install the first time. The PE machinery and the safety gates need none of them, so when you are changing anything under `pe/` or `common/` you can get a compiler's opinion in seconds instead:
 
 ```bash
 g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. \
@@ -78,12 +56,9 @@ g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. \
     ObfuGuard/func2rva/func2rva.cpp
 ```
 
-This is what the `portable-compile` CI job runs, and it finishes in seconds
-rather than the ten-plus minutes a Windows build with vcpkg takes. Use it for
-fast feedback while changing anything under `pe/` or `common/`.
+This is what the `portable-compile` CI job runs, and it finishes in seconds rather than the ten-plus minutes a Windows build with vcpkg takes. Use it for fast feedback while changing anything under `pe/` or `common/`.
 
-`pe_format.h` carries `static_assert`s on every PE structure size and offset it
-declares, so a layout mistake fails the build instead of mis-parsing binaries.
+`pe_format.h` carries `static_assert`s on every PE structure size and offset it declares, so a layout mistake fails the build instead of mis-parsing binaries.
 
 ### Visual Studio 2022
 
