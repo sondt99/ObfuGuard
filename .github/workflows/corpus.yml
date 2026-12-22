@@ -3,12 +3,7 @@
 #
 # The generated corpus, on its own schedule.
 #
-# binary_test/generated/ holds two hundred programs: 60 to 1200 functions each,
-# frames from 8 bytes to 640, stack arguments past the fourth, jump tables,
-# funclets, vtables, recursion, bodies deliberately foldable by /OPT:ICF and
-# bodies deliberately past the 8 KB the junk engine will copy. Building them
-# with MSVC takes minutes, not seconds, which is why this is not part of CI:
-# a quarter-hour feedback loop is not a feedback loop.
+# binary_test/generated/ holds two hundred programs: 60 to 1200 functions each, frames from 8 bytes to 640, stack arguments past the fourth, jump tables, funclets, vtables, recursion, bodies deliberately foldable by /OPT:ICF and bodies deliberately past the 8 KB the junk engine will copy. Building them with MSVC takes minutes, not seconds, which is why this is not part of CI: a quarter-hour feedback loop is not a feedback loop.
 #
 # It runs weekly, and on demand when something deserves the wider net.
 name: Generated corpus
@@ -53,7 +48,7 @@ jobs:
         shell: pwsh
 
       - name: Install dependencies
-        run: .\vcpkg\vcpkg.exe install --triplet x64-windows 'capstone[core,x86,arm64]' keystone lief asmjit zydis
+        run: .\vcpkg\vcpkg.exe install --triplet x64-windows 'capstone[core,x86,arm,arm64]' keystone lief asmjit zydis
         shell: pwsh
 
       - name: Build ObfuGuard
@@ -61,8 +56,7 @@ jobs:
         shell: pwsh
 
       - name: Build the generated corpus
-        # In parallel: two hundred programs at three to five seconds each is a
-        # quarter of an hour one at a time.
+        # In parallel: two hundred programs at three to five seconds each is a quarter of an hour one at a time.
         run: powershell -ExecutionPolicy Bypass -File binary_test/build_generated.ps1
         shell: pwsh
 

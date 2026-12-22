@@ -96,17 +96,30 @@ The two ELF engines share none of that path — no PDB, no `pe64`, no `apply_saf
 ```
 ELF input
       │
-      ▼
-ObfuGuard::ElfIndex          program headers, symbol table, .eh_frame FDEs
-      │                      (refuses ELF32, and anything with no PT_GNU_EH_FRAME)
-      ▼
-ObfuGuard::ElfWriter         append-only: new sections, PT_NOTE -> PT_LOAD
+      ├── 64-bit ─────────────────────────────────────────────────┐
+      │                                                           │
+      │   ObfuGuard::ElfIndex      program headers, symbols, .eh_frame FDEs
+      │         │                  (refuses anything with no PT_GNU_EH_FRAME)
+      │         ▼
+      │   ObfuGuard::ElfWriter     append-only: new sections, PT_NOTE -> PT_LOAD
+      │         │
+      │         ├── x86-64 ──► elf_cff / elf_junk        (+ elf_jumptable)
+      │         └── aarch64 ─► elf_arm64_cff / _junk     (through elf_arm64)
+      │         │
+      │         ▼
+      │   ObfuGuard::rebuild_unwind   .0ehfrm + .0ehhdr, PT_GNU_EH_FRAME repointed
       │
-      ├── x86-64 ──► elf_cff / elf_junk        (+ elf_jumptable)
-      └── aarch64 ─► elf_arm64_cff / _junk     (through elf_arm64)
-      │
-      ▼
-ObfuGuard::rebuild_unwind    .0ehfrm + .0ehhdr, PT_GNU_EH_FRAME repointed
+      └── 32-bit ARM ─────────────────────────────────────────────┐
+                                                                  │
+          ObfuGuard::ArmExidxIndex    .ARM.exidx through PT_ARM_EXIDX
+                │                     (there is no .eh_frame to read on this machine)
+                ▼
+          ObfuGuard::ElfWriter        the same writer, in its ELF32 width
+                │
+                └── elf_arm32_junk    (through elf_arm32: mode, fixups, trampolines)
+                │
+                ▼
+          arm32::rebuild_exidx        .ARM.exidx.0, PT_ARM_EXIDX repointed
       │
       ▼
  <stem>_cff<ext>  /  <stem>_junk<ext>
@@ -120,8 +133,8 @@ Each ELF engine carries its own gates and reports a count per refusal reason, so
 
 - Banner and menu (`0` / `1` / `2`)  
 - File existence checks; strip quotes from paths  
-- ELF64 sniff and `e_machine` check first, then PE magic / machine detection; an ELF32 is refused by name rather than reported as a missing MZ signature  
-- **ELF path:** `ElfIndex` → `ElfWriter` → one of four engines → `rebuild_unwind`  
+- ELF64 sniff and `e_machine` check first, then ELF32 and its `e_machine`, then PE magic / machine detection; a 32-bit ARM image is routed to the junk engine that reads it, and a 32-bit x86 one is refused by name rather than reported as a missing MZ signature  
+- **ELF path:** `ElfIndex` → `ElfWriter` → one of four 64-bit engines → `rebuild_unwind`; or `ArmExidxIndex` → `ElfWriter` → `elf_arm32_junk` → `rebuild_exidx` for 32-bit ARM  
 - **CFF path:** discovery → filter → `pe64` → `obfuscatecff` → save  
 - **Junk path:** discovery → auto/manual → `JunkCodeManager`  
 

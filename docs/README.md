@@ -1,6 +1,6 @@
 # ObfuGuard Documentation
 
-Official documentation for **ObfuGuard** — a post-link binary obfuscation tool for Windows PE (x86-64) and 64-bit ELF (x86-64 and aarch64) — Control Flow Flattening and junk-code trampolines, one engine pair per format.
+Official documentation for **ObfuGuard** — a post-link binary obfuscation tool for Windows PE (x86-64), 64-bit ELF (x86-64 and aarch64) and 32-bit ARM ELF — Control Flow Flattening and junk-code trampolines.
 
 **Current line:** v4.2.0 · C++20 · MSVC (VS 2022) or g++/clang + CMake · Release|x64  
 
@@ -23,7 +23,7 @@ Official documentation for **ObfuGuard** — a post-link binary obfuscation tool
 
 ```powershell
 # Dependencies (once)
-vcpkg install "capstone[core,x86,arm64]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+vcpkg install "capstone[core,x86,arm,arm64]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
 
 # Build ObfuGuard.sln → Release | x64
 .\x64\Release\ObfuGuard.exe

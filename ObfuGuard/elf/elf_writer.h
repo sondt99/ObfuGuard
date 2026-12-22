@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include <cstddef>
@@ -9,29 +8,13 @@
 
 namespace ObfuGuard {
 
-// Gives an ELF image new executable memory without moving anything already in
-// it.
+// Gives an ELF image new executable memory without moving anything already in it.
 //
-// The alternative was measured before this was written. LIEF will add an
-// executable section in three calls and the result runs -- but to make room
-// for one more program header it relocated the whole image: every section of
-// the test binary moved up by 0x1000, and the pointers in .data and .got were
-// rewritten to match. Correct, and the wrong foundation for an obfuscator,
-// because once every address may move, no check can tell a deliberate edit
-// from a mistaken one. The PE engines add a section header and leave the ones
-// already there alone; this is that bargain, kept on Linux.
+// The alternative was measured before this was written. LIEF will add an executable section in three calls and the result runs -- but to make room for one more program header it relocated the whole image: every section of the test binary moved up by 0x1000, and the pointers in .data and .got were rewritten to match. Correct, and the wrong foundation for an obfuscator, because once every address may move, no check can tell a deliberate edit from a mistaken one. The PE engines add a section header and leave the ones already there alone; this is that bargain, kept on Linux.
 //
-// How the room is found, given that the program header table sits immediately
-// after the ELF header with mapped bytes behind it and cannot simply grow:
-// PT_NOTE describes build-id and ABI-tag data that nothing reads at run time,
-// and the kernel does not require it. One PT_NOTE entry is rewritten in place
-// into the PT_LOAD that maps the appended bytes. Nothing moves; one program
-// header changes meaning. The note SECTIONS are left untouched, so the data is
-// still there for anything reading the file rather than the image.
+// How the room is found, given that the program header table sits immediately after the ELF header with mapped bytes behind it and cannot simply grow: PT_NOTE describes build-id and ABI-tag data that nothing reads at run time, and the kernel does not require it. One PT_NOTE entry is rewritten in place into the PT_LOAD that maps the appended bytes. Nothing moves; one program header changes meaning. The note SECTIONS are left untouched, so the data is still there for anything reading the file rather than the image.
 //
-// The section header table and .shstrtab are not allocated at run time, so
-// they are rewritten at the end of the file to name the new section. That
-// changes no address either.
+// The section header table and .shstrtab are not allocated at run time, so they are rewritten at the end of the file to name the new section. That changes no address either.
 class ElfWriter {
 public:
     explicit ElfWriter(const std::string& path);
@@ -39,31 +22,19 @@ public:
     [[nodiscard]] bool ok() const noexcept { return ok_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
-    // Appends `content` as a new mapped section and returns the virtual
-    // address it will live at, or 0 on failure.
+    // Appends `content` as a new mapped section and returns the virtual address it will live at, or 0 on failure.
     //
-    // All of it shares one segment and is therefore readable and executable
-    // whatever the section says, but the section header still has to say what
-    // the bytes are: a verifier that disassembles everything marked
-    // executable will otherwise read an unwind search table as code and
-    // report its contents as wild branches.
+    // All of it shares one segment and is therefore readable and executable whatever the section says, but the section header still has to say what the bytes are: a verifier that disassembles everything marked executable will otherwise read an unwind search table as code and report its contents as wild branches.
     uint64_t add_section(const std::string& name, const std::vector<uint8_t>& content,
                          bool executable);
 
-    // Where the next section added would land. Content that has to name its
-    // own address -- an FDE's pcrel initial_location, a search table whose
-    // entries are relative to the table itself -- has to be built before it
-    // can be handed over, so it needs this first.
+    // Where the next section added would land. Content that has to name its own address -- an FDE's pcrel initial_location, a search table whose entries are relative to the table itself -- has to be built before it can be handed over, so it needs this first.
     [[nodiscard]] uint64_t next_section_vaddr(uint64_t align = 16) const;
 
-    // Overwrites bytes already in the image, by virtual address. Used for the
-    // trampoline that replaces a body that moved.
+    // Overwrites bytes already in the image, by virtual address. Used for the trampoline that replaces a body that moved.
     bool patch(uint64_t vaddr, const std::vector<uint8_t>& bytes);
 
-    // True when [vaddr, vaddr+size) lies in the program's own code section.
-    // The PE engines learned to ask this the hard way; on ELF the first thing
-    // it keeps out is the PLT, whose single FDE covers a run of 16-byte stubs
-    // that callers jump into at every offset but the first.
+    // True when [vaddr, vaddr+size) lies in the program's own code section. The PE engines learned to ask this the hard way; on ELF the first thing it keeps out is the PLT, whose single FDE covers a run of 16-byte stubs that callers jump into at every offset but the first.
     [[nodiscard]] bool in_primary_code(uint64_t vaddr, uint64_t size) const;
 
     // That same section, as (address, bytes).
@@ -75,47 +46,38 @@ public:
     // Reads bytes back out of the image by virtual address.
     [[nodiscard]] std::vector<uint8_t> read(uint64_t vaddr, uint64_t size) const;
 
-    // Points PT_GNU_EH_FRAME at a new .eh_frame_hdr. The unwinder reaches the
-    // search table through that header and nothing else, so a rebuilt table
-    // can live in appended memory instead of being squeezed into the old one.
+    // Points PT_GNU_EH_FRAME at a new .eh_frame_hdr. The unwinder reaches the search table through that header and nothing else, so a rebuilt table can live in appended memory instead of being squeezed into the old one.
     //
-    // False when the image has no such segment, and then nothing is changed.
-    // A statically linked program is the case that matters: it has none, its
-    // unwinder finds .eh_frame through linker-defined symbols instead, and a
-    // rebuilt table would sit in the file being read by nothing at all. That
-    // is worse than refusing, because the output looks described and is not.
+    // False when the image has no such segment, and then nothing is changed. A statically linked program is the case that matters: it has none, its unwinder finds .eh_frame through linker-defined symbols instead, and a rebuilt table would sit in the file being read by nothing at all. That is worse than refusing, because the output looks described and is not.
     bool retarget_eh_frame_hdr(uint64_t vaddr);
 
-    // True when a relative relocation stores a pointer strictly INSIDE
-    // [lo, hi) rather than at its first byte.
+    // True when a relative relocation stores a pointer strictly INSIDE [lo, hi) rather than at its first byte.
     //
-    // A pointer at a function's start is ordinary: a vtable slot, a static
-    // initialiser list, an address taken with &f. 3209 of them across seven
-    // real aarch64 libraries. A pointer into the MIDDLE of a function is a
-    // different thing -- a table of label addresses, which is what a C
-    // computed goto compiles to, read back with a load and entered with a br.
+    // A pointer at a function's start is ordinary: a vtable slot, a static initialiser list, an address taken with &f. 3209 of them across seven real aarch64 libraries. A pointer into the MIDDLE of a function is a different thing -- a table of label addresses, which is what a C computed goto compiles to, read back with a load and entered with a br.
     //
-    // Flattening such a function lays its blocks out in a new order while the
-    // table goes on naming the old addresses, so it has to be refused. None
-    // of those seven libraries holds one, which is why this is insurance
-    // rather than a measured cost.
+    // Flattening such a function lays its blocks out in a new order while the table goes on naming the old addresses, so it has to be refused. None of those seven libraries holds one, which is why this is insurance rather than a measured cost.
     //
-    // What it does not see: the same table in a program that is not position
-    // independent, where the addresses are written into the file and no
-    // relocation describes them. Finding those would mean reading the table,
-    // which means knowing which bytes are one -- the problem this avoids by
-    // asking the loader's own record instead. A shared library, which is what
-    // this engine is aimed at, always has that record.
+    // What it does not see: the same table in a program that is not position independent, where the addresses are written into the file and no relocation describes them. Finding those would mean reading the table, which means knowing which bytes are one -- the problem this avoids by asking the loader's own record instead. A shared library, which is what this engine is aimed at, always has that record.
     [[nodiscard]] bool relative_pointer_inside(uint64_t lo, uint64_t hi) const;
 
-    // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any
-    // work is done rather than after.
+    // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any work is done rather than after.
     [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }
 
     bool save(const std::string& path);
 
     [[nodiscard]] uint64_t entry() const noexcept { return entry_; }
     [[nodiscard]] uint64_t max_vaddr() const noexcept { return max_vaddr_; }
+
+    // 32-bit images exist and are not a degenerate case: armeabi-v7a is the ABI Android still ships for devices that predate arm64, and every library in it is ELF32. An engine has to know, because the trampoline it writes and the pointers it reads are a different width.
+    [[nodiscard]] bool is_elf64() const noexcept { return elf64_; }
+    [[nodiscard]] uint16_t machine() const noexcept { return machine_; }
+
+    // ARM's unwind index, as PT_ARM_EXIDX describes it. Zero size means the image has none, which on ARM32 means no engine here can find a function boundary: .eh_frame is empty in every shipping library measured, and this table is what replaces it.
+    [[nodiscard]] uint64_t arm_exidx_vaddr() const noexcept { return arm_exidx_vaddr_; }
+    [[nodiscard]] uint64_t arm_exidx_size() const noexcept { return arm_exidx_size_; }
+
+    // Re-points PT_ARM_EXIDX at a rebuilt table, the way retarget_eh_frame_hdr re-points PT_GNU_EH_FRAME. The unwinder finds the table through this segment and nothing else, so a rebuilt one can live in appended memory. False when there is no such segment to re-point.
+    bool retarget_arm_exidx(uint64_t vaddr, uint64_t size);
 
 private:
     static constexpr std::size_t kNoSection = static_cast<std::size_t>(-1);
@@ -132,15 +94,13 @@ private:
 
     // Decides, once, which section the engines may move code out of.
     //
-    // An executable has an entry point and it lands in .text, so the entry
-    // point names the section and nothing else has to. A shared library has
-    // no entry point -- e_entry is 0 in every .so measured, including all
-    // four Android ABIs the NDK emits -- so there the name is what is left to
-    // go on. Asking the entry point first keeps executables deciding exactly
-    // as they did before.
+    // An executable has an entry point and it lands in .text, so the entry point names the section and nothing else has to. A shared library has no entry point -- e_entry is 0 in every .so measured, including all four Android ABIs the NDK emits -- so there the name is what is left to go on. Asking the entry point first keeps executables deciding exactly as they did before.
     void resolve_primary_code();
 
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
+
+    // The ELF32/REL half of relative_pointer_inside. Split out rather than branched inline because the two read different structures from different sections, and interleaving them would hide both.
+    [[nodiscard]] bool arm_relative_pointer_inside(uint64_t lo, uint64_t hi) const;
 
     bool ok_ = false;
     std::string error_;
@@ -151,12 +111,13 @@ private:
     uint64_t append_offset_ = 0;        // and where it starts in the file
     uint64_t entry_ = 0;
     uint64_t max_vaddr_ = 0;
-    // What the loader will be asked to map on, taken from the image rather
-    // than assumed: Android builds every segment to 16 KB and a device with
-    // 16 KB pages cannot map a segment that is only 4 KB congruent.
+    // What the loader will be asked to map on, taken from the image rather than assumed: Android builds every segment to 16 KB and a device with 16 KB pages cannot map a segment that is only 4 KB congruent.
     uint64_t load_align_ = 0;
     bool has_eh_frame_hdr_ = false;
+    bool elf64_ = true;
     uint16_t machine_ = 0;
+    uint64_t arm_exidx_vaddr_ = 0, arm_exidx_size_ = 0;
+    uint64_t new_arm_exidx_vaddr_ = 0, new_arm_exidx_size_ = 0;
     std::size_t primary_ = kNoSection;
     uint64_t shstrndx_ = 0;
     uint64_t new_eh_frame_hdr_ = 0;

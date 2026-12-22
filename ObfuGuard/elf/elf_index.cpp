@@ -363,4 +363,15 @@ std::size_t ElfIndex::count(CfiClass c) const {
     return n;
 }
 
+uint16_t elf32_machine(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return 0;
+    uint8_t head[20]{};
+    in.read(reinterpret_cast<char*>(head), sizeof(head));
+    if (in.gcount() != static_cast<std::streamsize>(sizeof(head))) return 0;
+    if (!(head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F')) return 0;
+    if (head[4] != 1 || head[5] != 1) return 0;   // ELF32, little-endian
+    return static_cast<uint16_t>(head[18] | (head[19] << 8));
+}
+
 } // namespace ObfuGuard

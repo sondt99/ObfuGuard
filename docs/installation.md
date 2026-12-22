@@ -27,7 +27,7 @@ This also means a binary that ships **no PDB at all** can be processed on either
 git clone --depth 1 https://github.com/microsoft/vcpkg.git
 ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
 ./vcpkg/vcpkg install --triplet x64-linux \
-    'capstone[core,x86,arm64]' keystone lief asmjit zydis
+    'capstone[core,x86,arm,arm64]' keystone lief asmjit zydis
 
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
@@ -36,7 +36,14 @@ cmake --build build -j"$(nproc)"
 ./build/ObfuGuard
 ```
 
-`capstone[core,x86,arm64]` is not optional, and neither half of it is: the vcpkg port declares no default features, so every architecture is opt-in. A plain `capstone` builds a library where `cs_support(CS_ARCH_X86)` is false and `cs_open` returns `CS_ERR_ARCH`. Leaving out `arm64` builds one that reads x86-64 and then refuses every aarch64 image at the same call -- the binary works, and the half of the ELF engines that needs aarch64 does not.
+`capstone[core,x86,arm,arm64]` is not optional, and no part of it is: the vcpkg port declares no default features, so every architecture is opt-in. A plain `capstone` builds a library where `cs_support(CS_ARCH_X86)` is false and `cs_open` returns `CS_ERR_ARCH`. Leave out `arm64` and you get one that reads x86-64 and refuses every aarch64 image at the same call. Leave out `arm` -- the 32-bit one, which is a separate feature from `arm64` and easy to assume is included in it -- and the armeabi-v7a engine reports "this build has no arm support" on every Android 32-bit library. In each case the build succeeds, the binary runs, and only the engine that needed that architecture is missing.
+
+If capstone is already installed with the wrong features, `vcpkg install` will not add them. It reports success, leaves the existing build in place, and `cs_support` goes on returning false for the architecture you just asked for. Remove it first:
+
+```bash
+./vcpkg/vcpkg remove capstone --triplet x64-linux --recurse
+./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64]' keystone lief asmjit zydis
+```
 
 The same CMake file works on Windows if you prefer it to the solution; pass the vcpkg toolchain the same way.
 
@@ -78,7 +85,7 @@ cd vcpkg
 ## Dependencies
 
 ```powershell
-vcpkg install "capstone[core,x86,arm64]:x64-windows"   # see the note above
+vcpkg install "capstone[core,x86,arm,arm64]:x64-windows"   # see the note above
 vcpkg install keystone:x64-windows
 vcpkg install lief:x64-windows
 vcpkg install asmjit:x64-windows

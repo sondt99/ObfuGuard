@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "elf_arm_exidx.h"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+
+namespace ObfuGuard {
+namespace {
+
+constexpr uint32_t SHT_SYMTAB = 2, SHT_DYNSYM = 11, SHT_NOBITS = 8;
+constexpr uint32_t SHT_ARM_EXIDX = 0x70000001;
+constexpr uint64_t SHF_ALLOC = 0x2, SHF_EXECINSTR = 0x4;
+constexpr uint8_t STT_FUNC = 2;
+
+uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
+uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+
+// prel31: a 31-bit signed offset from the address of the word holding it. The top bit is not part of the number -- in the first word of a table entry it is reserved and zero, and in the second it is the flag that says the word holds opcodes rather than a pointer -- so it is masked off before the sign of bit 30 is extended.
+uint64_t prel31_target(uint32_t word, uint64_t word_vaddr) {
+    const uint32_t raw = word & 0x7FFFFFFFu;
+    const int32_t offset = (raw & 0x40000000u) ? static_cast<int32_t>(raw | 0x80000000u)
+                                               : static_cast<int32_t>(raw);
+    return static_cast<uint64_t>(static_cast<int64_t>(word_vaddr) + offset);
+}
+
+} // namespace
+
+const char* to_string(ExidxClass c) noexcept {
+    switch (c) {
+        case ExidxClass::PlainUnwind:    return "PlainUnwind";
+        case ExidxClass::CantUnwind:     return "CantUnwind";
+        case ExidxClass::HasPersonality: return "HasPersonality";
+        case ExidxClass::Malformed:      return "Malformed";
+    }
+    return "Malformed";
+}
+
+ArmExidxIndex::ArmExidxIndex(const std::string& path) { ok_ = parse(path); }
+
+bool ArmExidxIndex::parse(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { error_ = "cannot open " + path; return false; }
+    data_.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    if (data_.size() < 52) { error_ = "shorter than an ELF32 header"; return false; }
+    if (!(data_[0] == 0x7F && data_[1] == 'E' && data_[2] == 'L' && data_[3] == 'F')) {
+        error_ = "not an ELF image";
+        return false;
+    }
+    if (data_[4] != 1) { error_ = "not ELF32, so it carries no .ARM.exidx this reads"; return false; }
+    if (data_[5] != 1) { error_ = "big-endian ARM, which this does not read"; return false; }
+
+    machine_ = rd16(data_.data() + 18);
+    entry_ = rd32(data_.data() + 24);
+    const uint64_t shoff = rd32(data_.data() + 32);
+    const uint16_t shentsize = rd16(data_.data() + 46);
+    const uint16_t shnum = rd16(data_.data() + 48);
+    const uint16_t shstrndx = rd16(data_.data() + 50);
+    if (machine_ != EM_ARM) { error_ = "not an ARM image"; return false; }
+    if (!shoff || !shnum || shentsize < 40) { error_ = "no section headers"; return false; }
+    if (shoff + static_cast<uint64_t>(shnum) * shentsize > data_.size()) {
+        error_ = "section headers run past the end of the file";
+        return false;
+    }
+    if (shstrndx >= shnum) { error_ = "bad section-name index"; return false; }
+
+    const auto read_sec = [&](uint16_t i) {
+        const uint8_t* p = data_.data() + shoff + static_cast<uint64_t>(i) * shentsize;
+        Section s;
+        s.type = rd32(p + 4);
+        s.flags = rd32(p + 8);
+        s.addr = rd32(p + 12);
+        s.offset = rd32(p + 16);
+        s.size = rd32(p + 20);
+        s.link = rd32(p + 24);
+        s.entsize = rd32(p + 36);
+        return std::pair<uint32_t, Section>{rd32(p), s};
+    };
+
+    const Section shstr = read_sec(shstrndx).second;
+    if (shstr.offset + shstr.size > data_.size()) { error_ = "section names outside the file"; return false; }
+
+    std::vector<Section> sections;
+    sections.reserve(shnum);
+    for (uint16_t i = 0; i < shnum; ++i) {
+        auto [name_off, s] = read_sec(i);
+        if (name_off < shstr.size)
+            s.name = reinterpret_cast<const char*>(data_.data() + shstr.offset + name_off);
+        sections.push_back(std::move(s));
+    }
+    sections_ = std::move(sections);
+
+    // The last entry's extent runs to the end of the code it describes, and the only honest bound on that is the end of the executable bytes.
+    for (const Section& s : sections_) {
+        if ((s.flags & SHF_ALLOC) && (s.flags & SHF_EXECINSTR) && s.type != SHT_NOBITS)
+            code_end_ = std::max(code_end_, s.addr + s.size);
+    }
+
+    const Section* exidx = nullptr;
+    for (const Section& s : sections_) {
+        if (s.type == SHT_ARM_EXIDX || s.name == ".ARM.exidx") { exidx = &s; break; }
+    }
+    if (!exidx || exidx->size < 8) {
+        error_ = "no .ARM.exidx: this image records no function boundaries that "
+                 "any engine here can read";
+        return false;
+    }
+    if (exidx->offset > data_.size() || exidx->size > data_.size() - exidx->offset) {
+        error_ = ".ARM.exidx runs past the end of the file";
+        return false;
+    }
+    table_vaddr_ = exidx->addr;
+    table_size_ = exidx->size;
+
+    read_dynsym_modes();
+
+    const std::size_t count = static_cast<std::size_t>(exidx->size / 8);
+    entries_.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t at = static_cast<std::size_t>(exidx->offset) + i * 8;
+        const uint64_t ventry = exidx->addr + i * 8;
+        ExidxEntry e;
+        e.entry_vaddr = ventry;
+        e.word0 = rd32(data_.data() + at);
+        e.word1 = rd32(data_.data() + at + 4);
+        // Bit 31 of the first word is reserved and must be clear. A set bit means this is not the table this reader thinks it is, and guessing past it would hand an engine addresses out of nowhere.
+        if (e.word0 & 0x80000000u) {
+            e.cls = ExidxClass::Malformed;
+            entries_.push_back(e);
+            continue;
+        }
+        e.start = prel31_target(e.word0, ventry);
+        if (e.word1 == kExidxCantUnwind) {
+            e.cls = ExidxClass::CantUnwind;
+        } else if (e.word1 & 0x80000000u) {
+            // Inline compact model: the opcodes are in the word. Nothing points anywhere, so moving the body moves nothing else.
+            e.cls = ExidxClass::PlainUnwind;
+        } else {
+            e.extab_vaddr = prel31_target(e.word1, ventry + 4);
+            e.cls = ExidxClass::PlainUnwind;
+            // The first word of the extab entry decides. Bit 31 set is the compact model again, with a personality index the runtime already knows; bit 31 clear is a prel31 to a personality routine of the image's own, and that pointer travels with the entry rather than with the body.
+            uint64_t off = 0;
+            if (file_offset_of(e.extab_vaddr, 4, off)) {
+                const uint32_t first = rd32(data_.data() + static_cast<std::size_t>(off));
+                if (!(first & 0x80000000u)) e.cls = ExidxClass::HasPersonality;
+            } else {
+                e.cls = ExidxClass::Malformed;
+            }
+        }
+        entries_.push_back(e);
+    }
+
+    // Sorted by construction in every image the ABI allows, but the engines depend on it for both the extent arithmetic and the binary search, so it is checked rather than assumed.
+    for (std::size_t i = 1; i < entries_.size(); ++i) {
+        if (entries_[i].start < entries_[i - 1].start) {
+            error_ = ".ARM.exidx is not sorted by address, so the unwinder's own "
+                     "binary search could not work and this reader will not guess";
+            return false;
+        }
+    }
+
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const uint64_t next = (i + 1 < entries_.size()) ? entries_[i + 1].start : code_end_;
+        entries_[i].size = (next > entries_[i].start) ? next - entries_[i].start : 0;
+        const auto it = std::lower_bound(
+            modes_.begin(), modes_.end(), entries_[i].start,
+            [](const std::pair<uint64_t, bool>& m, uint64_t v) { return m.first < v; });
+        if (it != modes_.end() && it->first == entries_[i].start) {
+            entries_[i].thumb = it->second;
+            entries_[i].mode_known = true;
+        }
+    }
+    return true;
+}
+
+bool ArmExidxIndex::file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const {
+    for (const Section& s : sections_) {
+        if (!(s.flags & SHF_ALLOC) || s.type == SHT_NOBITS || !s.addr) continue;
+        if (vaddr < s.addr || vaddr + size > s.addr + s.size) continue;
+        const uint64_t off = s.offset + (vaddr - s.addr);
+        if (off + size > data_.size()) return false;
+        out = off;
+        return true;
+    }
+    return false;
+}
+
+bool ArmExidxIndex::read_dynsym_modes() {
+    // .dynsym survives stripping; .symtab usually does not, and with it go the $a/$t mapping symbols that would say this directly. The low bit of a function symbol's value is the interworking bit, and it says the same thing for every function the image exports.
+    for (const Section& s : sections_) {
+        if (s.type != SHT_DYNSYM && s.type != SHT_SYMTAB) continue;
+        if (s.entsize != 16 || s.type == SHT_NOBITS) continue;
+        if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
+        const std::size_t n = static_cast<std::size_t>(s.size / 16);
+        for (std::size_t i = 0; i < n; ++i) {
+            const uint8_t* p = data_.data() + static_cast<std::size_t>(s.offset) + i * 16;
+            const uint32_t value = rd32(p + 4);
+            const uint8_t info = p[12];
+            const uint16_t shndx = rd16(p + 14);
+            if ((info & 0xF) != STT_FUNC || shndx == 0 || !value) continue;
+            modes_.emplace_back(value & ~uint64_t{1}, (value & 1) != 0);
+        }
+    }
+    std::sort(modes_.begin(), modes_.end());
+    modes_.erase(std::unique(modes_.begin(), modes_.end(),
+                             [](const auto& a, const auto& b) { return a.first == b.first; }),
+                 modes_.end());
+    return true;
+}
+
+const ExidxEntry* ArmExidxIndex::find(uint64_t addr) const {
+    const auto it = std::lower_bound(
+        entries_.begin(), entries_.end(), addr,
+        [](const ExidxEntry& e, uint64_t v) { return e.start < v; });
+    if (it != entries_.end() && it->start == addr) return &*it;
+    return nullptr;
+}
+
+bool ArmExidxIndex::has_inner_entry(uint64_t addr, uint64_t size) const {
+    const auto it = std::upper_bound(
+        entries_.begin(), entries_.end(), addr,
+        [](uint64_t v, const ExidxEntry& e) { return v < e.start; });
+    return it != entries_.end() && it->start < addr + size;
+}
+
+std::size_t ArmExidxIndex::count(ExidxClass c) const {
+    return static_cast<std::size_t>(
+        std::count_if(entries_.begin(), entries_.end(),
+                      [c](const ExidxEntry& e) { return e.cls == c; }));
+}
+
+std::size_t ArmExidxIndex::mode_known_count() const {
+    return static_cast<std::size_t>(
+        std::count_if(entries_.begin(), entries_.end(),
+                      [](const ExidxEntry& e) { return e.mode_known; }));
+}
+
+} // namespace ObfuGuard

@@ -176,3 +176,80 @@ Both receive a pre-discovered `vector<ObfuGuard::FunctionInfo>` so PDB is not re
 - [control-flow-flattening.md](control-flow-flattening.md)  
 - [user-guide.md](user-guide.md)  
 - [testing.md](testing.md)  
+
+## 32-bit ARM (Android `armeabi-v7a`)
+
+The 32-bit ARM engine does the same thing as the other two -- move a function body somewhere new and leave a trampoline where it was -- and almost nothing about how it does it carries over. Three things are different, and each was measured before it was coded.
+
+### There is no `.eh_frame` to read
+
+The x86-64 and aarch64 engines find functions by walking `.eh_frame` through `PT_GNU_EH_FRAME`. On 32-bit ARM that finds nothing. Across 39 shipping `armeabi-v7a` libraries pulled from Maven Central -- Conscrypt, SQLCipher, OpenCV, PyTorch, RocksDB, Realm, Fresco, libc++, shadowhook and others -- only 2 had a `PT_GNU_EH_FRAME` segment at all, and the handful with an `.eh_frame` section had four bytes in it: the terminator and nothing else.
+
+What they do have is `.ARM.exidx`, reached through a segment of its own, `PT_ARM_EXIDX` (`0x70000001`). Across those same 39 libraries it holds 419,317 entries. So the engine reads that instead.
+
+An exidx entry is eight bytes: a prel31 offset to the function, then either `EXIDX_CANTUNWIND`, inline unwind opcodes, or a prel31 offset to `.ARM.extab`. The entries are sorted by address and the unwinder binary-searches them, which has two consequences the engine has to respect. A function's extent is not recorded anywhere -- it is the distance to the next entry's start -- and a table that is not sorted does not fail, it returns the wrong entry.
+
+### Which instruction set a function is in is not written down
+
+A 32-bit ARM function is either ARM or Thumb, the two are not distinguishable by inspection, and nothing in the file says which outright.
+
+The usual answer is the `$a`/`$t`/`$d` mapping symbols in `.symtab`. In 30 of 32 shipping libraries `.symtab` is stripped. What survives is the low bit of a `FUNC` symbol's value in `.dynsym`, which is set for Thumb -- but `.dynsym` holds only exported symbols, and across the corpus that covers 20.7% of exidx entries.
+
+For the rest the engine decodes the body both ways and accepts the answer only when exactly one of them consumes every byte of it to the last. When both decode, or neither does, the body is left alone and counted under "whose instruction set could not be established". That refusal is the single largest category in most libraries, and it is the honest answer: guessing wrong here does not corrupt a pointer, it reinterprets the whole function.
+
+### A literal pool is part of the function
+
+ARM32 names addresses with PC-relative loads out of a pool the compiler places inside the function, usually just past its last instruction. That is a help and a trap at once. A reference that stays inside the body keeps its meaning when the body moves, because the distance is unchanged -- so most literal loads survive a move with no repair at all. A reference that leaves the body does not, and the engine refuses the body rather than rewrite it.
+
+Deciding which is which means computing where the load reads from, and the architectural value of PC is not the instruction's address: it is the address plus eight in ARM and plus four in Thumb, rounded down to a word boundary. Using the ARM rule for Thumb code puts the computed target four bytes high. Measured over 3,715 Thumb literal loads in Conscrypt's `armeabi-v7a` build, the correct rule puts the target inside its own function 97% of the time and the wrong one 65% -- and a target computed too high can place a reference that really sits below the body inside it, which accepts a body that had to be refused.
+
+### A branch out of the body is written again, not copied
+
+The immediate in a `B` or a `BL` is relative to PC, so the same bytes at a new address name a different place: the old target plus the distance the body moved. A branch that stays inside the body is fine, because both ends travelled together. A branch that leaves has to be re-encoded, and the engine does that with keystone, assembling `<mnemonic> #<target>` at the address the instruction will occupy.
+
+The result is then disassembled again and its immediate compared against the target it was asked for. That second step is what makes it safe: it assumes nothing about capstone's text and keystone's parser agreeing on syntax, on which encoding to choose, or on what PC means for a given instruction. A re-encoding that comes back pointing anywhere else, or that is not exactly as many bytes as the instruction it replaces, refuses the body.
+
+A conditional branch inside an `IT` block is refused outright. Its condition comes from the `IT`, not from its own encoding, and writing it again from capstone's text would produce a standalone conditional branch that means something different.
+
+This was not the first design. The engine originally checked that the new address could still reach the old target and then copied the bytes anyway -- a check that establishes the branch *could* be re-encoded and does not re-encode it. The cost of finding that out is in [testing.md](testing.md).
+
+### The trampolines
+
+Eight bytes, four-byte aligned, in the body's own instruction set:
+
+| Mode | Bytes | Meaning |
+|---|---|---|
+| Thumb | `DF F8 00 F0` + address | `LDR.W PC, [PC, #0]` |
+| ARM | `04 F0 1F E5` + address | `LDR PC, [PC, #-4]` |
+
+The stored address carries the interworking bit: low bit set for a Thumb destination, clear for ARM. Getting that bit wrong does not fault at the jump -- the processor switches instruction set and decodes the body as the other one.
+
+### The index is rebuilt, not patched
+
+Every moved body needs an entry at its new address, the table has to stay sorted, and the new bodies sit above everything the image mapped. Patching in place cannot do that, so the engine writes a whole new table: every original entry, with the moved ones set to `EXIDX_CANTUNWIND` because eight bytes of trampoline establish no frame, followed by one entry per moved body in address order. Every prel31 offset is recomputed against the new table's own position, and `PT_ARM_EXIDX` is re-pointed at it.
+
+### What it refuses
+
+A body is left alone if it has a personality routine in `.ARM.extab`, if its instruction set could not be established, if it names bytes outside itself through a PC-relative load, if it contains an indirect branch or a `TBB`/`TBH` label table, if a branch out of it would not re-encode and verify, if something branches into it below its first instruction, if it is not four-byte aligned, or if it is smaller than the trampoline that would replace it. Each refusal is counted and printed, on a failed run as well as a successful one -- a library where everything was refused for one reason is saying something about the compiler that built it, and that is exactly the run where the breakdown is worth reading.
+
+An interior entry is refused even though the eight bytes of the trampoline are the only ones overwritten, so a branch landing past them would still run the original instructions at their original addresses. The reason is the unwinding, not the control flow: the body's index entry becomes `EXIDX_CANTUNWIND`, and a frame executing those surviving bytes would be unwound by an entry that says it cannot be.
+
+### What it manages on real libraries
+
+Over the 32-bit ARM half of the downloaded corpus: 30 libraries obfuscated, all 30 passing `verify_arm32.py`, 10,891 bodies relocated out of 33,125 eligible, and 11 libraries refused.
+
+| Library | Relocated | Eligible |
+|---|---:|---:|
+| `libtensorflowlite_flex_jni.so` | 3,147 | 6,851 |
+| `librealm-jni.so` | 871 | 2,134 |
+| `libopencv_java5.so` (ARMv7) | 805 | 1,065 |
+| `libpytorch_jni_lite.so` | 783 | 5,117 |
+| `libpytorch_jni.so` | 528 | 5,728 |
+| `libsqlcipher.so` | 495 | 1,079 |
+| `libconscrypt_jni.so` | 448 | 1,200 |
+
+All eleven refusals are the same fact about the format rather than eleven separate problems: they are C libraries compiled without exceptions, so they have no `.ARM.exidx` worth reading. `libsqlitejdbc.so` for `arm`, `armv6` and `armv7` has one entry; `libshadowhook_nothing.so` has none.
+
+### Verifying the result
+
+`binary_test/verify_arm32.py` is the ARM32 counterpart of `verify_elf.py`, restated against the index this format actually has. It checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before, that every moved body has an entry at its new address, the rebuilt table is sorted, every prel31 resolves where it should, `PT_ARM_EXIDX` covers the table exactly, each vacated entry is `EXIDX_CANTUNWIND`, each trampoline decodes to a load of the right destination with the right interworking bit, and no relocation points into a body that moved.

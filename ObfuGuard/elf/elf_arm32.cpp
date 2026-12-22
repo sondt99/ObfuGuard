@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
+
+#include "elf_arm32.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "elf_writer.h"
+
+namespace ObfuGuard {
+namespace arm32 {
+namespace {
+
+void put32(std::vector<uint8_t>& v, std::size_t at, uint32_t word) {
+    v[at] = static_cast<uint8_t>(word);
+    v[at + 1] = static_cast<uint8_t>(word >> 8);
+    v[at + 2] = static_cast<uint8_t>(word >> 16);
+    v[at + 3] = static_cast<uint8_t>(word >> 24);
+}
+
+void append32(std::vector<uint8_t>& v, uint32_t word) {
+    v.push_back(static_cast<uint8_t>(word));
+    v.push_back(static_cast<uint8_t>(word >> 8));
+    v.push_back(static_cast<uint8_t>(word >> 16));
+    v.push_back(static_cast<uint8_t>(word >> 24));
+}
+
+// Does capstone read every byte of this body, in this mode, with nothing left over and no instruction it cannot name?
+//
+// "Nothing left over" is the part that does the work. A wrong mode usually decodes a few instructions before it runs into a byte pattern that is not one, and stops short; the right mode reaches the last byte exactly.
+bool decodes_cleanly(csh cs, const std::vector<uint8_t>& body, uint64_t addr) {
+    if (body.empty()) return false;
+    cs_insn* insns = nullptr;
+    const std::size_t n = cs_disasm(cs, body.data(), body.size(), addr, 0, &insns);
+    if (n == 0) return false;
+    const uint64_t end = insns[n - 1].address + insns[n - 1].size;
+    const bool whole = end == addr + body.size();
+    cs_free(insns, n);
+    return whole;
+}
+
+// True when this instruction's control flow leaves through something other than a label: a register, a pop into PC, a table branch. A return, not a branch. BX LR and MOV PC, LR go back to whoever called the function, and the caller's return address is not something a move touches -- so a body that ends in one is as movable as a body that ends in POP {..., PC}, which capstone does not call a branch and which this engine has always let through.
+//
+// Treating BX LR as an indirect branch is the same mistake as treating RET as one, and it is a costly one on this machine: it is how a leaf function returns, so it refuses most of them.
+bool is_return(const cs_insn& in) {
+    if (in.id != ARM_INS_BX && in.id != ARM_INS_BXJ && in.id != ARM_INS_MOV)
+        return false;
+    const cs_arm& a = in.detail->arm;
+    if (in.id == ARM_INS_MOV) {
+        // MOV PC, LR and nothing else: two register operands, PC written, LR read.
+        if (a.op_count != 2) return false;
+        return a.operands[0].type == ARM_OP_REG && a.operands[0].reg == ARM_REG_PC &&
+               a.operands[1].type == ARM_OP_REG && a.operands[1].reg == ARM_REG_LR;
+    }
+    return a.op_count == 1 && a.operands[0].type == ARM_OP_REG &&
+           a.operands[0].reg == ARM_REG_LR;
+}
+
+bool is_indirect_transfer(csh cs, const cs_insn& in) {
+    if (!cs_insn_group(cs, &in, ARM_GRP_JUMP) && !cs_insn_group(cs, &in, ARM_GRP_CALL) &&
+        in.id != ARM_INS_TBB && in.id != ARM_INS_TBH)
+        return false;
+    // A label table is refused whatever else it looks like: its entries are data sitting in the instruction stream, so the decode that said this body was clean read some of that data as code.
+    if (in.id == ARM_INS_TBB || in.id == ARM_INS_TBH) return true;
+    if (is_return(in)) return false;
+    const cs_arm& a = in.detail->arm;
+    for (uint8_t i = 0; i < a.op_count; ++i)
+        if (a.operands[i].type == ARM_OP_IMM) return false;
+    return true;
+}
+
+// Reads PC as data: a literal load, an ADR, an ADD of PC. These are how ARM32 names an address, and whether one survives a move depends on where it points.
+//
+// The architectural value of PC is not the instruction's address. It is the address plus eight in ARM and plus four in Thumb, and for a literal load it is then rounded down to a word boundary. Getting that wrong by four is not a cosmetic error: the target decides whether a reference points inside the body, which decides whether the body may move, and a target computed four bytes high can place a reference that actually sits just below the body inside it. That accepts a body that must be refused.
+//
+// Anything that reads PC without a computable target returns true with no target, and the caller refuses it. That is deliberate: ADR and arithmetic on PC name addresses too, and a conservative refusal costs a body while a wrong answer costs a program.
+bool reads_pc(const cs_insn& in, Mode mode, uint64_t& target, bool& have_target) {
+    const cs_arm& a = in.detail->arm;
+    have_target = false;
+    bool uses = false;
+    const uint64_t pc = in.address + (mode == Mode::Thumb ? 4u : 8u);
+    for (uint8_t i = 0; i < a.op_count; ++i) {
+        const cs_arm_op& op = a.operands[i];
+        if (op.type == ARM_OP_REG && op.reg == ARM_REG_PC && (op.access & CS_AC_READ))
+            uses = true;
+        if (op.type == ARM_OP_MEM && op.mem.base == ARM_REG_PC) {
+            uses = true;
+            // Only a plain immediate displacement can be resolved here. A register index means the address is computed at run time and nothing static can say where it lands.
+            if (op.mem.index != ARM_REG_INVALID) continue;
+            target = (pc & ~uint64_t{3}) + static_cast<uint64_t>(static_cast<int64_t>(op.mem.disp));
+            have_target = true;
+        }
+    }
+    return uses;
+}
+
+// Puts one direct branch back together for a new address.
+//
+// keystone is asked for `<mnemonic> #<target>` assembled at `at`, and the answer is only accepted when it is exactly as many bytes as the instruction it replaces -- a narrow branch that grew into a wide one would run off the end of the slot and over whatever follows.
+//
+// Then it is disassembled again and the immediate compared against the target it was asked for. That second step is the one that matters: it does not trust that capstone's text and keystone's parser agree about syntax, about which encoding to pick, or about what PC means for this instruction. They nearly always do. When they do not, this returns false and the body is refused, which is the difference between an engine that is right and one that has been lucky.
+bool reencode_branch(const Decoders& d, Mode mode, const cs_insn& in, uint64_t at,
+                     uint64_t target, std::vector<uint8_t>& out) {
+    ks_engine* ks = (mode == Mode::Thumb) ? d.ks_thumb : d.ks_arm;
+    const csh cs = (mode == Mode::Thumb) ? d.thumb : d.arm;
+
+    char text[64];
+    const int written = std::snprintf(text, sizeof(text), "%s #0x%llx", in.mnemonic,
+                                      static_cast<unsigned long long>(target));
+    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(text)) return false;
+
+    unsigned char* enc = nullptr;
+    std::size_t len = 0, count = 0;
+    if (ks_asm(ks, text, at, &enc, &len, &count) != KS_ERR_OK) return false;
+    const bool right_size = (count == 1) && (len == in.size);
+    if (!right_size) { ks_free(enc); return false; }
+
+    // Read it back and insist it points where it was asked to.
+    cs_insn* check = nullptr;
+    const std::size_t n = cs_disasm(cs, enc, len, at, 0, &check);
+    bool good = false;
+    if (n == 1 && check[0].size == in.size && check[0].id == in.id) {
+        const cs_arm& a = check[0].detail->arm;
+        for (uint8_t k = 0; k < a.op_count; ++k) {
+            if (a.operands[k].type != ARM_OP_IMM) continue;
+            good = static_cast<uint64_t>(a.operands[k].imm) == target;
+            break;
+        }
+    }
+    if (n) cs_free(check, n);
+    if (good) out.assign(enc, enc + len);
+    ks_free(enc);
+    return good;
+}
+
+} // namespace
+
+const char* to_string(Mode m) noexcept {
+    switch (m) {
+        case Mode::Arm:   return "arm";
+        case Mode::Thumb: return "thumb";
+        case Mode::Unknown: break;
+    }
+    return "unknown";
+}
+
+const char* to_string(FixResult r) noexcept {
+    switch (r) {
+        case FixResult::Ok:             return "ok";
+        case FixResult::Undecodable:    return "undecodable";
+        case FixResult::IndirectBranch: return "indirect branch";
+        case FixResult::PcRelative:     return "pc-relative reference out of the body";
+        case FixResult::OutOfRange:     return "branch out of range from the new address";
+        case FixResult::ModeUnknown:    return "instruction set not established";
+    }
+    return "unknown";
+}
+
+bool open_decoders(Decoders& d) {
+    if (cs_open(CS_ARCH_ARM, CS_MODE_ARM, &d.arm) != CS_ERR_OK) { d.arm = 0; return false; }
+    if (cs_open(CS_ARCH_ARM, CS_MODE_THUMB, &d.thumb) != CS_ERR_OK) {
+        cs_close(&d.arm);
+        d.arm = 0;
+        d.thumb = 0;
+        return false;
+    }
+    cs_option(d.arm, CS_OPT_DETAIL, CS_OPT_ON);
+    cs_option(d.thumb, CS_OPT_DETAIL, CS_OPT_ON);
+    if (ks_open(KS_ARCH_ARM, KS_MODE_ARM, &d.ks_arm) != KS_ERR_OK) { d.ks_arm = nullptr; }
+    if (ks_open(KS_ARCH_ARM, KS_MODE_THUMB, &d.ks_thumb) != KS_ERR_OK) { d.ks_thumb = nullptr; }
+    if (!d.ks_arm || !d.ks_thumb) { close_decoders(d); return false; }
+    return true;
+}
+
+void close_decoders(Decoders& d) {
+    if (d.arm) cs_close(&d.arm);
+    if (d.thumb) cs_close(&d.thumb);
+    if (d.ks_arm) ks_close(d.ks_arm);
+    if (d.ks_thumb) ks_close(d.ks_thumb);
+    d.arm = d.thumb = 0;
+    d.ks_arm = d.ks_thumb = nullptr;
+}
+
+Mode decide_mode(const Decoders& d, const std::vector<uint8_t>& body, uint64_t addr,
+                 Mode stated) {
+    // A symbol that says so is believed, but still has to decode: a body .dynsym calls Thumb that does not read as Thumb is a body this engine has misidentified the extent of, not one to write a trampoline into.
+    if (stated == Mode::Thumb)
+        return decodes_cleanly(d.thumb, body, addr) ? Mode::Thumb : Mode::Unknown;
+    if (stated == Mode::Arm)
+        return decodes_cleanly(d.arm, body, addr) ? Mode::Arm : Mode::Unknown;
+
+    const bool as_thumb = decodes_cleanly(d.thumb, body, addr);
+    const bool as_arm = (addr % 4 == 0) && (body.size() % 4 == 0) &&
+                        decodes_cleanly(d.arm, body, addr);
+    if (as_thumb == as_arm) return Mode::Unknown;   // both, or neither: no answer
+    return as_thumb ? Mode::Thumb : Mode::Arm;
+}
+
+FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
+                   uint64_t old_addr, uint64_t new_addr) {
+    if (mode == Mode::Unknown) return FixResult::ModeUnknown;
+    const csh cs = (mode == Mode::Thumb) ? d.thumb : d.arm;
+
+    cs_insn* insns = nullptr;
+    const std::size_t n = cs_disasm(cs, body.data(), body.size(), old_addr, 0, &insns);
+    if (n == 0) return FixResult::Undecodable;
+    const uint64_t end = insns[n - 1].address + insns[n - 1].size;
+    if (end != old_addr + body.size()) { cs_free(insns, n); return FixResult::Undecodable; }
+
+    const uint64_t lo = old_addr, hi = old_addr + body.size();
+    FixResult result = FixResult::Ok;
+    // How many instructions an IT still covers. IT takes up to four, and the count is read off the mnemonic: "it", "itt", "ittee" and so on, one letter per instruction after the first two characters, plus the IT itself.
+    int it_left = 0;
+
+    for (std::size_t i = 0; i < n && result == FixResult::Ok; ++i) {
+        const cs_insn& in = insns[i];
+        const bool in_it_block = it_left > 0;
+        if (it_left) --it_left;
+        if (in.id == ARM_INS_IT) it_left = static_cast<int>(std::strlen(in.mnemonic)) - 1;
+        // Returns are let through. POP {..., PC} and BX LR both jump to an address the caller put there, and a move does not touch it; is_indirect_transfer knows the second of those, and capstone never calls the first a branch.
+        if (is_indirect_transfer(cs, in)) { result = FixResult::IndirectBranch; break; }
+
+        uint64_t pc_target = 0;
+        bool have_target = false;
+        if (reads_pc(in, mode, pc_target, have_target)) {
+            // Inside its own body, a PC-relative reference keeps its meaning because the distance did not change. Outside it, the distance did, and nothing here re-encodes an ARM32 literal load.
+            if (!have_target || pc_target < lo || pc_target >= hi) {
+                result = FixResult::PcRelative;
+                break;
+            }
+        }
+
+        // A direct branch that leaves the body is written again for the new address.
+        //
+        // The immediate in a B or a BL is relative to PC, so the same bytes at a new address name a different place: the old target plus the distance moved. An earlier version of this checked that the new address could still reach the old target and then copied the bytes anyway -- a check that proves the branch could be re-encoded and does not re-encode it. On busybox built for armhf that moved a body whose BL then landed about 790 KB from the function it meant to call, and the program segfaulted on everything except `echo`. Structural verification passed on that image, which is exactly what structural verification is worth on its own.
+        //
+        // A branch that stays inside the body is left alone: the whole body moves as one piece, so the distance between the two ends of it did not change.
+        if (cs_insn_group(cs, &in, ARM_GRP_JUMP) || cs_insn_group(cs, &in, ARM_GRP_CALL)) {
+            const cs_arm& a = in.detail->arm;
+            for (uint8_t k = 0; k < a.op_count; ++k) {
+                if (a.operands[k].type != ARM_OP_IMM) continue;
+                const uint64_t target = static_cast<uint64_t>(a.operands[k].imm);
+                if (target >= lo && target < hi) break;      // stays inside, moves with it
+                // A conditional branch inside an IT block takes its condition from the IT, and writing it again from capstone's text would re-encode it as a standalone conditional. The whole body is refused rather than work out which branches are covered.
+                if (in_it_block) { result = FixResult::OutOfRange; break; }
+                std::vector<uint8_t> patch;
+                const uint64_t at = in.address - old_addr + new_addr;
+                if (!reencode_branch(d, mode, in, at, target, patch)) {
+                    result = FixResult::OutOfRange;
+                    break;
+                }
+                std::copy(patch.begin(), patch.end(),
+                          body.begin() + static_cast<std::ptrdiff_t>(in.address - old_addr));
+                break;
+            }
+        }
+    }
+
+    cs_free(insns, n);
+    // Every byte is as it was except inside a branch that had to leave the body, and that branch has been re-encoded and read back. Everything else that would have needed rewriting was refused above, which is the bargain this engine makes on a machine whose constants live inside its functions.
+    //
+    // A body refused partway through is left partly patched. The caller throws it away and reads the original bytes again for the next one, so nothing partly repaired is ever written.
+    return result;
+}
+
+bool trampoline(uint64_t at, uint64_t to, Mode mode, std::vector<uint8_t>& out) {
+    if (mode == Mode::Unknown) return false;
+    if (at % 4 != 0) return false;
+    out.assign(8, 0);
+    if (mode == Mode::Thumb) {
+        // LDR.W PC, [PC, #0]. The literal is read from Align(PC,4) + 0, and PC here is the instruction's address plus four, which is already four-byte aligned because `at` is.
+        out[0] = 0xDF; out[1] = 0xF8; out[2] = 0x00; out[3] = 0xF0;
+        put32(out, 4, static_cast<uint32_t>(to) | 1u);   // bit 0: stay in Thumb
+    } else {
+        // LDR PC, [PC, #-4]. PC is the address plus eight, so the literal read is the word at at+4.
+        put32(out, 0, 0xE51FF004u);
+        put32(out, 4, static_cast<uint32_t>(to));
+    }
+    return true;
+}
+
+bool rebuild_exidx(ElfWriter& w, const ArmExidxIndex& idx,
+                   const std::vector<MovedBody>& moved) {
+    if (!idx.table_size()) return false;
+
+    // Which original entries were emptied out, so the lookup below is a search rather than a scan for every entry in the table.
+    std::vector<uint64_t> vacated;
+    vacated.reserve(moved.size());
+    for (const MovedBody& m : moved) vacated.push_back(m.entry->start);
+    std::sort(vacated.begin(), vacated.end());
+
+    // Appended in address order, which keeps the rebuilt table sorted: every new address is above every address the image already had.
+    std::vector<MovedBody> tail = moved;
+    std::sort(tail.begin(), tail.end(),
+              [](const MovedBody& a, const MovedBody& b) { return a.new_start < b.new_start; });
+
+    const std::size_t count = idx.entries().size() + tail.size();
+    const uint64_t table_va = w.next_section_vaddr(4);
+
+    std::vector<uint8_t> table;
+    table.reserve(count * 8);
+
+    const auto emit = [&](uint64_t func, uint32_t word1, uint64_t extab) {
+        const uint64_t here = table_va + table.size();
+        // prel31 from this word to the function. The subtraction is done in signed 64-bit and narrowed once, so a function below the table encodes as the negative offset it is.
+        const int64_t off0 = static_cast<int64_t>(func) - static_cast<int64_t>(here);
+        append32(table, static_cast<uint32_t>(off0) & 0x7FFFFFFFu);
+        if (extab) {
+            const int64_t off1 = static_cast<int64_t>(extab) -
+                                 static_cast<int64_t>(here + 4);
+            append32(table, static_cast<uint32_t>(off1) & 0x7FFFFFFFu);
+        } else {
+            append32(table, word1);
+        }
+    };
+
+    for (const ExidxEntry& e : idx.entries()) {
+        const bool was_moved = std::binary_search(vacated.begin(), vacated.end(), e.start);
+        if (was_moved) {
+            // What sits here now is an eight-byte branch with no frame.
+            emit(e.start, kExidxCantUnwind, 0);
+        } else {
+            emit(e.start, e.word1, e.extab_vaddr);
+        }
+    }
+    for (const MovedBody& m : tail) {
+        emit(m.new_start, m.entry->word1, m.entry->extab_vaddr);
+    }
+
+    const uint64_t placed = w.add_section(".ARM.exidx.0", table, /*executable=*/false);
+    if (placed != table_va) return false;
+    return w.retarget_arm_exidx(table_va, table.size());
+}
+
+} // namespace arm32
+} // namespace ObfuGuard

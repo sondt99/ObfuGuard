@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Thai Son Dinh (sondt)
 #
-# Prebuilt binaries ship as release assets instead of being committed.
-# Committing them made every build output a permanent blob in the repository
-# history; a release asset can be replaced or deleted and never bloats a clone.
+# Prebuilt binaries ship as release assets instead of being committed. Committing them made every build output a permanent blob in the repository history; a release asset can be replaced or deleted and never bloats a clone.
 name: Release
 
 on:
@@ -31,19 +29,12 @@ jobs:
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
-          # Binary cache only -- see the matching comment in ci.yml. Caching
-          # vcpkg/installed recreated vcpkg/ on restore, which skipped the clone
-          # and then ran a bootstrap script that was not there.
+          # Binary cache only -- see the matching comment in ci.yml. Caching vcpkg/installed recreated vcpkg/ on restore, which skipped the clone and then ran a bootstrap script that was not there.
           path: ~/AppData/Local/vcpkg/archives
           key: vcpkg-release-${{ runner.os }}-${{ hashFiles('.github/workflows/release.yml') }}
           restore-keys: vcpkg-release-${{ runner.os }}-
 
-      # capstone[x86,arm64]: the vcpkg port declares NO default-features, so
-      # every architecture is opt-in. A plain capstone:x64-windows builds a
-      # library with cs_support(CS_ARCH_X86) false, and cs_open returns
-      # CS_ERR_ARCH. arm64 belongs here too: without it the released binary
-      # reads PE and x86-64 ELF and refuses every aarch64 image, which is a
-      # shipped tool quietly missing half of what the ELF engines do.
+      # capstone[x86,arm,arm64]: the vcpkg port declares NO default-features, so every architecture is opt-in. A plain capstone:x64-windows builds a library with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH. arm64 belongs here too: without it the released binary reads PE and x86-64 ELF and refuses every aarch64 image, which is a shipped tool quietly missing half of what the ELF engines do.
       - name: Set up vcpkg and dependencies
         run: |
           # Gate on the bootstrap product, not the directory: whatever the cache
@@ -55,7 +46,7 @@ jobs:
             ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
           }
           ./vcpkg/vcpkg.exe install `
-            capstone[x86,arm64]:x64-windows `
+            capstone[x86,arm,arm64]:x64-windows `
             keystone:x64-windows `
             lief:x64-windows `
             asmjit:x64-windows `

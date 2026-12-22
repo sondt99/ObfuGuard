@@ -1,8 +1,8 @@
 # ObfuGuard
 
-**Binary obfuscation tool** for research and software protection: Windows PE (x86-64) and 64-bit ELF (x86-64 and aarch64).
+**Binary obfuscation tool** for research and software protection: Windows PE (x86-64), 64-bit ELF (x86-64 and aarch64), and 32-bit ARM ELF (Android `armeabi-v7a`).
 
-ObfuGuard transforms compiled **64-bit** binaries at the machine-code level — Windows PE32+ on x86-64, and ELF64 on x86-64 and aarch64, executables and shared libraries alike. It increases reverse-engineering cost while aiming to preserve program behavior.
+ObfuGuard transforms compiled binaries at the machine-code level — Windows PE32+ on x86-64, ELF64 on x86-64 and aarch64, and ELF32 on ARM, executables and shared libraries alike. It increases reverse-engineering cost while aiming to preserve program behavior.
 
 What separates it from a plain code mover is that it refuses to produce a binary it cannot keep **exception-safe**. Relocating compiled code silently invalidates the x64 unwind data that `.pdata` describes; ObfuGuard classifies every function's `UNWIND_INFO` first, skips what cannot be honoured at a new address, and rebuilds the exception directory so each relocated body keeps its own `RUNTIME_FUNCTION`.
 
@@ -12,7 +12,7 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 |---|---|
 | **Version** | 4.2.0 |
 | **License** | MIT |
-| **Target** | Windows PE32+ (x86-64); ELF64 on x86-64 and aarch64, executables and `.so`. ELF32 (Android `armeabi-v7a`, 32-bit Linux) and statically linked ELF images are named and refused. |
+| **Target** | Windows PE32+ (x86-64); ELF64 on x86-64 and aarch64; ELF32 on ARM (Android `armeabi-v7a`), junk injection only. 32-bit x86 ELF and statically linked ELF images are named and refused. |
 | **Build** | Windows (MSVC v143 / VS 2022) **and Linux** (g++/clang + CMake). See [Installation](docs/installation.md). |
 | **Linux caveat** | PDB reading needs DbgHelp, so off Windows function bounds come from the exception directory instead and names are synthetic — which makes the name blacklist inert there. The four structural gates do not use names and are unaffected. |
 | **Author** | [sondt99](https://github.com/sondt99) |
@@ -24,9 +24,9 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 | Mode | What it does | Targets |
 |------|----------------|---------|
 | **Control Flow Flattening (CFF)** | Basic blocks → shuffled dispatcher state machine (flags preserved: the red zone on x86-64, `x16`/`x17` on aarch64) | PE x86-64 · ELF x86-64 · ELF aarch64 |
-| **Junk Code + Trampoline** | Relocate functions to new sections; trampoline + neutral junk at the original address | PE x86-64 · ELF x86-64 · ELF aarch64 |
+| **Junk Code + Trampoline** | Relocate functions to new sections; trampoline + neutral junk at the original address | PE x86-64 · ELF x86-64 · ELF aarch64 · ELF ARM 32-bit |
 
-There are four engines, one pair per format. The PE engines are x86-64 only; both ELF engines read x86-64 and aarch64.
+There are five engines. The PE engines are x86-64 only; both ELF engines read x86-64 and aarch64; the fifth reads 32-bit ARM and injects junk, which is the only transform that format has. Flattening has no 32-bit engine on either machine.
 
 Also included:
 
@@ -58,12 +58,12 @@ DbgHelp is the one genuinely Windows-only dependency, and `CMakeLists.txt` exclu
 
 ```powershell
 # Windows
-vcpkg install 'capstone[core,x86,arm64]:x64-windows' keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+vcpkg install 'capstone[core,x86,arm,arm64]:x64-windows' keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
 ```
 
 ```bash
 # Linux
-./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm64]' keystone lief asmjit zydis
+./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64]' keystone lief asmjit zydis
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
 cmake --build build -j"$(nproc)"
@@ -81,7 +81,7 @@ printf '2\n/path/to/target.exe\n1\n' | ./build/ObfuGuard   # junk / trampoline
 |---------|------|
 | Zydis | Disassembly (PE CFF) |
 | AsmJit | Code generation helpers (CFF) |
-| Capstone | Disassembly + reloc (PE junk, and all four ELF engines: x86-64 and aarch64) |
+| Capstone | Disassembly + reloc (PE junk, and all five ELF engines: x86-64, aarch64, and 32-bit ARM) |
 | Keystone | Assemble junk snippets |
 | LIEF | PE rewrite (junk) |
 | DbgHelp | PDB symbols (Windows SDK) |
@@ -272,14 +272,16 @@ ObfuGuard/
 │   ├── pe/                    # pe64 manual PE map + section create
 │   ├── elf/                   # the ELF half: elf_index, elf_writer, elf_unwind,
 │   │                          # elf_jumptable, elf_cff, elf_junk (x86-64),
-│   │                          # elf_arm64, elf_arm64_cff, elf_arm64_junk (aarch64)
+│   │                          # elf_arm64, elf_arm64_cff, elf_arm64_junk (aarch64),
+│   │                          # elf_arm_exidx, elf_arm32, elf_arm32_junk (ARM 32-bit)
 │   ├── pdbparser/             # DbgHelp PDB
 │   ├── obfuscatecff/          # CFF engine
 │   ├── cfflattening/          # Flattening algorithm
 │   ├── junkcode/              # TrampolineInjector + JunkCodeManager
 │   └── func2rva/              # Interactive RVA helpers
 ├── binary_test/               # 77 programs + auto_test / match_check,
-│                              # verify_pe / verify_elf and the ELF sweeps
+│                              # verify_pe / verify_elf / verify_arm32,
+│                              # the ELF sweeps and mobile_corpus
 ├── CMakeLists.txt             # the Linux build, and an alternative on Windows
 ├── benchmark/                 # Static / runtime / RE-time scripts
 ├── docs/                      # Full documentation

@@ -12,14 +12,9 @@ permissions:
   contents: read
 
 concurrency:
-  # The event is part of the group. With one group per ref, firing the manual
-  # run cancelled the push run for the same commit, and the commit was left
-  # showing two cancelled checks and four skipped ones -- a red tick for a
-  # tree where nothing was wrong.
+  # The event is part of the group. With one group per ref, firing the manual run cancelled the push run for the same commit, and the commit was left showing two cancelled checks and four skipped ones -- a red tick for a tree where nothing was wrong.
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  # Superseding matters on a pull request, where only the tip is interesting.
-  # A push to main is a commit someone may come back to; cancelling its run
-  # leaves that commit permanently marked as unverified.
+  # Superseding matters on a pull request, where only the tip is interesting. A push to main is a commit someone may come back to; cancelling its run leaves that commit permanently marked as unverified.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -41,37 +36,19 @@ jobs:
         run: python -m compileall -q binary_test benchmark
 
       - name: Self-test the benchmark corpus discovery
-        # benchlib decides what the benchmark suite measures. A wrong rule here
-        # does not raise -- it measures a smaller corpus, or none, and the CSV
-        # still looks like a result. That is exactly how all three scripts came
-        # to recognise only *.exe and report success on an empty ELF run.
-        # Verified by mutation: restoring the .exe filter, fixing the aarch64
-        # immediate, or letting an empty corpus through each makes this fail.
+        # benchlib decides what the benchmark suite measures. A wrong rule here does not raise -- it measures a smaller corpus, or none, and the CSV still looks like a result. That is exactly how all three scripts came to recognise only *.exe and report success on an empty ELF run. Verified by mutation: restoring the .exe filter, fixing the aarch64 immediate, or letting an empty corpus through each makes this fail.
         run: python benchmark/benchlib.py --self-test
 
       - name: The aarch64 survey must read aarch64 correctly
-        # survey_aarch64.py writes nothing and builds nothing: it counts what
-        # an aarch64 engine would face, so the decision to write one is made on
-        # numbers. Its one real failure mode is reading an operand wrongly,
-        # which yields a plausible wrong number instead of a crash -- tbz and
-        # tbnz carry a bit position before the label, and taking the first
-        # immediate overstated the work threefold until it was caught. This
-        # checks ten assembled instructions against known answers, and needs
-        # neither a build nor an aarch64 toolchain.
+        # survey_aarch64.py writes nothing and builds nothing: it counts what an aarch64 engine would face, so the decision to write one is made on numbers. Its one real failure mode is reading an operand wrongly, which yields a plausible wrong number instead of a crash -- tbz and tbnz carry a bit position before the label, and taking the first immediate overstated the work threefold until it was caught. This checks ten assembled instructions against known answers, and needs neither a build nor an aarch64 toolchain.
         run: python binary_test/survey_aarch64.py --self-test
 
       - name: Self-test the structural verifier
-        # verify_pe.py is the regression gate for the two failure modes that
-        # match_check.py cannot see. A gate that has quietly stopped detecting
-        # anything still reports a green build, so feed it synthetic PEs with
-        # known verdicts before trusting it below. `--help` only proved argparse
-        # worked. Verified by mutation: reverting the interior-zero-slot check
-        # makes this step fail.
+        # verify_pe.py is the regression gate for the two failure modes that match_check.py cannot see. A gate that has quietly stopped detecting anything still reports a green build, so feed it synthetic PEs with known verdicts before trusting it below. `--help` only proved argparse worked. Verified by mutation: reverting the interior-zero-slot check makes this step fail.
         run: python binary_test/selftest_verify_pe.py
 
       - name: Empty-suite gate must fail
-        # A suite that discovers no pairs must not go green having verified zero
-        # binaries; --allow-empty is the only way to opt out.
+        # A suite that discovers no pairs must not go green having verified zero binaries; --allow-empty is the only way to opt out.
         run: |
           mkdir -p "$RUNNER_TEMP/empty"
           cp binary_test/verify_pe.py "$RUNNER_TEMP/empty/"
@@ -83,11 +60,7 @@ jobs:
 
   portable-compile:
     name: Compile portable modules (Linux)
-    # A real compiler in ~20 seconds instead of ~13 minutes. Everything that does
-    # not need MSVC, DbgHelp or a vcpkg library builds here, so a type error in
-    # the PE writer or in common/ is caught before the Windows job even starts.
-    # It also keeps common/pe_format.h honest: its static_asserts on every PE
-    # structure size and offset only run when something compiles it.
+    # A real compiler in ~20 seconds instead of ~13 minutes. Everything that does not need MSVC, DbgHelp or a vcpkg library builds here, so a type error in the PE writer or in common/ is caught before the Windows job even starts. It also keeps common/pe_format.h honest: its static_asserts on every PE structure size and offset only run when something compiles it.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -116,19 +89,12 @@ jobs:
 
   linux-build:
     name: Build and run the full tool (Linux)
-    # Proves the claim that ObfuGuard runs on Linux, rather than asserting it.
-    # The target is still a Windows PE -- that is a file format, not a host --
-    # and the only Windows-only dependency is DbgHelp, which CMakeLists.txt
-    # excludes off Windows so discovery falls back to the exception directory.
+    # Proves the claim that ObfuGuard runs on Linux, rather than asserting it. The target is still a Windows PE -- that is a file format, not a host -- and the only Windows-only dependency is DbgHelp, which CMakeLists.txt excludes off Windows so discovery falls back to the exception directory.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # restore + save rather than actions/cache, because that only writes the
-      # cache when the whole job succeeds. Building LIEF takes about five
-      # minutes, and a job that fails at the compile step after it would throw
-      # that away and pay it again on the next push -- which is exactly what
-      # happened while this job was being brought up.
+      # restore + save rather than actions/cache, because that only writes the cache when the whole job succeeds. Building LIEF takes about five minutes, and a job that fails at the compile step after it would throw that away and pay it again on the next push -- which is exactly what happened while this job was being brought up.
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
         uses: actions/cache/restore@v4
@@ -145,7 +111,7 @@ jobs:
             ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
           fi
           ./vcpkg/vcpkg install --triplet x64-linux \
-            'capstone[core,x86,arm64]' keystone lief asmjit zydis
+            'capstone[core,x86,arm,arm64]' keystone lief asmjit zydis
         shell: bash
 
       - name: Save vcpkg binary cache
@@ -168,34 +134,15 @@ jobs:
         run: python3 binary_test/selftest_pe_reject.py ./build/ObfuGuard
 
       - name: Hostile paths, directories, stdin, limits and races
-        # Everything AROUND the input rather than inside it: a path with a
-        # space or a symlink loop, a read-only output directory, stdin that
-        # ends mid-prompt, a virtual-memory cap, eight instances at once.
-        # This step found three aborts the first time it ran -- a symlink
-        # loop, a path past PATH_MAX and a megabyte-long line all reached
-        # std::filesystem's throwing overloads with no catch above them.
-        # Linux-only by construction: mkfifo, chmod and ulimit have no
-        # equivalent in the Windows job.
+        # Everything AROUND the input rather than inside it: a path with a space or a symlink loop, a read-only output directory, stdin that ends mid-prompt, a virtual-memory cap, eight instances at once. This step found three aborts the first time it ran -- a symlink loop, a path past PATH_MAX and a megabyte-long line all reached std::filesystem's throwing overloads with no catch above them. Linux-only by construction: mkfifo, chmod and ulimit have no equivalent in the Windows job.
         run: python3 binary_test/stress_linux.py ./build/ObfuGuard
 
       - name: Boundary images both engines must handle or refuse
-        # Legal PE32+ images built to sit on limits the 63-program corpus never
-        # reaches: no functions, one, twenty thousand, a body too short for a
-        # five-byte trampoline, a megabyte-long one, a header with no room for
-        # another section header, and an image already at PE_MAX_SECTIONS. Each
-        # must be obfuscated soundly or refused cleanly -- never crashed on, and
-        # never shipped as output that fails the structural gate.
+        # Legal PE32+ images built to sit on limits the 63-program corpus never reaches: no functions, one, twenty thousand, a body too short for a five-byte trampoline, a megabyte-long one, a header with no room for another section header, and an image already at PE_MAX_SECTIONS. Each must be obfuscated soundly or refused cleanly -- never crashed on, and never shipped as output that fails the structural gate.
         run: python3 binary_test/stress_synthetic_pe.py ./build/ObfuGuard
 
       - name: A switch must still reach every case after its body moves
-        # A jump table is the one thing a verbatim relocation does not carry:
-        # its entries are deltas from the table, the table stays in read-only
-        # data, and so every case keeps naming bytes the trampoline has
-        # overwritten. The engine rebuilds the table beside the moved body.
-        # The failure hides well -- the binary loads, main runs, and only the
-        # cases nobody exercised jump into the fill -- so this builds switches
-        # whose every case IS exercised, at four optimisation shapes, and
-        # compares the whole output.
+        # A jump table is the one thing a verbatim relocation does not carry: its entries are deltas from the table, the table stays in read-only data, and so every case keeps naming bytes the trampoline has overwritten. The engine rebuilds the table beside the moved body. The failure hides well -- the binary loads, main runs, and only the cases nobody exercised jump into the fill -- so this builds switches whose every case IS exercised, at four optimisation shapes, and compares the whole output.
         run: |
           set -uo pipefail
           # verify_elf.py reads program headers and .eh_frame, which needs
@@ -206,24 +153,12 @@ jobs:
         shell: bash
 
       - name: A shared library must still load and answer the same
-        # A .so has no entry point, and the engines used to find .text by
-        # asking which section held one: with none, every function in every
-        # library was refused and not a single body had ever been moved in a
-        # .so. The appended segment was also aligned to 4 KB, which a 16 KB
-        # page device will not map -- an Android library built that way does
-        # not load at all. This builds libraries instead of programs, dlopens
-        # them, and calls every export over its whole input range.
+        # A .so has no entry point, and the engines used to find .text by asking which section held one: with none, every function in every library was refused and not a single body had ever been moved in a .so. The appended segment was also aligned to 4 KB, which a 16 KB page device will not map -- an Android library built that way does not load at all. This builds libraries instead of programs, dlopens them, and calls every export over its whole input range.
         run: python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard
         shell: bash
 
       - name: An aarch64 program and library must still do the same thing
-        # Both aarch64 engines, at four optimisation levels, plus the Android
-        # shape: a .so that is dlopened and called over its whole input range.
-        # A mis-encoded adrp yields a pointer into the wrong page rather than
-        # a crash, so this compares whole output under a real emulator rather
-        # than exit codes. It also holds two refusals that have no other home:
-        # a static program has no PT_GNU_EH_FRAME, so a rebuilt unwind table
-        # would be read by nothing and both engines have to say so.
+        # Both aarch64 engines, at four optimisation levels, plus the Android shape: a .so that is dlopened and called over its whole input range. A mis-encoded adrp yields a pointer into the wrong page rather than a crash, so this compares whole output under a real emulator rather than exit codes. It also holds two refusals that have no other home: a static program has no PT_GNU_EH_FRAME, so a rebuilt unwind table would be read by nothing and both engines have to say so.
         run: |
           set -uo pipefail
           sudo apt-get update -qq
@@ -232,26 +167,21 @@ jobs:
         shell: bash
 
       - name: Many shapes of aarch64 program must survive both engines
-        # The flattener emits instructions rather than only moving them, and
-        # a mis-encoded immediate decodes as a different address instead of
-        # failing to decode. One program at four optimisation levels does not
-        # reach enough shapes to find that; sixty generated ones do.
+        # The flattener emits instructions rather than only moving them, and a mis-encoded immediate decodes as a different address instead of failing to decode. One program at four optimisation levels does not reach enough shapes to find that; sixty generated ones do.
         run: python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
         shell: bash
 
+      - name: A 32-bit ARM image must go through the armeabi-v7a engine and verify
+        # The ARM32 engine was built against libraries downloaded from Maven Central, and CI cannot download them: that corpus is how you find out what the world ships, not how you guard a build. There is no arm-linux-gnueabihf-gcc here either, so this builds its own sample the way stress_synthetic_pe.py builds PE files, out of hand-encoded Thumb whose bytes are written out in the script. It is not a smoke test. The four functions in the image are chosen so the engine has to reach a different verdict on each, and the script asserts the verdicts rather than the exit code: the two clean ones must move, the one that branches through a register must be refused, the output must pass verify_arm32.py, and which bodies moved is read back out of the image rather than believed from the log.
+        run: python3 binary_test/selftest_arm32_synthetic.py ./build/ObfuGuard
+        shell: bash
+
       - name: OBFUGUARD_SEED must pin the output
-        # Both engines are random by design, so a failure seen once could not be
-        # reproduced and CI could not diff anything. Every run now prints the
-        # seed it used, and this proves the variable is not decorative: the same
-        # seed twice is byte-identical, two seeds differ, no seed stays random,
-        # and a seed that is not a number is reported rather than ignored.
+        # Both engines are random by design, so a failure seen once could not be reproduced and CI could not diff anything. Every run now prints the seed it used, and this proves the variable is not decorative: the same seed twice is byte-identical, two seeds differ, no seed stays random, and a seed that is not a number is reported rather than ignored.
         run: python3 binary_test/selftest_determinism.py ./build/ObfuGuard
 
       - name: Fingerprint a seeded run
-        # Whether a seed means the same thing on both hosts is a claim, and a
-        # claim about output is settled by hashing the output. Same committed
-        # PE, same seed, both engines. The fingerprint-match job below compares
-        # this against the Windows job's and fails when they disagree.
+        # Whether a seed means the same thing on both hosts is a claim, and a claim about output is settled by hashing the output. Same committed PE, same seed, both engines. The fingerprint-match job below compares this against the Windows job's and fails when they disagree.
         run: |
           set -uo pipefail
           mkdir -p /tmp/fp && cp binary_exeption/test_no_pdb.exe /tmp/fp/t.exe
@@ -272,27 +202,13 @@ jobs:
           retention-days: 3
 
       - name: Chained passes, where the input is the tool's own output
-        # The one input shape the tool is guaranteed to meet in the field and
-        # the corpus can never provide: seventy one-function sections, a
-        # rebuilt exception directory in .0Pdata, trampolines where entries
-        # were, and the section budget mostly spent. Two orders must work, two
-        # must be refused, and a third pass is always refused.
+        # The one input shape the tool is guaranteed to meet in the field and the corpus can never provide: seventy one-function sections, a rebuilt exception directory in .0Pdata, trampolines where entries were, and the section budget mostly spent. Two orders must work, two must be refused, and a third pass is always refused.
         run: python3 binary_test/stress_chained.py ./build/ObfuGuard
 
       - name: Many seeds, not only the one this run drew
-        # Every other gate judges one run of the obfuscator, and that run used
-        # one seed. Users who set nothing get a random 64-bit one, so "it works"
-        # is a claim about the seed space. A shuffle that is wrong one time in
-        # thirty passes thirty runs out of thirty-one and breaks the first
-        # binary a user tries.
+        # Every other gate judges one run of the obfuscator, and that run used one seed. Users who set nothing get a random 64-bit one, so "it works" is a claim about the seed space. A shuffle that is wrong one time in thirty passes thirty runs out of thirty-one and breaks the first binary a user tries.
         #
-        # --inputs, not --corpus: binary_test/ holds 180 .exe files on a
-        # developer's disk and NONE in a fresh checkout -- they are build
-        # output, not tracked. The first version of this step pointed at that
-        # directory, found nothing, and failed saying so. The one PE this
-        # repository actually ships is the input here, and it is swept deeply
-        # instead of widely. The corpus-wide sweep belongs to the Windows job,
-        # which builds the corpus in the same run.
+        # --inputs, not --corpus: binary_test/ holds 180 .exe files on a developer's disk and NONE in a fresh checkout -- they are build output, not tracked. The first version of this step pointed at that directory, found nothing, and failed saying so. The one PE this repository actually ships is the input here, and it is swept deeply instead of widely. The corpus-wide sweep belongs to the Windows job, which builds the corpus in the same run.
         run: |
           set -uo pipefail
           python3 -m pip install --quiet capstone
@@ -301,9 +217,7 @@ jobs:
         shell: bash
 
       - name: The escape hatch still works (OBFUGUARD_CFF_FRAME=0)
-        # Structural half of the same question. The frame-slot engine is the
-        # default, so the steps above already cover it; this covers the way
-        # back to the old one.
+        # Structural half of the same question. The frame-slot engine is the default, so the steps above already cover it; this covers the way back to the old one.
         env:
           OBFUGUARD_CFF_FRAME: "0"
         run: |
@@ -313,17 +227,11 @@ jobs:
         shell: bash
 
       - name: The games' terminal interface, through a real pty
-        # The games pick their mode from isatty(stdin), so every gate that
-        # redirects stdin takes the deterministic branch and play_terminal --
-        # raw mode, the ANSI frame writer, the input decoder, the restore on
-        # the way out -- is never executed at all. A pty is the only way in.
+        # The games pick their mode from isatty(stdin), so every gate that redirects stdin takes the deterministic branch and play_terminal -- raw mode, the ANSI frame writer, the input decoder, the restore on the way out -- is never executed at all. A pty is the only way in.
         run: python3 binary_test/selftest_terminal_games.py --build
 
       - name: Obfuscate a real PE from Linux
-        # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this
-        # exercises exactly the path Linux depends on: function bounds read from
-        # .pdata instead of DbgHelp. Then the same structural verifier the
-        # Windows job uses judges the result.
+        # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this exercises exactly the path Linux depends on: function bounds read from .pdata instead of DbgHelp. Then the same structural verifier the Windows job uses judges the result.
         run: |
           set -uo pipefail
           cp binary_exeption/test_no_pdb.exe /tmp/target.exe
@@ -356,11 +264,7 @@ jobs:
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
         with:
-          # Binary cache only. Caching vcpkg/installed also recreated the vcpkg/
-          # directory on restore, so the clone below was skipped and bootstrap was
-          # then invoked on a script that had never been checked out -- under
-          # $ErrorActionPreference='stop' every run after the first cache hit died
-          # there. The archives cache is what actually saves the time (LIEF).
+          # Binary cache only. Caching vcpkg/installed also recreated the vcpkg/ directory on restore, so the clone below was skipped and bootstrap was then invoked on a script that had never been checked out -- under $ErrorActionPreference='stop' every run after the first cache hit died there. The archives cache is what actually saves the time (LIEF).
           path: ~/AppData/Local/vcpkg/archives
           key: vcpkg-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: vcpkg-${{ runner.os }}-
@@ -378,16 +282,10 @@ jobs:
         shell: pwsh
 
       - name: Install dependencies
-        # LIEF dominates this step; the cache above is what keeps it tolerable.
-        # capstone[x86,arm64]: the vcpkg port declares NO default-features, so
-        # every architecture is opt-in. A plain capstone:x64-windows builds a
-        # library with cs_support(CS_ARCH_X86) false, and cs_open returns
-        # CS_ERR_ARCH -- which is exactly how junk mode failed. arm64 is there
-        # for the aarch64 engine, which fails the same way without it.
-        # keystone has no features at all.
+        # LIEF dominates this step; the cache above is what keeps it tolerable. capstone[x86,arm,arm64]: the vcpkg port declares NO default-features, so every architecture is opt-in. A plain capstone:x64-windows builds a library with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH -- which is exactly how junk mode failed. arm64 is there for the aarch64 engine, which fails the same way without it. keystone has no features at all.
         run: |
           ./vcpkg/vcpkg.exe install `
-            capstone[x86,arm64]:x64-windows `
+            capstone[x86,arm,arm64]:x64-windows `
             keystone:x64-windows `
             lief:x64-windows `
             asmjit:x64-windows `
@@ -405,31 +303,18 @@ jobs:
         shell: pwsh
 
       - name: Obfuscate the freshly built test programs
-        # auto_test.py is the corpus obfuscator. create_ObfuGuard_obfu.py, which
-        # used to be invoked here, obfuscates x64/Release/ObfuGuard.exe itself and
-        # never touches binary_test/ -- so both gates below ran against stale
-        # committed artifacts instead. --with-source restricts the run to the
-        # folders build_tests.ps1 can actually rebuild, so a gate can only ever
-        # judge output of this build. (.gitignore keeps built binaries out of
-        # the tree now, so there are no committed artifacts left to drift.)
+        # auto_test.py is the corpus obfuscator. create_ObfuGuard_obfu.py, which used to be invoked here, obfuscates x64/Release/ObfuGuard.exe itself and never touches binary_test/ -- so both gates below ran against stale committed artifacts instead. --with-source restricts the run to the folders build_tests.ps1 can actually rebuild, so a gate can only ever judge output of this build. (.gitignore keeps built binaries out of the tree now, so there are no committed artifacts left to drift.)
         working-directory: binary_test
         env:
           OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
         run: python auto_test.py --with-source
         shell: pwsh
-        # Keep going when one engine fails. The gates below are the only way to
-        # learn anything about the output that WAS produced, and a run that stops
-        # here throws that away -- when junk mode failed while CFF produced three
-        # valid binaries, neither gate ran and the whole 18-minute cycle taught us
-        # one line. The job still fails, at the end, via "Obfuscation result".
+        # Keep going when one engine fails. The gates below are the only way to learn anything about the output that WAS produced, and a run that stops here throws that away -- when junk mode failed while CFF produced three valid binaries, neither gate ran and the whole 18-minute cycle taught us one line. The job still fails, at the end, via "Obfuscation result".
         id: obfuscate
         continue-on-error: true
 
       - name: Behavioural check (exit code + stdout + stderr)
-        # NOT always(): that also fires when the job is being CANCELLED, and the
-        # gates then run against a tree where nothing was built, reporting
-        # "nothing was compared" as if it were a finding. Run when obfuscation
-        # actually ran, pass or fail.
+        # NOT always(): that also fires when the job is being CANCELLED, and the gates then run against a tree where nothing was built, reporting "nothing was compared" as if it were a finding. Run when obfuscation actually ran, pass or fail.
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         working-directory: binary_test
         run: python match_check.py --verbose --with-source
@@ -439,10 +324,7 @@ jobs:
         run: python binary_test/selftest_pe_reject.py x64/Release/ObfuGuard.exe
 
       - name: OBFUGUARD_SEED must pin the output
-        # The seed is only worth having if it means the same thing on both
-        # hosts, which is why Rng is std::mt19937 with its own bounded draw and
-        # Fisher-Yates: std::shuffle and std::uniform_int_distribution give
-        # different answers under MSVC than under libstdc++.
+        # The seed is only worth having if it means the same thing on both hosts, which is why Rng is std::mt19937 with its own bounded draw and Fisher-Yates: std::shuffle and std::uniform_int_distribution give different answers under MSVC than under libstdc++.
         run: python binary_test/selftest_determinism.py x64/Release/ObfuGuard.exe
 
       - name: Fingerprint a seeded run
@@ -466,12 +348,7 @@ jobs:
         shell: pwsh
 
       - name: Upload the built corpus
-        # The corpus is MSVC output that Linux cannot produce, so publishing it
-        # lets the same binaries CI judged be re-examined elsewhere. It is also
-        # the single most expensive thing this workflow does: ~500 MB a run,
-        # and 2.9 GB of it was sitting in storage -- which is what the bill on
-        # a PUBLIC repository is actually made of, since minutes on public
-        # repositories are free and storage is not.
+        # The corpus is MSVC output that Linux cannot produce, so publishing it lets the same binaries CI judged be re-examined elsewhere. It is also the single most expensive thing this workflow does: ~500 MB a run, and 2.9 GB of it was sitting in storage -- which is what the bill on a PUBLIC repository is actually made of, since minutes on public repositories are free and storage is not.
         #
         # Manual runs only, and gone in a day. Anyone who needs it asks for it.
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
@@ -485,8 +362,7 @@ jobs:
           retention-days: 1
 
       - name: Upload the Windows fingerprint and the bytes behind it
-        # The bytes, not just the hash: when the two hosts disagree the only
-        # useful next question is WHERE, and a hash cannot answer it.
+        # The bytes, not just the hash: when the two hosts disagree the only useful next question is WHERE, and a hash cannot answer it.
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
@@ -498,53 +374,24 @@ jobs:
           retention-days: 3
 
       - name: Chained passes, where the input is the tool's own output
-        # Here the corpus is built, so this covers three real binaries rather
-        # than the one PE the Linux job has to make do with.
+        # Here the corpus is built, so this covers three real binaries rather than the one PE the Linux job has to make do with.
         run: python binary_test/stress_chained.py x64/Release/ObfuGuard.exe
 
       - name: Boundary images both engines must handle or refuse
-        # Everything except a push to main. This answers a question about the
-        # ENGINE, not about one particular merge, and the pull request that
-        # changed it already answered it. "not a push" rather than "is a
-        # pull_request" so a manual workflow_dispatch runs the full suite too:
-        # the narrower form made a hand-triggered run quietly skip five steps,
-        # which is the opposite of what someone triggering one by hand wants.
-        # Every trigger runs this. It used to be skipped on a push, on the
-        # reasoning that it asks about the engine rather than about one merge
-        # -- true, and the cost of it was that a push's green tick and a manual
-        # run's green tick looked identical while covering different work.
-        # Minutes are free on a public repository; a check that means one thing
-        # is worth more than the 272 seconds the five skipped steps cost.
+        # Everything except a push to main. This answers a question about the ENGINE, not about one particular merge, and the pull request that changed it already answered it. "not a push" rather than "is a pull_request" so a manual workflow_dispatch runs the full suite too: the narrower form made a hand-triggered run quietly skip five steps, which is the opposite of what someone triggering one by hand wants. Every trigger runs this. It used to be skipped on a push, on the reasoning that it asks about the engine rather than about one merge -- true, and the cost of it was that a push's green tick and a manual run's green tick looked identical while covering different work. Minutes are free on a public repository; a check that means one thing is worth more than the 272 seconds the five skipped steps cost.
         if: ${{ !cancelled() }}
-        # The same synthetic images the Linux job builds. They are plain PE32+
-        # with no platform dependency, and the limits they sit on -- the section
-        # cap, the five-byte trampoline, header slack -- are in shared code, so
-        # the answer has to be the same on both hosts. Running it only on Linux
-        # would leave the MSVC build's version of those limits unmeasured.
+        # The same synthetic images the Linux job builds. They are plain PE32+ with no platform dependency, and the limits they sit on -- the section cap, the five-byte trampoline, header slack -- are in shared code, so the answer has to be the same on both hosts. Running it only on Linux would leave the MSVC build's version of those limits unmeasured.
         run: python binary_test/stress_synthetic_pe.py x64/Release/ObfuGuard.exe
 
       - name: Structural check (unwind data + branch targets)
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
-        # This is the gate for the two defects a stdout comparison cannot see:
-        # relocated code with no RUNTIME_FUNCTION entry, and branches into
-        # bytes the obfuscator overwrote. No --allow-empty: a suite that discovers
-        # nothing must fail rather than go green having verified zero binaries.
+        # This is the gate for the two defects a stdout comparison cannot see: relocated code with no RUNTIME_FUNCTION entry, and branches into bytes the obfuscator overwrote. No --allow-empty: a suite that discovers nothing must fail rather than go green having verified zero binaries.
         working-directory: binary_test
         run: python verify_pe.py --suite --with-source
         shell: pwsh
 
       - name: Many seeds, not only the one this run drew
-        # Everything except a push to main. This answers a question about the
-        # ENGINE, not about one particular merge, and the pull request that
-        # changed it already answered it. "not a push" rather than "is a
-        # pull_request" so a manual workflow_dispatch runs the full suite too:
-        # the narrower form made a hand-triggered run quietly skip five steps,
-        # which is the opposite of what someone triggering one by hand wants.
-        # Same argument as the Linux job's sweep, with the stronger oracle:
-        # here the binaries can actually run, so each seed's output is compared
-        # against the original's exit code, stdout and stderr as well as being
-        # structurally verified. --with-source keeps it to the folders
-        # build_tests.ps1 just rebuilt.
+        # Everything except a push to main. This answers a question about the ENGINE, not about one particular merge, and the pull request that changed it already answered it. "not a push" rather than "is a pull_request" so a manual workflow_dispatch runs the full suite too: the narrower form made a hand-triggered run quietly skip five steps, which is the opposite of what someone triggering one by hand wants. Same argument as the Linux job's sweep, with the stronger oracle: here the binaries can actually run, so each seed's output is compared against the original's exit code, stdout and stderr as well as being structurally verified. --with-source keeps it to the folders build_tests.ps1 just rebuilt.
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         run: >
           python binary_test/sweep_seeds.py
@@ -553,25 +400,10 @@ jobs:
         shell: pwsh
 
       - name: Both engines chained over the whole corpus
-        # Everything except a push to main. This answers a question about the
-        # ENGINE, not about one particular merge, and the pull request that
-        # changed it already answered it. "not a push" rather than "is a
-        # pull_request" so a manual workflow_dispatch runs the full suite too:
-        # the narrower form made a hand-triggered run quietly skip five steps,
-        # which is the opposite of what someone triggering one by hand wants.
-        # stress_chained.py answers this for ONE binary. Chaining is what people
-        # actually do, and the shapes that make it hard -- a jump table, a
-        # chained unwind range, a handler funclet, 900 tiny functions -- are
-        # spread across the corpus, not concentrated in that one. This is the
-        # job that has a corpus: it built it a few steps ago.
+        # Everything except a push to main. This answers a question about the ENGINE, not about one particular merge, and the pull request that changed it already answered it. "not a push" rather than "is a pull_request" so a manual workflow_dispatch runs the full suite too: the narrower form made a hand-triggered run quietly skip five steps, which is the opposite of what someone triggering one by hand wants. stress_chained.py answers this for ONE binary. Chaining is what people actually do, and the shapes that make it hard -- a jump table, a chained unwind range, a handler funclet, 900 tiny functions -- are spread across the corpus, not concentrated in that one. This is the job that has a corpus: it built it a few steps ago.
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         #
-        # A chosen subset, not the whole corpus. Chaining all 74 cost 142 s of a
-        # 450 s job -- a third of it -- to re-answer the same question 74 times.
-        # The shapes that make chaining hard are not spread evenly: they are a
-        # jump table, a chained unwind range, a handler funclet, 900 tiny
-        # functions, an ICF-folded tail, TLS, XMM spills, and a window
-        # procedure. These fourteen carry all of them.
+        # A chosen subset, not the whole corpus. Chaining all 74 cost 142 s of a 450 s job -- a third of it -- to re-answer the same question 74 times. The shapes that make chaining hard are not spread evenly: they are a jump table, a chained unwind range, a handler funclet, 900 tiny functions, an ICF-folded tail, TLS, XMM spills, and a window procedure. These fourteen carry all of them.
         run: >
           python binary_test/chain_corpus.py
           --tool x64\Release\ObfuGuard.exe
@@ -583,17 +415,7 @@ jobs:
         shell: pwsh
 
       - name: The escape hatch still works (OBFUGUARD_CFF_FRAME=0)
-        # Everything except a push to main. This answers a question about the
-        # ENGINE, not about one particular merge, and the pull request that
-        # changed it already answered it. "not a push" rather than "is a
-        # pull_request" so a manual workflow_dispatch runs the full suite too:
-        # the narrower form made a hand-triggered run quietly skip five steps,
-        # which is the opposite of what someone triggering one by hand wants.
-        # The frame-slot engine is the default now, so every other step in
-        # this job already exercises it. What no longer has coverage is the way
-        # back: OBFUGUARD_CFF_FRAME=0 restores the old engine, which flattens
-        # only functions with no frame to describe. Anyone who hits a problem
-        # in the field reaches for that first, so it has to work.
+        # Everything except a push to main. This answers a question about the ENGINE, not about one particular merge, and the pull request that changed it already answered it. "not a push" rather than "is a pull_request" so a manual workflow_dispatch runs the full suite too: the narrower form made a hand-triggered run quietly skip five steps, which is the opposite of what someone triggering one by hand wants. The frame-slot engine is the default now, so every other step in this job already exercises it. What no longer has coverage is the way back: OBFUGUARD_CFF_FRAME=0 restores the old engine, which flattens only functions with no frame to describe. Anyone who hits a problem in the field reaches for that first, so it has to work.
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         env:
           OBFUGUARD_CFF_FRAME: "0"
@@ -605,18 +427,7 @@ jobs:
         shell: pwsh
 
       - name: The games' windows must still draw
-        # Everything except a push to main. This answers a question about the
-        # ENGINE, not about one particular merge, and the pull request that
-        # changed it already answered it. "not a push" rather than "is a
-        # pull_request" so a manual workflow_dispatch runs the full suite too:
-        # the narrower form made a hand-triggered run quietly skip five steps,
-        # which is the opposite of what someone triggering one by hand wants.
-        # play_windowed() is the half of each game no redirected-stdin gate can
-        # reach: CreateWindowExW, a message loop, and StretchDIBits onto the
-        # window DC every frame. This opens the real window, posts keys at the
-        # real window procedure, and reads the pixels back off the window's own
-        # DC -- so an obfuscated binary that can no longer put a picture on
-        # screen fails here rather than passing everything.
+        # Everything except a push to main. This answers a question about the ENGINE, not about one particular merge, and the pull request that changed it already answered it. "not a push" rather than "is a pull_request" so a manual workflow_dispatch runs the full suite too: the narrower form made a hand-triggered run quietly skip five steps, which is the opposite of what someone triggering one by hand wants. play_windowed() is the half of each game no redirected-stdin gate can reach: CreateWindowExW, a message loop, and StretchDIBits onto the window DC every frame. This opens the real window, posts keys at the real window procedure, and reads the pixels back off the window's own DC -- so an obfuscated binary that can no longer put a picture on screen fails here rather than passing everything.
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         run: >
           powershell -ExecutionPolicy Bypass -File binary_test/window_check.ps1
@@ -642,11 +453,7 @@ jobs:
         shell: pwsh
 
       - name: Locate the fault when an obfuscated binary crashes
-        # Everything structural can pass on a binary that still dies: bodies
-        # byte-identical to their originals, every RIP-relative operand
-        # resolving to the same address, every branch target intact, every moved
-        # function carrying its RUNTIME_FUNCTION. At that point the only thing
-        # left to ask is where it faulted, so ask it.
+        # Everything structural can pass on a binary that still dies: bodies byte-identical to their originals, every RIP-relative operand resolving to the same address, every branch target intact, every moved function carrying its RUNTIME_FUNCTION. At that point the only thing left to ask is where it faulted, so ask it.
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         working-directory: binary_test
         run: |
@@ -686,9 +493,7 @@ jobs:
             binary_test/**/*.pdb
           retention-days: 2
 
-  # Opt-in: the .exe files committed to the repo were produced by an older
-  # build and are known to fail the structural checks. Kept behind a manual
-  # switch so it documents the gap without permanently reddening CI.
+  # Opt-in: the .exe files committed to the repo were produced by an older build and are known to fail the structural checks. Kept behind a manual switch so it documents the gap without permanently reddening CI.
   fingerprint-match:
     name: The same seed must give the same bytes on both hosts
     runs-on: ubuntu-latest
@@ -706,13 +511,7 @@ jobs:
           path: fp-windows
 
       - name: Compare
-        # OBFUGUARD_SEED is only worth having if a seed means the same thing
-        # everywhere. It did not, twice, for two unrelated reasons: cfflattening
-        # used std::default_random_engine, and functions were ordered by size
-        # with a std::sort that leaves equal elements wherever the
-        # implementation pleases. Both were invisible until the two hosts were
-        # made to hash the same thing, so the comparison is a gate rather than
-        # something read off two logs.
+        # OBFUGUARD_SEED is only worth having if a seed means the same thing everywhere. It did not, twice, for two unrelated reasons: cfflattening used std::default_random_engine, and functions were ordered by size with a std::sort that leaves equal elements wherever the implementation pleases. Both were invisible until the two hosts were made to hash the same thing, so the comparison is a gate rather than something read off two logs.
         run: |
           set -euo pipefail
           echo "--- linux ---";   cat fp-linux/fingerprint.txt

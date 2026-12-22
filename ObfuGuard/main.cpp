@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <cstdint>
+#include <cstdlib>
 #include <system_error>
 
 #include <cstring>
@@ -21,6 +22,7 @@
 #include "pdbparser/pdbparser.h"
 #include "obfuscatecff/obfuscatecff.h"
 #include "elf/elf_arm64_cff.h"
+#include "elf/elf_arm32_junk.h"
 #include "elf/elf_arm64_junk.h"
 #include "elf/elf_index.h"
 #include "elf/elf_junk.h"
@@ -196,10 +198,10 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
 [[nodiscard]] bool refuse_elf32(const std::string& path) {
     if (ObfuGuard::sniff_elf(path) != ObfuGuard::ElfKind::Elf32) return false;
     std::cerr << "This is a 32-bit ELF image, not a PE.\n"
-                 "  Both ELF engines read x86-64 and aarch64, and both are 64-bit, "
-                 "so nothing here can take it.\n"
-                 "  Android armeabi-v7a and x86 libraries, and 32-bit Linux binaries, "
-                 "all land here.\n";
+                 "  Junk injection reads 32-bit ARM, so armeabi-v7a goes through it; "
+                 "nothing here reads 32-bit x86.\n"
+                 "  Control flow flattening has no 32-bit engine at all, on either "
+                 "machine.\n";
     return true;
 }
 
@@ -289,6 +291,48 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
                   << r.rejected_size << " too small or overlapping.\n";
     }
     return announce_written(path, out) ? 0 : 1;
+}
+
+[[nodiscard]] int run_arm32_junk(const std::string& path) {
+    const std::string out = build_output_path(path, "_junk");
+    ObfuGuard::ElfArm32JunkOptions opts;
+    // A cap on how many bodies may move, so an image that misbehaves can be bisected down to the one body that breaks it. OBFUGUARD_SEED pins which bodies are chosen; this pins how many, and the two together make a failing run reducible instead of only reproducible.
+    if (const char* cap = std::getenv("OBFUGUARD_ARM32_MAX_MOVES")) {
+        char* stop = nullptr;
+        const unsigned long n = std::strtoul(cap, &stop, 10);
+        if (stop && *stop == '\0') opts.max_functions = static_cast<std::size_t>(n);
+    }
+    const ObfuGuard::ElfArm32JunkReport r =
+        ObfuGuard::elf_arm32_inject_junk(path, out, opts);
+
+    const std::size_t refused = r.rejected_personality + r.rejected_mode + r.rejected_size +
+                                r.rejected_not_code + r.rejected_inner +
+                                r.rejected_interior_entry + r.rejected_undecodable +
+                                r.rejected_indirect + r.rejected_pcrel + r.rejected_branch_out +
+                                r.rejected_alignment;
+    // The breakdown comes first, before the error is handled, because the run that most needs it is the one that failed. "No body was eligible" on its own says nothing a person can act on; the same run saying every body was refused for one reason says what the image is.
+    if (refused) {
+        std::cout << "Left alone (" << refused << "): "
+                  << r.rejected_personality << " with a personality routine, "
+                  << r.rejected_mode << " whose instruction set could not be established, "
+                  << r.rejected_pcrel << " naming bytes outside their own body, "
+                  << r.rejected_indirect << " with an indirect branch or a label table, "
+                  << r.rejected_undecodable << " whose decode did not hold up, "
+                  << r.rejected_branch_out << " that branch outside their own body, "
+                  << r.rejected_not_code << " outside the program's own code section, "
+                  << r.rejected_interior_entry << " entered below the top, "
+                  << r.rejected_inner << " holding another described range, "
+                  << r.rejected_alignment << " not four-byte aligned, "
+                  << r.rejected_size << " too small.\n";
+    }
+    if (!r.error.empty()) {
+        std::cerr << "armeabi-v7a junk injection failed: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << "Relocated " << r.moved << " of " << r.eligible << " eligible body/bodies ("
+              << r.thumb_moved << " Thumb, " << r.arm_moved << " ARM).\n";
+    if (!announce_written(path, out)) return 1;
+    return r.moved ? 0 : 1;
 }
 
 [[nodiscard]] int run_elf_junk(const std::string& path) {
@@ -507,7 +551,11 @@ int mode_trampoline_junkcode() {
                 return run_arm64_junk(probe);
             return run_elf_junk(probe);
         }
-        if (refuse_elf32(probe)) return 1;
+        if (ObfuGuard::sniff_elf(probe) == ObfuGuard::ElfKind::Elf32) {
+            if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_ARM)
+                return run_arm32_junk(probe);
+            if (refuse_elf32(probe)) return 1;
+        }
         input_pe_path = probe;
         if (!detect_pe_architecture(input_pe_path, is_64_bit)) {
             std::cerr << "Failed to determine PE architecture for " << input_pe_path << ".\n";

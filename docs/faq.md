@@ -47,7 +47,21 @@ The dispatcher and encoding assume x64 conventions (`rax`, RIP-relative patterns
 
 ### Why was 32-bit junk rejected?
 
-Function discovery and `pe64` require PE32+. The CLI used to print “32-bit detected” and then fail inside discovery. Junk mode now **fails early** with a clear message. Full PE32 support needs a dedicated loader.
+That answer depends on which 32-bit image you mean.
+
+A 32-bit **PE** is still refused. Function discovery and `pe64` require PE32+. The CLI used to print “32-bit detected” and then fail inside discovery; junk mode now fails early with a clear message. Full PE32 support needs a dedicated loader.
+
+A 32-bit **ARM ELF** -- an Android `armeabi-v7a` library -- is not refused any more. Junk injection reads it, through `.ARM.exidx` rather than `.eh_frame`, because a shipping 32-bit ARM library does not have an `.eh_frame` worth reading: across 39 of them pulled from Maven Central, only two had a `PT_GNU_EH_FRAME` segment at all. See [junk-code-injection.md](junk-code-injection.md) for what the engine does and what it refuses.
+
+A 32-bit **x86 ELF** is still refused by name. Nothing here reads it.
+
+### Why can't armeabi-v7a be flattened?
+
+Flattening has no 32-bit engine on either machine, ARM or x86. The 32-bit ARM work so far is junk injection only. Flattening emits new instructions rather than moving existing ones, and on a machine whose constants live in literal pools inside the functions being rewritten, that is a larger problem than relocating a body intact.
+
+### Why does the tool leave so many armeabi-v7a functions alone?
+
+The commonest reason, by a distance, is that it could not establish whether a function is ARM or Thumb. Nothing in a stripped library states this outright: the `$a`/`$t` mapping symbols live in `.symtab`, which is stripped in 30 of 32 shipping libraries, and the low bit of a `.dynsym` FUNC value covers only exported symbols -- 20.7% of index entries across the corpus. For the rest the engine decodes the body both ways and accepts the answer only when exactly one decode consumes the whole body. When both work, it leaves the function alone rather than guess, because guessing wrong here reinterprets the entire function rather than corrupting one pointer.
 
 ### Why are some functions not flattened?
 
@@ -98,7 +112,7 @@ A filter treated **any** underscore as dangerous. That is fixed: only **leading*
 cd path\to\vcpkg
 .\bootstrap-vcpkg.bat
 .\vcpkg integrate install
-.\vcpkg install "capstone[core,x86,arm64]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+.\vcpkg install "capstone[core,x86,arm,arm64]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
 ```
 
 ### Missing headers / link errors

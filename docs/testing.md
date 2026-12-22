@@ -42,7 +42,9 @@ binary_test/
 ├── sweep_seeds.py              # every gate again, under many different seeds
 ├── chain_corpus.py             # both engines chained over the whole corpus
 ├── selftest_terminal_games.py  # the games' terminal interface, through a pty
-├── verify_elf.py               # structural verifier, ELF
+├── verify_elf.py               # structural verifier, ELF (x86-64, aarch64)
+├── verify_arm32.py             # structural verifier, 32-bit ARM (.ARM.exidx)
+├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
 ├── selftest_elf_jumptable.py   # a switch must still reach every one of its cases
 ├── selftest_elf_shared.py      # a .so must still dlopen and answer the same
 ├── selftest_elf_aarch64.py     # both engines on aarch64, and the refusals
@@ -262,6 +264,8 @@ Each stage is judged against the file it was *given*, not against the original: 
 ### `selftest_determinism.py`
 
 Both engines are random by design, so two runs over one input give two different binaries. `OBFUGUARD_SEED` pins the stream, and every run prints the seed it used so a failure can be replayed from its own log.
+
+`OBFUGUARD_ARM32_MAX_MOVES` caps how many bodies the 32-bit ARM engine may move. Replaying a failure is not the same as reducing one: the seed makes a bad image reproducible, and the cap makes it bisectable. The branch bug above was found by halving this until the output stopped crashing -- works at 3, crashes at 4 -- which named one body out of twenty-eight in six runs.
 
 Four properties, because three of them can hold while the feature is useless:
 
@@ -587,3 +591,47 @@ The two fast Linux jobs exist because a 15-minute feedback loop is the wrong too
 In the `build` job the obfuscation step is `continue-on-error` with a final "Obfuscation result" step that fails the job. That is deliberate: when one engine fails, the gates still run against whatever the other produced, so a red run still reports something about the output instead of stopping at the first error.
 
 Only folders holding `<name>/<name>.cpp` take part (`--with-source`), so a gate can only ever judge output of that same build, never the committed artifacts.
+
+## Verifying 32-bit ARM output
+
+`verify_elf.py` cannot judge an `armeabi-v7a` library, and the reason is the reason the ARM32 engine exists at all: it looks for `.eh_frame`, and a shipping 32-bit ARM library does not have one. Handed one anyway it would find no unwind information, recover no moved bodies, and report success having checked nothing.
+
+`binary_test/verify_arm32.py` restates the same checks against `.ARM.exidx`:
+
+```bash
+python3 binary_test/verify_arm32.py original obfuscated
+```
+
+It reads the obfuscated image's `PT_ARM_EXIDX`, pairs each trampoline with the body it points to, and then checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before the move, that every moved body has an index entry at its new address, that the rebuilt table is sorted, that every prel31 offset resolves where it should when recomputed from the table's own position, that `PT_ARM_EXIDX` covers the table exactly, that each vacated entry is now `EXIDX_CANTUNWIND`, that each trampoline decodes to a load of the right destination with the interworking bit set when and only when the body is Thumb, and that no relocation writes a pointer into a body that moved.
+
+`mobile_corpus.py` picks the verifier by machine, so a mixed download is checked correctly without being told which library is which.
+
+### What it was measured against
+
+A verifier that cannot fail is worth nothing, so four plausible engine bugs were injected one at a time into a correct output and the verifier run on each: an unsorted table, a `PT_ARM_EXIDX` left pointing at the original index, a trampoline with its Thumb bit cleared, and one flipped byte in a moved body. All four were caught, each by the check written for it.
+
+The second of those was not hypothetical. It was a real bug, found by this verifier on the engine's first run: `ElfWriter::file_offset_of` bounds its answer by the size of the file as it was read, so every address in the appended region returned false, the retarget loop broke, and `PT_ARM_EXIDX` went on naming the old table. The engine reported 39 relocated bodies and wrote an image whose index described none of them. The lookup goes through the section list now, and the writer fails loudly rather than breaking out of the loop.
+
+## Running 32-bit ARM output, not only reading it
+
+Every check above is structural. Structure is not behaviour, and on this engine the gap between them was a segfault.
+
+With all the structural checks passing and the whole `armeabi-v7a` corpus verified, an `armhf` build of busybox was obfuscated and run under `qemu-arm`. It printed `hello` and then crashed on everything else: `sha256sum`, `sort`, `awk`, `gzip`, all of it, signal 11. The verifier had said every check passed, and it was right about everything it checked.
+
+Bisecting with `OBFUGUARD_ARM32_MAX_MOVES` narrowed it to the fourth body moved, 28 bytes at `0x17f24`, whose second instruction is `bl #0x9e510`. A `BL` immediate is relative to PC. The engine had checked that the new address could still reach the old target -- and then copied the bytes unchanged, so the branch kept its old displacement and called something about 790 KB from the function it meant. That check establishes the branch *could* be re-encoded and does not re-encode it.
+
+Branches out of a moved body are now assembled again for the new address and verified instruction by instruction. The verifier gained the check that would have caught it: every direct branch in a moved body has to point where the same branch pointed before. Reverting one branch to a stale target in a working output is caught with `the branch at offset 18 ... went to 0x12560 and now goes to 0x13560, 4096 bytes from where it should`.
+
+### What the behavioural test covers
+
+Seventeen workloads through both copies of busybox under `qemu-arm` -- hashing, sorting, `awk`, `sed`, `gzip`, `tar`, `dd`, shell arithmetic -- comparing stdout, stderr and exit status. All seventeen are identical, where before the fix sixteen of them were signal 11.
+
+That the program survives is not by itself proof that the moved code ran. Tracing the `sha256sum` run with `qemu-arm -d in_asm` and filtering for addresses in the appended region shows execution entering it at ten distinct addresses across four of the relocated bodies -- `0x160050` among them, which is the body at `0x17f24` whose branch caused the crash.
+
+### Why this is not a CI gate
+
+It needs an `armhf` binary and there is no cross-compiler on the development host, so the sample is downloaded from Ubuntu ports and pinned by sha256. CI has no network for it. `selftest_arm32_synthetic.py` is the gate instead: it builds its own ARM32 image out of hand-encoded Thumb and needs nothing from outside. It is a narrower test, and it is the one that can run on every push.
+
+### A limit worth naming
+
+A C program compiled without exceptions has almost no `.ARM.exidx`. The `armhf` build of `gzip` has exactly one entry, so the engine refuses it and says so. This is not a defect in the engine; it is what the format records. Android native libraries are overwhelmingly C++, which is why the same measurement over 39 shipping `armeabi-v7a` libraries finds 419,317 entries.

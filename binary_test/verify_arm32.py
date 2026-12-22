@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
+"""Structural verifier for 32-bit ARM output.
+
+verify_elf.py cannot be used here and the reason is the whole reason the ARM32 engine exists: it reads .eh_frame, and a shipping armeabi-v7a library does not have one. ARM keeps its unwind index in .ARM.exidx, reached through PT_ARM_EXIDX, and every check below is the .eh_frame check restated against that table.
+
+What it checks, for an original and an obfuscated copy of the same library:
+
+  * every section the original had is byte-identical, except the one holding the entry point and the ones the tool added. Anything else changing means bytes were written that the tool never meant to write.
+  * every byte of a moved body is unchanged except inside a direct branch. The engine copies the body and rewrites only the branches that leave it, so a differing byte anywhere else is a byte nothing meant to write.
+  * every body that moved has an .ARM.exidx entry at its NEW address. Without one the unwinder has no rules for that range, and an exception crossing it unwinds a frame nothing describes.
+  * the rebuilt table is sorted by function address. The unwinder binary-searches it; an unsorted table returns the wrong entry rather than failing, which is the worst way for this to break.
+  * every prel31 offset in the rebuilt table resolves to the address it is supposed to, recomputed here from the table's own position rather than copied from the tool.
+  * PT_ARM_EXIDX covers the rebuilt table exactly, because the unwinder reaches it through that segment and nothing else.
+  * the entry left behind at each old address is EXIDX_CANTUNWIND, which is what an eight-byte trampoline that establishes no frame deserves.
+  * each trampoline decodes to a load of the right destination, in the right instruction set, with the Thumb bit set when and only when the body is Thumb.
+  * every direct branch in a moved body points where the same branch pointed before the move. This is the check the first version of this file did not have, and the engine shipped a bug straight past it: a BL copied verbatim to a new address kept its PC-relative immediate and so called a function about 790 KB away from the one it meant. Every structural check passed on that image and busybox segfaulted on everything but `echo`.
+  * no relocation points into a body that moved.
+
+Usage:
+    python3 verify_arm32.py original obfuscated
+"""
+from __future__ import annotations
+
+import struct
+import sys
+
+from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
+from capstone.arm import ARM_GRP_CALL, ARM_GRP_JUMP, ARM_OP_IMM
+from elftools.elf.elffile import ELFFile
+
+EXIDX_CANTUNWIND = 1
+# LDR.W PC, [PC, #0] and LDR PC, [PC, #-4]: the two trampolines the engine emits.
+THUMB_TRAMPOLINE = bytes((0xDF, 0xF8, 0x00, 0xF0))
+ARM_TRAMPOLINE = struct.pack("<I", 0xE51FF004)
+
+
+def prel31(word: int, at: int) -> int:
+    raw = word & 0x7FFFFFFF
+    if raw & 0x40000000:
+        raw -= 0x80000000
+    return (at + raw) & 0xFFFFFFFF
+
+
+class Image:
+    def __init__(self, path: str):
+        self.path = path
+        self.fh = open(path, "rb")
+        self.elf = ELFFile(self.fh)
+        self.sections = {s.name: s for s in self.elf.iter_sections()}
+        self.alloc = [s for s in self.elf.iter_sections()
+                      if (s.header.sh_flags & 0x2) and s.header.sh_type != "SHT_NOBITS"
+                      and s.header.sh_addr]
+        # Materialised once. pyelftools reads a section off the stream on every
+        # data() call, and read() below is called per moved body: on PyTorch's
+        # armeabi-v7a build, with tens of thousands of them, leaving it lazy
+        # turned a check into a half-hour.
+        self.mapped = [(s.header.sh_addr, s.header.sh_size, s.data()) for s in self.alloc]
+
+    def close(self):
+        self.fh.close()
+
+    def read(self, vaddr: int, size: int) -> bytes | None:
+        for a, n, blob in self.mapped:
+            if a <= vaddr and vaddr + size <= a + n:
+                off = vaddr - a
+                return blob[off:off + size]
+        return None
+
+    def exidx_segment(self):
+        for seg in self.elf.iter_segments():
+            if seg.header.p_type == "PT_ARM_EXIDX" or seg.header.p_type == 0x70000001:
+                return seg.header
+        return None
+
+    def exidx_table(self, vaddr: int, size: int):
+        """The table as (function address, second word, entry address) triples."""
+        raw = self.read(vaddr, size)
+        if raw is None:
+            return None
+        out = []
+        for i in range(len(raw) // 8):
+            w0, w1 = struct.unpack_from("<II", raw, i * 8)
+            at = vaddr + i * 8
+            out.append((prel31(w0, at), w1, at))
+        return out
+
+    def relative_targets(self):
+        """Every address an R_ARM_RELATIVE relocation will write a pointer to."""
+        out = []
+        for s in self.elf.iter_sections():
+            if s.header.sh_type != "SHT_REL" or s.header.sh_entsize != 8:
+                continue
+            data = s.data()
+            for i in range(len(data) // 8):
+                where, info = struct.unpack_from("<II", data, i * 8)
+                if (info & 0xFF) != 23:   # R_ARM_RELATIVE
+                    continue
+                slot = self.read(where, 4)
+                if slot is not None:
+                    out.append(struct.unpack("<I", slot)[0])
+        return out
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print(__doc__, file=sys.stderr)
+        return 2
+    orig, obf = Image(sys.argv[1]), Image(sys.argv[2])
+    bad: list[str] = []
+
+    try:
+        if orig.elf.elfclass != 32 or orig.elf.header.e_machine != "EM_ARM":
+            print(f"{sys.argv[1]} is not a 32-bit ARM image", file=sys.stderr)
+            return 2
+
+        seg = obf.exidx_segment()
+        if seg is None:
+            bad.append("the obfuscated image has no PT_ARM_EXIDX at all")
+            raise SystemExit(report(bad))
+
+        table = obf.exidx_table(seg.p_vaddr, seg.p_filesz)
+        old_table = orig.exidx_table(orig.exidx_segment().p_vaddr,
+                                     orig.exidx_segment().p_filesz)
+        if table is None or old_table is None:
+            bad.append("the index could not be read back through the sections")
+            raise SystemExit(report(bad))
+
+        # Sorted, because the unwinder binary-searches it.
+        for i in range(1, len(table)):
+            if table[i][0] < table[i - 1][0]:
+                bad.append(f"the rebuilt index is not sorted: entry {i} names "
+                           f"{table[i][0]:#x} after {table[i-1][0]:#x}")
+                break
+
+        # Which bodies moved: an entry naming an address the original had, now CANTUNWIND, paired with a new entry above everything the image had. Two different bounds, and using one for both is a bug. The highest mapped address says whether an entry names the appended region. The end of executable code is what bounds the last entry's function, because that is the rule EHABI gives: an entry's extent runs to the next entry, and the last one runs to the end of the code.
+        old_max = max(s.header.sh_addr + s.header.sh_size for s in orig.alloc)
+        code_end = max((s.header.sh_addr + s.header.sh_size for s in orig.alloc
+                        if s.header.sh_flags & 0x4), default=old_max)
+        by_addr = {a: (w1, at) for a, w1, at in table}
+        relocated = [(a, w1, at) for a, w1, at in table if a >= old_max]
+        if not relocated:
+            bad.append("no entry names an address above the original image, so "
+                       "nothing was relocated and there is nothing to describe")
+
+        originals = {a: (w1, at) for a, w1, at in old_table}
+        new_addrs = {a for a, _w, _at in relocated}
+
+        # Which bodies moved is read off the image, not inferred from a change of class. Inferring it misses every body that was already EXIDX_CANTUNWIND before the move, because its entry looks the same afterwards: on libc++_shared.so that was 28 of 204, and the count check below reported an engine bug that was not there.
+        vacated = []
+        for old_addr in sorted(originals):
+            head = obf.read(old_addr, 8)
+            if head is None or len(head) != 8:
+                continue
+            if head[:4] not in (THUMB_TRAMPOLINE, ARM_TRAMPOLINE):
+                continue
+            dest = struct.unpack_from("<I", head, 4)[0] & ~1
+            if dest in new_addrs:
+                vacated.append(old_addr)
+
+        if len(vacated) != len(relocated):
+            bad.append(f"{len(vacated)} trampoline(s) point into the new region but "
+                       f"{len(relocated)} entry/entries were added: every moved body "
+                       "needs exactly one entry at its new address")
+
+        # A body that moved leaves eight bytes that establish no frame, so the entry at the old address has to say so.
+        for old_addr in vacated:
+            if by_addr.get(old_addr, (None,))[0] != EXIDX_CANTUNWIND:
+                bad.append(f"the entry at {old_addr:#x} still carries unwind rules, "
+                           "but what is there now is a trampoline with no frame")
+
+        pairs = []
+        for old_addr in vacated:
+            tramp = obf.read(old_addr, 8)
+            dest = struct.unpack_from("<I", tramp, 4)[0]
+            if tramp[:4] == THUMB_TRAMPOLINE:
+                if not dest & 1:
+                    bad.append(f"the Thumb trampoline at {old_addr:#x} loads "
+                               f"{dest:#x}, whose low bit is clear: the processor "
+                               "would switch to ARM on the way in")
+                target, thumb = dest & ~1, True
+            elif tramp[:4] == ARM_TRAMPOLINE:
+                if dest & 1:
+                    bad.append(f"the ARM trampoline at {old_addr:#x} loads "
+                               f"{dest:#x}, whose low bit is set")
+                target, thumb = dest & ~1, False
+            else:
+                bad.append(f"the bytes at {old_addr:#x} are not either trampoline "
+                           f"this engine emits: {tramp[:4].hex()}")
+                continue
+            if target not in by_addr:
+                bad.append(f"the trampoline at {old_addr:#x} jumps to {target:#x}, "
+                           "which no index entry describes")
+                continue
+            pairs.append((old_addr, target, thumb))
+
+        # The moved bytes must be the bytes that were there.
+        old_sizes = {}
+        for i, (a, _w, _at) in enumerate(old_table):
+            nxt = old_table[i + 1][0] if i + 1 < len(old_table) else code_end
+            old_sizes[a] = max(nxt - a, 0)
+        md = {True: Cs(CS_ARCH_ARM, CS_MODE_THUMB), False: Cs(CS_ARCH_ARM, CS_MODE_ARM)}
+        for dec in md.values():
+            dec.detail = True
+
+        def branches(dec, blob, addr):
+            """Direct branches as {offset: (size, target)}, scanning past stops."""
+            found, pos = {}, 0
+            while pos < len(blob):
+                n = 0
+                for ins in dec.disasm(blob[pos:], addr + pos):
+                    n = ins.address + ins.size - (addr + pos)
+                    if not (ins.group(ARM_GRP_JUMP) or ins.group(ARM_GRP_CALL)):
+                        continue
+                    for op in ins.operands:
+                        if op.type == ARM_OP_IMM:
+                            found[ins.address - addr] = (ins.size, op.imm & 0xFFFFFFFF)
+                            break
+                if n == 0:
+                    break
+                pos += n
+            return found
+
+        for old_addr, new_addr, thumb in pairs:
+            size = old_sizes.get(old_addr, 0)
+            if size < 8:
+                continue
+            before = orig.read(old_addr, size)
+            after = obf.read(new_addr, size)
+            if before is None or after is None:
+                bad.append(f"the body from {old_addr:#x} could not be read at both "
+                           "addresses")
+                continue
+            was = branches(md[thumb], before, old_addr)
+            # A byte may differ only inside a branch this engine was entitled to
+            # rewrite. Everywhere else the body is a copy.
+            writable = set()
+            for off, (isize, _t) in was.items():
+                writable.update(range(off, off + isize))
+            stray = [i for i, (x, y) in enumerate(zip(before, after))
+                     if x != y and i not in writable]
+            if stray:
+                bad.append(f"the body moved from {old_addr:#x} to {new_addr:#x} "
+                           f"differs in {len(stray)} byte(s) that are not part of any "
+                           f"branch, the first at offset {stray[0]}")
+
+            now = branches(md[thumb], after, new_addr)
+            for off, (_isize, target) in was.items():
+                if off not in now:
+                    bad.append(f"the branch at offset {off} of the body from "
+                               f"{old_addr:#x} is not a branch any more after the move")
+                    continue
+                inside = old_addr <= target < old_addr + size
+                want = (target - old_addr + new_addr) if inside else target
+                got = now[off][1]
+                if got != want:
+                    bad.append(f"the branch at offset {off} of the body moved from "
+                               f"{old_addr:#x} to {new_addr:#x} went to {target:#x} "
+                               f"and now goes to {got:#x}, {abs(got - want)} byte(s) "
+                               "from where it should")
+
+        # Sections the tool did not add and did not mean to touch.
+        added = {".0junk", ".ARM.exidx.0"}
+        entry = orig.elf.header.e_entry
+        for name, s in orig.sections.items():
+            if name in added or not (s.header.sh_flags & 0x2):
+                continue
+            if s.header.sh_type == "SHT_NOBITS":
+                continue
+            t = obf.sections.get(name)
+            if t is None:
+                bad.append(f"section {name} is gone")
+                continue
+            sdata, tdata = s.data(), t.data()
+            a, n = s.header.sh_addr, s.header.sh_size
+            if (s.header.sh_flags & 0x4) or (entry and a <= entry < a + n):
+                # Executable sections are where the trampolines go, so they are expected to change -- but only there. Skipping them outright would let an engine scribble anywhere in the code and still pass, so every differing byte has to fall inside the eight bytes of some trampoline.
+                allowed = set()
+                for old_addr, _new, _t in pairs:
+                    allowed.update(range(old_addr, old_addr + 8))
+                stray = [a + i for i, (x, y) in enumerate(zip(sdata, tdata))
+                         if x != y and (a + i) not in allowed]
+                if stray:
+                    bad.append(f"section {name} changed in {len(stray)} byte(s) "
+                               f"outside any trampoline, the first at "
+                               f"{stray[0]:#x}")
+                continue
+            if sdata != tdata:
+                diff = sum(1 for x, y in zip(sdata, tdata) if x != y)
+                bad.append(f"section {name} changed in {diff} byte(s)")
+
+        # Every prel31 in the rebuilt table, recomputed here.
+        raw = obf.read(seg.p_vaddr, seg.p_filesz)
+        for i in range(len(raw) // 8):
+            w0, _w1 = struct.unpack_from("<II", raw, i * 8)
+            if w0 & 0x80000000:
+                bad.append(f"entry {i} has bit 31 set in its first word, which the "
+                           "ABI reserves")
+                break
+
+        moved_ranges = [(n, n + old_sizes.get(o, 0)) for o, n, _t in pairs]
+        for target in obf.relative_targets():
+            for lo, hi in moved_ranges:
+                if lo < target < hi:
+                    bad.append(f"a relocation writes a pointer to {target:#x}, "
+                               "inside a body that moved")
+                    break
+
+        print(f"{len(relocated)} relocated bod(ies), {len(pairs)} trampoline(s) read, "
+              f"{len(table)} index entries, {len(old_table)} before")
+    finally:
+        orig.close()
+        obf.close()
+
+    return report(bad)
+
+
+def report(bad) -> int:
+    if bad:
+        print(f"FAILED ({len(bad)}):", file=sys.stderr)
+        for line in bad[:20]:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+    print("every check passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

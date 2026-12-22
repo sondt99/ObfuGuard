@@ -71,10 +71,61 @@ ARTIFACTS = (
     ("org.xerial", "sqlite-jdbc", "3.50.3.0", "jar",
      "a3f53a2aa15ae9425a9e793bbe9c8e5288febeb4b65ef5c1a4e80d4c2045cf08",
      "the same sources built for bionic, glibc, musl and FreeBSD"),
+    ("com.facebook.fresco", "imagepipeline-native", "3.10.0", "aar",
+     "f01af76f6ff6d843ced94ff156895493ac7ecdfb917b506d43a6d2d0f4d922e4",
+     "small libraries whose every function is near the size floor"),
+    ("com.facebook.fresco", "nativeimagefilters", "3.10.0", "aar",
+     "53054654a1855179613a5e31a6dd3e1eaa478bb136d88aa045b2da224d3e9e09",
+     "pixel loops the compiler unrolls hard"),
+    ("com.facebook.fresco", "nativeimagetranscoder", "3.10.0", "aar",
+     "09f1ce08cc572ac2718348ca2019e6b1d384bbff2ba3593baf30d69288417228",
+     "a JPEG path built on third-party C"),
+    ("com.github.luben", "zstd-jni", "1.6.0-3", "aar",
+     "2b3ee731151cac9a5d5d606851ece3228838a8344635c7d479a277f88b1660a0",
+     "compression again, a different compiler's idea of the same job"),
+    ("io.realm", "realm-android-library", "10.19.0", "aar",
+     "2a54afec5cdf79240037707accbf1b964ee06290b83fc1ed1748352d3faebc58",
+     "an embedded database shipped as a fat AAR"),
+    ("net.java.dev.jna", "jna", "5.19.1", "aar",
+     "b57125cb7d16253f0d65a80f7d3a4c3664effa711b8bdbb7f87fb572ce1624ed",
+     "a foreign function bridge built for a dozen machines at once"),
+    ("net.zetetic", "android-database-sqlcipher", "4.5.4", "aar",
+     "b7e2c945b9a34c366826330c2af51800ef399c13dbf7ea02229c6aedb176978b",
+     "a native library somebody else built and shipped"),
+    ("org.libtorrent4j", "libtorrent4j-android-arm", "2.1.0-39", "jar",
+     "914157778f514661aabe4d3e72451c1d3004401ce6659407ab7ce94a3f273fbc",
+     "a large C++ network stack"),
+    ("org.libtorrent4j", "libtorrent4j-android-arm64", "2.1.0-39", "jar",
+     "59aa4c32c0dc62c95e24c2e3fdf805624625a1f8214e2442fae492e381ecbbdc",
+     "a large C++ network stack"),
+    ("org.libtorrent4j", "libtorrent4j-android-x86_64", "2.1.0-39", "jar",
+     "07ed97a0cbffbd8573a838e42549aa139b04d00ae2769eeef1a6a5402aba0cf3",
+     "a large C++ network stack"),
+    ("org.opencv", "opencv", "5.1.0", "aar",
+     "a4e60c59a08b693d18deeba20574e9f003182c42fc0d433fdeab8446300f037e",
+     "computer vision, with hand-written ARM NEON throughout"),
+    ("org.openpnp", "opencv", "4.9.0-0", "jar",
+     "17823d249cb8ba18bc3cdb878db84936694d1cfaeac0f95517e320c8a8c458d9",
+     "a native library somebody else built and shipped"),
+    ("org.pytorch", "pytorch_android", "2.1.0", "aar",
+     "c1a5efebb598aaff1a80b3c40735615b9a5b83bc92f4729e2c53110b72b5f0c4",
+     "a machine learning runtime, by a long way the largest thing here"),
+    ("org.pytorch", "pytorch_android_lite", "2.1.0", "aar",
+     "6631f0010249852d0979b40690559361a7c4092d5ee4e2aebb2db87b0b1d0973",
+     "a native library somebody else built and shipped"),
+    ("org.rocksdb", "rocksdbjni", "11.14.0", "jar",
+     "9ad6cdaf5961d81686bbb6f0094454fd17d103aa0c338f208bf21abbe32198d8",
+     "a storage engine with heavy C++ exception use"),
+    ("org.tensorflow", "tensorflow-lite-select-tf-ops", "2.16.1", "aar",
+     "25f8a1861f52203a55c9b7a1003e9ee5114a5a6745d77505d8e253302a6ad175",
+     "a native library somebody else built and shipped"),
+    ("org.xerial.snappy", "snappy-java", "1.1.10.12", "jar",
+     "1c03ce77b3f2e926c25a952612e372404d80bc88c6c8052bede964804fabd732",
+     "compression, tight inner loops"),
 )
 
-# A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Twelve is what the pinned set produced when this was written: six aarch64 libraries and three x86_64 ones, two engines each. It is a floor, not an expectation -- raise it when the corpus grows.
-MIN_OBFUSCATED = 12
+# A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Eighteen is a measured number, not a guess: it is what the first four pinned artifacts produced, six aarch64 libraries and three x86_64 ones through two engines each. Those four are still in the list, so the floor still holds now that the list is twenty-one and the 32-bit ARM engine takes armeabi-v7a as well. It is deliberately a floor and not an expectation: which libraries succeed is not pinned, because a stated refusal is a correct answer and pinning it would turn every honest one into a failure.
+MIN_OBFUSCATED = 18
 
 EM = {0x03: "x86", 0x28: "arm", 0x3E: "x86_64", 0xB7: "aarch64",
       0xF3: "riscv64", 0x15: "ppc64", 0x16: "ppc64le"}
@@ -180,10 +231,13 @@ def main() -> int:
     if not tool.is_file():
         print(f"No tool at {tool}. Build it first.", file=sys.stderr)
         return 2
-    verifier = pathlib.Path(__file__).resolve().parent / "verify_elf.py"
-    if not verifier.is_file():
-        print(f"verify_elf.py is missing beside {__file__}.", file=sys.stderr)
-        return 2
+    here = pathlib.Path(__file__).resolve().parent
+    verifiers = {"elf": here / "verify_elf.py", "arm32": here / "verify_arm32.py"}
+    for name, path in verifiers.items():
+        if not path.is_file():
+            print(f"{path.name} is missing beside {__file__}.", file=sys.stderr)
+            return 2
+
 
     temporary = not (args.corpus or args.offline)
     root = pathlib.Path(args.offline or args.corpus
@@ -239,7 +293,10 @@ def main() -> int:
                         f"{origin} [{kind}]: exited 0 and wrote nothing")
                 else:
                     obfuscated += 1
-                    ok, tail = verify(args.verifier_python, verifier, lib,
+                    # 32-bit ARM is verified against .ARM.exidx and everything else against .eh_frame, because those are the indexes the two have. Handing an armeabi-v7a library to verify_elf.py would find no unwind information and report success.
+                    which = ("arm32" if header["bits"] == 32 and header["machine"] == "arm"
+                             else "elf")
+                    ok, tail = verify(args.verifier_python, verifiers[which], lib,
                                       produced, args.timeout)
                     checked = "pass" if ok else "FAIL"
                     if not ok:

@@ -6,6 +6,40 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Added (a fifth engine: Android `armeabi-v7a`)
+
+- **32-bit ARM junk injection.** `ObfuGuard/elf/elf_arm32.{h,cpp}`, `elf_arm32_junk.{h,cpp}` and `elf_arm_exidx.{h,cpp}`, with `ElfWriter` taught to read and write ELF32 alongside ELF64. A 32-bit ARM image is routed to it instead of refused; 32-bit x86 is still refused by name, and flattening still has no 32-bit engine on either machine.
+
+  The design was decided by measurement, not by porting the aarch64 engine. The other two engines find functions through `.eh_frame`, and on this machine that finds nothing: of 39 shipping `armeabi-v7a` libraries from Maven Central, 2 have a `PT_GNU_EH_FRAME` segment at all and the few with an `.eh_frame` section have four bytes in it. What they do have is `.ARM.exidx`, reached through `PT_ARM_EXIDX`, holding 419,317 entries across the same 39. `ArmExidxIndex` reads that, and was checked against an independently written pyelftools reader over all 419,317 entries with no differences.
+
+  Which instruction set a body is in is the binding constraint, and nothing states it outright. `.symtab`'s `$a`/`$t` mapping symbols are stripped in 30 of 32 libraries; `.dynsym`'s interworking bit covers only exported functions, 20.7% of entries. The rest are decided by decoding the body both ways and accepting the answer only when exactly one decode consumes every byte. Both, or neither, leaves the body alone -- the wrong answer here reinterprets a whole function rather than corrupting one pointer.
+
+Measured over the 32-bit ARM half of the downloaded corpus: **30 libraries obfuscated, all 30 passing `verify_arm32.py`, 0 verification failures**, 10,891 bodies relocated out of 33,125 eligible (32.9%), and 11 libraries refused with a reason. Every one of those eleven refusals is the same fact about the format: they are C libraries compiled without exceptions, and a C library without exceptions has no `.ARM.exidx` worth reading -- `libsqlitejdbc.so` for `arm`, `armv6` and `armv7` has one entry, `libshadowhook_nothing.so` has none. There is nothing in them to move, and the tool says so instead of inventing something.
+
+- **`binary_test/verify_arm32.py`**, the ARM32 counterpart of `verify_elf.py`, restated against the index this format has. `binary_test/selftest_arm32_synthetic.py` builds its own ELF32 ARM image from hand-encoded Thumb, so CI has an ARM32 gate without a cross-compiler or a network. `mobile_corpus.py` now picks the verifier by machine, and its pinned corpus grew from 4 artifacts to 21.
+
+- **`OBFUGUARD_ARM32_MAX_MOVES`** caps how many bodies may move. `OBFUGUARD_SEED` makes a bad image reproducible; this makes one bisectable, which is how the branch bug below was found in six runs.
+
+### Fixed (an engine that passed every structural check and segfaulted)
+
+- **A branch out of a moved body kept its old displacement.** The immediate in a `B` or a `BL` is relative to PC, so the same bytes at a new address name the old target plus the distance moved. The engine checked that the new address could still reach the old target -- a check that establishes the branch *could* be re-encoded -- and then copied the bytes unchanged.
+
+  Nothing structural could see it. `verify_arm32.py` passed, the whole `armeabi-v7a` corpus verified, and an `armhf` build of busybox obfuscated with it printed `hello` and died with signal 11 on `sha256sum`, `sort`, `awk`, `gzip` and everything else. Bisecting with the new cap named one body of twenty-eight: 28 bytes at `0x17f24`, whose `bl #0x9e510` landed about 790 KB from the function it meant to call.
+
+  Branches that leave a body are now assembled again for the new address with keystone, then disassembled and compared against the target they were asked for -- so a disagreement between capstone's text and keystone's parser refuses the body instead of shipping it. A conditional branch inside an `IT` block is refused outright, because its condition comes from the `IT` and not from its own encoding. All seventeen busybox workloads now match the original in stdout, stderr and exit status, and `qemu-arm -d in_asm` shows execution entering the relocated region at ten addresses across four moved bodies, `0x160050` among them -- the body whose branch caused the crash.
+
+  `verify_arm32.py` gained the check that would have caught it: every direct branch in a moved body must point where the same branch pointed before. Reverting one branch to a stale target in a working output is now reported by offset and by how far off it is.
+
+- **`BX LR` was treated as an indirect branch.** It is a return: it goes to an address the caller put in `LR`, which moving the body does not touch. Refusing it is the same mistake as refusing `RET`, and on this machine it is how a leaf function returns, so it refused most of them. `POP {..., PC}` was already allowed through for exactly this reason, which is how the inconsistency was visible in the code before it was visible in a measurement.
+
+- **The rebuilt `.ARM.exidx` was never pointed at.** `ElfWriter::file_offset_of` bounds its answer by the size of the file as it was read, and the rebuilt table lives in the appended region past the end of that -- so the lookup failed for every address in the new region, the retarget loop broke silently, and `PT_ARM_EXIDX` went on naming the original table. The engine reported 39 relocated bodies and wrote an image whose index described none of them. The lookup goes through the section list now, as `retarget_eh_frame_hdr` already did, and the writer fails loudly rather than breaking out of a loop.
+
+- **A Thumb literal load's target was computed with the ARM rule.** PC is the instruction's address plus eight in ARM and plus four in Thumb. Over 3,715 Thumb literal loads in Conscrypt's `armeabi-v7a` build, the correct rule puts the target inside its own function 97% of the time and the wrong one 65%. A target computed four bytes high can place a reference that really sits below the body inside it, which accepts a body that had to be refused.
+
+- **The scan for branch targets stopped at the first byte it could not decode.** A code section holds literal pools, label tables and bytes of the other instruction set; run once over Conscrypt's `.text` it returned 25 instructions out of two hundred kilobytes, which left the interior-entry check with almost nothing to work from. It restarts past each stop now.
+
+- **`capstone[core,x86,arm64]` was missing `arm`.** The 32-bit architecture is a separate vcpkg feature from `arm64`, easy to assume is included in it, and leaving it out builds a binary that reports "this build has no arm support" on every Android 32-bit library. Worse, `vcpkg install` on an already-installed package does not add features: it reports success and leaves the old build in place. Every install line now asks for `capstone[core,x86,arm,arm64]`, and `installation.md` says to remove the package first.
+
 ### Fixed (a success the tool did not have)
 
 - **Both ELF CFF paths reported writing a file they had not written.** `ElfWriter::save` sets the report's `error` field and returns false when an image has no `PT_NOTE` to convert into the `PT_LOAD` that maps the new code. `run_elf_cff` and `run_arm64_cff` read that field only inside their `flattened == 0` branch, and the save is the last thing either does, so by the time it fails the count is large and the error is never looked at. On `org/sqlite/native/Linux/x86_64/libsqlitejdbc.so` the tool printed "Flattened 1569 of 1839 eligible function(s)", then "Wrote ..._cff.so", then exited **0**, with nothing on disk. The two junk paths check `error` unconditionally and were right all along, which is why the same libraries refused loudly through junk and silently through CFF.

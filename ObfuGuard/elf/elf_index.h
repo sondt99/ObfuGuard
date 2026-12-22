@@ -90,6 +90,9 @@ enum class ElfKind { NotElf, Elf32, Elf64 };
 
 [[nodiscard]] ElfKind sniff_elf(const std::string& path);
 
+// Which machine a 32-bit ELF names. main() needs it to route an ARM image to the engine that reads it rather than refusing every ELF32 alike: armeabi-v7a has an engine now, and 32-bit x86 does not. Zero when the file is not a readable ELF32.
+[[nodiscard]] uint16_t elf32_machine(const std::string& path);
+
 [[nodiscard]] inline bool looks_like_elf64(const std::string& path) {
     return sniff_elf(path) == ElfKind::Elf64;
 }
