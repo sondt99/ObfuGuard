@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include "../pe/pe.h"
@@ -11,24 +10,12 @@ namespace ObfuGuard {
 
 // Index of every base-relocation site in the image.
 //
-// Why this exists: junk mode copies a function body byte-for-byte to a new
-// address, but nothing clones the `.reloc` entries that describe absolute
-// addresses inside that body. The loader's entry still points at the ORIGINAL
-// site -- which create_trampoline has just filled with junk -- so under ASLR the
-// junk gets "fixed up" while the live copy keeps a stale preferred-base address.
-// ASLR is on for every modern MSVC link, so this is not an edge case.
+// Why this exists: junk mode copies a function body byte-for-byte to a new address, but nothing clones the `.reloc` entries that describe absolute addresses inside that body. The loader's entry still points at the ORIGINAL site -- which create_trampoline has just filled with junk -- so under ASLR the junk gets "fixed up" while the live copy keeps a stale preferred-base address. ASLR is on for every modern MSVC link, so this is not an edge case.
 //
-// Cloning the entries (rebasing each one to new_rva + (site - old_rva)) is the
-// complete fix and is tracked as future work. Until the rebuilt `.reloc` can be
-// tested on Windows, the safe behaviour is to refuse to move a body that
-// contains one: most x64 code addresses data RIP-relatively, so the coverage
-// cost is small, while the failure mode this prevents is a wrong absolute
-// address in running code.
+// Cloning the entries (rebasing each one to new_rva + (site - old_rva)) is the complete fix and is tracked as future work. Until the rebuilt `.reloc` can be tested on Windows, the safe behaviour is to refuse to move a body that contains one: most x64 code addresses data RIP-relatively, so the coverage cost is small, while the failure mode this prevents is a wrong absolute address in running code.
 class RelocIndex {
 public:
-    // Parses IMAGE_DIRECTORY_ENTRY_BASERELOC out of the VA-mapped image.
-    // Never throws: a malformed table sets malformed() instead, and callers
-    // fail closed on that.
+    // Parses IMAGE_DIRECTORY_ENTRY_BASERELOC out of the VA-mapped image. Never throws: a malformed table sets malformed() instead, and callers fail closed on that.
     explicit RelocIndex(pe64& pe);
 
     [[nodiscard]] bool available() const noexcept { return available_; }

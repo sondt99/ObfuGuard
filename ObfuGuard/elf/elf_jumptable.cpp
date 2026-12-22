@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "elf_jumptable.h"
 
@@ -11,18 +10,14 @@
 namespace ObfuGuard {
 namespace {
 
-// How far back from the jump the idiom is allowed to be spread. GCC and clang
-// both emit it as a run of five or six instructions; the slack is for the
-// register shuffling that -O2 sometimes leaves in the middle of it.
+// How far back from the jump the idiom is allowed to be spread. GCC and clang both emit it as a run of five or six instructions; the slack is for the register shuffling that -O2 sometimes leaves in the middle of it.
 constexpr std::size_t kWindow = 12;
 
-// A table with one entry is not a switch, and a compiler does not emit one.
-// The upper bound is a sanity rail, not a limit anything real runs into.
+// A table with one entry is not a switch, and a compiler does not emit one. The upper bound is a sanity rail, not a limit anything real runs into.
 constexpr std::size_t kMinEntries = 2;
 constexpr std::size_t kMaxEntries = 8192;
 
-// eax and rax are the same register as far as the dataflow below cares, and
-// capstone reports whichever width the instruction used.
+// eax and rax are the same register as far as the dataflow below cares, and capstone reports whichever width the instruction used.
 x86_reg widen(x86_reg r) {
     switch (r) {
         case X86_REG_AL: case X86_REG_AH: case X86_REG_AX: case X86_REG_EAX: return X86_REG_RAX;
@@ -69,9 +64,7 @@ JumpTableResult recover_jump_table(csh cs, const ElfWriter& w,
     //     add   %tab, %jmp          <- entry is a delta from the table itself
     //     jmp   *%jmp
     //
-    // which is what both GCC and clang emit for a dense switch in position-
-    // independent code. Each step names the register the next one must use,
-    // so a run of unrelated instructions cannot be mistaken for it.
+    // which is what both GCC and clang emit for a dense switch in position- independent code. Each step names the register the next one must use, so a run of unrelated instructions cannot be mistaken for it.
     const x86_reg jreg = widen(jx.operands[0].reg);
     x86_reg treg = X86_REG_INVALID, ireg = X86_REG_INVALID;
     std::size_t lea_index = n;
@@ -109,10 +102,7 @@ JumpTableResult recover_jump_table(csh cs, const ElfWriter& w,
     }
     if (lea_index == n || !saw_load) return JumpTableResult::NotRecognised;
 
-    // The bound is the only thing that says where the table stops. Reading
-    // entries until one stops making sense would silently truncate a table
-    // whose tail happens to point somewhere plausible, so the count has to
-    // come from the range check the compiler already wrote down.
+    // The bound is the only thing that says where the table stops. Reading entries until one stops making sense would silently truncate a table whose tail happens to point somewhere plausible, so the count has to come from the range check the compiler already wrote down.
     std::size_t entries = 0;
     {
         const std::size_t lo_k = lea_index > kWindow ? lea_index - kWindow : 0;
@@ -121,9 +111,7 @@ JumpTableResult recover_jump_table(csh cs, const ElfWriter& w,
             if (insn[k].id != X86_INS_CMP || x.op_count != 2) continue;
             if (!is_reg(x.operands[0]) || widen(x.operands[0].reg) != ireg) continue;
             if (x.operands[1].type != X86_OP_IMM) continue;
-            // The guard branch has to be the unsigned one, and has to be the
-            // next instruction: a signed or distant compare is describing
-            // something else.
+            // The guard branch has to be the unsigned one, and has to be the next instruction: a signed or distant compare is describing something else.
             if (k + 1 >= n || (insn[k + 1].id != X86_INS_JA && insn[k + 1].id != X86_INS_JAE))
                 break;
             const int64_t imm = x.operands[1].imm;
@@ -138,9 +126,7 @@ JumpTableResult recover_jump_table(csh cs, const ElfWriter& w,
     const cs_x86& lx = lea.detail->x86;
     const uint64_t base = lea.address + lea.size + static_cast<uint64_t>(lx.operands[1].mem.disp);
 
-    // From here on the idiom has been recognised, so anything that fails is
-    // a refusal rather than a miss: the body does have a table, and if it
-    // cannot be read in full it cannot be moved.
+    // From here on the idiom has been recognised, so anything that fails is a refusal rather than a miss: the body does have a table, and if it cannot be read in full it cannot be moved.
     if (w.in_primary_code(base, 4 * entries)) return JumpTableResult::Rejected;
     const std::vector<uint8_t> raw = w.read(base, 4 * entries);
     if (raw.size() != 4 * entries) return JumpTableResult::Rejected;

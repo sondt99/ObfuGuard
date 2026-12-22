@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Run the ELF engine over a corpus and check the result two ways.
 
 Structural verification and behavioural verification answer different
@@ -41,8 +40,7 @@ def obfuscate(tool: Path, src: Path, workdir: Path, engine: str) -> tuple[Path |
         line = next((l for l in proc.stdout.splitlines() + proc.stderr.splitlines()
                      if "failed" in l.lower() or "error" in l.lower()), "no output written")
         return None, line.strip()
-    # The prompt is written without a newline, so the count shares a line
-    # with it rather than starting one.
+    # The prompt is written without a newline, so the count shares a line with it rather than starting one.
     word = "Relocated" if engine == "junk" else "Flattened"
     moved = next((l[l.index(word):] for l in proc.stdout.splitlines()
                   if word in l), "")

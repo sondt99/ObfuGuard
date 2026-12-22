@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Chain both engines over the whole corpus, and keep what comes out.
 
 stress_chained.py proves a chained pass is *structurally* sound, over one
@@ -92,9 +91,7 @@ def chain_one(tool: Path, name: str, original: Path, pdb, out_root: Path,
     if not res.ok:
         return "fail", f"stage 2 ({second[0]}): " + "; ".join(res.failures[:2])
 
-    # Lay the result out as a corpus: the original, and the chained binary under
-    # the name of the engine that ran last, so an ordinary behavioural oracle
-    # can pick it up with no knowledge of chaining.
+    # Lay the result out as a corpus: the original, and the chained binary under the name of the engine that ran last, so an ordinary behavioural oracle can pick it up with no knowledge of chaining.
     final = work / f"{name}{second[1]}"
     if stage2 != final:
         shutil.move(str(stage2), str(final))
@@ -142,8 +139,7 @@ def main() -> int:
     ap.add_argument("--seed", default="", help="pin OBFUGUARD_SEED for both passes")
     args = ap.parse_args()
 
-    # resolve(): the tool runs with cwd set to its own directory, so a relative
-    # path would be resolved against that directory instead of the caller's.
+    # resolve(): the tool runs with cwd set to its own directory, so a relative path would be resolved against that directory instead of the caller's.
     tool = (Path(args.tool) if args.tool
             else SCRIPT_DIR.parent / "x64" / "Release" / "ObfuGuard.exe").resolve()
     if not tool.is_file():

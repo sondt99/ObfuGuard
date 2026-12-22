@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Structural verifier for ObfuGuard output.
 
 match_check.py proves only that one canned input produces the same stdout. That
@@ -109,10 +108,7 @@ class PE:
         s = self.section_of(rva)
         if s is None:
             return None
-        # section_of() matches the VIRTUAL span, which may exceed SizeOfRawData
-        # (.textbss has vsize 0x10000 and rsize 0 in every MSVC debug build).
-        # Converting such an RVA with PointerToRawData silently returns the NEXT
-        # section's bytes, so every read past the raw data must fail instead.
+        # section_of() matches the VIRTUAL span, which may exceed SizeOfRawData (.textbss has vsize 0x10000 and rsize 0 in every MSVC debug build). Converting such an RVA with PointerToRawData silently returns the NEXT section's bytes, so every read past the raw data must fail instead.
         delta = rva - s["va"]
         if delta >= s["rsize"]:
             return None
@@ -185,12 +181,7 @@ def check_pdata(pe: PE, res: Result) -> list[tuple[int, int, int]]:
         res.note("no exception directory (nothing to validate)")
         return entries
 
-    # A zero slot is only harmless where RtlLookupFunctionEntry's binary search can
-    # never be steered wrong by it: before the first live entry (0 <= any key, so the
-    # search always moves right). A zero run in the middle or at the tail breaks the
-    # ascending invariant, and an obfuscator that nulls the entry of a function it
-    # moved produces exactly that -- which the old blanket "table is zero-padded"
-    # skip reported as clean padding.
+    # A zero slot is only harmless where RtlLookupFunctionEntry's binary search can never be steered wrong by it: before the first live entry (0 <= any key, so the search always moves right). A zero run in the middle or at the tail breaks the ascending invariant, and an obfuscator that nulls the entry of a function it moved produces exactly that -- which the old blanket "table is zero-padded" skip reported as clean padding.
     seen_live = False
     for i, slot in enumerate(slots):
         if slot != (0, 0, 0):
@@ -315,12 +306,7 @@ def recover_moves(orig: PE, obf: PE, entries, new_code):
 
     claims: dict[int, list[int]] = {}
     for begin, end, _unwind in entries:
-        # Scan this function and NOTHING ELSE. A fixed 59-byte window reads past
-        # the end of any function shorter than that and can pick up the next
-        # one's trampoline: a 0x11-byte function was credited with the jump that
-        # belonged to its neighbour 0x20 bytes later, and then reported as
-        # relocated-without-an-entry. A jmp rel32 needs five bytes, so the last
-        # offset worth testing is span - 5.
+        # Scan this function and NOTHING ELSE. A fixed 59-byte window reads past the end of any function shorter than that and can pick up the next one's trampoline: a 0x11-byte function was credited with the jump that belonged to its neighbour 0x20 bytes later, and then reported as relocated-without-an-entry. A jmp rel32 needs five bytes, so the last offset worth testing is span - 5.
         span = max(end - begin, 0)
         if span < 5:
             continue
@@ -345,16 +331,12 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
     """Every function body that moved needs its own RUNTIME_FUNCTION entry."""
     new_code = relocated_sections(orig, obf)
     if not new_code:
-        # NOT a reason to stop: a body can be damaged in place without any new
-        # section at all, and returning here skipped the unwind-damage check
-        # entirely for that case. (Caught by selftest case 7.)
+        # NOT a reason to stop: a body can be damaged in place without any new section at all, and returning here skipped the unwind-damage check entirely for that case. (Caught by selftest case 7.)
         res.note("no new executable sections")
 
     by_begin = {b: (b, e, u) for b, e, u in entries}
 
-    # Per-function check. Counting entries per SECTION is not an oracle: CFF puts
-    # every relocated body into a single .0Cff, so one entry anywhere inside it made
-    # the whole section look covered while dozens of frames were still bare.
+    # Per-function check. Counting entries per SECTION is not an oracle: CFF puts every relocated body into a single .0Cff, so one entry anywhere inside it made the whole section look covered while dozens of frames were still bare.
     moves = recover_moves(orig, obf, entries, new_code) if new_code else {}
     orig_class = {b: classify_unwind(orig, u) for b, _e, u in orig.runtime_functions()}
 
@@ -363,10 +345,7 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
     rewritten = 0
     for old_rva, new_rva in sorted(moves.items()):
         if new_rva not in by_begin:
-            # A function that needed no unwind data at its old address needs none
-            # at its new one: for a leaf, the ABSENCE of an entry is the correct
-            # description of the frame. Demanding one for every relocated function
-            # flagged correctly relocated leaves.
+            # A function that needed no unwind data at its old address needs none at its new one: for a leaf, the ABSENCE of an entry is the correct description of the frame. Demanding one for every relocated function flagged correctly relocated leaves.
             if orig_class.get(old_rva) in ("none", "trivial"):
                 continue
             missing.append((old_rva, new_rva))
@@ -375,13 +354,7 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
         new_b, new_e, _ = by_begin[new_rva]
         if old_e > old_b:
             got, want = new_e - new_b, old_e - old_b
-            # A VERBATIM copy must be exactly as long as what it copied. A
-            # REWRITTEN one cannot be: flattening emits more code than it was
-            # given, and an entry sized from the original would stop in the
-            # middle of the copy -- a leaf frame inside a function, which is
-            # the very thing this check exists to prevent. So the invariant
-            # that holds for both is that the entry may not be SHORTER, and a
-            # longer one is reported as a rewrite rather than as a defect.
+            # A VERBATIM copy must be exactly as long as what it copied. A REWRITTEN one cannot be: flattening emits more code than it was given, and an entry sized from the original would stop in the middle of the copy -- a leaf frame inside a function, which is the very thing this check exists to prevent. So the invariant that holds for both is that the entry may not be SHORTER, and a longer one is reported as a rewrite rather than as a defect.
             if got < want:
                 wrong_size.append((new_rva, got, want))
             elif got > want:
@@ -406,25 +379,9 @@ def check_unwind_coverage(orig: PE, obf: PE, entries, res: Result) -> None:
                  f"body that was {want:#x}; the tail of the copy is outside any "
                  f"entry, which the unwinder reads as a leaf frame mid-function")
 
-    # The real invariant, and the one that does not need to know where anything
-    # went: a function carrying NON-TRIVIAL unwind data must not have been
-    # touched. Its UNWIND_INFO describes one specific instruction stream --
-    # flattening rewrites that stream in place, and no mode can rewrite prolog
-    # codes -- so the only safe outcomes are "left alone" or "moved with a new
-    # entry covering the copy", which is the junk-mode case handled above.
+    # The real invariant, and the one that does not need to know where anything went: a function carrying NON-TRIVIAL unwind data must not have been touched. Its UNWIND_INFO describes one specific instruction stream -- flattening rewrites that stream in place, and no mode can rewrite prolog codes -- so the only safe outcomes are "left alone" or "moved with a new entry covering the copy", which is the junk-mode case handled above.
     #
-    # This replaces a blanket "any new executable section with zero entries
-    # fails" rule, which was wrong: CFF's gate deliberately restricts flattening
-    # to functions that need no unwind data, and for a true leaf the ABSENCE of
-    # an entry is the correct description. That rule failed every correctly
-    # gated CFF binary.
-    # Identify a relocated copy by its ENTRY, not by finding its trampoline.
-    # pdata_builder emits exactly {new_rva, new_rva + size, original
-    # UnwindInfoAddress}, so an entry that is absent from the original table but
-    # carries this function's UnwindInfoAddress and its exact length IS the copy.
-    # recover_moves() only sees functions whose trampoline target is a section
-    # base, which under-counted by 10 of 68 on the first real junk output and
-    # reported all ten as damaged.
+    # This replaces a blanket "any new executable section with zero entries fails" rule, which was wrong: CFF's gate deliberately restricts flattening to functions that need no unwind data, and for a true leaf the ABSENCE of an entry is the correct description. That rule failed every correctly gated CFF binary. Identify a relocated copy by its ENTRY, not by finding its trampoline. pdata_builder emits exactly {new_rva, new_rva + size, original UnwindInfoAddress}, so an entry that is absent from the original table but carries this function's UnwindInfoAddress and its exact length IS the copy. recover_moves() only sees functions whose trampoline target is a section base, which under-counted by 10 of 68 on the first real junk output and reported all ten as damaged.
     orig_entry_keys = {(b, e, u) for b, e, u in orig.runtime_functions()}
     relocated_copies = {(u, e - b) for b, e, u in entries
                         if (b, e, u) not in orig_entry_keys and u}
@@ -494,19 +451,14 @@ def check_branch_targets(orig: PE, obf: PE, entries, res: Result) -> None:
         """None if the target is fine, else a reason string."""
         a = obf.read_rva(rva, 1)
         if a is not None and a[0] == 0xE9:
-            # A relocated function whose original body had NO RUNTIME_FUNCTION --
-            # an import thunk or any other leaf stub -- still gets a jmp rel32 at
-            # its old entry, and that IS the correct redirect. Skipping only
-            # targets that appear as a .pdata Begin missed exactly those, and
-            # reported three valid trampolines per binary as branches into junk.
+            # A relocated function whose original body had NO RUNTIME_FUNCTION -- an import thunk or any other leaf stub -- still gets a jmp rel32 at its old entry, and that IS the correct redirect. Skipping only targets that appear as a .pdata Begin missed exactly those, and reported three valid trampolines per binary as branches into junk.
             tramp = obf.read_rva(rva, 5)
             if tramp is not None:
                 rel = struct.unpack_from("<i", tramp, 1)[0]
                 if in_relocated(rva + 5 + rel):
                     return None
         if a is None:
-            # Not backed by raw data in the OBFUSCATED image at all: the branch
-            # points into nothing. Previously this returned "fine".
+            # Not backed by raw data in the OBFUSCATED image at all: the branch points into nothing. Previously this returned "fine".
             return "is not backed by any section's raw data"
         if in_relocated(rva):
             return None  # inside code we just wrote; nothing to compare against
@@ -518,9 +470,7 @@ def check_branch_targets(orig: PE, obf: PE, entries, res: Result) -> None:
         return None
 
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-    # detail=True is what makes conditional branches visible. Matching on
-    # mnemonic in ("jmp","call") plus bytes[0] in (0xE8,0xE9) discarded every jcc
-    # -- including the jcc rel32 that binary_test/shared_tail was written to emit.
+    # detail=True is what makes conditional branches visible. Matching on mnemonic in ("jmp","call") plus bytes[0] in (0xE8,0xE9) discarded every jcc -- including the jcc rel32 that binary_test/shared_tail was written to emit.
     md.detail = True
     md.skipdata = True
 
@@ -1041,9 +991,7 @@ def check_chained_functions(orig: PE, obf: PE, res: Result) -> None:
                  f"split across chained unwind entries")
 
 
-# .text is where trampolines and overwritten bodies go, so it is expected to
-# differ. Nothing else is: ObfuGuard adds sections and patches code, it never
-# edits data.
+# .text is where trampolines and overwritten bodies go, so it is expected to differ. Nothing else is: ObfuGuard adds sections and patches code, it never edits data.
 WRITABLE_SECTIONS = {".text"}
 
 
@@ -1225,8 +1173,7 @@ def main() -> int:
         root = Path(args.corpus).resolve() if args.corpus else Path(__file__).resolve().parent
         pairs = list(discover_suite(root, args.with_source))
         if not pairs:
-            # A gate that passes having checked nothing is worse than no gate: a run
-            # where obfuscation silently produced no output would go green.
+            # A gate that passes having checked nothing is worse than no gate: a run where obfuscation silently produced no output would go green.
             print("No original/obfuscated pairs found.")
             if args.allow_empty:
                 return 0

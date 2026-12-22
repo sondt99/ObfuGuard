@@ -1,20 +1,12 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 
 // PE32+ on-disk structures, for building ObfuGuard's PE machinery off Windows.
 //
-// These are file-format definitions, not Win32 API: the layouts are fixed by the
-// PE/COFF specification, so they are the same bytes whatever host parses them.
-// On Windows the real <Windows.h> declarations are used instead -- this header
-// exists so that pe/, common/ and the engines can be compiled and tested with a
-// toolchain that is not MSVC. The one genuinely Windows-only dependency is
-// DbgHelp in pdbparser; nothing here tries to replace it.
+// These are file-format definitions, not Win32 API: the layouts are fixed by the PE/COFF specification, so they are the same bytes whatever host parses them. On Windows the real <Windows.h> declarations are used instead -- this header exists so that pe/, common/ and the engines can be compiled and tested with a toolchain that is not MSVC. The one genuinely Windows-only dependency is DbgHelp in pdbparser; nothing here tries to replace it.
 //
-// Every layout is checked with static_assert below. A silent one-byte drift in
-// any of these would mis-parse every binary the tool touches, so the sizes are
-// asserted rather than assumed.
+// Every layout is checked with static_assert below. A silent one-byte drift in any of these would mis-parse every binary the tool touches, so the sizes are asserted rather than assumed.
 
 #if defined(_WIN32)
 #include <Windows.h>
@@ -25,9 +17,7 @@
 #include <cstdlib>
 #include <strings.h>
 
-// Small CRT shims. Not PE layout, but the same purpose: let this tree build with
-// a toolchain that is not MSVC. Kept here rather than in a second header because
-// the set is this short.
+// Small CRT shims. Not PE layout, but the same purpose: let this tree build with a toolchain that is not MSVC. Kept here rather than in a second header because the set is this short.
 inline int _strnicmp(const char* a, const char* b, std::size_t n) {
     return ::strncasecmp(a, b, n);
 }
@@ -183,16 +173,14 @@ using PIMAGE_SECTION_HEADER = IMAGE_SECTION_HEADER*;
 using PIMAGE_BASE_RELOCATION = IMAGE_BASE_RELOCATION*;
 using PIMAGE_DEBUG_DIRECTORY = IMAGE_DEBUG_DIRECTORY*;
 
-// Matches the winnt.h macro: the section table starts immediately after the
-// optional header, whose declared size -- not sizeof() -- is authoritative.
+// Matches the winnt.h macro: the section table starts immediately after the optional header, whose declared size -- not sizeof() -- is authoritative.
 #define IMAGE_FIRST_SECTION(nt)                                               \
     (reinterpret_cast<PIMAGE_SECTION_HEADER>(                                 \
         reinterpret_cast<std::uintptr_t>(nt) +                                \
         offsetof(IMAGE_NT_HEADERS, OptionalHeader) +                          \
         (nt)->FileHeader.SizeOfOptionalHeader))
 
-// The PE/COFF spec fixes every one of these. If a compiler ever disagrees the
-// tool would mis-parse silently, so disagree loudly at build time instead.
+// The PE/COFF spec fixes every one of these. If a compiler ever disagrees the tool would mis-parse silently, so disagree loudly at build time instead.
 static_assert(sizeof(GUID) == 16, "GUID must be 16 bytes");
 static_assert(sizeof(IMAGE_DOS_HEADER) == 64, "IMAGE_DOS_HEADER must be 64 bytes");
 static_assert(sizeof(IMAGE_FILE_HEADER) == 20, "IMAGE_FILE_HEADER must be 20 bytes");

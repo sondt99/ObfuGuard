@@ -1,12 +1,10 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include "function_info.h"
 #include "../pe/pe.h"
 #if defined(_WIN32)
-// pdbparser is DbgHelp, which exists only on Windows. Off Windows the exception
-// directory is the function source; see common/pdata_functions.h.
+// pdbparser is DbgHelp, which exists only on Windows. Off Windows the exception directory is the function source; see common/pdata_functions.h.
 #include "../pdbparser/pdbparser.h"
 #endif
 #include <vector>
@@ -23,9 +21,7 @@ public:
     [[nodiscard]] uint32_t get_text_section_rva() const;
     [[nodiscard]] uint64_t get_image_base() const;
 
-    // False when function names are synthetic because they came from the
-    // exception directory rather than a PDB. Callers that depend on name-based
-    // filtering must tell the user that it is inactive.
+    // False when function names are synthetic because they came from the exception directory rather than a PDB. Callers that depend on name-based filtering must tell the user that it is inactive.
     [[nodiscard]] bool names_are_real() const noexcept { return used_pdb_; }
 
 private:

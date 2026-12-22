@@ -21,8 +21,7 @@ def parse_args():
         description="Static shape of an original against its obfuscated variants "
                     "(PE and ELF, x86-64 and aarch64)."
     )
-    # The root used to be the string "../binary_test" written into main(), so
-    # measuring an ELF corpus meant editing the script.
+    # The root used to be the string "../binary_test" written into main(), so measuring an ELF corpus meant editing the script.
     ap.add_argument("--root", default=DEFAULT_ROOT,
                     help=f"directory to walk (default: {DEFAULT_ROOT})")
     ap.add_argument("--out", default=DEFAULT_OUTPUT_CSV,
@@ -32,33 +31,16 @@ def parse_args():
 # ---------------- STATIC ANALYSIS ---------------- #
 
 def analyze_code_complexity(project, code, vaddr):
-    # The disassembler used to be hard-wired to x86-64 here. Reading aarch64
-    # with it does not fail: capstone decodes the bytes as x86 and returns
-    # instructions, so the figures came out plausible and meant nothing.
+    # The disassembler used to be hard-wired to x86-64 here. Reading aarch64 with it does not fail: capstone decodes the bytes as x86 and returns instructions, so the figures came out plausible and meant nothing.
     md = benchlib.disassembler_for(project)
 
     branches = 0
     total_insns = 0
 
-    # Counted via capstone's instruction groups rather than an explicit mnemonic
-    # list. The old list held JE/JNE/JG/JGE/JL/JLE/JO/JNO/JP/JNP/JS/JNS but none of
-    # the UNSIGNED conditionals -- JA/JAE/JB/JBE (0x77/0x73/0x72/0x76) -- which
-    # dominate MSVC /O2 output for bounds checks and loop counters, nor JCXZ/JECXZ/
-    # JRCXZ/LOOP. It also counted RET, which is not a branch. Every `branches`,
-    # `branch_density` and `cyclomatic_complexity` figure in the CSVs this
-    # repository used to ship, and in the three boxplot_tech.py figures drawn
-    # from them, was computed that way. Those CSVs are gone for that reason.
+    # Counted via capstone's instruction groups rather than an explicit mnemonic list. The old list held JE/JNE/JG/JGE/JL/JLE/JO/JNO/JP/JNP/JS/JNS but none of the UNSIGNED conditionals -- JA/JAE/JB/JBE (0x77/0x73/0x72/0x76) -- which dominate MSVC /O2 output for bounds checks and loop counters, nor JCXZ/JECXZ/ JRCXZ/LOOP. It also counted RET, which is not a branch. Every `branches`, `branch_density` and `cyclomatic_complexity` figure in the CSVs this repository used to ship, and in the three boxplot_tech.py figures drawn from them, was computed that way. Those CSVs are gone for that reason.
     undecodable = 0
     for insn in md.disasm(code, vaddr):
-        # SKIPDATA is on, so capstone emits a pseudo-instruction with id 0 for
-        # each byte it cannot decode. Asking such an entry for its groups
-        # raises CS_ERR_SKIPDATA, and that exception propagated out of here and
-        # out of analyze_binary_full(), where main() caught it and dropped the
-        # whole binary from the CSV with one "[!] Error analyzing" line. A
-        # .text holding a jump table, a literal pool or injected junk was
-        # therefore not measured -- silently, and in exactly the binaries this
-        # suite exists to measure. A byte that does not decode is not an
-        # instruction either, so it counts as neither.
+        # SKIPDATA is on, so capstone emits a pseudo-instruction with id 0 for each byte it cannot decode. Asking such an entry for its groups raises CS_ERR_SKIPDATA, and that exception propagated out of here and out of analyze_binary_full(), where main() caught it and dropped the whole binary from the CSV with one "[!] Error analyzing" line. A .text holding a jump table, a literal pool or injected junk was therefore not measured -- silently, and in exactly the binaries this suite exists to measure. A byte that does not decode is not an instruction either, so it counts as neither.
         if insn.id == 0:
             undecodable += 1
             continue
@@ -80,9 +62,7 @@ def get_angr_functions(project):
     return cfg, functions
 
 def get_additional_functions_with_capstone(project, existing_funcs):
-    # The patterns used to be two x86-64 byte strings, so on aarch64 this
-    # found nothing and said so by returning an empty dict -- indistinguishable
-    # from a binary angr had read completely.
+    # The patterns used to be two x86-64 byte strings, so on aarch64 this found nothing and said so by returning an empty dict -- indistinguishable from a binary angr had read completely.
     text_section = benchlib.text_section(project)
     if not text_section:
         return {}
@@ -113,13 +93,7 @@ def analyze_binary_full(path):
         for block in func.blocks:
             blocks.add(block.addr)
 
-    # Real cyclomatic complexity over the recovered CFG: E - N + 2P, with P the
-    # number of procedures. It used to be literally `branches + 1`, so the two
-    # boxplots boxplot_tech.py draws from `branches` and `cyclomatic_complexity`
-    # were the same series presented as two independent findings -- visible in
-    # the data this repository used to ship as -18.12% against -18.11% for the
-    # same binary. It was also not the cyclomatic complexity of anything: a
-    # linear sweep of .text has no node, edge or connected-component term.
+    # Real cyclomatic complexity over the recovered CFG: E - N + 2P, with P the number of procedures. It used to be literally `branches + 1`, so the two boxplots boxplot_tech.py draws from `branches` and `cyclomatic_complexity` were the same series presented as two independent findings -- visible in the data this repository used to ship as -18.12% against -18.11% for the same binary. It was also not the cyclomatic complexity of anything: a linear sweep of .text has no node, edge or connected-component term.
     cyclomatic = len(all_edges) - len(all_nodes) + 2 * len(all_func_addrs)
 
     return {
@@ -149,14 +123,11 @@ def main():
         "file_size", "branches", "instructions", "branch_density",
         "cyclomatic_complexity", "functions", "blocks", "nodes", "edges"
     ]
-    # Format is recorded per row because the suite now reads two of them, and
-    # a mixed CSV whose rows do not say which is which cannot be split again.
+    # Format is recorded per row because the suite now reads two of them, and a mixed CSV whose rows do not say which is which cannot be split again.
     fieldnames = ["Original", "Variant", "Type", "Format"]
     for m in metrics:
         fieldnames.extend([f"{m}_orig", f"{m}_variant", f"{m}_diff(%)"])
-    # Find the corpus before touching the output file. The other order leaves
-    # an empty CSV on disk when the run refuses -- which is the exact artefact
-    # the refusal exists to prevent anyone from citing.
+    # Find the corpus before touching the output file. The other order leaves an empty CSV on disk when the run refuses -- which is the exact artefact the refusal exists to prevent anyone from citing.
     pairs = benchlib.require_pairs(args.root)
     print(f"{len(pairs)} pair(s) under {os.path.abspath(args.root)}")
 
@@ -198,9 +169,7 @@ def main():
         written += 1
         print(f"[✓] Written {row['Original']} → {row['Variant']}")
 
-    # A run that analysed nothing still produced a file, and the file still
-    # has a header. Saying "completed" over it is how an empty measurement
-    # ends up quoted as a result.
+    # A run that analysed nothing still produced a file, and the file still has a header. Saying "completed" over it is how an empty measurement ends up quoted as a result.
     if written == 0:
         benchlib.discard_empty(args.out)
         raise SystemExit(

@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "cfflattening.h"
 #include "../common/rng.h"
@@ -21,14 +20,9 @@ namespace x86_opcodes {
     const std::vector<uint8_t> JNE_REL8 = { 0x75, 0x08 };
     const std::vector<uint8_t> JMP_REL32 = { 0xE9, 0x00, 0x00, 0x00, 0x00 };
 
-    // The RSP-neutral forms. The state and the flags go into 16 bytes the
-    // function's own prologue allocates, so RSP is exactly where the prolog
-    // unwind codes say it is at every instruction boundary.
+    // The RSP-neutral forms. The state and the flags go into 16 bytes the function's own prologue allocates, so RSP is exactly where the prolog unwind codes say it is at every instruction boundary.
     //
-    // lahf carries SF ZF AF PF CF but NOT OF, which is why seto/add-al are
-    // here: `seto al` captures OF into bit 0 of AL, and `add al, 0x7F` sets OF
-    // again from it on the way back. Dropping OF would quietly break any block
-    // reached across a `jo`/`jno`.
+    // lahf carries SF ZF AF PF CF but NOT OF, which is why seto/add-al are here: `seto al` captures OF into bit 0 of AL, and `add al, 0x7F` sets OF again from it on the way back. Dropping OF would quietly break any block reached across a `jo`/`jno`.
     const std::vector<uint8_t> MOV_SLOT_RAX = { 0x48, 0x89, 0x44, 0x24, 0x00 };  // mov [rsp+d8], rax
     const std::vector<uint8_t> MOV_RAX_SLOT = { 0x48, 0x8B, 0x44, 0x24, 0x00 };  // mov rax, [rsp+d8]
     const std::vector<uint8_t> LAHF = { 0x9F };
@@ -57,19 +51,13 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	if (func->instructions.empty())
 		return false;
 
-	// A function with a frame keeps its prologue, and the dispatcher keeps its
-	// state inside the frame that prologue allocates rather than on the stack
-	// top. See common/frame_slot.h for why: `push rax; pushfq` moves RSP, and
-	// a stack walk arriving between two blocks would then rebuild a frame 16
-	// bytes off while the prolog unwind codes insist nothing moved.
+	// A function with a frame keeps its prologue, and the dispatcher keeps its state inside the frame that prologue allocates rather than on the stack top. See common/frame_slot.h for why: `push rax; pushfq` moves RSP, and a stack walk arriving between two blocks would then rebuild a frame 16 bytes off while the prolog unwind codes insist nothing moved.
 	const bool frame_slot = func->frame_slot_alloc != 0;
 	const uint32_t slot = func->frame_slot_alloc;          // [rsp+slot], [rsp+slot+8]
 	std::vector<instruction_t> kept_prologue;
 
 	if (frame_slot) {
-		// Split the prologue off. The algorithm below rewrites everything it is
-		// given, and the prologue is the one part that must survive byte for
-		// byte -- every unwind code is an offset into it.
+		// Split the prologue off. The algorithm below rewrites everything it is given, and the prologue is the one part that must survive byte for byte -- every unwind code is an offset into it.
 		uint32_t bytes = 0;
 		std::size_t count = 0;
 		for (const auto& inst : func->instructions) {
@@ -81,11 +69,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		if (bytes != func->frame_slot_prolog || count == 0 || count >= func->instructions.size())
 			return false;
 
-		// Widen the allocation by 16 so the dispatcher has somewhere to live.
-		// `sub rsp, imm8` is 48 83 EC NN and `add rsp, imm8` is 48 83 C4 NN;
-		// plan_frame_slot() has already established that NN+16 still fits in
-		// imm8, so neither instruction changes length and no unwind-code offset
-		// moves.
+		// Widen the allocation by 16 so the dispatcher has somewhere to live. `sub rsp, imm8` is 48 83 EC NN and `add rsp, imm8` is 48 83 C4 NN; plan_frame_slot() has already established that NN+16 still fits in imm8, so neither instruction changes length and no unwind-code offset moves.
 		bool widened_sub = false;
 		std::size_t sub_index = 0;
 		for (std::size_t ix = 0; ix < func->instructions.size(); ++ix) {
@@ -104,27 +88,11 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 
 		// Displacements that reach ABOVE the old frame move with it.
 		//
-		// Everything the function addresses inside its own frame keeps the
-		// displacement it had: the 16 new bytes went on at the TOP, at
-		// [rsp+N], which was below RSP before and belonged to nobody. What is
-		// above the frame -- stack arguments past the fourth, the return
-		// address -- is now 16 bytes further away, and each of those operands
-		// has to say so.
+		// Everything the function addresses inside its own frame keeps the displacement it had: the 16 new bytes went on at the TOP, at [rsp+N], which was below RSP before and belonged to nobody. What is above the frame -- stack arguments past the fourth, the return address -- is now 16 bytes further away, and each of those operands has to say so.
 		//
-		// plan_frame_slot() has already established that every one of them
-		// still fits its current encoding, so no instruction changes length
-		// and no unwind-code offset moves.
-		// Only AFTER the `sub rsp`. Before it, rsp still points where the
-		// caller left it, and MSVC spills its register parameters into the
-		// caller's home space there -- `mov [rsp+8], rcx` and friends, whose
-		// displacements are 8, 16, 24, 32 and therefore above a small frame's
-		// N. Those addresses do not move, because the entry rsp does not move;
-		// adding 16 to them sends every spilled parameter 16 bytes wide, and
-		// rewrites bytes inside the prologue, which must stay identical.
+		// plan_frame_slot() has already established that every one of them still fits its current encoding, so no instruction changes length and no unwind-code offset moves. Only AFTER the `sub rsp`. Before it, rsp still points where the caller left it, and MSVC spills its register parameters into the caller's home space there -- `mov [rsp+8], rcx` and friends, whose displacements are 8, 16, 24, 32 and therefore above a small frame's N. Those addresses do not move, because the entry rsp does not move; adding 16 to them sends every spilled parameter 16 bytes wide, and rewrites bytes inside the prologue, which must stay identical.
 		//
-		// append_text hung for exactly this reason, on a Windows run where
-		// every structural check passed: 76 of 77 matched and one looped
-		// forever on a parameter it had written to the wrong slot.
+		// append_text hung for exactly this reason, on a Windows run where every structural check passed: 76 of 77 matched and one looped forever on a parameter it had written to the wrong slot.
 		for (std::size_t ix = sub_index + 1; ix < func->instructions.size(); ++ix) {
 			auto& inst = func->instructions[ix];
 			const ZydisDecodedInstruction& info = inst.zyinstr.info;
@@ -280,10 +248,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 
 	// Shuffle only the dispatcher compare order — not which blocks get transitions
 	//
-	// static, so the stream advances from one function to the next. A generator
-	// constructed here would be re-seeded on every call, which costs a
-	// random_device read per function and, once OBFUGUARD_SEED pins the seed,
-	// would deal every function the same permutation.
+	// static, so the stream advances from one function to the next. A generator constructed here would be re-seeded on every call, which costs a random_device read per function and, once OBFUGUARD_SEED pins the seed, would deal every function the same permutation.
 	static ObfuGuard::Rng rng(ObfuGuard::RNG_SITE_CFF_SHUFFLE);
 	rng.shuffle(blocks.begin(), blocks.end());
 
@@ -337,11 +302,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	instruction_t push_rax{}; push_rax.load(func->func_id, x86_opcodes::PUSH_RAX);
 	push_rax.inst_id = first_inst_id;
 	push_rax.is_first_instruction = true;
-	// instruction_t::load() does not set runtime_address, and this instruction takes
-	// over the entry's inst_id -- so every `call`/`jmp` another function resolved to
-	// this function's entry now encodes against it. Left at 0 the displacement is
-	// computed as (0 - relocated_address - length), i.e. a wild branch. Inherit the
-	// entry's address so entry-targeted branches land on the compile() trampoline.
+	// instruction_t::load() does not set runtime_address, and this instruction takes over the entry's inst_id -- so every `call`/`jmp` another function resolved to this function's entry now encodes against it. Left at 0 the displacement is computed as (0 - relocated_address - length), i.e. a wild branch. Inherit the entry's address so entry-targeted branches land on the compile() trampoline.
 	push_rax.runtime_address = func->instructions.begin()->runtime_address;
 
 	std::vector<instruction_t> head = emit_save();
@@ -379,8 +340,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	auto configure_dispatcher_jumps = [&](auto dispatcher_end_iterator) {
 		const int DISPATCHER_BLOCK_SIZE = static_cast<int>(arm_len) - 1;
 
-		// The first dispatcher comparison; every jne in the chain targets the next
-		// one, and the last one has no successor.
+		// The first dispatcher comparison; every jne in the chain targets the next one, and the last one has no successor.
 		const int dispatcher_head_id =
 			(func->instructions.begin() + static_cast<std::ptrdiff_t>(dispatcher_head_len))->inst_id;
 
@@ -392,13 +352,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 					inst_iter->relative.target_inst_id = jump_target_iter->inst_id;
 				}
 				else {
-					// Last comparison in the chain: by elimination eax must already
-					// equal this block's id, so this branch is unreachable in correct
-					// operation. Leaving the zero-initialised relative{0,0} here made
-					// fix_relative_jmps resolve it against function 0 / instruction 0
-					// -- an arbitrary branch, or a hard throw when neither exists.
-					// Point it back at the dispatcher head: a corrupted state spins
-					// instead of transferring control somewhere unintended.
+					// Last comparison in the chain: by elimination eax must already equal this block's id, so this branch is unreachable in correct operation. Leaving the zero-initialised relative{0,0} here made fix_relative_jmps resolve it against function 0 / instruction 0 -- an arbitrary branch, or a hard throw when neither exists. Point it back at the dispatcher head: a corrupted state spins instead of transferring control somewhere unintended.
 					inst_iter->relative.target_inst_id = dispatcher_head_id;
 				}
 			}
@@ -428,9 +382,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		return transition_sequence;
 	};
 
-	// The dispatcher occupies a fixed prefix: 3 prologue instructions plus 5 per
-	// block (cmp/jne/popf/pop/jmp). Inserts below only ever grow the region after it,
-	// so this index stays valid for the whole loop.
+	// The dispatcher occupies a fixed prefix: 3 prologue instructions plus 5 per block (cmp/jne/popf/pop/jmp). Inserts below only ever grow the region after it, so this index stays valid for the whole loop.
 	const std::size_t dispatcher_size = dispatcher_head_len + arm_len * blocks.size();
 
 	// Reconfigure EVERY block that needs a dispatcher successor (not "all but last shuffled")
@@ -448,11 +400,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		if (block_iter->next_block < 0 && block_iter->dst_block < 0)
 			continue;
 
-		// Search the ORIGINAL body only, never the dispatcher. The synthesized
-		// `push rax` carries the entry instruction's old inst_id, so a search from
-		// begin() matches it whenever the entry block is a single instruction --
-		// splicing a transition into the middle of the dispatcher prologue and
-		// leaving RSP permanently 8 bytes low for the rest of the function.
+		// Search the ORIGINAL body only, never the dispatcher. The synthesized `push rax` carries the entry instruction's old inst_id, so a search from begin() matches it whenever the entry block is a single instruction -- splicing a transition into the middle of the dispatcher prologue and leaving RSP permanently 8 bytes low for the rest of the function.
 		if (func->instructions.size() <= dispatcher_size)
 			continue;
 		auto last_inst = std::find_if(func->instructions.begin() + static_cast<std::ptrdiff_t>(dispatcher_size),
@@ -513,11 +461,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 			// Replace JMP with transition: insert after, then we leave original JMP pointing to transition start
 			last_inst = func->instructions.insert(last_inst + 1,
 				transition_sequence.begin(), transition_sequence.end());
-			// Re-find the original JMP: the insert above invalidated `last_inst`.
-			// Search the body only, never the dispatcher -- the synthesized
-			// `push rax` carries the entry instruction's inst_id, so a search
-			// from begin() can match it instead. Same hazard as the terminator
-			// lookup higher up in this function.
+			// Re-find the original JMP: the insert above invalidated `last_inst`. Search the body only, never the dispatcher -- the synthesized `push rax` carries the entry instruction's inst_id, so a search from begin() can match it instead. Same hazard as the terminator lookup higher up in this function.
 			auto orig_jmp = std::find_if(
 				func->instructions.begin() + static_cast<std::ptrdiff_t>(dispatcher_size),
 				func->instructions.end(),
@@ -546,12 +490,7 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 	}
 
 	if (frame_slot) {
-		// Put the prologue back at the front, untouched apart from the widened
-		// allocation. It is the function's entry again: the dispatcher head
-		// inherited `is_first_instruction` while the prologue was detached, and
-		// leaving it there would make compile() aim the entry trampoline at the
-		// dispatcher -- skipping the prologue, so every unwind code would
-		// describe register saves that never happened.
+		// Put the prologue back at the front, untouched apart from the widened allocation. It is the function's entry again: the dispatcher head inherited `is_first_instruction` while the prologue was detached, and leaving it there would make compile() aim the entry trampoline at the dispatcher -- skipping the prologue, so every unwind code would describe register saves that never happened.
 		for (auto& inst : func->instructions)
 			inst.is_first_instruction = false;
 		kept_prologue.front().is_first_instruction = true;

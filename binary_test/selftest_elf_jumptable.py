@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """A switch must still reach every one of its cases after the body moves.
 
 A jump table is the one thing in a function body that does not survive being
@@ -156,8 +155,7 @@ def main() -> int:
     ap.add_argument("--compiler", default="g++")
     args = ap.parse_args()
 
-    # The tool is run with its own directory as the working directory, so a
-    # relative path would be resolved against that and not against here.
+    # The tool is run with its own directory as the working directory, so a relative path would be resolved against that and not against here.
     args.tool = args.tool.resolve()
     if not args.tool.is_file():
         print(f"no tool at {args.tool}", file=sys.stderr)
@@ -173,8 +171,7 @@ def main() -> int:
         ("Os", ["-Os"]),
         ("O2-pie", ["-O2", "-fPIE", "-pie"]),
         ("O2-nopie", ["-O2", "-fno-pie", "-no-pie"]),
-        # Split hot from cold and the switch body can end up in a fragment
-        # with an FDE of its own, entered from the other half.
+        # Split hot from cold and the switch body can end up in a fragment with an FDE of its own, entered from the other half.
         ("O2-split", ["-O2", "-freorder-blocks-and-partition"]),
     ]
     failures = 0
@@ -195,9 +192,7 @@ def main() -> int:
               if True:
                 obf, log = obfuscate(args.tool, target, engine)
                 if obf is None:
-                    # Nothing eligible is a result, not a failure: the
-                    # non-PIE shape puts the only switch out of reach of
-                    # both engines, and refusing it is what should happen.
+                    # Nothing eligible is a result, not a failure: the non-PIE shape puts the only switch out of reach of both engines, and refusing it is what should happen.
                     if "No function could be flattened" in log or "no body was eligible" in log:
                         print(f"  {label:<16} ok    nothing eligible in this shape, "
                               f"and nothing was written")
@@ -206,11 +201,7 @@ def main() -> int:
                     failures += 1
                     continue
                 rebuilt = next((l for l in log.splitlines() if "switch table" in l), "")
-                # Not every shape compiles a switch to a table this reads. The
-                # non-PIE form indexes eight-byte absolute addresses instead of
-                # four-byte deltas, and is not recovered. That is a result worth
-                # testing too: what cannot be rebuilt has to be refused, never
-                # moved and left pointing at the old bytes.
+                # Not every shape compiles a switch to a table this reads. The non-PIE form indexes eight-byte absolute addresses instead of four-byte deltas, and is not recovered. That is a result worth testing too: what cannot be rebuilt has to be refused, never moved and left pointing at the old bytes.
                 refused = 0
                 m = re.search(r"(\d+) with an indirect jump", log)
                 if m:

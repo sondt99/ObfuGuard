@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Generate a corpus of large, varied test programs.
 
 They live in binary_test/generated/ rather than beside the hand-written
@@ -52,11 +51,7 @@ def rng(seed: int):
     state = (seed * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
     def nxt(lo, hi):
         nonlocal state
-        # splitmix64, not a bare LCG: consecutive seeds fed through an LCG and
-        # read from the high bits still correlate, and the first draw of every
-        # program came out nearly the same -- every frame within 8 bytes of
-        # every other, which is the one axis that decides whether the
-        # frame-slot engine can touch a function at all.
+        # splitmix64, not a bare LCG: consecutive seeds fed through an LCG and read from the high bits still correlate, and the first draw of every program came out nearly the same -- every frame within 8 bytes of every other, which is the one axis that decides whether the frame-slot engine can touch a function at all.
         state = (state + 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
         z = state
         z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
@@ -69,11 +64,7 @@ def rng(seed: int):
 def emit_program(index: int) -> tuple[str, str]:
     r = rng(index + 1)
     n_funcs = r(60, 1200)
-    # Frame size decides everything for control-flow flattening: the dispatcher
-    # borrows 16 bytes from the frame, and `sub rsp, imm8` only reaches 127, so
-    # a frame of 111 bytes or less is the case that engine can take. Weighted
-    # towards those, with a quarter deliberately too large so the refusal path
-    # is covered too.
+    # Frame size decides everything for control-flow flattening: the dispatcher borrows 16 bytes from the frame, and `sub rsp, imm8` only reaches 127, so a frame of 111 bytes or less is the case that engine can take. Weighted towards those, with a quarter deliberately too large so the refusal path is covered too.
     frame_words = r(1, 13) if r(0, 100) < 75 else r(14, 80)
     n_params = r(2, 9)              # >4 means stack arguments
     big_locals = r(0, 100) < 12     # a kilobyte-scale array -> __chkstk

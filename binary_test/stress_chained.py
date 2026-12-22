@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Obfuscate output the tool itself produced.
 
 Every other suite hands the tool a PE a compiler made. This one hands it a PE
@@ -55,18 +54,9 @@ CHAINS = [
      "junk mode relocating bodies that control-flow flattening rewrote"),
     (("junk", "cff"), "output",
      "flattening bodies that junk mode moved into sections of their own"),
-    # These two used to be "refused", for a reason that no longer holds: the
-    # first pass spent the section budget, so a second had nowhere to put
-    # anything. Packing relocated bodies several to a section freed that
-    # budget, and a second junk pass now has room.
+    # These two used to be "refused", for a reason that no longer holds: the first pass spent the section budget, so a second had nowhere to put anything. Packing relocated bodies several to a section freed that budget, and a second junk pass now has room.
     #
-    # Refusing anyway would be wrong. After one junk pass .text still holds
-    # every function the pass did not move, and those are real work -- it is
-    # only the already-relocated bodies that must be left alone, which is now
-    # enforced directly by refusing to relocate anything outside the primary
-    # code section. So the expectation is "either": produce sound output, or
-    # refuse, but never produce unsound output. Each stage is still verified
-    # against the file it was handed.
+    # Refusing anyway would be wrong. After one junk pass .text still holds every function the pass did not move, and those are real work -- it is only the already-relocated bodies that must be left alone, which is now enforced directly by refusing to relocate anything outside the primary code section. So the expectation is "either": produce sound output, or refuse, but never produce unsound output. Each stage is still verified against the file it was handed.
     (("junk", "junk"), "either",
      "the section budget no longer runs out; what the second pass may touch is "
      "bounded by the primary-code-section rule instead"),
@@ -76,11 +66,7 @@ CHAINS = [
 
 
 def tool_path() -> Path:
-    # Always absolute. A case that runs the tool from another working directory
-    # -- path_relative does, to test a "./t.exe" input -- turns a relative tool
-    # path into a FileNotFoundError, and CI invokes these scripts as
-    # `./build/ObfuGuard`. Resolving here keeps that from depending on which
-    # case happens to run first.
+    # Always absolute. A case that runs the tool from another working directory -- path_relative does, to test a "./t.exe" input -- turns a relative tool path into a FileNotFoundError, and CI invokes these scripts as `./build/ObfuGuard`. Resolving here keeps that from depending on which case happens to run first.
     def resolved(value) -> Path:
         return Path(value).expanduser().resolve()
 

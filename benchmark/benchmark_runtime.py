@@ -172,15 +172,12 @@ def single_runtime_measurement(path: str) -> Tuple[float, bool]:
         restore_system_state()
         return -1, False
     except PermissionError:
-        # Worth naming rather than folding into the handler below: ObfuGuard
-        # wrote every ELF with ofstream's default mode and no execute bit, so
-        # on Linux this is what a correctly obfuscated program looked like.
+        # Worth naming rather than folding into the handler below: ObfuGuard wrote every ELF with ofstream's default mode and no execute bit, so on Linux this is what a correctly obfuscated program looked like.
         restore_system_state()
         print(f"  [!] Not executable: {path} (chmod +x, or re-run a build that sets the bit)")
         return -2, False
     except OSError as e:
-        # Exec-format errors land here: an aarch64 binary on an x86-64 host
-        # cannot be timed, and saying so beats reporting it as a failed run.
+        # Exec-format errors land here: an aarch64 binary on an x86-64 host cannot be timed, and saying so beats reporting it as a failed run.
         restore_system_state()
         print(f"  [!] Cannot start {os.path.basename(path)}: {e}")
         return -2, False
@@ -323,8 +320,7 @@ def main():
     set_process_priority()
     set_cpu_affinity()
 
-    # Corpus first, output files second: the other order leaves two empty CSVs
-    # behind when the run refuses.
+    # Corpus first, output files second: the other order leaves two empty CSVs behind when the run refuses.
     pairs = benchlib.require_pairs(args.root)
     print(f"{len(pairs)} pair(s) under {os.path.abspath(args.root)}")
 
@@ -356,9 +352,7 @@ def main():
         print(f"[✓] {pair.kind.upper()}: {diff:+.2f}% "
               f"({orig_stats['mean']:.3f}ms → {variant_stats['mean']:.3f}ms)")
 
-    # Every binary refusing to start is the shape this suite hit on Linux for
-    # as long as the tool wrote ELF files with no execute bit. It used to end
-    # here with a tick.
+    # Every binary refusing to start is the shape this suite hit on Linux for as long as the tool wrote ELF files with no execute bit. It used to end here with a tick.
     if written == 0:
         benchlib.discard_empty(args.out, args.out_detailed)
         raise SystemExit(

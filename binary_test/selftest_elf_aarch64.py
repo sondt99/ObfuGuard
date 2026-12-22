@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """An aarch64 program must still do the same thing after its bodies move.
 
 The aarch64 engine is not a port of the x86-64 one. Only the half that reads
@@ -37,8 +36,7 @@ ENGINES = [("2", "_junk", "Relocated"), ("1", "_cff", "Flattened")]
 # The tool refusing because no function qualified, as opposed to failing.
 NOTHING_ELIGIBLE = re.compile(r"No function could be flattened|no body was eligible")
 
-# msr nzcv, x17 -- the last instruction of a dispatcher arm before it enters
-# its block. One per block, and nothing else in ordinary code emits it.
+# msr nzcv, x17 -- the last instruction of a dispatcher arm before it enters its block. One per block, and nothing else in ordinary code emits it.
 MSR_NZCV_X17 = bytes((0x11, 0x42, 0x1B, 0xD5))
 
 SOURCE = r"""
@@ -136,11 +134,7 @@ int main(void) {
 """
 
 
-# The Android case: a library something dlopens, not a program something runs.
-# It is a different shape for both engines -- every call leaves through a PLT,
-# every global is reached with adrp plus a GOT load, and the image is
-# position-independent, so e_entry is zero and the writer cannot use it to
-# find the code section.
+# The Android case: a library something dlopens, not a program something runs. It is a different shape for both engines -- every call leaves through a PLT, every global is reached with adrp plus a GOT load, and the image is position-independent, so e_entry is zero and the writer cannot use it to find the code section.
 LIB_SOURCE = r"""
 #include <stdint.h>
 
@@ -246,18 +240,9 @@ int main(int argc, char** argv) {
 """
 
 
-# A switch whose table holds offsets from THE TABLE rather than from a byte
-# inside the function. Moving the body leaves the table where it was while
-# every case moves with the code, so the sum names the wrong instruction.
+# A switch whose table holds offsets from THE TABLE rather than from a byte inside the function. Moving the body leaves the table where it was while every case moves with the code, so the sum names the wrong instruction.
 #
-# Neither gcc nor clang emits this shape on aarch64 -- both pick a base
-# inside the function, which is why moving their switches is safe and why
-# this one has to be written by hand. Without it the engine could trust every
-# indirect branch and no test here would notice: forging exactly that passes
-# the whole suite, because an engine that leaves the original bytes in place
-# makes even a stale table land on code that still works. What it does not
-# leave behind is the FDE, so the landing site is no longer described to any
-# unwinder. That is the damage, and refusing is what prevents it.
+# Neither gcc nor clang emits this shape on aarch64 -- both pick a base inside the function, which is why moving their switches is safe and why this one has to be written by hand. Without it the engine could trust every indirect branch and no test here would notice: forging exactly that passes the whole suite, because an engine that leaves the original bytes in place makes even a stale table land on code that still works. What it does not leave behind is the FDE, so the landing site is no longer described to any unwinder. That is the damage, and refusing is what prevents it.
 DANGEROUS_ASM = """
     .arch armv8-a
     .text
@@ -346,8 +331,7 @@ def main() -> int:
     ap.add_argument("--qemu", default="qemu-aarch64")
     ap.add_argument("--sysroot", default="/usr/aarch64-linux-gnu")
     args = ap.parse_args()
-    # The tool runs with its own directory as the working directory, so a
-    # relative path would resolve against that one and not against here.
+    # The tool runs with its own directory as the working directory, so a relative path would resolve against that one and not against here.
     args.tool = args.tool.resolve()
 
     cc, qemu = tool_for(args.compiler), tool_for(args.qemu)
@@ -364,10 +348,7 @@ def main() -> int:
         d = Path(tmp)
         (d / "prog.c").write_text(SOURCE)
         for label, flags in shapes:
-            # Dynamically linked on purpose: a static program has no
-            # PT_GNU_EH_FRAME, so a rebuilt unwind table would be read by
-            # nothing and the engine refuses it. That refusal is its own
-            # check, below.
+            # Dynamically linked on purpose: a static program has no PT_GNU_EH_FRAME, so a rebuilt unwind table would be read by nothing and the engine refuses it. That refusal is its own check, below.
             prog = d / f"prog_{label}"
             if subprocess.run([cc, *flags, "-o", str(prog), str(d / "prog.c")],
                               capture_output=True).returncode != 0:
@@ -394,9 +375,7 @@ def main() -> int:
                 log = proc.stdout + proc.stderr
                 obf = prog.with_name(prog.name + suffix)
                 if not obf.is_file():
-                    # Nothing eligible is an answer, not a failure: at -O0 gcc
-                    # puts CFI rules deep enough into every function that the
-                    # flattener has nothing left it is allowed to reorder.
+                    # Nothing eligible is an answer, not a failure: at -O0 gcc puts CFI rules deep enough into every function that the flattener has nothing left it is allowed to reorder.
                     if NOTHING_ELIGIBLE.search(log):
                         print(f"  {name:<10} none  nothing was eligible, and it said why")
                         continue
@@ -446,10 +425,7 @@ def main() -> int:
                           f"so it checked nothing")
                     failures += 1
                     continue
-                # Running and verifying would both pass on a body that was
-                # merely copied. Flattening has to have happened, and the
-                # dispatcher is what says so: one restore per block, and no
-                # block without one.
+                # Running and verifying would both pass on a body that was merely copied. Flattening has to have happened, and the dispatcher is what says so: one restore per block, and no block without one.
                 if suffix == "_cff":
                     arms = obf.read_bytes().count(MSR_NZCV_X17)
                     want = int(m.group(1)) if m else 0
@@ -461,8 +437,7 @@ def main() -> int:
                 print(f"  {name:<10} ok    {m.group(0) if m else ''} | "
                       f"{recovered.lstrip('- ')}")
 
-        # The Android shape: obfuscate a library, then dlopen it and call
-        # every export over its whole input range.
+        # The Android shape: obfuscate a library, then dlopen it and call every export over its whole input range.
         (d / "lib.c").write_text(LIB_SOURCE)
         (d / "drv.c").write_text(DRIVER_SOURCE)
         lib = d / "libt.so"
@@ -522,14 +497,10 @@ def main() -> int:
                           f"{len(base.stdout.splitlines())} lines")
 
         else:
-            # Said out loud rather than skipped quietly: without this the
-            # library shape has no coverage at all, and the run would still
-            # report every other check passing.
+            # Said out loud rather than skipped quietly: without this the library shape has no coverage at all, and the run would still report every other check passing.
             print("  shared     skip  this toolchain would not build a .so and a dl driver")
 
-        # A statically linked program has no PT_GNU_EH_FRAME. Moving bodies in
-        # one and rebuilding a table nothing reads would leave the relocated
-        # code with no unwind description at all, so it has to be refused.
+        # A statically linked program has no PT_GNU_EH_FRAME. Moving bodies in one and rebuilding a table nothing reads would leave the relocated code with no unwind description at all, so it has to be refused.
         static = d / "prog_static"
         if subprocess.run([cc, "-O2", "-static", "-o", str(static), str(d / "prog.c")],
                           capture_output=True).returncode == 0:
@@ -552,8 +523,7 @@ def main() -> int:
                     print(f"  {name:<10} ok    refused, and said why")
                     checked += 1
 
-        # The indirect branch an engine must not trust. Both engines have to
-        # leave this one alone, and say that an indirect branch is why.
+        # The indirect branch an engine must not trust. Both engines have to leave this one alone, and say that an indirect branch is why.
         (d / "bad.S").write_text(DANGEROUS_ASM)
         (d / "baddrv.c").write_text(DANGEROUS_DRIVER)
         bad = d / "bad"

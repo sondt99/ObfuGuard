@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Self-test for verify_pe.py -- an oracle is only useful if it can still fail.
 
 verify_pe.py is the gate for the two defects match_check.py cannot see: relocated
@@ -98,11 +97,7 @@ def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None,
         struct.pack_into("<I", data, off + 36, chars)
         data[praw:praw + len(body)] = body
 
-    # A monotonic counter, NOT a hash of the inputs: two PEs that differ only in
-    # SECTION CONTENT hash the same, so the second write silently overwrote the
-    # first and the verifier was handed one file twice. That made every case
-    # whose original and obfuscated .pdata match -- exactly the cases that test
-    # body damage -- compare a binary against itself and pass for free.
+    # A monotonic counter, NOT a hash of the inputs: two PEs that differ only in SECTION CONTENT hash the same, so the second write silently overwrote the first and the verifier was handed one file twice. That made every case whose original and obfuscated .pdata match -- exactly the cases that test body damage -- compare a binary against itself and pass for free.
     build_pe.counter = getattr(build_pe, "counter", 0) + 1
     out = tmp / f"synthetic_{build_pe.counter:03d}.exe"
     out.write_bytes(bytes(data))
@@ -149,9 +144,7 @@ def main() -> int:
 
     def pair(orig_secs, obf_secs, orig_pdata, obf_pdata):
         a = build_pe(orig_secs, orig_pdata, tmp)
-        # When the obfuscated table differs it lives in .0Pdata, with .pdata
-        # untouched -- the real layout. Overwriting .pdata would model something
-        # the tool never does.
+        # When the obfuscated table differs it lives in .0Pdata, with .pdata untouched -- the real layout. Overwriting .pdata would model something the tool never does.
         if obf_pdata == orig_pdata:
             b = build_pe(obf_secs, obf_pdata, tmp)
         else:
@@ -169,7 +162,7 @@ def main() -> int:
     run("clean pair passes", identical, failures)
 
     # 2. A zero slot AFTER a live entry breaks the ascending invariant the unwinder
-    #    binary-searches. Leading zero padding must stay acceptable.
+    # binary-searches. Leading zero padding must stay acceptable.
     def interior_zero():
         secs = [(".text", 0x1000, text, CODE)]
         res = pair(secs, secs, [(0x1000, 0x1041, 0)],
@@ -203,7 +196,7 @@ def main() -> int:
     run("overlapping .pdata rejected", overlapping, failures)
 
     # 4. An entry whose End leaves the section, or whose Begin is non-executable,
-    #    cannot describe a real frame.
+    # cannot describe a real frame.
     def end_out_of_section():
         secs = [(".text", 0x1000, text, CODE)]
         res = pair(secs, secs, [(0x1000, 0x1041, 0)], [(0x1000, 0x9000, 0)])
@@ -211,8 +204,7 @@ def main() -> int:
     run("End outside the section rejected", end_out_of_section, failures)
 
     # 5. The headline case: a function carrying PROLOG unwind codes whose body was
-    #    overwritten in place, with no replacement entry. Its UNWIND_INFO now
-    #    describes instructions that are gone -- this is what CFF must never do.
+    # overwritten in place, with no replacement entry. Its UNWIND_INFO now describes instructions that are gone -- this is what CFF must never do.
     changed = bytes([0xCC]) * 0x40 + bytes([0xC3])
 
     def prolog_body_overwritten():
@@ -225,9 +217,7 @@ def main() -> int:
     run("overwritten body with prolog unwind rejected", prolog_body_overwritten, failures)
 
     # 6. The same shape with TRIVIAL unwind data must pass. A true leaf needs no
-    #    entry at its new address, so the absence of one is correct, not a defect.
-    #    The old blanket "new section with zero entries fails" rule failed this --
-    #    i.e. it failed every correctly gated CFF binary.
+    # entry at its new address, so the absence of one is correct, not a defect. The old blanket "new section with zero entries fails" rule failed this -- i.e. it failed every correctly gated CFF binary.
     def trivial_body_overwritten():
         xd, (rva,) = xdata_section([unwind_info(code_count=0)])
         orig = [(".text", 0x1000, text, CODE), xd]
@@ -237,10 +227,7 @@ def main() -> int:
     run("overwritten body with trivial unwind accepted", trivial_body_overwritten, failures)
 
     # 7. The junk-mode SUCCESS case, which had no coverage at all: a prolog-unwind
-    #    function whose body was relocated and which got a replacement entry
-    #    {new_rva, new_rva + size, same UnwindInfoAddress}. Must pass. Without this
-    #    the exemption that recognises such an entry could be deleted outright and
-    #    every test still passed.
+    # function whose body was relocated and which got a replacement entry {new_rva, new_rva + size, same UnwindInfoAddress}. Must pass. Without this the exemption that recognises such an entry could be deleted outright and every test still passed.
     def prolog_body_relocated_with_entry():
         xd, (rva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, text, CODE), xd]
@@ -252,7 +239,7 @@ def main() -> int:
         prolog_body_relocated_with_entry, failures)
 
     # 8. The same shape but the replacement entry has the WRONG length, so it does
-    #    not describe the copy. Must fail.
+    # not describe the copy. Must fail.
     def prolog_relocated_wrong_length():
         xd, (rva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, text, CODE), xd]
@@ -264,9 +251,7 @@ def main() -> int:
         prolog_relocated_wrong_length, failures)
 
     # 9. A byte changed in a section that is not .text. This is what made a junk
-    #    binary pass every code-level invariant and still die: the PE writer
-    #    rewrote the CodeView record and the replacement ran past the old one,
-    #    over live .rdata including the CRT's power-of-ten table.
+    # binary pass every code-level invariant and still die: the PE writer rewrote the CodeView record and the replacement ran past the old one, over live .rdata including the CRT's power-of-ten table.
     rodata = bytes(range(256)) * 2
 
     def section_damage(touch_rdata: bool):
@@ -294,10 +279,7 @@ def main() -> int:
     run("changing only .text accepted", only_text_changed, failures)
 
     # 11. A SHORT function that was not moved, immediately followed by one that
-    #     was. Scanning a fixed window past the short function's end picks up the
-    #     neighbour's trampoline and credits it to the wrong function, which then
-    #     looks relocated-without-an-entry. Real output had exactly this: a
-    #     0x11-byte function blamed for a jump 0x20 bytes past its end.
+    # was. Scanning a fixed window past the short function's end picks up the neighbour's trampoline and credits it to the wrong function, which then looks relocated-without-an-entry. Real output had exactly this: a 0x11-byte function blamed for a jump 0x20 bytes past its end.
     def short_function_not_overscanned():
         import struct as _s
         short_rva, short_len = 0x1000, 0x11
@@ -308,16 +290,12 @@ def main() -> int:
         # the NEXT function (not the short one) gets the trampoline
         rel = copy_rva - (next_rva + 5)
         obf_body[next_rva - 0x1000: next_rva - 0x1000 + 5] = b"\xE9" + _s.pack("<i", rel)
-        # Prolog-class unwind, like the real case: a leaf would be exempt from the
-        # missing-entry rule and the over-scan would stay invisible.
+        # Prolog-class unwind, like the real case: a leaf would be exempt from the missing-entry rule and the over-scan would stay invisible.
         xd, (urva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, bytes(body), CODE), xd]
         obf = [(".text", 0x1000, bytes(obf_body), CODE),
                (".cp1", copy_rva, bytes(body[:0x20]), CODE), xd]
-        # Only the SHORT function has a .pdata entry. The relocated neighbour has
-        # none -- a leaf the PDB knows and .pdata does not -- so it never claims
-        # the trampoline itself, and an over-wide scan leaves the short function
-        # as the sole claimant instead of producing a harmless tie.
+        # Only the SHORT function has a .pdata entry. The relocated neighbour has none -- a leaf the PDB knows and .pdata does not -- so it never claims the trampoline itself, and an over-wide scan leaves the short function as the sole claimant instead of producing a harmless tie.
         pd = [(short_rva, short_rva + short_len, urva)]
         res = pair(orig, obf, pd, pd)
         blamed = [f for f in res.failures if hex(short_rva)[2:] in f.lower()]
@@ -326,10 +304,7 @@ def main() -> int:
         short_function_not_overscanned, failures)
 
     # 12. A RIP-relative displacement that was NOT adjusted when the body moved.
-    #    This is what made a junk binary pass every other structural check and
-    #    still die with an access violation: the copy reads `delta` bytes away
-    #    from its operand. Capstone reports disp_size 2 for several SSE forms
-    #    whose encoded width is really 4, and gating the fixup on that skipped it.
+    # This is what made a junk binary pass every other structural check and still die with an access violation: the copy reads `delta` bytes away from its operand. Capstone reports disp_size 2 for several SSE forms whose encoded width is really 4, and gating the fixup on that skipped it.
     def rip_relative(adjust: bool):
         import struct as _s
         fn, copy, data = 0x1000, 0x5000, 0x3000
@@ -353,8 +328,7 @@ def main() -> int:
     run("adjusted RIP-relative displacement accepted", rip_adjusted, failures)
 
     # 11. A branch to a stub that has no RUNTIME_FUNCTION of its own but WAS
-    #    relocated: a jmp rel32 sits at its old entry and that is the correct
-    #    redirect. Must pass. Real junk output has three of these per binary.
+    # relocated: a jmp rel32 sits at its old entry and that is the correct redirect. Must pass. Real junk output has three of these per binary.
     def branch_to_trampoline():
         import struct as _s
         stub_rva = 0x1800
@@ -371,7 +345,7 @@ def main() -> int:
     run("branch to a relocated stub's trampoline accepted", branch_to_trampoline, failures)
 
     # 10. A handler (UNW_FLAG_EHANDLER) is never relocatable: its scope table holds
-    #    RVAs of the original body.
+    # RVAs of the original body.
     def handler_body_overwritten():
         xd, (rva,) = xdata_section([unwind_info(code_count=1, flags=0x1)])
         orig = [(".text", 0x1000, text, CODE), xd]
@@ -381,18 +355,12 @@ def main() -> int:
     run("overwritten body with handler rejected", handler_body_overwritten, failures)
 
     # 15. A verbatim-relocated body must be the SAME program, not merely a body
-    #     whose branch targets happen to be legal addresses. An intra-function
-    #     rel32 copied without adjustment lands delta bytes from the instruction
-    #     it meant to reach -- still inside the copy, so check_branch_targets()
-    #     calls it fine -- and the function then runs the wrong code.
+    # whose branch targets happen to be legal addresses. An intra-function rel32 copied without adjustment lands delta bytes from the instruction it meant to reach -- still inside the copy, so check_branch_targets() calls it fine -- and the function then runs the wrong code.
     def internal_branch(adjust: bool):
         import struct as _s
         fn, copy = 0x1000, 0x5000
         tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
-        # `jmp +2` over an int3, then ret. A SHORT jmp would be the natural
-        # encoding and is useless here: its displacement is relative, so a
-        # verbatim byte copy is already correct and there is no way to express
-        # the defect. rel32 is the form that carries a wrong displacement.
+        # `jmp +2` over an int3, then ret. A SHORT jmp would be the natural encoding and is useless here: its displacement is relative, so a verbatim byte copy is already correct and there is no way to express the defect. rel32 is the form that carries a wrong displacement.
         want = 2 if adjust else 2 - (copy - fn)
         body = b"\xE9" + _s.pack("<i", 2) + b"\xCC\xC3" + b"\x90" * 9
         cbody = b"\xE9" + _s.pack("<i", want) + b"\xCC\xC3" + b"\x90" * 9
@@ -414,8 +382,7 @@ def main() -> int:
         internal_branch_adjusted, failures)
 
     # 16. The mirror image: an EXTERNAL call must still reach the same absolute
-    #     address. Rebasing it the way an internal branch is rebased sends it
-    #     `new - old` bytes past the callee.
+    # address. Rebasing it the way an internal branch is rebased sends it `new - old` bytes past the callee.
     def external_call(adjust_wrongly: bool):
         import struct as _s
         fn, copy, callee = 0x1000, 0x5000, 0x2000
@@ -443,8 +410,7 @@ def main() -> int:
         external_call_adjusted, failures)
 
     # 17. A copy whose instruction stream diverges at all. check_rip_targets()
-    #     `continue`s past exactly this case, so before this test a relocation
-    #     that emitted a different instruction was invisible.
+    # `continue`s past exactly this case, so before this test a relocation that emitted a different instruction was invisible.
     def rewritten_body():
         import struct as _s
         fn, copy = 0x1000, 0x5000
@@ -460,10 +426,7 @@ def main() -> int:
         rewritten_body, failures)
 
     # 18. Base relocations. ObfuGuard does not clone .reloc entries and relies on
-    #     its gate to refuse any function that needs one. These two cases are the
-    #     only thing that keeps that promise honest: an uncloned fixup is silent
-    #     on a binary that loads at its preferred base and fatal on every ASLR
-    #     build that gets rebased.
+    # its gate to refuse any function that needs one. These two cases are the only thing that keeps that promise honest: an uncloned fixup is silent on a binary that loads at its preferred base and fatal on every ASLR build that gets rebased.
     def reloc_block(page: int, offsets_and_types) -> bytes:
         import struct as _s
         words = b"".join(_s.pack("<H", (t << 12) | o) for o, t in offsets_and_types)
@@ -488,9 +451,7 @@ def main() -> int:
         dirs_a = {BASERELOC_DIR: (0x9000, len(orig_blocks))}
         dirs_b = dict(dirs_a)
         if clone:
-            # The tool never edits a section it did not create, so a cloned table
-            # has to live in a new section with the directory repointed -- the
-            # same shape pdata_builder uses for .0Pdata.
+            # The tool never edits a section it did not create, so a cloned table has to live in a new section with the directory repointed -- the same shape pdata_builder uses for .0Pdata.
             both = orig_blocks + reloc_block(0x5000, [(0x002, IMAGE_REL_BASED_DIR64)])
             obf.append((".0Reloc", 0xA000, both, IMAGE_SCN_MEM_READ))
             dirs_b = {BASERELOC_DIR: (0xA000, len(both))}
@@ -529,9 +490,7 @@ def main() -> int:
     run("dropped base relocation rejected", reloc_dropped, failures)
 
     # 19. Data directories. The loader reads imports, relocations, exceptions and
-    #     TLS before the entry point runs, so a directory left pointing past the
-    #     image is a load-time failure that running the program cannot reveal --
-    #     the process never starts.
+    # TLS before the entry point runs, so a directory left pointing past the image is a load-time failure that running the program cannot reveal -- the process never starts.
     def dir_out_of_image():
         secs = [(".text", 0x1000, text, CODE)]
         pd = [(0x1000, 0x1041, 0)]
@@ -555,9 +514,7 @@ def main() -> int:
         entry_point_not_executable, failures)
 
     # 20. A debug record that claims space past the end of its own section. This
-    #     is the direct form of the bug check_untouched_sections() caught only by
-    #     its consequences: a rewritten CodeView record built from a longer PDB
-    #     path ran 771 bytes past the old one and over the CRT's tables.
+    # is the direct form of the bug check_untouched_sections() caught only by its consequences: a rewritten CodeView record built from a longer PDB path ran 771 bytes past the old one and over the CRT's tables.
     def debug_record(size_of_data: int):
         import struct as _s
         entry = (_s.pack("<IIHHI", 0, 0, 0, 0, 2) +            # Type 2 = CODEVIEW
@@ -583,22 +540,14 @@ def main() -> int:
     run("debug record inside its section accepted", debug_fits, failures)
 
     # 21. A function described by several RUNTIME_FUNCTIONs: a primary entry for
-    #     the first range and a continuation whose UNWIND_INFO carries
-    #     UNW_FLAG_CHAININFO and points back at the primary. It cannot be
-    #     relocated -- the ranges need not be contiguous and the obfuscator moves
-    #     one block -- so moving the primary copies half a function and fills the
-    #     rest with junk. 52 of the 63 corpus programs were damaged this way, and
-    #     running them on Windows caught 6: the other 46 had the damage on a path
-    #     the test input never walked.
+    # the first range and a continuation whose UNWIND_INFO carries UNW_FLAG_CHAININFO and points back at the primary. It cannot be relocated -- the ranges need not be contiguous and the obfuscator moves one block -- so moving the primary copies half a function and fills the rest with junk. 52 of the 63 corpus programs were damaged this way, and running them on Windows caught 6: the other 46 had the damage on a path the test input never walked.
     def chained_split(relocate_primary: bool):
         import struct as _s
         primary, cont, copy = 0x1000, 0x1020, 0x5000
         normal_unwind_rva = XDATA_RVA
-        # unwind_info(code_count=1) is 8 bytes, not 4: the header is followed by
-        # unwind codes padded to an even count.
+        # unwind_info(code_count=1) is 8 bytes, not 4: the header is followed by unwind codes padded to an even count.
         chained_unwind_rva = XDATA_RVA + len(unwind_info(code_count=1))
-        # version 1, UNW_FLAG_CHAININFO, no codes, then the RUNTIME_FUNCTION of
-        # the range it continues.
+        # version 1, UNW_FLAG_CHAININFO, no codes, then the RUNTIME_FUNCTION of the range it continues.
         chained = bytes([0x01 | (0x4 << 3), 0x00, 0x00, 0x00]) + \
             _s.pack("<III", primary, cont, normal_unwind_rva)
         xd = (".xdata", XDATA_RVA, unwind_info(code_count=1) + chained,

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Differential check: original vs CFF vs junk obfuscated binary.
 
 Oracle: exit code + stdout + stderr, over *every* input in the program's

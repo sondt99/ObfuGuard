@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Many shapes of aarch64 program, obfuscated and run against themselves.
 
 selftest_elf_aarch64.py drives one program at four optimisation levels. That

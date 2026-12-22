@@ -9,8 +9,7 @@ import benchlib
 parser = argparse.ArgumentParser()
 args = benchlib.add_plot_arguments(parser, "benchmark_time_compare.csv").parse_args()
 df = benchlib.load_results(args.csv)
-# One figure per container. The suite reads PE and ELF now, so "every row in
-# the file" stopped being a single population.
+# One figure per container. The suite reads PE and ELF now, so "every row in the file" stopped being a single population.
 df, fmt_label = benchlib.restrict_to_format(df, args.format)
 print(f"{len(df)} row(s), format: {fmt_label}")
 
@@ -62,9 +61,7 @@ for metric in comparison_columns:
         [group1, group2],
         positions=[1, 1.6],
         widths=0.35,
-        # No labels= here: matplotlib removed the argument in 3.11, and with
-        # manage_ticks=False it never did anything -- the plt.xticks() call
-        # below is what puts "CFF" and "JCI" under the boxes.
+        # No labels= here: matplotlib removed the argument in 3.11, and with manage_ticks=False it never did anything -- the plt.xticks() call below is what puts "CFF" and "JCI" under the boxes.
         flierprops=dict(marker='', linestyle='none'),  # 🚫 Hide outliers
         manage_ticks=False
     )
@@ -72,8 +69,7 @@ for metric in comparison_columns:
     plt.xticks([1, 1.6], ['CFF', 'JCI'], fontsize=16)  # increase font size
     nice_name = column_names_english.get(metric, metric)
 
-    # plt.title(f'Boxplot of {nice_name}')
-    # plt.xlabel('Technique')
+    # plt.title(f'Boxplot of {nice_name}') plt.xlabel('Technique')
     plt.ylabel(nice_name, fontsize=16)  # increase font size
     plt.yscale('symlog', linthresh=1)
     plt.grid(axis='y', linestyle='--', alpha=0.4)

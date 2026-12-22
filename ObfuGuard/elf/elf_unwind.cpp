@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "elf_unwind.h"
 
@@ -48,8 +47,7 @@ bool cfi_last_rule_offset(const std::vector<uint8_t>& fde, uint32_t cfi_at,
         switch (op) {
         case 0x00: break;                                           // nop
         case 0x01: return false;                                    // set_loc: an
-                   // absolute address, which this does not track. Reporting an
-                   // offset it never computed would be worse than refusing.
+                   // absolute address, which this does not track. Reporting an offset it never computed would be worse than refusing.
         case 0x02: if (i >= fde.size()) return false; loc += fde[i++]; break;
         case 0x03: if (i + 1 >= fde.size()) return false;
                    loc += static_cast<uint64_t>(fde[i]) | (static_cast<uint64_t>(fde[i + 1]) << 8);
@@ -86,13 +84,10 @@ bool cfi_last_rule_offset(const std::vector<uint8_t>& fde, uint32_t cfi_at,
 
 bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBody>& moves) {
     if (moves.empty()) return false;
-    // Asked before anything is written: without that segment the rebuilt
-    // table is unreachable, and an output whose moved code has no unwind
-    // description is worse than no output.
+    // Asked before anything is written: without that segment the rebuilt table is unreachable, and an output whose moved code has no unwind description is worse than no output.
     if (!w.has_eh_frame_hdr()) return false;
 
-    // The unwind description has to name its own address, so it is built
-    // against the address it is about to be given.
+    // The unwind description has to name its own address, so it is built against the address it is about to be given.
     const uint64_t eh_va = w.next_section_vaddr(16);
     std::vector<uint8_t> eh;
     std::map<uint64_t, uint64_t> cie_at;        // original CIE vaddr -> offset in eh
@@ -102,8 +97,7 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
         if (cie.size() != m.fde->cie_bytes) continue;
         const uint64_t off = eh.size();
         if (m.fde->cie_has_personality && m.fde->personality_at) {
-            // Same address, new bytes: the pointer is relative to where it
-            // sits, and it has just moved.
+            // Same address, new bytes: the pointer is relative to where it sits, and it has just moved.
             const int64_t rel = static_cast<int64_t>(m.fde->personality_addr) -
                                 static_cast<int64_t>(eh_va + off + m.fde->personality_at);
             if (!fits_i32(rel)) continue;
@@ -133,9 +127,7 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
             put32(fde, m.fde->initial_loc_at + 4, static_cast<int32_t>(m.new_size));
         }
         if (m.fde->lsda_at && m.fde->lsda_addr) {
-            // The LSDA stays where it is -- its call-site table is written in
-            // offsets from the function's start and does not care that the
-            // function moved -- but the pointer to it is pcrel and does.
+            // The LSDA stays where it is -- its call-site table is written in offsets from the function's start and does not care that the function moved -- but the pointer to it is pcrel and does.
             const int64_t lrel = static_cast<int64_t>(m.fde->lsda_addr) -
                                  static_cast<int64_t>(eh_va + off + m.fde->lsda_at);
             if (!fits_i32(lrel)) continue;
@@ -146,9 +138,7 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
     }
     w.add_section(".0ehfrm", eh, /*executable=*/false);
 
-    // Every body the image already described stays described: the old FDE now
-    // covers the trampoline, which is correct, and the table must still carry
-    // it or the unwinder loses those functions entirely.
+    // Every body the image already described stays described: the old FDE now covers the trampoline, which is correct, and the table must still carry it or the unwinder loses those functions entirely.
     for (const FdeEntry& e : idx.entries())
         table.push_back({static_cast<int64_t>(e.start), static_cast<int64_t>(e.fde_vaddr)});
     std::sort(table.begin(), table.end(),

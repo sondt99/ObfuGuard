@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "function_filter.h"
 #include "../constants.h"
@@ -107,9 +106,7 @@ bool load_blacklist_file(const std::string& path) {
 
         // Optional section markers: [big] for large-binary-only names
         if (line == "[big]" || line == "[big_binary]") {
-            // Subsequent names go to big-binary set until next section
-            // Simple mode: treat all non-section lines as standard blacklist;
-            // big-binary names can be prefixed with "big:"
+            // Subsequent names go to big-binary set until next section Simple mode: treat all non-section lines as standard blacklist; big-binary names can be prefixed with "big:"
             continue;
         }
         if (line.rfind("big:", 0) == 0) {
@@ -126,25 +123,14 @@ bool load_blacklist_file(const std::string& path) {
         g_file_loaded = true;
         std::cout << "Loaded " << loaded << " blacklist entries from: " << path << std::endl;
     }
-    // Was `loaded > 0 || in.eof()`: a readable but empty or comment-only file
-    // returned true, so ensure_blacklist_loaded() stopped at that candidate and
-    // never tried the later, valid ones -- dropping an empty blacklist_default.txt
-    // into the CWD silently disabled the whole big-binary blacklist.
+    // Was `loaded > 0 || in.eof()`: a readable but empty or comment-only file returned true, so ensure_blacklist_loaded() stopped at that candidate and never tried the later, valid ones -- dropping an empty blacklist_default.txt into the CWD silently disabled the whole big-binary blacklist.
     return loaded > 0;
 }
 
 void ensure_blacklist_loaded(const std::string& binary_path) {
     std::call_once(g_blacklist_init_flag, init_defaults);
 
-    // g_file_loaded is only set when a file actually contributed entries, so in the
-    // common "no blacklist file anywhere" case this guard never fired and the whole
-    // candidate scan -- up to five exists() + is_regular_file() pairs plus a
-    // GetModuleFileNameA -- re-ran on every is_function_blacklisted() call, i.e.
-    // once per discovered function.
-    // Two flags, because the candidate list depends on whether a binary path was
-    // supplied: filter_functions() passes one, is_function_blacklisted() does not.
-    // Collapsing them into a single flag would let whichever call happened first
-    // suppress the other's candidates. At most two scans per run either way.
+    // g_file_loaded is only set when a file actually contributed entries, so in the common "no blacklist file anywhere" case this guard never fired and the whole candidate scan -- up to five exists() + is_regular_file() pairs plus a GetModuleFileNameA -- re-ran on every is_function_blacklisted() call, i.e. once per discovered function. Two flags, because the candidate list depends on whether a binary path was supplied: filter_functions() passes one, is_function_blacklisted() does not. Collapsing them into a single flag would let whichever call happened first suppress the other's candidates. At most two scans per run either way.
     static bool g_scanned_with_path = false;
     static bool g_scanned_without_path = false;
     bool& scanned = binary_path.empty() ? g_scanned_without_path : g_scanned_with_path;
@@ -204,8 +190,7 @@ static bool is_binary_large(const std::string& binary_path) {
 
 bool is_function_blacklisted(const std::string& func_name) {
     ensure_blacklist_loaded();
-    // MSVC special/RTTI names contain backticks; CRT internals usually lead with '_'
-    // Do NOT ban mid-name underscores (would exclude user functions like sum_to_n).
+    // MSVC special/RTTI names contain backticks; CRT internals usually lead with '_' Do NOT ban mid-name underscores (would exclude user functions like sum_to_n).
     if (func_name.find('`') != std::string::npos) return true;
     if (func_name.rfind('_', 0) == 0) return true;
     if (g_dangerous_names.count(func_name)) return true;
@@ -241,17 +226,9 @@ std::vector<FunctionInfo> filter_functions(
 }
 
 void sort_functions_by_size_desc(std::vector<FunctionInfo>& functions) {
-    // Size alone is not a total order, and std::sort is not stable, so two
-    // functions of equal size came out in whichever order the implementation's
-    // introsort happened to leave them -- and MSVC and libstdc++ do not leave
-    // them the same way. Junk mode takes the first N off this list, so the SET
-    // of functions it relocated depended on which standard library built the
-    // tool. Measured: the same input and the same OBFUGUARD_SEED produced
-    // junk output differing in 432 bytes between the two CI hosts, one
-    // relocated function apart, while CFF output was byte-identical.
+    // Size alone is not a total order, and std::sort is not stable, so two functions of equal size came out in whichever order the implementation's introsort happened to leave them -- and MSVC and libstdc++ do not leave them the same way. Junk mode takes the first N off this list, so the SET of functions it relocated depended on which standard library built the tool. Measured: the same input and the same OBFUGUARD_SEED produced junk output differing in 432 bytes between the two CI hosts, one relocated function apart, while CFF output was byte-identical.
     //
-    // RVA is unique after discovery's dedup, so breaking ties on it makes this
-    // a total order and the result the same everywhere.
+    // RVA is unique after discovery's dedup, so breaking ties on it makes this a total order and the result the same everywhere.
     std::sort(functions.begin(), functions.end(),
         [](const FunctionInfo& a, const FunctionInfo& b) {
             return a.size != b.size ? a.size > b.size : a.rva < b.rva;
@@ -295,10 +272,7 @@ bool select_functions_interactive(
     while (true) {
         std::cout << "Select functions by No. (comma-separated, e.g., '1,3,5' or enter 0 to cancel): ";
         if (!std::getline(std::cin, input_str)) {
-            // EOF (or a hard stream error) is not a retryable mistake: the stream
-            // cannot be reopened, so "ask again" spins forever. This is reachable
-            // whenever stdin is a pipe or a redirected file whose lines run out,
-            // which is exactly how the test harness and CI drive the tool.
+            // EOF (or a hard stream error) is not a retryable mistake: the stream cannot be reopened, so "ask again" spins forever. This is reachable whenever stdin is a pipe or a redirected file whose lines run out, which is exactly how the test harness and CI drive the tool.
             std::cerr << "\nInput stream closed; aborting selection." << std::endl;
             return false;
         }

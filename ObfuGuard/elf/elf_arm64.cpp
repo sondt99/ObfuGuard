@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "elf_arm64.h"
 
@@ -54,9 +53,7 @@ bool set_imm14(uint32_t& w, int64_t byte_off) {
     return true;
 }
 
-// adr and adrp share a 21-bit immediate split in two: the low two bits sit at
-// [30:29] and the other nineteen at [23:5]. For adr it counts bytes, for adrp
-// it counts 4 KB pages.
+// adr and adrp share a 21-bit immediate split in two: the low two bits sit at [30:29] and the other nineteen at [23:5]. For adr it counts bytes, for adrp it counts 4 KB pages.
 bool set_adr_imm(uint32_t& w, int64_t v) {
     if (!fits_signed(v, 21)) return false;
     const uint32_t u = static_cast<uint32_t>(v) & 0x1FFFFFu;
@@ -89,15 +86,9 @@ Form form_of(const cs_insn& in) {
     if (is("tbz") || is("tbnz")) return Form::Test14;
     if (is("adr")) return Form::Adr;
     if (is("adrp")) return Form::Adrp;
-    // Only a branch, never a call. blr leaves the address it jumps to in a
-    // register that was computed at run time, and moving the body changes
-    // nothing about that computation -- the one part of it that depends on
-    // where the code sits is an adrp, and that is repaired.
+    // Only a branch, never a call. blr leaves the address it jumps to in a register that was computed at run time, and moving the body changes nothing about that computation -- the one part of it that depends on where the code sits is an adrp, and that is repaired.
     //
-    // br is not refused on sight either. Form::Indirect only means the
-    // question has to be asked: classify_indirect walks back to whatever
-    // defined the register, and the answer is usually that moving the code
-    // cannot reach it. What this form carries is "ask", not "no".
+    // br is not refused on sight either. Form::Indirect only means the question has to be asked: classify_indirect walks back to whatever defined the register, and the answer is usually that moving the code cannot reach it. What this form carries is "ask", not "no".
     if (is("br") || is("braa") || is("brab") || is("braaz") || is("brabz"))
         return Form::Indirect;
     // A literal load names an address rather than a base register.
@@ -108,9 +99,7 @@ Form form_of(const cs_insn& in) {
     return Form::None;
 }
 
-// Where a PC-relative instruction points. The LAST immediate, never the
-// first: tbz and tbnz carry the bit number ahead of the label, and reading
-// that as an address makes every one of them look like it leaves the body.
+// Where a PC-relative instruction points. The LAST immediate, never the first: tbz and tbnz carry the bit number ahead of the label, and reading that as an address makes every one of them look like it leaves the body.
 bool target_of(const cs_insn& in, uint64_t& out) {
     const cs_arm64& a = in.detail->arm64;
     for (int i = a.op_count - 1; i >= 0; --i) {
@@ -141,11 +130,7 @@ std::size_t trampoline_size(uint32_t keep) noexcept {
 
 uint32_t leading_bti(const std::vector<uint8_t>& body) noexcept {
     if (body.size() < kInsn) return 0;
-    // BTI is a HINT with CRm 0100, and its four forms -- none, c, j, jc --
-    // are 0xD503241F, 245F, 249F and 24DF. They differ only in bits 7 and 6,
-    // so masking those off and comparing identifies all four and nothing
-    // else: the odd op2 values in the same CRm are other hints and do not
-    // match.
+    // BTI is a HINT with CRm 0100, and its four forms -- none, c, j, jc -- are 0xD503241F, 245F, 249F and 24DF. They differ only in bits 7 and 6, so masking those off and comparing identifies all four and nothing else: the odd op2 values in the same CRm are other hints and do not match.
     const uint32_t w = word_at(body, 0);
     return (w & 0xFFFFFF3Fu) == 0xD503241Fu ? w : 0;
 }
@@ -173,20 +158,13 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
     const std::size_t n = cs_disasm(cs, body.data(), body.size(), old_va, 0, &insn);
     if (n == 0) return FixResult::Undecodable;
 
-    // On a machine where every instruction is four bytes, a decode that stops
-    // short does not mean the decoder gave up on one instruction: it means the
-    // bytes stopped being instructions. A literal pool in the middle of a
-    // function reads as garbage or as nothing at all, and a body holding one
-    // cannot be moved without moving the pool with it.
+    // On a machine where every instruction is four bytes, a decode that stops short does not mean the decoder gave up on one instruction: it means the bytes stopped being instructions. A literal pool in the middle of a function reads as garbage or as nothing at all, and a body holding one cannot be moved without moving the pool with it.
     if (n * kInsn != body.size()) { cs_free(insn, n); return FixResult::Undecodable; }
 
     const uint64_t lo = old_va, hi = old_va + body.size();
     const uint64_t new_va = static_cast<uint64_t>(static_cast<int64_t>(old_va) + delta);
 
-    // What each PC-relative instruction named before anything was touched.
-    // Nothing a relocation does may change any of these, and comparing them
-    // afterwards is the check that each immediate went into the right field:
-    // these bytes are written field by field, not assembled from text.
+    // What each PC-relative instruction named before anything was touched. Nothing a relocation does may change any of these, and comparing them afterwards is the check that each immediate went into the right field: these bytes are written field by field, not assembled from text.
     struct Ref { std::size_t at; Form form; uint64_t target; };
     std::vector<Ref> refs;
     refs.reserve(n / 4);
@@ -197,22 +175,13 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
         const Form f = form_of(insn[i]);
         if (f == Form::None) continue;
         if (f == Form::Indirect) {
-            // Moving the body keeps the bytes in the same order at a new
-            // address, so a branch through a run-time pointer, and one whose
-            // base is an adr naming a byte inside this body, both still go
-            // where they went. Anything else this cannot account for.
+            // Moving the body keeps the bytes in the same order at a new address, so a branch through a run-time pointer, and one whose base is an adr naming a byte inside this body, both still go where they went. Anything else this cannot account for.
             const IndirectKind k = classify_indirect(cs, insn, n, i, lo, hi);
             if (k == IndirectKind::Unknown) {
                 verdict = FixResult::IndirectBranch;
                 break;
             }
-            // One thing a run-time pointer can be is an ABSOLUTE address into
-            // this very body, from a table the loader filled in: a list of
-            // relative relocations whose addends land in the middle of the
-            // function. Reading that back and branching to it names the old
-            // copy, which keeps working only because the old bytes are left
-            // where they were -- and no FDE describes them any more. Asked
-            // once, and only when there is an indirect branch to ask about.
+            // One thing a run-time pointer can be is an ABSOLUTE address into this very body, from a table the loader filled in: a list of relative relocations whose addends land in the middle of the function. Reading that back and branching to it names the old copy, which keeps working only because the old bytes are left where they were -- and no FDE describes them any more. Asked once, and only when there is an indirect branch to ask about.
             if (!checked_relocs) {
                 checked_relocs = true;
                 stale_table = w.relative_pointer_inside(lo, hi);
@@ -235,10 +204,7 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
         uint32_t word = word_at(body, r.at);
 
         if (r.form == Form::Adrp) {
-            // Page-relative, so it changes meaning wherever it lands even
-            // though the page it names has not moved. The `add` or `ldr` that
-            // consumes it holds the low 12 bits of the same address, and those
-            // do not change, so the pair never has to be matched up.
+            // Page-relative, so it changes meaning wherever it lands even though the page it names has not moved. The `add` or `ldr` that consumes it holds the low 12 bits of the same address, and those do not change, so the pair never has to be matched up.
             const int64_t pages = (static_cast<int64_t>(r.target) -
                                    static_cast<int64_t>(page_of(new_pc))) /
                                   static_cast<int64_t>(kPage);
@@ -247,8 +213,7 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
             continue;
         }
 
-        // A reference that stays inside the body moved with it, so its
-        // displacement is still right and touching it would be a mistake.
+        // A reference that stays inside the body moved with it, so its displacement is still right and touching it would be a mistake.
         if (r.target >= lo && r.target < hi) continue;
         if (!w.is_mapped(r.target)) return FixResult::NotCode;
 
@@ -265,27 +230,20 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
         put_word(body, r.at, word);
     }
 
-    // Read the repaired bytes back at the address they will live at, and
-    // require every one of them to name exactly what it named before. An
-    // immediate written into the wrong field decodes as a different target,
-    // not as a decode failure, so this is the check that catches it.
+    // Read the repaired bytes back at the address they will live at, and require every one of them to name exactly what it named before. An immediate written into the wrong field decodes as a different target, not as a decode failure, so this is the check that catches it.
     cs_insn* after = nullptr;
     const std::size_t m = cs_disasm(cs, body.data(), body.size(), new_va, 0, &after);
     if (m != n) { if (m) cs_free(after, m); return FixResult::Undecodable; }
     std::size_t seen = 0;
     for (std::size_t i = 0; i < m && verdict == FixResult::Ok; ++i) {
         const Form f = form_of(after[i]);
-        // Indirect names no address, so the pass above recorded nothing for
-        // it. Letting it consume a Ref here would hand every later
-        // instruction the entry belonging to the one before, and the first
-        // mismatched form would be reported as bytes that are not code.
+        // Indirect names no address, so the pass above recorded nothing for it. Letting it consume a Ref here would hand every later instruction the entry belonging to the one before, and the first mismatched form would be reported as bytes that are not code.
         if (f == Form::None || f == Form::Indirect) continue;
         if (seen >= refs.size()) { verdict = FixResult::Undecodable; break; }
         const Ref& r = refs[seen++];
         uint64_t t = 0;
         if (f != r.form || !target_of(after[i], t)) { verdict = FixResult::Undecodable; break; }
-        // Everything but an internal reference must still name the same
-        // address; an internal one must have followed the body.
+        // Everything but an internal reference must still name the same address; an internal one must have followed the body.
         const uint64_t want = (r.form != Form::Adrp && r.target >= lo && r.target < hi)
                                   ? static_cast<uint64_t>(static_cast<int64_t>(r.target) + delta)
                                   : r.target;
@@ -297,8 +255,7 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
 }
 
 
-// --------------------------------------------------------------------------
-// Flattening
+// -------------------------------------------------------------------------- Flattening
 
 namespace {
 
@@ -383,9 +340,7 @@ bool uses_scratch(csh cs, const cs_insn& in) noexcept {
         return r == ARM64_REG_X16 || r == ARM64_REG_X17 ||
                r == ARM64_REG_W16 || r == ARM64_REG_W17;
     };
-    // Explicit operands first, then what the instruction touches without
-    // naming -- cs_regs_access reports both, but only when detail is on and
-    // the build knows this instruction, so the explicit pass is not redundant.
+    // Explicit operands first, then what the instruction touches without naming -- cs_regs_access reports both, but only when detail is on and the build knows this instruction, so the explicit pass is not redundant.
     const cs_arm64& a = in.detail->arm64;
     for (uint8_t i = 0; i < a.op_count; ++i) {
         const cs_arm64_op& op = a.operands[i];
@@ -413,8 +368,7 @@ Branch branch_of(const cs_insn& in, uint64_t& target) noexcept {
     if (is("br") || is("braa") || is("brab") || is("braaz") || is("brabz"))
         return Branch::Indirect;
     if (is("ret") || is("retaa") || is("retab")) return Branch::Return;
-    // eret and the exception-return family end a block too, and nothing this
-    // emits should ever meet one in user code.
+    // eret and the exception-return family end a block too, and nothing this emits should ever meet one in user code.
     if (is("eret") || is("eretaa") || is("eretab")) return Branch::Return;
     const Form f = form_of(in);
     if (f == Form::B || f == Form::Cond19 || f == Form::Test14) {
@@ -432,20 +386,14 @@ Branch branch_of(const cs_insn& in, uint64_t& target) noexcept {
 
 namespace {
 
-// capstone's cs_regs_access says `cmp x16, x8` WRITES x16. It does not: cmp
-// is `subs xzr, x16, x8`, and the only thing it writes is NZCV. Believing it
-// would end the walk below at an instruction that defined nothing, and report
-// a branch as safe on the strength of an instruction that never touched its
-// register. The compare aliases are the family that does this.
+// capstone's cs_regs_access says `cmp x16, x8` WRITES x16. It does not: cmp is `subs xzr, x16, x8`, and the only thing it writes is NZCV. Believing it would end the walk below at an instruction that defined nothing, and report a branch as safe on the strength of an instruction that never touched its register. The compare aliases are the family that does this.
 bool defines_nothing(const cs_insn& in) noexcept {
     const char* m = in.mnemonic;
     auto is = [&](const char* s) { return std::strcmp(m, s) == 0; };
     return is("cmp") || is("cmn") || is("tst") || is("ccmp") || is("ccmn");
 }
 
-// w8 and x8 are one register: a write to the 32-bit half defines the 64-bit
-// whole, because aarch64 zeroes the top. X29 and X30 are spelled FP and LR
-// and sit outside the contiguous X0..X28 run, so they are mapped by name.
+// w8 and x8 are one register: a write to the 32-bit half defines the 64-bit whole, because aarch64 zeroes the top. X29 and X30 are spelled FP and LR and sit outside the contiguous X0..X28 run, so they are mapped by name.
 unsigned canon(unsigned r) noexcept {
     if (r >= ARM64_REG_W0 && r <= ARM64_REG_W28)
         return ARM64_REG_X0 + (r - ARM64_REG_W0);
@@ -483,9 +431,7 @@ IndirectKind classify_indirect(csh cs, const cs_insn* insn, std::size_t n,
     if (br.op_count < 1 || br.operands[0].type != ARM64_OP_REG)
         return IndirectKind::Unknown;
 
-    // Every address something inside this body can jump to. Reaching one of
-    // them while walking back means control could have arrived there from
-    // somewhere else, and whatever came before it did not necessarily run.
+    // Every address something inside this body can jump to. Reaching one of them while walking back means control could have arrived there from somewhere else, and whatever came before it did not necessarily run.
     std::vector<uint64_t> targets;
     targets.reserve(n / 8);
     for (std::size_t i = 0; i < n; ++i) {
@@ -498,8 +444,7 @@ IndirectKind classify_indirect(csh cs, const cs_insn* insn, std::size_t n,
         return std::find(targets.begin(), targets.end(), a) != targets.end();
     };
 
-    // 25 instructions is past the longest of these sequences seen in the
-    // measurement; beyond it the answer would be a guess either way.
+    // 25 instructions is past the longest of these sequences seen in the measurement; beyond it the answer would be a guess either way.
     constexpr std::size_t kWalk = 25;
     unsigned want = canon(br.operands[0].reg);
 
@@ -508,10 +453,7 @@ IndirectKind classify_indirect(csh cs, const cs_insn* insn, std::size_t n,
         const cs_insn& in = insn[j];
         uint64_t unused = 0;
         if (branch_of(in, unused) != Branch::None) return IndirectKind::Unknown;
-        // branch_of does not classify blr -- an indirect call is not a branch
-        // the flattener has to reason about -- but the walk still has to stop
-        // at one. A call clobbers the caller-saved registers, so a definition
-        // from before it tells us nothing about what the branch will read.
+        // branch_of does not classify blr -- an indirect call is not a branch the flattener has to reason about -- but the walk still has to stop at one. A call clobbers the caller-saved registers, so a definition from before it tells us nothing about what the branch will read.
         if (std::strncmp(in.mnemonic, "blr", 3) == 0) return IndirectKind::Unknown;
         if (is_target(in.address)) return IndirectKind::Unknown;
         if (!in.detail) return IndirectKind::Unknown;
@@ -521,12 +463,10 @@ IndirectKind classify_indirect(csh cs, const cs_insn* insn, std::size_t n,
         const char* m = in.mnemonic;
         auto is = [&](const char* s) { return std::strcmp(m, s) == 0; };
 
-        // A load puts a value from memory in the register. Where the code
-        // sits does not change what that memory holds.
+        // A load puts a value from memory in the register. Where the code sits does not change what that memory holds.
         if (loads_from_memory(in)) return IndirectKind::FromMemory;
 
-        // Anything else must name the register it writes as its first
-        // operand for the walk to follow it any further.
+        // Anything else must name the register it writes as its first operand for the walk to follow it any further.
         if (a.op_count < 1 || a.operands[0].type != ARM64_OP_REG ||
             canon(a.operands[0].reg) != want)
             return IndirectKind::Unknown;
@@ -537,8 +477,7 @@ IndirectKind classify_indirect(csh cs, const cs_insn* insn, std::size_t n,
                                    : 0;
             return (t >= lo && t < hi) ? IndirectKind::BaseInBody : IndirectKind::Unknown;
         }
-        // An adrp names a page outside the body -- the table itself, in the
-        // shape that would need the table rebuilt. Not implemented, refused.
+        // An adrp names a page outside the body -- the table itself, in the shape that would need the table rebuilt. Not implemented, refused.
         if (is("adrp")) return IndirectKind::Unknown;
 
         // add and mov pass the question to the register they read.

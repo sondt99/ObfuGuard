@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """What an aarch64 engine would face, counted before one is written.
 
 Both ELF engines are x86-64 only. Whether to write an aarch64 twin is a
@@ -42,8 +41,7 @@ except ImportError:
 
 EM_AARCH64 = 183
 
-# Reach of each PC-relative form, in bytes either way. None means the target
-# is not a displacement at all.
+# Reach of each PC-relative form, in bytes either way. None means the target is not a displacement at all.
 REACH = {
     "b": 128 << 20, "bl": 128 << 20,
     "b.cond": 1 << 20, "cbz": 1 << 20, "cbnz": 1 << 20,
@@ -82,15 +80,10 @@ def target_of(ins) -> int | None:
     return None
 
 
-# capstone's regs_access says `cmp x16, x8` WRITES x16. It does not -- cmp is
-# `subs xzr, x16, x8`, which writes NZCV and nothing else. Reading it the
-# wrong way ends the walk below at an instruction that defined nothing, and
-# calls an indirect branch safe on the strength of it.
+# capstone's regs_access says `cmp x16, x8` WRITES x16. It does not -- cmp is `subs xzr, x16, x8`, which writes NZCV and nothing else. Reading it the wrong way ends the walk below at an instruction that defined nothing, and calls an indirect branch safe on the strength of it.
 READ_ONLY_FIRST = {"cmp", "cmn", "tst", "ccmp", "ccmn"}
 LOADS = ("ldr", "ldp", "ldur", "ldax", "ldar", "ldtr")
-# Exactly what the engine stops a backward walk at. Spelled out rather than
-# matched on a leading "b", which would also catch bti, bic and bfi and make
-# this survey report fewer safe branches than the engine actually allows.
+# Exactly what the engine stops a backward walk at. Spelled out rather than matched on a leading "b", which would also catch bti, bic and bfi and make this survey report fewer safe branches than the engine actually allows.
 STOPPERS = {"b", "bl", "br", "blr", "ret", "cbz", "cbnz", "tbz", "tbnz",
             "eret", "braa", "brab", "braaz", "brabz",
             "blraa", "blrab", "blraaz", "blrabz", "retaa", "retab",
@@ -193,8 +186,7 @@ SCRATCH = frozenset()   # filled in once capstone is imported
 
 
 def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
-    # Imported here rather than at the top so that --self-test, which reads no
-    # image, needs nothing but capstone.
+    # Imported here rather than at the top so that --self-test, which reads no image, needs nothing but capstone.
     try:
         from elftools.elf.elffile import ELFFile
         from elftools.dwarf.callframe import FDE
@@ -213,8 +205,7 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
         if e.get_section_by_name(".eh_frame") is None:
             return [], "no .eh_frame: the engines would find no bodies at all"
 
-        # Which CIEs carry a personality routine: those bodies are refused on
-        # x86 too, and for the same reason.
+        # Which CIEs carry a personality routine: those bodies are refused on x86 too, and for the same reason.
         starts: list[tuple[int, int, bool]] = []
         for ent in e.get_dwarf_info().EH_CFI_entries():
             if not isinstance(ent, FDE):
@@ -255,23 +246,15 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
             for ins in md.disasm(body, start):
                 seen.append(ins)
             if sum(i.size for i in seen) != size:
-                # On a fixed-width machine a short decode means the bytes are
-                # not all instructions: a literal pool sits in the middle.
+                # On a fixed-width machine a short decode means the bytes are not all instructions: a literal pool sits in the middle.
                 b.blocked = "decode did not cover the body"
                 continue
             b.insns = len(seen)
-            # Flattening needs two registers that stay free across a jump to
-            # the dispatcher and back: x16 takes the state, x17 the saved
-            # NZCV. AAPCS64 reserves both for a linker's veneers, so a body
-            # that names neither lends them for nothing -- no stack, no store,
-            # and SP never moves, which is what keeps every CFI rule true.
+            # Flattening needs two registers that stay free across a jump to the dispatcher and back: x16 takes the state, x17 the saved NZCV. AAPCS64 reserves both for a linker's veneers, so a body that names neither lends them for nothing -- no stack, no store, and SP never moves, which is what keeps every CFI rule true.
             b.scratch = any(SCRATCH & (set(i.regs_access()[0]) | set(i.regs_access()[1]))
                             for i in seen)
 
-            # Every address something in this body jumps to. Reaching one of
-            # them while walking back from an indirect branch means control
-            # could have arrived there from elsewhere, so what came before it
-            # did not necessarily run.
+            # Every address something in this body jumps to. Reaching one of them while walking back from an indirect branch means control could have arrived there from elsewhere, so what came before it did not necessarily run.
             targets = set()
             for x in seen:
                 if x.group(A.ARM64_GRP_JUMP):
@@ -287,10 +270,7 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
                 elif m in ("paciasp", "pacibsp", "autiasp", "autibsp"):
                     b.pac += 1
                 elif m in ("blr", "blraa", "blrab", "blraaz", "blrabz"):
-                    # An indirect CALL needs nothing. The address it jumps to
-                    # was computed at run time, and the only part of that
-                    # computation which depends on where the code sits is an
-                    # adrp, which is repaired like any other.
+                    # An indirect CALL needs nothing. The address it jumps to was computed at run time, and the only part of that computation which depends on where the code sits is an adrp, which is repaired like any other.
                     b.indirect_call += 1
                     continue
                 elif m in ("br", "braa", "brab", "braaz", "brabz"):
@@ -310,12 +290,7 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
         return bodies, ""
 
 
-# Ten instructions, assembled by aarch64-linux-gnu-as, every one of them
-# pointing at the same label 0x28 bytes from the start -- except adrp, which
-# names a page, and br, which names a register. Reading an operand wrongly is
-# the one mistake in here that produces a plausible wrong number rather than a
-# crash: tbz and tbnz carry a bit position BEFORE the label, and taking the
-# first immediate turns every one of them into a branch out of the body.
+# Ten instructions, assembled by aarch64-linux-gnu-as, every one of them pointing at the same label 0x28 bytes from the start -- except adrp, which names a page, and br, which names a register. Reading an operand wrongly is the one mistake in here that produces a plausible wrong number rather than a crash: tbz and tbnz carry a bit position BEFORE the label, and taking the first immediate turns every one of them into a branch out of the body.
 SELF_TEST = bytes.fromhex(
     "40011836"   # tbz   w0, #3, +0x28
     "210140b7"   # tbnz  x1, #40, +0x24

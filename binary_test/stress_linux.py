@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Hostile-environment tests for the Linux build.
 
 selftest_pe_reject.py attacks the *contents* of the input. This attacks
@@ -39,10 +38,7 @@ TIMEOUT = 120
 
 sys.path.insert(0, str(HERE))
 
-# Signals that always mean a defect in the tool, whatever the provocation.
-# SIGABRT is not among them: an uncaught std::bad_alloc under a hard memory cap
-# is a controlled stop, not a memory-safety failure, and the case that imposes
-# the cap says so for itself.
+# Signals that always mean a defect in the tool, whatever the provocation. SIGABRT is not among them: an uncaught std::bad_alloc under a hard memory cap is a controlled stop, not a memory-safety failure, and the case that imposes the cap says so for itself.
 FATAL_SIGNALS = {
     4: "SIGILL", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV",
 }
@@ -65,11 +61,7 @@ def is_sanitizer_build(tool: Path) -> bool:
 
 
 def tool_path() -> Path:
-    # Always absolute. A case that runs the tool from another working directory
-    # -- path_relative does, to test a "./t.exe" input -- turns a relative tool
-    # path into a FileNotFoundError, and CI invokes these scripts as
-    # `./build/ObfuGuard`. Resolving here keeps that from depending on which
-    # case happens to run first.
+    # Always absolute. A case that runs the tool from another working directory -- path_relative does, to test a "./t.exe" input -- turns a relative tool path into a FileNotFoundError, and CI invokes these scripts as `./build/ObfuGuard`. Resolving here keeps that from depending on which case happens to run first.
     def resolved(value) -> Path:
         return Path(value).expanduser().resolve()
 
@@ -130,9 +122,7 @@ def pe_is_readable(path: Path) -> str | None:
     return res.failures[0] if res.failures else None
 
 
-# --------------------------------------------------------------------------
-# the cases
-# --------------------------------------------------------------------------
+# -------------------------------------------------------------------------- the cases --------------------------------------------------------------------------
 
 def build_cases(seed: bytes):
     def plant(d: Path, name: str = "t.exe") -> Path:
@@ -159,8 +149,7 @@ def build_cases(seed: bytes):
                  expect_output=True)
 
     def deep(d, plant):
-        # ~3 KB of path, well inside Linux's 4096 PATH_MAX but far past what a
-        # fixed-size buffer would survive.
+        # ~3 KB of path, well inside Linux's 4096 PATH_MAX but far past what a fixed-size buffer would survive.
         cur = d
         while len(str(cur)) < 3000:
             cur = cur / ("x" * 60)
@@ -210,9 +199,7 @@ def build_cases(seed: bytes):
     def fifo(d, plant):
         p = d / "pipe.exe"
         os.mkfifo(p)
-        # Without a writer, opening the FIFO blocks forever -- that is the
-        # kernel, not the tool. Hand it a short burst and close, which is the
-        # case worth testing: a path that opens and then runs out mid-read.
+        # Without a writer, opening the FIFO blocks forever -- that is the kernel, not the tool. Hand it a short burst and close, which is the case worth testing: a path that opens and then runs out mid-read.
         def feed():
             try:
                 with open(p, "wb") as f:
@@ -265,11 +252,7 @@ def build_cases(seed: bytes):
                lambda d: bytes((i * 37 + 11) & 0xFF for i in range(1 << 16)))
     yield Case("stdin_very_long_line", lambda d: b"1\n" + b"q" * (1 << 20) + b"\n")
 
-    # --- resource limits ---------------------------------------------------
-    # 256 MB of address space against a tool that maps the whole image and
-    # builds a second copy of it. An uncaught bad_alloc aborts, which is a
-    # controlled stop; a segfault here would mean an allocation failure the code
-    # never noticed it had.
+    # --- resource limits --------------------------------------------------- 256 MB of address space against a tool that maps the whole image and builds a second copy of it. An uncaught bad_alloc aborts, which is a controlled stop; a segfault here would mean an allocation failure the code never noticed it had.
     yield Case("memory_capped_256mb",
                lambda d: f"2\n{plant(d)}\n1\n".encode(),
                wrap="ulimit -v 262144; ", allow_abort=True,
@@ -284,9 +267,7 @@ def run_case(tool: Path, case: Case, workroot: Path):
     d.mkdir(parents=True)
     stdin = case.build(d)
     cwd = d if case.cwd_is_case else None
-    # output_file_read_only plants its own .cff.exe/.junk.exe so the tool has
-    # something to collide with. Without this snapshot those planted files are
-    # read back as the tool's output and reported as a corrupt one.
+    # output_file_read_only plants its own .cff.exe/.junk.exe so the tool has something to collide with. Without this snapshot those planted files are read back as the tool's output and reported as a corrupt one.
     planted = {q: read_or_none(q) for q in d.rglob("*.exe") if q.is_file()}
 
     if case.wrap:
@@ -414,8 +395,7 @@ def main() -> int:
         else:
             print("  ok   parallel runs")
     finally:
-        # A read-only directory is one of the cases, so make everything
-        # writable again before the tree goes.
+        # A read-only directory is one of the cases, so make everything writable again before the tree goes.
         for root, dirs, _files in os.walk(workroot):
             for name in dirs:
                 try:

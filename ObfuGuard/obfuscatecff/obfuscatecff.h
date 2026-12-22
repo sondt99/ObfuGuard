@@ -23,10 +23,7 @@ private:
     // runtime address -> instruction (unordered for O(1) average lookup)
     std::unordered_map<uint64_t, func_id_instr_id> runtime_addr_track;
 
-    // Static: instruction_t is a nested class, so its member functions have no
-    // enclosing obfuscatecff object. Reading a non-static member of the enclosing
-    // class from instruction_t::load() is ill-formed ([class.nest]) -- MSVC C2597.
-    // Reset per instance in the constructor body.
+    // Static: instruction_t is a nested class, so its member functions have no enclosing obfuscatecff object. Reading a non-static member of the enclosing class from instruction_t::load() is ill-formed ([class.nest]) -- MSVC C2597. Reset per instance in the constructor body.
     static int instruction_id;
     int function_iterator = 0;
     std::vector<ObfuGuard::MovedFunction> moved_;
@@ -38,16 +35,9 @@ private:
     asmjit::CodeHolder code;
     asmjit::x86::Assembler assm;
 
-    // Declared before first use. A member function's parameter and return
-    // types are NOT in the class's complete-class context -- only function
-    // bodies, default arguments and member initializers are -- so
-    // `std::vector<function_t> functions;` and every declaration taking an
-    // instruction_t* below required these to be visible already. With them
-    // further down the class, MSVC reported
+    // Declared before first use. A member function's parameter and return types are NOT in the class's complete-class context -- only function bodies, default arguments and member initializers are -- so `std::vector<function_t> functions;` and every declaration taking an instruction_t* below required these to be visible already. With them further down the class, MSVC reported
     //   obfuscatecff.h(39,17): error C2065: 'function_t': undeclared identifier
-    // and then cascaded through both obfuscatecff.cpp and cfflattening.cpp.
-    // Kept public: cfflattening.cpp and obfuscatecff.cpp name them as
-    // obfuscatecff::instruction_t / obfuscatecff::function_t.
+    // and then cascaded through both obfuscatecff.cpp and cfflattening.cpp. Kept public: cfflattening.cpp and obfuscatecff.cpp name them as obfuscatecff::instruction_t / obfuscatecff::function_t.
 public:
     struct instruction_t {
         int inst_id;
@@ -69,11 +59,7 @@ public:
 
         uint64_t location_of_data;
 
-        // Initialiser order follows DECLARATION order. It did not, and g++
-        // warned (-Wreorder) where MSVC said nothing: members are always
-        // initialised in declaration order regardless of how the list is
-        // written, so a list in a different order documents something the
-        // compiler is not doing.
+        // Initialiser order follows DECLARATION order. It did not, and g++ warned (-Wreorder) where MSVC said nothing: members are always initialised in declaration order regardless of how the list is written, so a list in a different order documents something the compiler is not doing.
         instruction_t()
             : inst_id(0),
             func_id(0),
@@ -110,11 +96,7 @@ public:
         bool has_jumptables = false;
         bool was_flattened = false;   // actually achieved, set by apply_control_flow_flattening
 
-        // Non-zero when this function was admitted because it can carry the
-        // dispatcher's state inside its own frame. The flattener then keeps
-        // the prologue byte-identical, widens the allocation by 16, and uses
-        // [rsp+frame_slot_alloc] instead of push/pushfq -- so RSP is never
-        // disturbed and the prolog unwind codes keep describing the frame.
+        // Non-zero when this function was admitted because it can carry the dispatcher's state inside its own frame. The flattener then keeps the prologue byte-identical, widens the allocation by 16, and uses [rsp+frame_slot_alloc] instead of push/pushfq -- so RSP is never disturbed and the prolog unwind codes keep describing the frame.
         uint32_t frame_slot_alloc = 0;
         uint32_t frame_slot_prolog = 0;
     };
@@ -137,8 +119,7 @@ private:
 
     static void rebuild_inst_id_index(function_t& func);
 
-    // Single widening pass. Returns false on a hard error; sets *out_widened when
-    // it rewrote a branch, in which case the caller must run it again.
+    // Single widening pass. Returns false on a hard error; sets *out_widened when it rewrote a branch, in which case the caller must run it again.
     bool fix_relative_jmps(function_t* func, bool* out_widened);
 
     bool convert_relative_jmps();
@@ -155,10 +136,7 @@ private:
     // Apply control flow flattening technique to a function
     bool apply_control_flow_flattening(std::vector<obfuscatecff::function_t>::iterator& func_iter);
 
-    // Entry-point stub for the (unwired) custom-entry research path. It reads
-    // the PEB through GS and uses MSVC intrinsics, because it is meant to run
-    // INSIDE a patched Windows x64 process rather than as part of ObfuGuard.
-    // MSVC-only by nature; it has no callers today.
+    // Entry-point stub for the (unwired) custom-entry research path. It reads the PEB through GS and uses MSVC intrinsics, because it is meant to run INSIDE a patched Windows x64 process rather than as part of ObfuGuard. MSVC-only by nature; it has no callers today.
 #if defined(_MSC_VER)
     __declspec(safebuffers)
     int custom_main(int argc, char* argv[]);

@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include <string>
@@ -8,8 +7,7 @@
 #include <memory>
 #include "../pe/pe.h"
 #if defined(_WIN32)
-// DbgHelp, hence Windows-only. Off Windows the exception directory supplies the
-// same bounds; see common/pdata_functions.h.
+// DbgHelp, hence Windows-only. Off Windows the exception directory supplies the same bounds; see common/pdata_functions.h.
 #include "../pdbparser/pdbparser.h"
 #endif
 #include "../common/function_info.h"

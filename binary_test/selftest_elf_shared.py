@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """A shared library must still load and answer the same after obfuscation.
 
 A .so is not an executable with a different extension. It has no entry point
@@ -30,8 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-# Shaped like a library an app would ship: a dense switch, a key check, a
-# checksum, a table of names, and JNI entry points over the top of them.
+# Shaped like a library an app would ship: a dense switch, a key check, a checksum, a table of names, and JNI entry points over the top of them.
 LIBRARY = r"""
 #include <stdint.h>
 #include <string.h>
@@ -110,10 +108,7 @@ int Java_com_example_obfuguard_Native_run(void* env, void* cls, int s, int r) {
 }
 """
 
-# Loads one library by path and calls everything in it. dladdr is asked where
-# the symbol came from because dlopen matches an already-loaded SONAME before
-# it looks at the path: without that check a damaged library could be scored
-# against the output of a healthy one still mapped in this process.
+# Loads one library by path and calls everything in it. dladdr is asked where the symbol came from because dlopen matches an already-loaded SONAME before it looks at the path: without that check a damaged library could be scored against the output of a healthy one still mapped in this process.
 DRIVER = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -224,8 +219,7 @@ def main() -> int:
     ap.add_argument("--tool", required=True, type=Path, help="the built ObfuGuard")
     ap.add_argument("--compiler", default="cc")
     args = ap.parse_args()
-    # The tool runs with its own directory as the working directory, so a
-    # relative path would be resolved against that one and not against here.
+    # The tool runs with its own directory as the working directory, so a relative path would be resolved against that one and not against here.
     args.tool = args.tool.resolve()
 
     shapes = [
@@ -279,8 +273,7 @@ def main() -> int:
                     failures += 1
                     continue
                 checked += 1
-                # The tool's prompt has no newline after it, so its first
-                # line of report shares a line with "Enter input ... path: ".
+                # The tool's prompt has no newline after it, so its first line of report shares a line with "Enter input ... path: ".
                 m = next((re.search(r"(Relocated|Flattened) .*", l) for l in log.splitlines()
                           if "Relocated " in l or "Flattened " in l), None)
                 moved = m.group(0).strip() if m else ""

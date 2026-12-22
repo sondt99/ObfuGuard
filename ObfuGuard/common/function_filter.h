@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include "function_info.h"
@@ -8,13 +7,10 @@
 
 namespace ObfuGuard {
 
-// Optional: load additional blacklist names from a text file.
-// Format: one name per line; '#' comments and blank lines ignored.
-// Safe to call multiple times; names are merged into the runtime set.
+// Optional: load additional blacklist names from a text file. Format: one name per line; '#' comments and blank lines ignored. Safe to call multiple times; names are merged into the runtime set.
 bool load_blacklist_file(const std::string& path);
 
-// Try common locations for blacklist_default.txt (CWD, next to binary path).
-// Falls back to built-in defaults if no file is found.
+// Try common locations for blacklist_default.txt (CWD, next to binary path). Falls back to built-in defaults if no file is found.
 void ensure_blacklist_loaded(const std::string& binary_path = "");
 
 std::vector<FunctionInfo> filter_functions(

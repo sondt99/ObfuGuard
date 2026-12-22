@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include <cstdint>
@@ -32,15 +31,9 @@ struct ElfJunkReport {
     std::vector<std::pair<uint64_t, uint64_t>> moves;
 };
 
-// Moves function bodies into appended executable memory, leaves a jump behind,
-// and describes each body at its new address.
+// Moves function bodies into appended executable memory, leaves a jump behind, and describes each body at its new address.
 //
-// The description is the part that cannot be skipped. A body with no FDE
-// covering it is invisible to the unwinder: the first exception that crosses
-// it walks into a frame nothing describes. DWARF makes this cheap in a way
-// the PE side is not -- every CFI rule is an offset from the function's start,
-// so the original FDE is copied verbatim and four bytes of initial_location
-// are patched to point at the new address.
+// The description is the part that cannot be skipped. A body with no FDE covering it is invisible to the unwinder: the first exception that crosses it walks into a frame nothing describes. DWARF makes this cheap in a way the PE side is not -- every CFI rule is an offset from the function's start, so the original FDE is copied verbatim and four bytes of initial_location are patched to point at the new address.
 //
 // What is refused, and why:
 //   * a personality routine on the CIE   - its pointer is usually pcrel, so

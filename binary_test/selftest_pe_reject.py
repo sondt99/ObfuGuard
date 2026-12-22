@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Malformed PEs must be refused, not crash the tool.
 
 Every case here is a PE32+ that is wrong in one specific, named way. The tool
@@ -40,11 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def tool_path() -> Path:
-    # Always absolute. A case that runs the tool from another working directory
-    # -- path_relative does, to test a "./t.exe" input -- turns a relative tool
-    # path into a FileNotFoundError, and CI invokes these scripts as
-    # `./build/ObfuGuard`. Resolving here keeps that from depending on which
-    # case happens to run first.
+    # Always absolute. A case that runs the tool from another working directory -- path_relative does, to test a "./t.exe" input -- turns a relative tool path into a FileNotFoundError, and CI invokes these scripts as `./build/ObfuGuard`. Resolving here keeps that from depending on which case happens to run first.
     def resolved(value) -> Path:
         return Path(value).expanduser().resolve()
 
@@ -168,8 +163,7 @@ def cases(base: bytes):
     yield "num_rva_and_sizes_max", u32(opt + OPT_NUM_RVA, 0xFFFFFFFF)
     yield "num_rva_and_sizes_zero", u32(opt + OPT_NUM_RVA, 0)
 
-    # --- section table: the fields that index memory -------------------------
-    # The regression pair: a section that starts inside the header region.
+    # --- section table: the fields that index memory ------------------------- The regression pair: a section that starts inside the header region.
     yield "section_va_one", u32(sectab + 12, 1)
     yield "section_va_in_header", u32(sectab + 12, max(1, s.size_of_headers // 2))
     yield "section_va_past_image", u32(sectab + 12, s.size_of_image + 0x10000)
@@ -209,8 +203,7 @@ def cases(base: bytes):
         yield "pdata_dir_unaligned", u32(
             opt + OPT_DIRECTORIES + DIR_EXCEPTION * 8, pdata_rva + 1)
         def descending(b, count=min(8, pdata_size // 12)):
-            # The unwinder binary-searches this table, so a descending run is
-            # not merely wrong data: it steers the search to the wrong frame.
+            # The unwinder binary-searches this table, so a descending run is not merely wrong data: it steers the search to the wrong frame.
             for i in range(count):
                 begin = 0x40000 - i * 0x100
                 struct.pack_into("<III", b, pdata_off + i * 12, begin, begin + 0x40, 0)
@@ -266,9 +259,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         for name, data in cases(base):
             for mode, template in ((1, "1\n{}\n"), (2, "2\n{}\n1\n")):
-                # One directory per (case, mode). Sharing one between the modes
-                # let mode 2 find the .cff.exe mode 1 had just written and
-                # report it as its own output.
+                # One directory per (case, mode). Sharing one between the modes let mode 2 find the .cff.exe mode 1 had just written and report it as its own output.
                 d = Path(td) / f"{name}_m{mode}"
                 d.mkdir()
                 target = d / "t.exe"
@@ -281,8 +272,7 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     failures.append(f"{name} mode{mode}: hung >{TIMEOUT}s")
                     continue
-                # The tool echoes raw section and symbol bytes from the mutated
-                # image, so its output is not valid UTF-8 in general.
+                # The tool echoes raw section and symbol bytes from the mutated image, so its output is not valid UTF-8 in general.
                 out = (r.stdout + r.stderr).decode("utf-8", "replace")
                 if r.returncode < 0:
                     failures.append(f"{name} mode{mode}: died on signal {-r.returncode}")

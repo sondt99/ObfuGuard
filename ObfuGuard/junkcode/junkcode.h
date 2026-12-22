@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 
@@ -39,8 +38,7 @@ private:
     bool cs_ready_ = false;
     ks_engine* ks_engine_ = nullptr;
     bool verbose_ = false;
-    // old -> new RVA for every body this injector relocated; consumed by
-    // save_pe() to give the copies their own RUNTIME_FUNCTION entries.
+    // old -> new RVA for every body this injector relocated; consumed by save_pe() to give the copies their own RUNTIME_FUNCTION entries.
     std::vector<ObfuGuard::MovedFunction> moved_;
 
     void print_bytes(const std::string& prefix, const std::vector<uint8_t>& bytes);
@@ -72,9 +70,7 @@ public:
     [[nodiscard]] bool inject_function_trampoline(uint32_t function_rva, uint32_t function_size = 0);
     [[nodiscard]] bool save_pe(const std::string& output_path);
 
-    // section_budget: how many new sections this may create (0 = no limit).
-    // A budget, not a pre-truncated candidate list: a function the injector
-    // cannot move must not spend a slot a later one could have used.
+    // section_budget: how many new sections this may create (0 = no limit). A budget, not a pre-truncated candidate list: a function the injector cannot move must not spend a slot a later one could have used.
     bool inject_multiple_function_trampolines(const std::vector<uint32_t>& function_rvas,
         const std::vector<std::string>& function_names,
         const std::vector<uint32_t>& function_sizes = {},

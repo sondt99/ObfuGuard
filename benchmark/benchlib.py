@@ -53,10 +53,7 @@ class Format:
     ELF = "elf"
 
 
-# main.cpp builds every output with build_output_path(), which splices the
-# suffix between stem and extension -- so foo.exe becomes foo.cff.exe and
-# libfoo.so becomes libfoo_cff.so. The two engines disagree only on the
-# separator: the PE path passes ".cff"/".junk", the ELF path "_cff"/"_junk".
+# main.cpp builds every output with build_output_path(), which splices the suffix between stem and extension -- so foo.exe becomes foo.cff.exe and libfoo.so becomes libfoo_cff.so. The two engines disagree only on the separator: the PE path passes ".cff"/".junk", the ELF path "_cff"/"_junk".
 VARIANT_SUFFIXES = {
     Format.PE: ((".cff", "cff"), (".junk", "junk")),
     Format.ELF: (("_cff", "cff"), ("_junk", "junk")),
@@ -158,11 +155,7 @@ def text_section(project):
     )
 
 
-# archinfo's name for each architecture the tool can emit, mapped to the
-# capstone that reads it. ELF32 and PE32 are refused by the tool itself, but a
-# corpus can still hold one, and decoding 32-bit code as 64-bit silently
-# produces nonsense rather than an error -- so the mapping is explicit and
-# anything absent from it raises.
+# archinfo's name for each architecture the tool can emit, mapped to the capstone that reads it. ELF32 and PE32 are refused by the tool itself, but a corpus can still hold one, and decoding 32-bit code as 64-bit silently produces nonsense rather than an error -- so the mapping is explicit and anything absent from it raises.
 _CAPSTONE_BY_ARCH = {
     "AMD64": (capstone.CS_ARCH_X86, capstone.CS_MODE_64),
     "X86": (capstone.CS_ARCH_X86, capstone.CS_MODE_32),
@@ -184,10 +177,7 @@ def disassembler_for(project) -> capstone.Cs:
     return md
 
 
-# A function angr's CFG did not reach is still a function, and both engines
-# move bodies around, so the recovery rate differs between an original and its
-# variant -- which is part of what is being measured. Finding the leftovers
-# means recognising a frame setup.
+# A function angr's CFG did not reach is still a function, and both engines move bodies around, so the recovery rate differs between an original and its variant -- which is part of what is being measured. Finding the leftovers means recognising a frame setup.
 _X86_PROLOGUES = (
     b"\x55\x48\x89\xe5",          # push rbp; mov rbp, rsp
     b"\x40\x55\x48\x89\xe5",      # push rbp (REX); mov rbp, rsp
@@ -196,11 +186,7 @@ _X86_32_PROLOGUES = (
     b"\x55\x89\xe5",              # push ebp; mov ebp, esp
 )
 
-# aarch64 has no byte-identical prologue: `stp x29, x30, [sp, #-N]!` carries a
-# 7-bit immediate that varies with the frame size, so a fixed byte string would
-# match one frame size and miss every other. Match the encoding instead --
-# pre-indexed 64-bit STP with Rt=x29, Rt2=x30, Rn=sp -- leaving bits 21:15,
-# the immediate, free.
+# aarch64 has no byte-identical prologue: `stp x29, x30, [sp, #-N]!` carries a 7-bit immediate that varies with the frame size, so a fixed byte string would match one frame size and miss every other. Match the encoding instead -- pre-indexed 64-bit STP with Rt=x29, Rt2=x30, Rn=sp -- leaving bits 21:15, the immediate, free.
 _A64_STP_FRAME_MASK = 0xFFC07FFF
 _A64_STP_FRAME_VALUE = 0xA9807BFD   # e.g. 0xA9BF7BFD = stp x29, x30, [sp, #-16]!
 
@@ -308,17 +294,11 @@ def restrict_to_format(df, requested: Optional[str]):
     return out, requested
 
 
-# --------------------------------------------------------------------------
-# Self-test
+# -------------------------------------------------------------------------- Self-test
 #
-# The discovery rules decide what gets measured, so a wrong one does not raise
-# -- it silently measures a smaller corpus, or none, and the CSV still looks
-# like a result. That was the original defect. These checks need no binary, no
-# build and no angr: they write a few magic headers into a temporary directory
-# and assert what comes back.
+# The discovery rules decide what gets measured, so a wrong one does not raise -- it silently measures a smaller corpus, or none, and the CSV still looks like a result. That was the original defect. These checks need no binary, no build and no angr: they write a few magic headers into a temporary directory and assert what comes back.
 #
-#   python benchlib.py --self-test
-# --------------------------------------------------------------------------
+# python benchlib.py --self-test --------------------------------------------------------------------------
 
 def _self_test() -> int:
     import tempfile
@@ -374,9 +354,7 @@ def _self_test() -> int:
         except SystemExit:
             pass
 
-    # The aarch64 frame-setup mask, against encodings taken from the manual.
-    # Three frame sizes, because a fixed byte string matches one and misses
-    # the rest -- which is how the x86-only scan failed on aarch64.
+    # The aarch64 frame-setup mask, against encodings taken from the manual. Three frame sizes, because a fixed byte string matches one and misses the rest -- which is how the x86-only scan failed on aarch64.
     for word, want, what in (
         (0xA9BF7BFD, True,  "stp x29, x30, [sp, #-16]!"),
         (0xA9BC7BFD, True,  "stp x29, x30, [sp, #-64]!"),

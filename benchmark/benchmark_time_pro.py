@@ -27,12 +27,7 @@ def parse_args():
                     help=f"CSV to write (default: {DEFAULT_OUTPUT_CSV})")
     return ap.parse_args()
 
-# Each timing used to be a single unreplicated sample, so the headline
-# reverse-engineering-cost proxy (time_cfg) carried no measured variance at all --
-# and boxplot_time.py's remove_outliers() then IQR-trimmed ACROSS BINARIES, which
-# is not a measurement-noise correction. Take several samples per binary and
-# report the median, as benchmark_runtime.py already does. Override with
-# OBFUGUARD_TIMING_REPEATS; a full CFGFast run dominates the cost, so keep it low.
+# Each timing used to be a single unreplicated sample, so the headline reverse-engineering-cost proxy (time_cfg) carried no measured variance at all -- and boxplot_time.py's remove_outliers() then IQR-trimmed ACROSS BINARIES, which is not a measurement-noise correction. Take several samples per binary and report the median, as benchmark_runtime.py already does. Override with OBFUGUARD_TIMING_REPEATS; a full CFGFast run dominates the cost, so keep it low.
 TIMING_REPEATS = max(1, int(os.environ.get("OBFUGUARD_TIMING_REPEATS", "3")))
 
 def analyze_timing_ms(path: str) -> dict:
@@ -59,19 +54,12 @@ def analyze_timing_ms(path: str) -> dict:
     _ = project.analyses.CFGFast(normalize=True)
     t_cfg1 = time.perf_counter()
 
-    # Disassemble .text. The timed region used to be just
-    # `project.loader.memory.load(...)`, a memory-backer copy with no disassembler
-    # in it at all, while boxplot_time.py labelled the column "Disassembly Time
-    # Difference (%)". The CSV that used to ship here showed what that really
-    # measured: 0.014 ms against 855 ms for time_cfg. Run a real linear sweep.
+    # Disassemble .text. The timed region used to be just `project.loader.memory.load(...)`, a memory-backer copy with no disassembler in it at all, while boxplot_time.py labelled the column "Disassembly Time Difference (%)". The CSV that used to ship here showed what that really measured: 0.014 ms against 855 ms for time_cfg. Run a real linear sweep.
     text = benchlib.text_section(project)
     t_dis0 = time.perf_counter()
     if text:
         code = project.loader.memory.load(text.vaddr, text.memsize)
-        # Hard-wired to x86-64 until the tool grew an aarch64 engine. The
-        # sweep did not fail on aarch64, it just measured how long capstone
-        # takes to decode aarch64 bytes as x86, which is not a disassembly of
-        # anything.
+        # Hard-wired to x86-64 until the tool grew an aarch64 engine. The sweep did not fail on aarch64, it just measured how long capstone takes to decode aarch64 bytes as x86, which is not a disassembly of anything.
         md = benchlib.disassembler_for(project)
         insn_count = 0
         for _insn in md.disasm(code, text.vaddr):
@@ -123,8 +111,7 @@ def analyze_timing_median_ms(path: str, repeats: int = TIMING_REPEATS) -> dict:
 def main():
     args = parse_args()
     print(f"Timing repeats per binary: {TIMING_REPEATS} (median reported)")
-    # Corpus first, output file second: the other order leaves an empty CSV
-    # behind when the run refuses.
+    # Corpus first, output file second: the other order leaves an empty CSV behind when the run refuses.
     pairs = benchlib.require_pairs(args.root)
     print(f"{len(pairs)} pair(s) under {os.path.abspath(args.root)}")
 
@@ -133,8 +120,7 @@ def main():
     written = 0
     cache = {}
     for pair in pairs:
-        # One original can have two variants; timing it twice costs a full
-        # CFGFast run and buys nothing.
+        # One original can have two variants; timing it twice costs a full CFGFast run and buys nothing.
         if pair.original not in cache:
             try:
                 cache[pair.original] = analyze_timing_median_ms(pair.original)

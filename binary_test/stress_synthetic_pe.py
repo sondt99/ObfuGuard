@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Pathological but VALID PEs, built to order, run through both engines.
 
 The corpus is 63 programs a compiler produced, so every one of them is the
@@ -66,11 +65,7 @@ def max_sections() -> int:
 
 
 def tool_path() -> Path:
-    # Always absolute. A case that runs the tool from another working directory
-    # -- path_relative does, to test a "./t.exe" input -- turns a relative tool
-    # path into a FileNotFoundError, and CI invokes these scripts as
-    # `./build/ObfuGuard`. Resolving here keeps that from depending on which
-    # case happens to run first.
+    # Always absolute. A case that runs the tool from another working directory -- path_relative does, to test a "./t.exe" input -- turns a relative tool path into a FileNotFoundError, and CI invokes these scripts as `./build/ObfuGuard`. Resolving here keeps that from depending on which case happens to run first.
     def resolved(value) -> Path:
         return Path(value).expanduser().resolve()
 
@@ -128,9 +123,7 @@ def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
         if i in chained and end - begin >= 2:
             middle = begin + (end - begin) // 2
             entries.append((begin, middle, xdata_rva))
-            # The continuation's UNWIND_INFO: version 1, UNW_FLAG_CHAININFO in
-            # the flag nibble, no unwind codes, then the RUNTIME_FUNCTION of the
-            # range it continues.
+            # The continuation's UNWIND_INFO: version 1, UNW_FLAG_CHAININFO in the flag nibble, no unwind codes, then the RUNTIME_FUNCTION of the range it continues.
             entries.append((middle, end, xdata_rva + len(unwind)))
             chained_primaries.append((begin, middle, xdata_rva))
         else:
@@ -196,10 +189,7 @@ SLACK = {"header_slack": 4096}
 
 # (name, function sizes, build kwargs, {mode: expectation}, why)
 #
-# "either" is reserved for an outcome that depends on a tunable size estimate
-# rather than a structural limit: raising the flattened-code budget would flip
-# it, and that is a policy change, not a regression. Everything else is an
-# invariant and is stated exactly.
+# "either" is reserved for an outcome that depends on a tunable size estimate rather than a structural limit: raising the flattened-code budget would flip it, and that is a policy change, not a regression. Everything else is an invariant and is stated exactly.
 CASES = [
     ("one_function_no_slack", [16], {}, {1: "output", 2: "refused"},
      "the header has no room for the rebuilt exception directory, so junk mode "
@@ -281,8 +271,7 @@ def check(tool: Path, name, sizes, kwargs, expect, why, workroot: Path, cap: int
         if want == "refused":
             problems.append(f"{name} mode{mode}: wrote {produced.name}, but this "
                             f"case must be refused -- {why}")
-            # Still judged below: an output that should not exist had better at
-            # least be sound, and saying both is more useful than saying one.
+            # Still judged below: an output that should not exist had better at least be sound, and saying both is more useful than saying one.
 
         try:
             pe = verify_pe.PE(produced)

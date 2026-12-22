@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Drive the games' terminal interface through a real pty.
 
 The games choose their mode from isatty(stdin). Every gate that has ever run
@@ -54,10 +53,7 @@ SHOW_CURSOR = b"\x1b[?25h"
 MIN_FRAMES = 20
 MIN_MOVING_FRAMES = 3
 QUIT_TIMEOUT = 5.0
-# A redirected stdin must reach the deterministic branch and finish. The
-# Windows twin of this check caught a real hang: _isatty() is true for the NUL
-# device, so `game.exe < NUL` opened a window and waited for a keystroke that
-# nothing could send.
+# A redirected stdin must reach the deterministic branch and finish. The Windows twin of this check caught a real hang: _isatty() is true for the NUL device, so `game.exe < NUL` opened a window and waited for a keystroke that nothing could send.
 HEADLESS_TIMEOUT = 30.0
 
 
@@ -102,9 +98,7 @@ def drive(exe: Path, keys: bytes, seconds: float, cols: int, rows: int):
             try:
                 chunks.append(os.read(fd, 1 << 16))
             except OSError:
-                # EIO on the master means the child closed its end. That is not
-                # the same instant as "already reaped", so block for the status
-                # rather than calling a clean exit a hang.
+                # EIO on the master means the child closed its end. That is not the same instant as "already reaped", so block for the status rather than calling a clean exit a hang.
                 break
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Run both ELF engines over real, shipping Android native libraries.
 
 The generated corpus answers "does the tool handle the shapes a compiler
@@ -57,8 +56,7 @@ import zipfile
 
 MAVEN = "https://repo1.maven.org/maven2"
 
-# Pinned by digest. A version alone is not a pin: Maven Central is immutable
-# in policy, and the digest is what makes that a fact rather than a promise.
+# Pinned by digest. A version alone is not a pin: Maven Central is immutable in policy, and the digest is what makes that a fact rather than a promise.
 ARTIFACTS = (
     # group, artifact, version, packaging, sha256, why this one
     ("org.conscrypt", "conscrypt-android", "2.10.0", "aar",
@@ -75,10 +73,7 @@ ARTIFACTS = (
      "the same sources built for bionic, glibc, musl and FreeBSD"),
 )
 
-# A tool that refuses every input would satisfy every invariant above, so the
-# run also has to clear a floor. Twelve is what the pinned set produced when
-# this was written: six aarch64 libraries and three x86_64 ones, two engines
-# each. It is a floor, not an expectation -- raise it when the corpus grows.
+# A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Twelve is what the pinned set produced when this was written: six aarch64 libraries and three x86_64 ones, two engines each. It is a floor, not an expectation -- raise it when the corpus grows.
 MIN_OBFUSCATED = 12
 
 EM = {0x03: "x86", 0x28: "arm", 0x3E: "x86_64", 0xB7: "aarch64",

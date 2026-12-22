@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include <cstddef>
@@ -15,9 +14,7 @@ struct ElfArm64JunkOptions {
     std::size_t max_functions = 0;  // 0 = no limit
 };
 
-// Why each body that did not move was left where it was. Counted rather than
-// summarised, because the decision to go further than this is a decision
-// about which of these numbers is worth attacking next.
+// Why each body that did not move was left where it was. Counted rather than summarised, because the decision to go further than this is a decision about which of these numbers is worth attacking next.
 struct ElfArm64JunkReport {
     std::string error;
     std::size_t eligible = 0;
@@ -37,10 +34,7 @@ struct ElfArm64JunkReport {
 
 // Relocates aarch64 function bodies out of .text and leaves a branch behind.
 //
-// The same bargain as the x86-64 engine, and most of the same code: bodies
-// are found through .eh_frame, described again by elf_unwind, and the image
-// is grown by ElfWriter without moving a byte of what was already in it. What
-// differs is the instruction layer, and the ways a body can be refused.
+// The same bargain as the x86-64 engine, and most of the same code: bodies are found through .eh_frame, described again by elf_unwind, and the image is grown by ElfWriter without moving a byte of what was already in it. What differs is the instruction layer, and the ways a body can be refused.
 [[nodiscard]] ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
                                                        const std::string& out_path,
                                                        const ElfArm64JunkOptions& opts = {});

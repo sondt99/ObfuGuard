@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "elf_index.h"
 
@@ -10,9 +9,7 @@
 namespace ObfuGuard {
 namespace {
 
-// ELF64 header and section header, by the spec rather than by <elf.h>, so this
-// compiles the same on a host that has no ELF headers at all -- which is the
-// Windows build.
+// ELF64 header and section header, by the spec rather than by <elf.h>, so this compiles the same on a host that has no ELF headers at all -- which is the Windows build.
 #pragma pack(push, 1)
 struct Elf64Header {
     uint8_t  ident[16];
@@ -101,9 +98,7 @@ public:
         return true;
     }
 
-    // Decodes one DW_EH_PE-encoded pointer. `base` is the virtual address of
-    // the byte being read, needed for the pcrel forms -- which is how a
-    // position-independent image encodes nearly everything.
+    // Decodes one DW_EH_PE-encoded pointer. `base` is the virtual address of the byte being read, needed for the pcrel forms -- which is how a position-independent image encodes nearly everything.
     bool encoded(uint8_t enc, uint64_t base, uint64_t& out) {
         if (enc == DW_EH_PE_omit) { out = 0; return true; }
         const std::size_t here = at_;
@@ -170,10 +165,7 @@ ElfIndex::ElfIndex(const std::string& path) {
         error_ = "not an ELF64 image";
         return;
     }
-    // The machine is recorded, not judged. Nothing below this line reads
-    // instructions: .eh_frame describes where functions begin and end and how
-    // to unwind out of them, in a form that is the same on every machine. The
-    // engines ask what machine it is and refuse what they cannot write.
+    // The machine is recorded, not judged. Nothing below this line reads instructions: .eh_frame describes where functions begin and end and how to unwind out of them, in a form that is the same on every machine. The engines ask what machine it is and refuse what they cannot write.
     machine_ = eh.machine;
     pie_ = (eh.type == ET_DYN);
     entry_ = eh.entry;
@@ -204,8 +196,7 @@ ElfIndex::ElfIndex(const std::string& path) {
         if (std::strcmp(names + s.name, ".eh_frame") == 0) { ehframe = s; found = true; break; }
     }
     if (!found) {
-        // Not a failure: an image with no .eh_frame has nothing to invalidate,
-        // exactly as a PE with no exception directory has nothing.
+        // Not a failure: an image with no .eh_frame has nothing to invalidate, exactly as a PE with no exception directory has nothing.
         ok_ = true;
         return;
     }
@@ -268,14 +259,10 @@ ElfIndex::ElfIndex(const std::string& path) {
                             else if (aug[k] == 'P') {
                                 uint8_t penc = 0; uint64_t resolved = 0;
                                 if (!r.byte(penc)) break;
-                                // Remember where it is and what it means: a
-                                // personality pointer is pcrel, so copying the
-                                // CIE elsewhere changes what it points at
-                                // unless these bytes are rewritten.
+                                // Remember where it is and what it means: a personality pointer is pcrel, so copying the CIE elsewhere changes what it points at unless these bytes are rewritten.
                                 info.personality_at = static_cast<uint32_t>(r.at() - entry_at);
                                 info.personality_enc = penc;
-                                // The reader adds its own position, so the
-                                // base is where .eh_frame itself is mapped.
+                                // The reader adds its own position, so the base is where .eh_frame itself is mapped.
                                 r.encoded(penc, ehframe.addr, resolved);
                                 info.personality_addr = resolved;
                                 info.has_personality = true;
@@ -311,8 +298,7 @@ ElfIndex::ElfIndex(const std::string& path) {
             e.personality_enc = info.personality_enc;
             e.personality_addr = info.personality_addr;
             e.initial_loc_at = static_cast<uint32_t>(r.at() - entry_at);
-            // The virtual address of the byte we are about to read, which the
-            // pcrel encodings are relative to.
+            // The virtual address of the byte we are about to read, which the pcrel encodings are relative to.
             const uint64_t vbase = ehframe.addr - ehframe.offset;
             uint64_t start = 0, range = 0;
             const uint8_t enc = info.fde_enc;
@@ -327,8 +313,7 @@ ElfIndex::ElfIndex(const std::string& path) {
                 }
             }
             if (info.ok && got && info.has_lsda) {
-                // The FDE's own augmentation data follows address_range, and
-                // the LSDA pointer is the first thing in it.
+                // The FDE's own augmentation data follows address_range, and the LSDA pointer is the first thing in it.
                 uint64_t aug_len = 0;
                 if (r.uleb(aug_len) && aug_len > 0) {
                     e.lsda_at = static_cast<uint32_t>(r.at() - entry_at);

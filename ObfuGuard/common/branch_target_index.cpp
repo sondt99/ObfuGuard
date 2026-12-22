@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "branch_target_index.h"
 #include "../constants.h"
@@ -21,8 +20,7 @@ namespace {
         info.meta.category != ZYDIS_CATEGORY_CALL) {
         return false;
     }
-    // Indirect forms (`jmp rax`, `call [rip+x]`) have register/memory operands
-    // and cannot be resolved here -- they are handled by the jump-table guard.
+    // Indirect forms (`jmp rax`, `call [rip+x]`) have register/memory operands and cannot be resolved here -- they are handled by the jump-table guard.
     return op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative;
 }
 
@@ -48,11 +46,7 @@ BranchTargetIndex::BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& 
     const uint64_t text_end =
         text_start + (std::max)(text->Misc.VirtualSize, text->SizeOfRawData);
 
-    // available_ is set AFTER the scan, from whether anything was actually indexed.
-    // Setting it up front meant that a run which skipped every function (a PDB with
-    // only public symbols, code outside .text) still advertised itself as an active
-    // gate: refs_ stayed empty, has_external_inbound_target() was always false, and
-    // every function passed with no rejection shown in the report.
+    // available_ is set AFTER the scan, from whether anything was actually indexed. Setting it up front meant that a run which skipped every function (a PDB with only public symbols, code outside .text) still advertised itself as an active gate: refs_ stayed empty, has_external_inbound_target() was always false, and every function passed with no rejection shown in the report.
     std::size_t scanned = 0;
 
     for (const auto& fn : functions) {
@@ -70,22 +64,18 @@ BranchTargetIndex::BranchTargetIndex(pe64& pe, const std::vector<FunctionInfo>& 
         uint32_t offset = 0;
         while (offset < fn.size) {
             ZydisDisassembledInstruction insn{};
-            // The instruction address is passed as an RVA, so Zydis resolves
-            // relative branch targets directly into RVA space.
+            // The instruction address is passed as an RVA, so Zydis resolves relative branch targets directly into RVA space.
             if (!ZYAN_SUCCESS(ZydisDisassembleIntel(
                     ZYDIS_MACHINE_MODE_LONG_64,
                     static_cast<ZyanU64>(begin + offset),
                     reinterpret_cast<const void*>(image + begin + offset),
                     fn.size - offset,
                     &insn))) {
-                // Undecodable byte (padding, data in code): stop scanning this
-                // function. Missing a few targets only costs coverage later,
-                // because every consumer of this index fails closed.
+                // Undecodable byte (padding, data in code): stop scanning this function. Missing a few targets only costs coverage later, because every consumer of this index fails closed.
                 break;
             }
 
-            // Indirect JMP: the destination is computed from the original
-            // layout, so this function cannot be relocated at all.
+            // Indirect JMP: the destination is computed from the original layout, so this function cannot be relocated at all.
             if (insn.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
                 insn.info.operand_count > 0 &&
                 insn.operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -133,8 +123,7 @@ uint32_t BranchTargetIndex::first_external_source(uint32_t func_rva,
 
     const uint64_t limit = static_cast<uint64_t>(func_rva) + func_size;
 
-    // Entry targets are safe (the trampoline/stub lives there), so the range of
-    // interest is (func_rva, func_rva + func_size).
+    // Entry targets are safe (the trampoline/stub lives there), so the range of interest is (func_rva, func_rva + func_size).
     auto it = std::upper_bound(refs_.begin(), refs_.end(), func_rva,
                                [](uint32_t value, const Ref& r) { return value < r.target; });
 

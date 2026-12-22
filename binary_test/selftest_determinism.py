@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """OBFUGUARD_SEED must actually pin the output.
 
 Both engines are random by design -- flattening shuffles the dispatcher's
@@ -136,9 +135,7 @@ def main() -> int:
                 print(f"  ok   {source.stem} {mode_name}: pinned by seed, "
                       f"{len(first)} bytes")
 
-        # Random by default. Junk mode over a real PE draws filler for dozens of
-        # functions, so two runs matching would mean the default stopped being
-        # random, not that a coin came up the same way twice.
+        # Random by default. Junk mode over a real PE draws filler for dozens of functions, so two runs matching would mean the default stopped being random, not that a coin came up the same way twice.
         a, log_a = run(sources[0], "junk", None)
         b, _ = run(sources[0], "junk", None)
         if a is None or b is None:

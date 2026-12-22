@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "reloc_index.h"
 
@@ -9,12 +8,7 @@
 namespace ObfuGuard {
 namespace {
 
-// Lower-case-k naming, not ALL_CAPS: <Windows.h> reaches this translation unit
-// through pe.h, and an ALL_CAPS constant that happens to match a winnt.h
-// object-like macro expands to nonsense before the compiler sees it. That is
-// exactly how UNW_FLAG_EHANDLER broke the first CI build of this branch
-// (`constexpr uint8_t 0x1 = 0x1;`, C2059). Macros ignore namespaces, so the
-// spelling is the only defence.
+// Lower-case-k naming, not ALL_CAPS: <Windows.h> reaches this translation unit through pe.h, and an ALL_CAPS constant that happens to match a winnt.h object-like macro expands to nonsense before the compiler sees it. That is exactly how UNW_FLAG_EHANDLER broke the first CI build of this branch (`constexpr uint8_t 0x1 = 0x1;`, C2059). Macros ignore namespaces, so the spelling is the only defence.
 constexpr uint16_t kRelocTypeShift = 12;
 constexpr uint16_t kRelocOffsetMask = 0x0FFF;
 constexpr std::size_t kRelocBlockHeaderSize = sizeof(IMAGE_BASE_RELOCATION); // 8
@@ -57,8 +51,7 @@ RelocIndex::RelocIndex(pe64& pe) {
         IMAGE_BASE_RELOCATION block{};
         std::memcpy(&block, image + dir.VirtualAddress + offset, sizeof(block));
 
-        // A zero or under-sized SizeOfBlock would loop forever; an over-sized one
-        // would read past the directory.
+        // A zero or under-sized SizeOfBlock would loop forever; an over-sized one would read past the directory.
         if (block.SizeOfBlock < kRelocBlockHeaderSize ||
             offset + block.SizeOfBlock > dir.Size) {
             malformed_ = true;

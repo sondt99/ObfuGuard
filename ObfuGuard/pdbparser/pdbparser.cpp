@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "pdbparser.h"
 #include "../constants.h"
@@ -49,10 +48,7 @@ pdbparser::pdbparser(pe64* pe_image) {
     std::string exe_path = pe_image->get_path();
     auto dbg_dir_va = pe_image->get_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress;
 
-    // SymLoadModuleEx does NOT validate GUID/Age when handed an explicit PDB path,
-    // so a stale PDB left at the recorded build path loads without complaint and
-    // every function offset silently comes from a different build. codeviewInfo_t
-    // was declared for this check in pdbparser.h and then never wired up.
+    // SymLoadModuleEx does NOT validate GUID/Age when handed an explicit PDB path, so a stale PDB left at the recorded build path loads without complaint and every function offset silently comes from a different build. codeviewInfo_t was declared for this check in pdbparser.h and then never wired up.
     auto identity_matches = [&](const GUID& guid, ULONG age) -> bool {
         IMAGEHLP_MODULE64 mi{};
         mi.SizeOfStruct = sizeof(mi);
@@ -166,9 +162,7 @@ pdbparser::pdbparser(pe64* pe_image) {
             std::string embedded_pdb(path_ptr, path_len);
             std::filesystem::path embedded_path(embedded_pdb);
 
-            // CodeView RSDS: CvSignature(4) GUID(16) Age(4) PdbFileName.
-            // memcpy rather than a cast: `raw` points into a byte buffer at an
-            // arbitrary offset and GUID needs 4-byte alignment.
+            // CodeView RSDS: CvSignature(4) GUID(16) Age(4) PdbFileName. memcpy rather than a cast: `raw` points into a byte buffer at an arbitrary offset and GUID needs 4-byte alignment.
             codeviewInfo_t cv{};
             constexpr size_t kIdentitySize = sizeof(ULONG) + sizeof(GUID) + sizeof(ULONG);
             std::memcpy(&cv, raw, kIdentitySize);
@@ -177,10 +171,7 @@ pdbparser::pdbparser(pe64* pe_image) {
             const GUID cv_guid = cv.Signature;
             const ULONG cv_age = cv.Age;
 
-            // Sibling first. The comment on is_safe_local_pdb_path has always said
-            // "prefer sibling .pdb next to the EXE", but the code preferred the
-            // embedded path -- an absolute build-machine path where a PDB from an
-            // earlier build of the same project very often still sits.
+            // Sibling first. The comment on is_safe_local_pdb_path has always said "prefer sibling .pdb next to the EXE", but the code preferred the embedded path -- an absolute build-machine path where a PDB from an earlier build of the same project very often still sits.
             std::error_code sib_ec;
             auto sibling = std::filesystem::path(exe_path).replace_extension(".pdb");
             if (std::filesystem::exists(sibling, sib_ec) &&
@@ -191,9 +182,7 @@ pdbparser::pdbparser(pe64* pe_image) {
                 try_load_matching(embedded_path.string(), cv_guid, cv_age, have_identity))
                 return;
 
-            // Both candidates exist-or-not but none matched this binary's identity.
-            // Loading a mismatched PDB would place every trampoline at a wrong
-            // address, so fail instead.
+            // Both candidates exist-or-not but none matched this binary's identity. Loading a mismatched PDB would place every trampoline at a wrong address, so fail instead.
             throw std::runtime_error(
                 "no PDB matching this binary's CodeView GUID/Age was found (tried '" +
                 sibling.string() + "' and '" + embedded_path.string() + "')");
@@ -243,13 +232,7 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
         sym_func fn_data{};
         fn_data.offset = 0;
 
-        // Section-relative / address-offset as used by FunctionDiscovery (.text + offset).
-        // TI_GET_OFFSET is a data-member query and normally fails for SymTagFunction,
-        // so TI_GET_ADDRESSOFFSET is the one that actually runs. Its result used to be
-        // discarded: when it failed too, offset stayed 0 and the symbol was emitted as
-        // a function at .text + 0 under the wrong name and size -- and because 0 was
-        // then in seen_offsets, every later failure was silently dropped with no
-        // diagnostic. Drop the symbol instead.
+        // Section-relative / address-offset as used by FunctionDiscovery (.text + offset). TI_GET_OFFSET is a data-member query and normally fails for SymTagFunction, so TI_GET_ADDRESSOFFSET is the one that actually runs. Its result used to be discarded: when it failed too, offset stayed 0 and the symbol was emitted as a function at .text + 0 under the wrong name and size -- and because 0 was then in seen_offsets, every later failure was silently dropped with no diagnostic. Drop the symbol instead.
         if (!SymGetTypeInfo(GetCurrentProcess(), ctx->base_address, sym_info->Index, TI_GET_OFFSET, &fn_data.offset) &&
             !SymGetTypeInfo(GetCurrentProcess(), ctx->base_address, sym_info->Index, TI_GET_ADDRESSOFFSET, &fn_data.offset)) {
             return TRUE;
@@ -270,11 +253,7 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
         return TRUE;
         };
 
-    // `+callback` applies the captureless lambda's conversion to a plain function
-    // pointer, so the compiler checks the signature against
-    // PSYM_ENUMERATESYMBOLS_CALLBACK. The reinterpret_cast that used to be here
-    // is ill-formed on a closure type (MSVC accepts it as an extension, GCC does
-    // not) and silenced any future signature mismatch.
+    // `+callback` applies the captureless lambda's conversion to a plain function pointer, so the compiler checks the signature against PSYM_ENUMERATESYMBOLS_CALLBACK. The reinterpret_cast that used to be here is ill-formed on a closure type (MSVC accepts it as an extension, GCC does not) and silenced any future signature mismatch.
     if (!SymEnumSymbols(GetCurrentProcess(), collector_ctx.base_address, nullptr,
         +callback, &collector_ctx)) {
         throw std::runtime_error("Failed to enumerate symbols from PDB.");

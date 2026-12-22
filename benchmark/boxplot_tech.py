@@ -9,8 +9,7 @@ import benchlib
 parser = argparse.ArgumentParser()
 args = benchlib.add_plot_arguments(parser, "benchmark_comparison_all.csv").parse_args()
 df = benchlib.load_results(args.csv)
-# One figure per container. The suite reads PE and ELF now, so "every row in
-# the file" stopped being a single population.
+# One figure per container. The suite reads PE and ELF now, so "every row in the file" stopped being a single population.
 df, fmt_label = benchlib.restrict_to_format(df, args.format)
 print(f"{len(df)} row(s), format: {fmt_label}")
 
@@ -80,8 +79,7 @@ def remove_outliers(s):
     lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
     return s[(s >= lower) & (s <= upper)]
 
-# ───────────────────────────────────────────────
-# Draw boxplot for each metric
+# ─────────────────────────────────────────────── Draw boxplot for each metric
 for metric in comparison_columns:
     plt.figure(figsize=(6, 5))
 
@@ -98,9 +96,7 @@ for metric in comparison_columns:
         [group1, group2],
         positions=[1, 1.6],
         widths=0.35,
-        # No labels= here: matplotlib removed the argument in 3.11, and with
-        # manage_ticks=False it never did anything -- the plt.xticks() call
-        # below is what puts "CFF" and "JCI" under the boxes.
+        # No labels= here: matplotlib removed the argument in 3.11, and with manage_ticks=False it never did anything -- the plt.xticks() call below is what puts "CFF" and "JCI" under the boxes.
         manage_ticks=False
     )
     plt.xticks([1, 1.6], ['CFF', 'JCI'], fontsize=16)  # increase font size

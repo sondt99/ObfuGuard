@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "eligibility.h"
 
@@ -68,8 +67,7 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
         return report;
     }
 
-    // A second, short-lived view of the image purely for analysis. The engines
-    // build their own view afterwards.
+    // A second, short-lived view of the image purely for analysis. The engines build their own view afterwards.
     try {
         pe64 analysis_pe(binary_path);
 
@@ -112,10 +110,7 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
             uint32_t frame_prolog = 0;
             if (!unwind_ok) {
                 ++report.rejected_unwind;
-                // Count what a frame slot would buy, for the functions this is
-                // about to drop. Measuring it on every run is how the claim
-                // stays honest as the corpus changes, instead of being a number
-                // somebody wrote down once.
+                // Count what a frame slot would buy, for the functions this is about to drop. Measuring it on every run is how the claim stays honest as the corpus changes, instead of being a number somebody wrote down once.
                 if (mode == EngineMode::ControlFlowFlattening) {
                     const FrameSlotPlan plan =
                         plan_frame_slot(analysis_pe, unwind, fn.rva, fn.size);
@@ -124,21 +119,9 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                         if (plan.fixup_offsets.empty())
                             ++report.frame_slot_no_fixups;
 
-                        // Admitted on the strength of the frame slot.
-                        // Displacements reaching above the old frame -- stack
-                        // arguments and the return address -- move with it, and
-                        // the flattener rewrites each one.
+                        // Admitted on the strength of the frame slot. Displacements reaching above the old frame -- stack arguments and the return address -- move with it, and the flattener rewrites each one.
                         if (frame_slot) {
-                            // Admitted -- but NOT short-circuited. Everything
-                            // below (base relocations, indirect jumps, inbound
-                            // branches) applies to this function exactly as it
-                            // applies to any other, and jumping straight to
-                            // `eligible` skipped all of it. That is how a
-                            // function whose body a chained RUNTIME_FUNCTION
-                            // still describes came to be flattened: 64 of 75
-                            // programs, on Windows only, because PDB discovery
-                            // reports a function and its continuations as one
-                            // range while .pdata keeps them apart.
+                            // Admitted -- but NOT short-circuited. Everything below (base relocations, indirect jumps, inbound branches) applies to this function exactly as it applies to any other, and jumping straight to `eligible` skipped all of it. That is how a function whose body a chained RUNTIME_FUNCTION still describes came to be flattened: 64 of 75 programs, on Windows only, because PDB discovery reports a function and its continuations as one range while .pdata keeps them apart.
                             --report.rejected_unwind;
                             frame_alloc = plan.alloc_size;
                             frame_prolog = plan.prolog_size;
@@ -151,13 +134,7 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 }
             }
 
-            // The junk engine copies a whole body or none of it, and its
-            // relocation scan is bounded by MAX_FUNC_SCAN_SIZE. Rejecting here
-            // rather than deep inside the injector matters for two reasons: the
-            // operator gets one counted line instead of one error per function,
-            // and -- because candidates are tried largest first and the section
-            // budget is finite -- a body that can never be moved no longer
-            // occupies a slot that a smaller one could have used.
+            // The junk engine copies a whole body or none of it, and its relocation scan is bounded by MAX_FUNC_SCAN_SIZE. Rejecting here rather than deep inside the injector matters for two reasons: the operator gets one counted line instead of one error per function, and -- because candidates are tried largest first and the section budget is finite -- a body that can never be moved no longer occupies a slot that a smaller one could have used.
             if (mode == EngineMode::JunkTrampoline && fn.size > MAX_FUNC_SCAN_SIZE) {
                 ++report.rejected_oversize;
                 char buf[112];
@@ -168,20 +145,7 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
-            // An indirect JMP resolves through the ORIGINAL layout: a switch
-            // jump table in .rdata still holds RVAs of the blocks about to be
-            // filled with junk, and a register tail call lands wherever the old
-            // code computed. CFF catches these later in remove_jumptables();
-            // junk mode had no equivalent guard at all, so any function with an
-            // MSVC x64 `switch` was relocated and crashed the first time the
-            // switch was taken.
-            // A body carrying an absolute address needs its .reloc entries moved
-            // with it. Nothing clones them, so the loader would fix up the
-            // ORIGINAL site -- which is about to be filled with junk -- while the
-            // live copy keeps a stale preferred-base value. ASLR is on for every
-            // modern MSVC link, so this is the normal case, not an edge case.
-            // Rejecting is the fail-closed answer until a rebuilt .reloc can be
-            // tested on Windows.
+            // An indirect JMP resolves through the ORIGINAL layout: a switch jump table in .rdata still holds RVAs of the blocks about to be filled with junk, and a register tail call lands wherever the old code computed. CFF catches these later in remove_jumptables(); junk mode had no equivalent guard at all, so any function with an MSVC x64 `switch` was relocated and crashed the first time the switch was taken. A body carrying an absolute address needs its .reloc entries moved with it. Nothing clones them, so the loader would fix up the ORIGINAL site -- which is about to be filled with junk -- while the live copy keeps a stale preferred-base value. ASLR is on for every modern MSVC link, so this is the normal case, not an edge case. Rejecting is the fail-closed answer until a rebuilt .reloc can be tested on Windows.
             if (policy == UnwindPolicy::Safe && relocs.available() &&
                 relocs.covers(fn.rva, fn.size)) {
                 const uint32_t site = relocs.first_site(fn.rva, fn.size);
@@ -221,8 +185,7 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
         }
     }
     catch (const std::exception& e) {
-        // Fail closed: if the image cannot be analysed we must not let the
-        // engines move code blindly.
+        // Fail closed: if the image cannot be analysed we must not let the engines move code blindly.
         std::cerr << "Error: safety-gate analysis failed (" << e.what()
                   << "). Refusing to obfuscate. Set OBFUGUARD_UNWIND_POLICY=permissive "
                      "to override at your own risk.\n";
@@ -245,8 +208,7 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
     }
 
     if (!report.branch_index_available) {
-        // An index that scanned nothing passes every function. Say so rather than
-        // letting an empty rejection list read as "nothing to reject".
+        // An index that scanned nothing passes every function. Say so rather than letting an empty rejection list read as "nothing to reject".
         std::cout << "  note: no function bodies could be scanned for inbound "
                      "branches; that gate is inactive.\n";
     }

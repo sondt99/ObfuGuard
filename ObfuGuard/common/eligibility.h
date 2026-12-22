@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include "function_info.h"
@@ -26,9 +25,7 @@ struct EligibilityReport {
     std::size_t rejected_reloc = 0;     // body contains a base-relocation site
     std::size_t rejected_oversize = 0;  // junk: body larger than MAX_FUNC_SCAN_SIZE
 
-    // CFF only: of the functions rejected for having prolog codes, how many
-    // could instead carry the dispatcher's state inside their own frame (see
-    // frame_slot.h), and how many of those need no displacement adjusted.
+    // CFF only: of the functions rejected for having prolog codes, how many could instead carry the dispatcher's state inside their own frame (see frame_slot.h), and how many of those need no displacement adjusted.
     std::size_t frame_slot_usable = 0;
     std::size_t frame_slot_no_fixups = 0;
 
@@ -41,25 +38,19 @@ struct EligibilityReport {
     bool reloc_index_available = false;
 };
 
-// Reads the unwind policy from the OBFUGUARD_UNWIND_POLICY environment
-// variable. "permissive" selects UnwindPolicy::Permissive; anything else
-// (including unset) selects UnwindPolicy::Safe.
+// Reads the unwind policy from the OBFUGUARD_UNWIND_POLICY environment variable. "permissive" selects UnwindPolicy::Permissive; anything else (including unset) selects UnwindPolicy::Safe.
 [[nodiscard]] UnwindPolicy unwind_policy_from_env();
 
-// Applies the structural safety gates that neither the blacklist nor the size
-// filter can express:
+// Applies the structural safety gates that neither the blacklist nor the size filter can express:
 //
 //   1. x64 unwind data that would be stranded or invalidated by the move
 //      (see unwind_index.h),
 //   2. inbound direct branches that target a non-entry address inside the
 //      function body (see branch_target_index.h).
 //
-// `binary_path` is re-opened internally for the analysis, so this can be called
-// before the engine builds its own pe64/LIEF view of the image.
+// `binary_path` is re-opened internally for the analysis, so this can be called before the engine builds its own pe64/LIEF view of the image.
 //
-// On any failure to analyse the image the function fails *closed* under
-// UnwindPolicy::Safe: it returns an empty eligible list rather than letting
-// unchecked functions through.
+// On any failure to analyse the image the function fails *closed* under UnwindPolicy::Safe: it returns an empty eligible list rather than letting unchecked functions through.
 [[nodiscard]] EligibilityReport apply_safety_gates(
     const std::vector<FunctionInfo>& candidates,
     const std::string& binary_path,

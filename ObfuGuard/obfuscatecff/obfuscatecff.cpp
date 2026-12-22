@@ -24,8 +24,7 @@ ZydisFormatter obfuscatecff::formatter;
 ZydisDecoder obfuscatecff::decoder;
 int obfuscatecff::instruction_id = 0;
 
-// `inline`, not `__forceinline`: the latter is an MSVC keyword and this
-// function is ordinary C++ with no reason to be host-specific.
+// `inline`, not `__forceinline`: the latter is an MSVC keyword and this function is ordinary C++ with no reason to be host-specific.
 inline int _strcmp(const char* s1, const char* s2)
 {
 	while (*s1 && (*s1 == *s2))
@@ -37,10 +36,7 @@ inline int _strcmp(const char* s1, const char* s2)
 }
 
 namespace {
-	// Narrowing a branch displacement that does not fit the encoded field would
-	// silently redirect control flow to a wrong address. Flattening inserts
-	// dispatcher transitions between blocks, so originally-short jumps routinely
-	// outgrow rel8 -- these must fail, not truncate.
+	// Narrowing a branch displacement that does not fit the encoded field would silently redirect control flow to a wrong address. Flattening inserts dispatcher transitions between blocks, so originally-short jumps routinely outgrow rel8 -- these must fail, not truncate.
 	[[nodiscard]] inline bool fits_int8(int64_t v) noexcept { return v >= INT8_MIN && v <= INT8_MAX; }
 	[[nodiscard]] inline bool fits_int16(int64_t v) noexcept { return v >= INT16_MIN && v <= INT16_MAX; }
 }
@@ -49,8 +45,7 @@ namespace {
 obfuscatecff::obfuscatecff(pe64* pe_image)
     : function_iterator(0), total_size_used(0) // initialize members to 0
 {
-	// instruction_id is static (see obfuscatecff.h); reset it so ids restart at 0
-	// for every run rather than accumulating across instances.
+	// instruction_id is static (see obfuscatecff.h); reset it so ids restart at 0 for every run rather than accumulating across instances.
 	instruction_id = 0;
 	this->pe = pe_image;
 	if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
@@ -118,9 +113,7 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms
 			new_function.instructions.push_back(new_instruction);
 			offset += new_instruction.zyinstr.info.length;
 
-			// Bounded by the decoded body: every instruction is at least one
-			// byte, so the count cannot outrun what an int indexes. int is
-			// deliberate -- the read path guards on inst_index < 0.
+			// Bounded by the decoded body: every instruction is at least one byte, so the count cannot outrun what an int indexes. int is deliberate -- the read path guards on inst_index < 0.
 			const uint64_t inst_index = new_function.instructions.size() - 1;
 			this->runtime_addr_track[new_instruction.runtime_address].inst_index =
 				static_cast<int>(inst_index);
@@ -129,18 +122,12 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms
 			new_function.inst_id_index[new_instruction.inst_id] = inst_index;
 		}
 
-		// Fail closed on partial decode. Zydis stops at the first undecodable
-		// byte (data in code, inline jump table, padding). Accepting a partial
-		// instruction list would flatten only the prefix while compile() still
-		// overwrites the *whole* PDB-reported body with padding, destroying the
-		// tail of the function.
+		// Fail closed on partial decode. Zydis stops at the first undecodable byte (data in code, inline jump table, padding). Accepting a partial instruction list would flatten only the prefix while compile() still overwrites the *whole* PDB-reported body with padding, destroying the tail of the function.
 		if (offset != function.size) {
 			std::cerr << "Warning: skipping function '" << function.name
 				<< "' — decoded only " << offset << " of " << function.size
 				<< " bytes (undecodable byte at offset " << offset << ").\n";
-			// Drop the partial tracking entries: they carry this function's
-			// inst_index values but no func_id, so leaving them behind would
-			// let another function's branch resolve to a bogus target.
+			// Drop the partial tracking entries: they carry this function's inst_index values but no func_id, so leaving them behind would let another function's branch resolve to a bogus target.
 			for (uint64_t addr : runtime_addresses)
 				this->runtime_addr_track.erase(addr);
 			// func_id is intentionally not reused; ids only have to be unique.
@@ -157,10 +144,7 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms
 
 }
 
-// Use safebuffers to ensure buffer safety when jumping to the patched entrypoint.
-// Guarded whole: __readgsqword and _rotr are MSVC intrinsics and the body reads
-// the PEB of the running process, so this only makes sense when built as part of
-// a Windows x64 target.
+// Use safebuffers to ensure buffer safety when jumping to the patched entrypoint. Guarded whole: __readgsqword and _rotr are MSVC intrinsics and the body reads the PEB of the running process, so this only makes sense when built as part of a Windows x64 target.
 #if defined(_MSC_VER)
 __declspec(safebuffers)
 int obfuscatecff::custom_main(int argc, char* argv[]) {
@@ -217,10 +201,7 @@ bool obfuscatecff::find_inst_at_dst(uint64_t target_addr, instruction_t** out_in
 
 	const auto& track_info = it->second;
 
-	// func_id is an allocation counter, NOT a position: create_functions() consumes
-	// an id and then drops the function when it cannot be fully decoded, so ids are
-	// unique but no longer dense. Indexing `functions` with one reads the wrong
-	// function -- or past the end of the vector.
+	// func_id is an allocation counter, NOT a position: create_functions() consumes an id and then drops the function when it cannot be fully decoded, so ids are unique but no longer dense. Indexing `functions` with one reads the wrong function -- or past the end of the vector.
 	auto func_it = std::find_if(functions.begin(), functions.end(),
 		[&](const function_t& f) { return f.func_id == track_info.func_id; });
 	if (func_it == functions.end())
@@ -444,9 +425,7 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, bool* out_widened) {
 
 			switch (instruction_iter->relative.size) {
 			case 8: {
-				// 64-bit: the operands are uint64_t addresses, so narrowing to int here
-				// wrapped a multi-gigabyte difference back into rel8/rel16 range and
-				// skipped the widening that keeps the branch correct.
+				// 64-bit: the operands are uint64_t addresses, so narrowing to int here wrapped a multi-gigabyte difference back into rel8/rel16 range and skipped the widening that keeps the branch correct.
 				const int64_t distance = static_cast<int64_t>(inst.relocated_address)
 					- static_cast<int64_t>(instruction_iter->relocated_address)
 					- static_cast<int64_t>(instruction_iter->zyinstr.info.length);
@@ -467,8 +446,7 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, bool* out_widened) {
 							instruction_iter2->relocated_address += 3;
 						}
 
-						// Layout changed: every later instruction moved, so the scan
-						// must restart. The caller re-runs this pass.
+						// Layout changed: every later instruction moved, so the scan must restart. The caller re-runs this pass.
 						*out_widened = true;
 						return true;
 
@@ -491,8 +469,7 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, bool* out_widened) {
 							instruction2->relocated_address += 4;
 						}
 
-						// Layout changed: every later instruction moved, so the scan
-						// must restart. The caller re-runs this pass.
+						// Layout changed: every later instruction moved, so the scan must restart. The caller re-runs this pass.
 						*out_widened = true;
 						return true;
 					}
@@ -502,9 +479,7 @@ bool obfuscatecff::fix_relative_jmps(function_t* func, bool* out_widened) {
 			}
 
 			case 16: {
-				// 64-bit: the operands are uint64_t addresses, so narrowing to int here
-				// wrapped a multi-gigabyte difference back into rel8/rel16 range and
-				// skipped the widening that keeps the branch correct.
+				// 64-bit: the operands are uint64_t addresses, so narrowing to int here wrapped a multi-gigabyte difference back into rel8/rel16 range and skipped the widening that keeps the branch correct.
 				const int64_t distance = static_cast<int64_t>(inst.relocated_address)
 					- static_cast<int64_t>(instruction_iter->relocated_address)
 					- static_cast<int64_t>(instruction_iter->zyinstr.info.length);
@@ -541,13 +516,7 @@ bool obfuscatecff::convert_relative_jmps() {
 		if (func->has_jumptables)
 			continue;
 
-		// Drive the widening to a fixed point. This used to be recursion inside
-		// fix_relative_jmps with a hard cap of depth 100, which aborted the whole
-		// run for any function with more than 100 conditional branches -- routine
-		// after flattening, since the 12-byte transition inserted between every
-		// pair of blocks pushes nearly every original rel8 jcc out of range.
-		// An instruction widens at most once (rel8 -> rel32), so the number of
-		// passes is bounded by the instruction count.
+		// Drive the widening to a fixed point. This used to be recursion inside fix_relative_jmps with a hard cap of depth 100, which aborted the whole run for any function with more than 100 conditional branches -- routine after flattening, since the 12-byte transition inserted between every pair of blocks pushes nearly every original rel8 jcc out of range. An instruction widens at most once (rel8 -> rel32), so the number of passes is bounded by the instruction count.
 		const std::size_t max_passes = func->instructions.size() + 1;
 		bool widened = true;
 		std::size_t pass = 0;
@@ -722,8 +691,7 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 
 	static ObfuGuard::Rng pad_rng(ObfuGuard::RNG_SITE_CFF_PAD);
 
-	// Built once: the exception directory still describes the ORIGINAL bodies
-	// at this point, which is exactly what a replacement block is derived from.
+	// Built once: the exception directory still describes the ORIGINAL bodies at this point, which is exactly what a replacement block is derived from.
 	ObfuGuard::UnwindIndex unwind_for_pdata(*this->pe);
 
 	for (auto func = functions.begin(); func != functions.end(); ++func) {
@@ -753,10 +721,7 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 
 			memcpy(base + src, jmp_shell, sizeof(jmp_shell));
 
-			// Record the move. The relocated body's LENGTH is the sum of what
-			// was emitted, not func->size: flattening grows a function, and an
-			// entry sized from the original would describe a range that stops
-			// in the middle of the copy.
+			// Record the move. The relocated body's LENGTH is the sum of what was emitted, not func->size: flattening grows a function, and an entry sized from the original would describe a range that stops in the middle of the copy.
 			std::size_t emitted = 0;
 			for (const auto& inst : func->instructions)
 				emitted += inst.raw_bytes.size();
@@ -767,12 +732,7 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 			record.size = static_cast<uint32_t>(emitted);
 			record.name = func->name;
 
-			// A widened frame needs a widened description. Without this the
-			// copy points at the ORIGINAL UNWIND_INFO, which still says the
-			// prologue allocated 16 bytes less than it now does -- and the
-			// unwinder rebuilds every frame in the function 16 bytes off.
-			// Verified clean by every structural check there was; found by one
-			// program out of 74 hanging on Windows.
+			// A widened frame needs a widened description. Without this the copy points at the ORIGINAL UNWIND_INFO, which still says the prologue allocated 16 bytes less than it now does -- and the unwinder rebuilds every frame in the function 16 bytes off. Verified clean by every structural check there was; found by one program out of 74 hanging on Windows.
 			if (func->frame_slot_alloc != 0 && func->was_flattened) {
 				const ObfuGuard::UnwindIndex::Entry* e = unwind_for_pdata.find(src);
 				record.unwind_override = e
@@ -790,10 +750,7 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 }
 
 uint32_t obfuscatecff::get_flattened_function_count() const {
-	// Counts functions that were actually flattened. The old version counted
-	// everything that was merely relocated (!has_jumptables && !instructions.empty()),
-	// so main.cpp's "no functions were flattened" guard passed, and the success
-	// line reported a number, for a run in which nothing was flattened at all.
+	// Counts functions that were actually flattened. The old version counted everything that was merely relocated (!has_jumptables && !instructions.empty()), so main.cpp's "no functions were flattened" guard passed, and the success line reported a number, for a run in which nothing was flattened at all.
 	uint32_t n = 0;
 	for (const auto& f : functions) {
 		if (f.was_flattened)
@@ -809,10 +766,7 @@ void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_p
 
 	// Optionally encode original AddressOfEntryPoint into the new section for custom_main decoding
 	if (obfuscate_entry_point) {
-		// std::rotl from <bit>, not MSVC's _rotl: this line is compiled on every
-		// host (custom_main, which decodes it, is MSVC-only by nature, but the
-		// encoding side is not). C++20 gives the rotate as a standard function
-		// with the same semantics for a 32-bit unsigned value.
+		// std::rotl from <bit>, not MSVC's _rotl: this line is compiled on every host (custom_main, which decodes it, is MSVC-only by nature, but the encoding side is not). C++20 gives the rotate as a standard function with the same semantics for a 32-bit unsigned value.
 		const uint32_t entry = pe->get_nt()->OptionalHeader.AddressOfEntryPoint;
 		const int rot = static_cast<int>(pe->get_nt()->FileHeader.TimeDateStamp % 32u);
 		ObfuGuard::store_le<uint32_t>(pe->get_buffer()->data() + new_section->VirtualAddress, std::rotl(entry, rot)
@@ -827,15 +781,10 @@ void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_p
 			continue;
 
 		if (func->cff_flattening) {
-			// The return value used to be discarded. apply_control_flow_flattening
-			// returns false for an empty instruction list and for an empty block
-			// list, so a function could silently fall through to verbatim
-			// relocation while still being counted as flattened.
+			// The return value used to be discarded. apply_control_flow_flattening returns false for an empty instruction list and for an empty block list, so a function could silently fall through to verbatim relocation while still being counted as flattened.
 			func->was_flattened = this->apply_control_flow_flattening(func);
 			if (!func->was_flattened && func->frame_slot_alloc == 0) {
-				// Not warned for frame-slot functions: declining those is the
-				// current design, not a failure, and 161 identical warnings
-				// would bury the ones that mean something.
+				// Not warned for frame-slot functions: declining those is the current design, not a failure, and 161 identical warnings would bury the ones that mean something.
 				std::cerr << "Warning: could not flatten '" << func->name
 					<< "'; it was relocated unchanged.\n";
 			}
@@ -887,9 +836,7 @@ bool is_jmpcall(const ZydisDecodedInstruction& instr) { // check if instruction 
 		ZYDIS_MNEMONIC_JNZ,  ZYDIS_MNEMONIC_JO,    ZYDIS_MNEMONIC_JP,
 		ZYDIS_MNEMONIC_JRCXZ,ZYDIS_MNEMONIC_JS,    ZYDIS_MNEMONIC_JZ,
 		ZYDIS_MNEMONIC_JMP,  ZYDIS_MNEMONIC_CALL,
-		// LOOP/LOOPE/LOOPNE are rel8 branches. Omitting them sent their displacement
-		// down the non-branch "data reference" path, which re-encodes a section-sized
-		// delta into one signed byte -- a jump to a random instruction within +-127.
+		// LOOP/LOOPE/LOOPNE are rel8 branches. Omitting them sent their displacement down the non-branch "data reference" path, which re-encodes a section-sized delta into one signed byte -- a jump to a random instruction within +-127.
 		ZYDIS_MNEMONIC_LOOP, ZYDIS_MNEMONIC_LOOPE, ZYDIS_MNEMONIC_LOOPNE
 	};
 

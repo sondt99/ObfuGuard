@@ -8,8 +8,7 @@ import benchlib
 parser = argparse.ArgumentParser()
 args = benchlib.add_plot_arguments(parser, "benchmark_runtime_only.csv").parse_args()
 df = benchlib.load_results(args.csv)
-# One figure per container. The suite reads PE and ELF now, so "every row in
-# the file" stopped being a single population.
+# One figure per container. The suite reads PE and ELF now, so "every row in the file" stopped being a single population.
 df, fmt_label = benchlib.restrict_to_format(df, args.format)
 print(f"{len(df)} row(s), format: {fmt_label}")
 
@@ -31,17 +30,14 @@ plt.boxplot(
     [group1, group2],
     positions=[1, 1.6],
     widths=0.35,
-    # No labels= here: matplotlib removed the argument in 3.11, and with
-    # manage_ticks=False it never did anything -- the plt.xticks() call
-    # below is what puts "CFF" and "JCI" under the boxes.
+    # No labels= here: matplotlib removed the argument in 3.11, and with manage_ticks=False it never did anything -- the plt.xticks() call below is what puts "CFF" and "JCI" under the boxes.
     manage_ticks=False,
     showfliers=False  # <-- Outliers hidden here
 )
 
 # 5. Customize chart components
 plt.xticks([1, 1.6], ['CFF', 'JCI'], fontsize=16)  # increase font size
-# plt.title('Boxplot of Runtime Time Difference (%)')
-# plt.xlabel('Technique')
+# plt.title('Boxplot of Runtime Time Difference (%)') plt.xlabel('Technique')
 plt.ylabel('Runtime Time Difference (%)', fontsize=16)  # increase font size
 plt.grid(axis='y', linestyle='--', alpha=0.4)
 

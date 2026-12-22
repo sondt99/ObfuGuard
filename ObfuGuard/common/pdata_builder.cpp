@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "pdata_builder.h"
 #include "../constants.h"
@@ -19,9 +18,7 @@
 namespace ObfuGuard {
 namespace {
 
-// Named apart from winnt.h's UNW_FLAG_* macros on purpose: <Windows.h> is
-// included above, so those spellings are already macros here and cannot be
-// redeclared. See the longer note in unwind_index.cpp.
+// Named apart from winnt.h's UNW_FLAG_* macros on purpose: <Windows.h> is included above, so those spellings are already macros here and cannot be redeclared. See the longer note in unwind_index.cpp.
 constexpr uint8_t UNWIND_FLAG_EHANDLER = 0x1;
 constexpr uint8_t UNWIND_FLAG_UHANDLER = 0x2;
 constexpr uint8_t UNWIND_FLAG_CHAININFO = 0x4;
@@ -34,8 +31,7 @@ struct RuntimeFunction {
     uint32_t unwind;
 };
 
-// A file-layout view: unlike pe64 this works on raw file bytes, because the
-// junk pipeline hands us a finished LIEF-built image.
+// A file-layout view: unlike pe64 this works on raw file bytes, because the junk pipeline hands us a finished LIEF-built image.
 struct FileImage {
     std::vector<uint8_t> bytes;
     IMAGE_DOS_HEADER* dos = nullptr;
@@ -60,11 +56,7 @@ struct FileImage {
         const IMAGE_SECTION_HEADER* s = section_of_rva(rva);
         if (!s)
             return SIZE_MAX;
-        // section_of_rva() matches the VIRTUAL span, which may exceed SizeOfRawData.
-        // Converting such an RVA through PointerToRawData returns the NEXT section's
-        // bytes, so the UNWIND_INFO header read below would test handler flags
-        // against unrelated data and could emit a relocated entry for a function
-        // that actually carries a handler scope table.
+        // section_of_rva() matches the VIRTUAL span, which may exceed SizeOfRawData. Converting such an RVA through PointerToRawData returns the NEXT section's bytes, so the UNWIND_INFO header read below would test handler flags against unrelated data and could emit a relocated entry for a function that actually carries a handler scope table.
         if (rva - s->VirtualAddress >= s->SizeOfRawData)
             return SIZE_MAX;
         const std::size_t off = static_cast<std::size_t>(s->PointerToRawData) +
@@ -137,8 +129,7 @@ struct FileImage {
     return true;
 }
 
-// Writes `bytes` to `path` through a temporary file, so a failure mid-write
-// cannot leave a half-rewritten executable behind.
+// Writes `bytes` to `path` through a temporary file, so a failure mid-write cannot leave a half-rewritten executable behind.
 [[nodiscard]] bool write_atomically(const std::string& path,
                                     const std::vector<uint8_t>& bytes,
                                     std::string& error) {
@@ -193,10 +184,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
     if (!load_image(pe_path, img, error))
         return false;
 
-    // The DataDirectory array is only NumberOfRvaAndSizes entries long. Indexing
-    // slot 3 of a shorter one reads -- and later WRITES -- over the start of the
-    // section header table, corrupting the first section of the file we are about
-    // to hand back as the finished product.
+    // The DataDirectory array is only NumberOfRvaAndSizes entries long. Indexing slot 3 of a shorter one reads -- and later WRITES -- over the start of the section header table, corrupting the first section of the file we are about to hand back as the finished product.
     if (img.nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
         error = "optional header has no exception data directory slot "
                 "(NumberOfRvaAndSizes <= " +
@@ -206,8 +194,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
 
     auto& dir = img.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     if (dir.VirtualAddress == 0 || dir.Size < RUNTIME_FUNCTION_SIZE) {
-        // No exception directory at all: nothing referenced the original code
-        // through unwind data, so the relocated copies need none either.
+        // No exception directory at all: nothing referenced the original code through unwind data, so the relocated copies need none either.
         return true;
     }
 
@@ -253,8 +240,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
         }
         const uint8_t flags = static_cast<uint8_t>(unwind_header[0] >> 3);
         if (flags & (UNWIND_FLAG_EHANDLER | UNWIND_FLAG_UHANDLER | UNWIND_FLAG_CHAININFO)) {
-            // Handler scope tables and chained entries hold RVAs of the old
-            // body; copying the entry would point them at destroyed code.
+            // Handler scope tables and chained entries hold RVAs of the old body; copying the entry would point them at destroyed code.
             ++stats.skipped_handler;
             continue;
         }
@@ -263,21 +249,14 @@ bool rebuild_exception_directory(const std::string& pe_path,
             ++stats.skipped_handler;
             continue;
         }
-        // The mover knows how long the COPY is; the original entry only knows
-        // how long the ORIGINAL was. Identical for a verbatim relocation, and
-        // different the moment an engine rewrites the body -- where an entry
-        // sized from the original leaves the tail of the copy outside any
-        // RUNTIME_FUNCTION, which is a leaf frame in the middle of a function.
+        // The mover knows how long the COPY is; the original entry only knows how long the ORIGINAL was. Identical for a verbatim relocation, and different the moment an engine rewrites the body -- where an entry sized from the original leaves the tail of the copy outside any RUNTIME_FUNCTION, which is a leaf frame in the middle of a function.
         const uint32_t length = mv.size != 0 ? mv.size : (src.end - src.begin);
         if (mv.new_rva > UINT32_MAX - length) {
             error = "relocated function range overflows at RVA";
             return false;
         }
 
-        // UNWIND_INFO is position independent: prolog codes are offsets inside
-        // the function, so the original block describes the copy as well --
-        // unless the mover says otherwise, which it does when it changed the
-        // frame. Those get a block of their own, placed after the table.
+        // UNWIND_INFO is position independent: prolog codes are offsets inside the function, so the original block describes the copy as well -- unless the mover says otherwise, which it does when it changed the frame. Those get a block of their own, placed after the table.
         added.push_back(RuntimeFunction{mv.new_rva, mv.new_rva + length, src.unwind});
         if (!mv.unwind_override.empty()) {
             override_index.push_back(added.size() - 1);
@@ -308,11 +287,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
     const uint32_t file_alignment = img.nt->OptionalHeader.FileAlignment
         ? img.nt->OptionalHeader.FileAlignment : ObfuGuard::PE_FILE_ALIGNMENT;
 
-    // Header space for one more IMAGE_SECTION_HEADER. Failing outright here threw
-    // away a fully built binary -- save_pe() deletes the output when this returns
-    // false -- even when the first section's raw data left plenty of room.
-    // MSVC's default SizeOfHeaders is 0x400 while junk mode can add up to 80
-    // section headers (~3.2 KB), so this was reachable, not theoretical.
+    // Header space for one more IMAGE_SECTION_HEADER. Failing outright here threw away a fully built binary -- save_pe() deletes the output when this returns false -- even when the first section's raw data left plenty of room. MSVC's default SizeOfHeaders is 0x400 while junk mode can add up to 80 section headers (~3.2 KB), so this was reachable, not theoretical.
     if (header_end_offset > img.nt->OptionalHeader.SizeOfHeaders) {
         const uint32_t grown = align_up(header_end_offset, file_alignment);
         uint32_t ceiling = 0;
@@ -344,9 +319,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
         highest_raw_end = (std::max)(highest_raw_end, static_cast<uint32_t>(raw_end));
     }
 
-    // Layout: the table first, then any replacement UNWIND_INFO blocks, each
-    // 4-byte aligned because that is what a RUNTIME_FUNCTION's UnwindInfoAddress
-    // requires.
+    // Layout: the table first, then any replacement UNWIND_INFO blocks, each 4-byte aligned because that is what a RUNTIME_FUNCTION's UnwindInfoAddress requires.
     const uint32_t table_size =
         static_cast<uint32_t>((entries.size() + added.size()) * RUNTIME_FUNCTION_SIZE);
     std::vector<uint32_t> override_offset(overrides.size(), 0);
@@ -358,9 +331,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
     const uint32_t payload_size = blob_cursor;
     const uint32_t new_rva = align_up(highest_rva_end, section_alignment);
 
-    // The blocks' RVAs are known only now, so the entries that point at them
-    // are patched here -- before the table is sorted, while `added` indices
-    // still mean something.
+    // The blocks' RVAs are known only now, so the entries that point at them are patched here -- before the table is sorted, while `added` indices still mean something.
     for (std::size_t i = 0; i < overrides.size(); ++i)
         added[override_index[i]].unwind = new_rva + override_offset[i];
 
@@ -370,9 +341,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
     std::sort(combined.begin(), combined.end(),
               [](const RuntimeFunction& a, const RuntimeFunction& b) { return a.begin < b.begin; });
 
-    // RtlLookupFunctionEntry binary-searches this table. Two entries sharing a
-    // Begin RVA make the search result depend on probe order, so refuse rather
-    // than ship an ambiguous table.
+    // RtlLookupFunctionEntry binary-searches this table. Two entries sharing a Begin RVA make the search result depend on probe order, so refuse rather than ship an ambiguous table.
     for (std::size_t i = 1; i < combined.size(); ++i) {
         if (combined[i].begin == combined[i - 1].begin) {
             error = "duplicate RUNTIME_FUNCTION Begin RVA in the rebuilt table";
@@ -389,9 +358,7 @@ bool rebuild_exception_directory(const std::string& pe_path,
         return false;
     }
 
-    // Grow the buffer *before* touching any header, then re-derive every
-    // pointer: resize may reallocate, which would dangle new_header, img.nt
-    // and the `dir` reference taken above.
+    // Grow the buffer *before* touching any header, then re-derive every pointer: resize may reallocate, which would dangle new_header, img.nt and the `dir` reference taken above.
     const std::size_t required = static_cast<std::size_t>(new_raw) + new_raw_size;
     if (img.bytes.size() < required)
         img.bytes.resize(required, 0);
@@ -402,19 +369,11 @@ bool rebuild_exception_directory(const std::string& pe_path,
     new_header = &img.sections[img.section_count];
     auto& exception_dir = img.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
 
-    // Every new RVA sits above the original ones, so appending keeps the table
-    // sorted relative to the sections it describes.
+    // Every new RVA sits above the original ones, so appending keeps the table sorted relative to the sections it describes.
     std::memset(new_header->Name, 0, IMAGE_SIZEOF_SHORT_NAME);
     // A fresh name per rebuild: .0Pdata, .1Pdata, ...
     //
-    // This always appends a section rather than reusing one, so chaining a
-    // second pass over output that already carries a rebuilt directory
-    // produced TWO sections called .0Pdata. Nothing in the format forbids
-    // duplicate names, and the loader does not care -- but every tool that
-    // looks a section up BY name then gets whichever it happens to find
-    // first, including the structural verifier, which compared the original
-    // .0Pdata against the new one and reported 103 bytes of a read-only
-    // section as overwritten.
+    // This always appends a section rather than reusing one, so chaining a second pass over output that already carries a rebuilt directory produced TWO sections called .0Pdata. Nothing in the format forbids duplicate names, and the loader does not care -- but every tool that looks a section up BY name then gets whichever it happens to find first, including the structural verifier, which compared the original .0Pdata against the new one and reported 103 bytes of a read-only section as overwritten.
     char pdata_name[9] = { '.', '0', 'P', 'd', 'a', 't', 'a', '\0', '\0' };
     {
         int existing = 0;
@@ -448,16 +407,10 @@ bool rebuild_exception_directory(const std::string& pe_path,
     img.nt->OptionalHeader.SizeOfImage = align_up(new_rva + payload_size, section_alignment);
 
     exception_dir.VirtualAddress = new_rva;
-    // The directory covers the TABLE only. Sizing it to the whole payload would
-    // make the unwinder read the UNWIND_INFO blocks after it as more entries.
+    // The directory covers the TABLE only. Sizing it to the whole payload would make the unwinder read the UNWIND_INFO blocks after it as more entries.
     exception_dir.Size = table_size;
 
-    // A section header, section data, NumberOfSections, SizeOfImage and a data
-    // directory have all been rewritten since LIEF computed this. A stale checksum
-    // is a hard load failure for drivers and for DLLs loaded into protected
-    // processes, and a trivially detectable tamper signal everywhere else. Zero is
-    // the value linkers emit for images that do not require one, and is what the
-    // loader accepts for ordinary user-mode executables.
+    // A section header, section data, NumberOfSections, SizeOfImage and a data directory have all been rewritten since LIEF computed this. A stale checksum is a hard load failure for drivers and for DLLs loaded into protected processes, and a trivially detectable tamper signal everywhere else. Zero is the value linkers emit for images that do not require one, and is what the loader accepts for ordinary user-mode executables.
     img.nt->OptionalHeader.CheckSum = 0;
 
     std::memcpy(img.bytes.data() + new_raw, combined.data(), table_size);

@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "function_discovery.h"
 #include "pdata_functions.h"
@@ -19,11 +18,7 @@ FunctionDiscovery::FunctionDiscovery(const std::string& pe_path) {
 
     PIMAGE_SECTION_HEADER text_section = pe_->get_section(".text");
     if (!text_section) {
-        // Continuing left text_section_rva_ at 0, so every FunctionInfo.rva became
-        // the raw PDB offset -- values that land in the PE headers or .rdata, which
-        // filter_functions does not screen (it only looks at size and name) and
-        // which the engines then write trampolines into. Reachable for binaries
-        // linked with /MERGE:.text=.code or already packed.
+        // Continuing left text_section_rva_ at 0, so every FunctionInfo.rva became the raw PDB offset -- values that land in the PE headers or .rdata, which filter_functions does not screen (it only looks at size and name) and which the engines then write trampolines into. Reachable for binaries linked with /MERGE:.text=.code or already packed.
         throw std::runtime_error(
             ".text section not found in " + pe_path +
             "; function RVAs cannot be reconstructed from PDB offsets");
@@ -48,9 +43,7 @@ FunctionDiscovery::FunctionDiscovery(const std::string& pe_path) {
         return;
     }
     catch (const std::exception& e) {
-        // Fall through to the exception directory rather than giving up: the
-        // boundaries the engines need are in the file either way. Say so loudly,
-        // because the blacklist matches on names and those are about to be fake.
+        // Fall through to the exception directory rather than giving up: the boundaries the engines need are in the file either way. Say so loudly, because the blacklist matches on names and those are about to be fake.
         std::cerr << "Warning: could not use the PDB for " << pe_path << " ("
                   << e.what() << ").\n"
                      "         Falling back to the exception directory. Function "

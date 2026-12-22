@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Structural verifier for ELF output, written before the engine that produces it.
 
 verify_pe.py exists because a behavioural test only walks the path its input
@@ -78,10 +77,7 @@ class Elf:
                 "size": s["sh_size"],
                 "offset": s["sh_offset"],
                 "flags": s["sh_flags"],
-                # pyelftools hands back the symbolic name for a known type,
-                # so comparing it to the numeric 8 silently never matched and
-                # .bss was read as if it held file bytes. It holds none: the
-                # offset points at whatever follows it in the file.
+                # pyelftools hands back the symbolic name for a known type, so comparing it to the numeric 8 silently never matched and .bss was read as if it held file bytes. It holds none: the offset points at whatever follows it in the file.
                 "type": s["sh_type"],
                 "nobits": s["sh_type"] in ("SHT_NOBITS", 8),
             }
@@ -118,10 +114,7 @@ class Elf:
         sections, it follows PT_GNU_EH_FRAME to this table and binary-searches
         it. So this is the list that decides whether a body is described.
         """
-        # PT_GNU_EH_FRAME first, and the section only as a fallback: the
-        # engine leaves the original .eh_frame_hdr where it is and points the
-        # segment at a rebuilt one, so the section still exists and is stale.
-        # Reading it would check a table nothing uses.
+        # PT_GNU_EH_FRAME first, and the section only as a fallback: the engine leaves the original .eh_frame_hdr where it is and points the segment at a rebuilt one, so the section still exists and is stale. Reading it would check a table nothing uses.
         s = None
         hdr_va = 0
         for seg in self.file.iter_segments():
@@ -420,8 +413,7 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
         for ins in md.disasm(blob, new_addr):
             if not (ins.group(grp_jump) or ins.group(grp_call)):
                 continue
-            # On aarch64 tbz and tbnz carry a bit number ahead of the label,
-            # so only the last immediate is an address.
+            # On aarch64 tbz and tbnz carry a bit number ahead of the label, so only the last immediate is an address.
             operands = list(reversed(ins.operands))[:1] if obf.is_arm64 else ins.operands
             for op in operands:
                 if op.type == op_imm:
@@ -454,10 +446,7 @@ def _wide(md, reg):
     return _WIDE.get(name, name)
 
 
-# What a flattening transition looks like: save the flags into the red zone,
-# load the block id, jump to the dispatcher. A rebuilt table points at one of
-# these rather than straight at a block, so that a case arrives with the flags
-# handled the same way every other edge does.
+# What a flattening transition looks like: save the flags into the red zone, load the block id, jump to the dispatcher. A rebuilt table points at one of these rather than straight at a block, so that a case arrives with the flags handled the same way every other edge does.
 _TRANSITION = bytes([0x48, 0x89, 0x44, 0x24, 0xF0, 0x9F, 0x0F, 0x90, 0xC0,
                      0x48, 0x89, 0x44, 0x24, 0xE8, 0xB8])
 
@@ -511,17 +500,10 @@ def _switch_idiom(md, insns, j):
             continue
         nxt = insns[k + 1].id if k + 1 < len(insns) else None
         if nxt not in (x86.X86_INS_JA, x86.X86_INS_JAE):
-            # Not the guard. A flattened function's dispatcher is a row of
-            # `cmp eax, <id>` / `jne`, and one of those sits wherever the
-            # blocks happened to land, so this has to keep looking rather
-            # than conclude the idiom was misread.
+            # Not the guard. A flattened function's dispatcher is a row of `cmp eax, <id>` / `jne`, and one of those sits wherever the blocks happened to land, so this has to keep looking rather than conclude the idiom was misread.
             continue
         return (lea[1], ops[1].imm + (1 if nxt == x86.X86_INS_JA else 0))
-    # No bound in reach. Flattening puts the guard branch in a block of its
-    # own and then shuffles the blocks, so the compare is no longer anywhere
-    # near the dispatch. The count is left for the caller to work out from
-    # where the entries point; reading fewer than there are only checks less,
-    # it never invents a failure.
+    # No bound in reach. Flattening puts the guard branch in a block of its own and then shuffles the blocks, so the compare is no longer anywhere near the dispatch. The count is left for the caller to work out from where the entries point; reading fewer than there are only checks less, it never invents a failure.
     return (lea[1], None)
 
 
@@ -533,10 +515,7 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
     reach. The cases it does not reach jump into whatever follows.
     """
     if obf.is_arm64:
-        # The idiom below is the x86-64 one: lea of an int32 table, movslq,
-        # add, jmp. aarch64 indexes a byte table through adr and ldrb, and no
-        # engine here rebuilds one yet -- every body holding one is refused,
-        # which check_branches already covers.
+        # The idiom below is the x86-64 one: lea of an int32 table, movslq, add, jmp. aarch64 indexes a byte table through adr and ldrb, and no engine here rebuilds one yet -- every body holding one is refused, which check_branches already covers.
         res.note("aarch64: switch tables are refused rather than rebuilt, nothing to check")
         return
     if capstone is None:
@@ -580,12 +559,7 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
             tables += 1
             open_ended = count is None
             if open_ended:
-                # No bound within reach, which is what a flattened function
-                # looks like: the guard branch ends a block of its own and
-                # the blocks have been shuffled. Walk until an entry stops
-                # landing on an instruction in this function. Reading fewer
-                # entries than there are only checks less; it cannot invent
-                # a failure.
+                # No bound within reach, which is what a flattened function looks like: the guard branch ends a block of its own and the blocks have been shuffled. Walk until an entry stops landing on an instruction in this function. Reading fewer entries than there are only checks less; it cannot invent a failure.
                 count = 0
                 stubs = 0
                 while count < 8192:
@@ -605,10 +579,7 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
                         res.fail(f"the table at {base:#x} for the function at {new:#x} "
                                  f"has no entry landing in that function")
                     continue
-                # A case that reaches a transition proves the function was
-                # flattened, and then every case must: one that jumped
-                # straight at a block would arrive with the flags the switch
-                # left behind rather than the ones the dispatcher restores.
+                # A case that reaches a transition proves the function was flattened, and then every case must: one that jumped straight at a block would arrive with the flags the switch left behind rather than the ones the dispatcher restores.
                 if stubs and stubs != count:
                     bad += 1
                     if bad <= 10:

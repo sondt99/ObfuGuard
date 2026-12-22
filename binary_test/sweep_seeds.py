@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Thai Son Dinh (sondt)
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Run the gates again under many different OBFUGUARD_SEED values.
 
 Every other gate here judges one run of the obfuscator, and that run used one
@@ -44,8 +43,7 @@ from verify_pe import verify_pair  # noqa: E402
 
 OBFUSCATE_TIMEOUT = 180
 
-# stdin scripts for the tool's menu. CFF is mode 1; junk is mode 2 followed by
-# the "auto" sub-mode, matching what auto_test.py drives in CI.
+# stdin scripts for the tool's menu. CFF is mode 1; junk is mode 2 followed by the "auto" sub-mode, matching what auto_test.py drives in CI.
 ENGINES = (
     ("cff", ".cff.exe", "1\n{path}\n"),
     ("junk", ".junk.exe", "2\n{path}\n1\n"),
@@ -138,8 +136,7 @@ def obfuscate(tool: Path, target: Path, script: str, seed: int):
         return False, f"exit {proc.returncode}: {tail.splitlines()[-1] if tail else '(no output)'}"
 
     out = proc.stdout.decode(errors="ignore")
-    # The seed the tool announces must be the seed we asked for. Without this
-    # the sweep would happily "cover" 16 seeds while the tool used one.
+    # The seed the tool announces must be the seed we asked for. Without this the sweep would happily "cover" 16 seeds while the tool used one.
     if f"[seed] {seed} (from OBFUGUARD_SEED)" not in out:
         return False, f"tool did not report seed {seed}"
     return True, ""
@@ -248,11 +245,7 @@ def main() -> int:
     ap.add_argument("--report", default="", help="write a JSON report to this path")
     args = ap.parse_args()
 
-    # resolve(), because the tool is run with cwd set to its own directory so
-    # that it finds the libraries beside it -- and a relative path like
-    # ./build/ObfuGuard then resolves against THAT directory and is not found.
-    # CI passes a relative path; every local run here passed an absolute one,
-    # which is why this only ever failed on a runner.
+    # resolve(), because the tool is run with cwd set to its own directory so that it finds the libraries beside it -- and a relative path like ./build/ObfuGuard then resolves against THAT directory and is not found. CI passes a relative path; every local run here passed an absolute one, which is why this only ever failed on a runner.
     tool = (Path(args.tool) if args.tool
             else SCRIPT_DIR.parent / "x64" / "Release" / "ObfuGuard.exe").resolve()
     if not tool.is_file():
@@ -355,9 +348,7 @@ def report(records, programs, seeds, report_path) -> int:
         print(f"    python sweep_seeds.py --seed-list {seed} --only {program}")
         return 1
 
-    # Only a global zero is a defect: a program with nothing worth transforming
-    # is legitimately seed-invariant, but a whole engine that never moves is an
-    # engine the seed is not wired to.
+    # Only a global zero is a defect: a program with nothing worth transforming is legitimately seed-invariant, but a whole engine that never moves is an engine the seed is not wired to.
     for engine, (varied, total) in varied_totals.items():
         if total and varied == 0 and len(seeds) > 1:
             print(f"\n{engine}: identical bytes for all {len(seeds)} seeds on all "

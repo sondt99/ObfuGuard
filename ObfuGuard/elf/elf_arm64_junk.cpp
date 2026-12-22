@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "elf_arm64_junk.h"
 
@@ -34,11 +33,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
     ElfWriter w(in_path);
     if (!w.ok()) { rep.error = w.error(); return rep; }
 
-    // Asked first, because everything below is wasted without it. The
-    // unwinder reaches the search table through PT_GNU_EH_FRAME and nothing
-    // else, so an image with no such segment cannot be given a description
-    // for code that has moved -- a statically linked program is the case
-    // that matters, and it finds .eh_frame through linker symbols instead.
+    // Asked first, because everything below is wasted without it. The unwinder reaches the search table through PT_GNU_EH_FRAME and nothing else, so an image with no such segment cannot be given a description for code that has moved -- a statically linked program is the case that matters, and it finds .eh_frame through linker symbols instead.
     if (!w.has_eh_frame_hdr()) {
         rep.error = "this image has no PT_GNU_EH_FRAME, so a rebuilt unwind table "
                     "would be read by nothing: statically linked programs find "
@@ -53,12 +48,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
     }
     cs_option(cs, CS_OPT_DETAIL, CS_OPT_ON);
 
-    // Every direct branch target in the program's code, with where it came
-    // from, so a body something enters below its first byte can be left
-    // alone. A compiler's cold fragment gets an FDE of its own and looks
-    // exactly like a small function; it is not one, because control arrives
-    // by a branch from the hot half at whatever offset that branch names, and
-    // a trampoline at the top of it would be reached by almost none of them.
+    // Every direct branch target in the program's code, with where it came from, so a body something enters below its first byte can be left alone. A compiler's cold fragment gets an FDE of its own and looks exactly like a small function; it is not one, because control arrives by a branch from the hot half at whatever offset that branch names, and a trampoline at the top of it would be reached by almost none of them.
     std::vector<std::pair<uint64_t, uint64_t>> targets;
     {
         uint64_t code_addr = 0;
@@ -71,8 +61,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
                     !cs_insn_group(cs, &all[i], ARM64_GRP_CALL))
                     continue;
                 const cs_arm64& a = all[i].detail->arm64;
-                // The last immediate, never the first: tbz and tbnz carry the
-                // bit number ahead of the label.
+                // The last immediate, never the first: tbz and tbnz carry the bit number ahead of the label.
                 for (int k = a.op_count - 1; k >= 0; --k) {
                     if (a.operands[k].type != ARM64_OP_IMM) continue;
                     targets.emplace_back(static_cast<uint64_t>(a.operands[k].imm),
@@ -104,8 +93,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
     std::vector<Move> moves;
     std::vector<uint8_t> region;
 
-    // Lay the bodies out first: each needs its own new address before it can
-    // be repaired, and that address depends on what came before it.
+    // Lay the bodies out first: each needs its own new address before it can be repaired, and that address depends on what came before it.
     const uint64_t code_va = w.next_section_vaddr(16);
     for (const FdeEntry& e : idx.entries()) {
         if (opts.max_functions && moves.size() >= opts.max_functions) break;
@@ -125,9 +113,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_size; continue; }
 
-        // A function reached by an indirect branch begins with a BTI landing
-        // pad, and the branch that replaces it has to keep that exact one, or
-        // a processor with BTI enabled faults on the way in.
+        // A function reached by an indirect branch begins with a BTI landing pad, and the branch that replaces it has to keep that exact one, or a processor with BTI enabled faults on the way in.
         const uint32_t bti = arm64::leading_bti(body);
         if (e.size < arm64::trampoline_size(bti)) { ++rep.rejected_size; continue; }
         ++rep.eligible;
@@ -165,15 +151,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
 
     // Only now the trampolines, so a failure above leaves the image whole.
     //
-    // Only the bytes the branch occupies are overwritten. Filling the rest of
-    // the body looks tidier and is wrong: an FDE's range is not a promise that
-    // it holds one function. glibc's aarch64 _start is described by a single
-    // FDE covering 0x400940..0x40097c, and __wrap_main sits at 0x400974 inside
-    // it with no FDE of its own -- so has_inner_entry cannot see it, filling
-    // the range erases it, and the indirect call that __libc_start_main makes
-    // to it lands on the fill. Leaving those bytes alone costs nothing that
-    // matters: they are unreachable when the FDE really did describe one
-    // function, and still correct when it did not.
+    // Only the bytes the branch occupies are overwritten. Filling the rest of the body looks tidier and is wrong: an FDE's range is not a promise that it holds one function. glibc's aarch64 _start is described by a single FDE covering 0x400940..0x40097c, and __wrap_main sits at 0x400974 inside it with no FDE of its own -- so has_inner_entry cannot see it, filling the range erases it, and the indirect call that __libc_start_main makes to it lands on the fill. Leaving those bytes alone costs nothing that matters: they are unreachable when the FDE really did describe one function, and still correct when it did not.
     for (const Move& m : moves) {
         std::vector<uint8_t> tramp;
         if (!arm64::trampoline(m.fde->start, m.new_va, m.bti, tramp)) continue;

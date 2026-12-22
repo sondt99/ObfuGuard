@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
 #include <cstdint>
@@ -35,24 +34,11 @@ struct ElfArm64CffReport {
 
 // Control-flow flattening for aarch64 ELF64.
 //
-// Same shape as the x86-64 engine -- the body becomes a dispatcher loop over
-// blocks whose order no longer says anything about the order they run in --
-// and the same rule about where CFI sits: the bytes up to and including the
-// last rule stay verbatim at the front, because a rule that takes effect
-// part-way through would otherwise apply at whatever instruction happened to
-// land at that offset.
+// Same shape as the x86-64 engine -- the body becomes a dispatcher loop over blocks whose order no longer says anything about the order they run in -- and the same rule about where CFI sits: the bytes up to and including the last rule stay verbatim at the front, because a rule that takes effect part-way through would otherwise apply at whatever instruction happened to land at that offset.
 //
-// What differs is the cost of a dispatcher. x86-64 has no free register, so
-// it keeps the state and the flags in the System V red zone. AAPCS64 has no
-// red zone -- the bytes below SP belong to nobody and a signal handler may
-// land on them -- but it does reserve x16 and x17 for a linker's veneers. A
-// function that uses neither lends both for free: x16 takes the state, x17
-// the saved NZCV. SP never moves, nothing is stored, and every CFI rule the
-// original FDE set stays true at every point in the flattened body.
+// What differs is the cost of a dispatcher. x86-64 has no free register, so it keeps the state and the flags in the System V red zone. AAPCS64 has no red zone -- the bytes below SP belong to nobody and a signal handler may land on them -- but it does reserve x16 and x17 for a linker's veneers. A function that uses neither lends both for free: x16 takes the state, x17 the saved NZCV. SP never moves, nothing is stored, and every CFI rule the original FDE set stays true at every point in the flattened body.
 //
-// That is the whole of the extra eligibility test, and it is cheap: of 11212
-// bodies measured in seven real Android aarch64 libraries, 90.3% leave both
-// registers free. binary_test/survey_aarch64.py prints that number.
+// That is the whole of the extra eligibility test, and it is cheap: of 11212 bodies measured in seven real Android aarch64 libraries, 90.3% leave both registers free. binary_test/survey_aarch64.py prints that number.
 [[nodiscard]] ElfArm64CffReport elf_arm64_flatten(const std::string& in_path,
                                                   const std::string& out_path,
                                                   const ElfArm64CffOptions& opts = {});

@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include <iostream>
 #include <string>
@@ -56,18 +55,9 @@ void print_menu() {
     if (!file_path.empty() && file_path.front() == '"' && file_path.back() == '"') {
         file_path = file_path.substr(1, file_path.length() - 2);
     }
-    // The throwing overloads of exists()/is_regular_file() are the wrong tool
-    // for a path a user just typed. They raise filesystem_error for anything
-    // the OS refuses to stat -- a symlink loop (ELOOP), a name past PATH_MAX
-    // (ENAMETOOLONG), a directory component without search permission -- and
-    // nothing between here and main() catches it, so the process died on
-    // std::terminate instead of printing a message and asking again. Both
-    // cases are reachable by typing at the prompt.
+    // The throwing overloads of exists()/is_regular_file() are the wrong tool for a path a user just typed. They raise filesystem_error for anything the OS refuses to stat -- a symlink loop (ELOOP), a name past PATH_MAX (ENAMETOOLONG), a directory component without search permission -- and nothing between here and main() catches it, so the process died on std::terminate instead of printing a message and asking again. Both cases are reachable by typing at the prompt.
     //
-    // status(p, ec) answers the same two questions in one syscall and reports
-    // the refusal as a value, which also lets the message say WHICH of the
-    // three it was instead of claiming a path that is plainly there does not
-    // exist.
+    // status(p, ec) answers the same two questions in one syscall and reports the refusal as a value, which also lets the message say WHICH of the three it was instead of claiming a path that is plainly there does not exist.
     std::error_code ec;
     const auto st = std::filesystem::status(file_path, ec);
     if (ec) {
@@ -162,17 +152,9 @@ std::string build_output_path(const std::string& input_path, const std::string& 
 }
 
 
-// An ELF the loader refuses to start is not an obfuscated program, it is a
-// file. std::ofstream creates with 0666 & ~umask, so every ELF this tool wrote
-// came out rw-rw-r-- no matter how the input was marked, and ./prog_junk
-// answered "Permission denied" -- on the one platform where that bit is what
-// decides whether a program can run at all. On Windows there is no such bit
-// and nothing here does anything.
+// An ELF the loader refuses to start is not an obfuscated program, it is a file. std::ofstream creates with 0666 & ~umask, so every ELF this tool wrote came out rw-rw-r-- no matter how the input was marked, and ./prog_junk answered "Permission denied" -- on the one platform where that bit is what decides whether a program can run at all. On Windows there is no such bit and nothing here does anything.
 //
-// Only the execute bits are copied, and only ones the input already had: a
-// library that was 0644 has no business becoming executable because it passed
-// through here, and replacing the mode outright would hand back a read-only
-// file that the next run could not truncate.
+// Only the execute bits are copied, and only ones the input already had: a library that was 0644 has no business becoming executable because it passed through here, and replacing the mode outright would hand back a read-only file that the next run could not truncate.
 void mirror_execute_bits(const std::string& in_path, const std::string& out_path) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -191,17 +173,9 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     }
 }
 
-// All four ELF engines close with the same line, so all four reported having
-// written a program that would not start. One place to say it is one place to
-// fix it.
+// All four ELF engines close with the same line, so all four reported having written a program that would not start. One place to say it is one place to fix it.
 //
-// It checks the claim before making it. An engine reports a write failure in
-// its report, and a caller that reads that report on only one branch misses
-// it: both CFF paths read `error` only when nothing was flattened, so a run
-// that flattened 1569 functions and then could not save printed "Wrote" and
-// exited 0, with no file on disk. The branch is fixed below; this is the
-// second line of defence, and it is the one that cannot be forgotten by the
-// next engine added, because every engine ends here.
+// It checks the claim before making it. An engine reports a write failure in its report, and a caller that reads that report on only one branch misses it: both CFF paths read `error` only when nothing was flattened, so a run that flattened 1569 functions and then could not save printed "Wrote" and exited 0, with no file on disk. The branch is fixed below; this is the second line of defence, and it is the one that cannot be forgotten by the next engine added, because every engine ends here.
 [[nodiscard]] bool announce_written(const std::string& in_path, const std::string& out_path) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -218,13 +192,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     return true;
 }
 
-// Runs the ELF engine on a Linux target. The PE path below needs a PE; this
-// one is reached before any of it, because a different executable format is
-// not a malformed PE.
-// True when the file is a 32-bit ELF, which no engine in this build can take.
-// Said in the file's own terms: without this the PE path reports a missing MZ
-// signature, which sends the reader hunting for a problem that is not there.
-// An Android armeabi-v7a library lands here, and that is still a shipping ABI.
+// Runs the ELF engine on a Linux target. The PE path below needs a PE; this one is reached before any of it, because a different executable format is not a malformed PE. True when the file is a 32-bit ELF, which no engine in this build can take. Said in the file's own terms: without this the PE path reports a missing MZ signature, which sends the reader hunting for a problem that is not there. An Android armeabi-v7a library lands here, and that is still a shipping ABI.
 [[nodiscard]] bool refuse_elf32(const std::string& path) {
     if (ObfuGuard::sniff_elf(path) != ObfuGuard::ElfKind::Elf32) return false;
     std::cerr << "This is a 32-bit ELF image, not a PE.\n"
@@ -254,9 +222,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     if (r.tables_rebuilt)
         std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
                   << r.table_entries << " case(s), each case entering the dispatcher.\n";
-    // Reached with work done and `error` set when the save failed: an image
-    // with no PT_NOTE has no spare program header to map the new code
-    // through, and that is only discovered after every body is flattened.
+    // Reached with work done and `error` set when the save failed: an image with no PT_NOTE has no spare program header to map the new code through, and that is only discovered after every body is flattened.
     if (!r.error.empty()) {
         std::cerr << "Flattened " << r.flattened
                   << " function(s), then could not write the result: " << r.error << "\n";
@@ -268,9 +234,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
 [[nodiscard]] int run_arm64_cff(const std::string& path) {
     const std::string out = build_output_path(path, "_cff");
     const ObfuGuard::ElfArm64CffReport r = ObfuGuard::elf_arm64_flatten(path, out, {});
-    // Written once and used for both outcomes: a run that flattened most of a
-    // library is exactly when someone wants to know what happened to the
-    // rest, and printing it only on total failure hides it precisely then.
+    // Written once and used for both outcomes: a run that flattened most of a library is exactly when someone wants to know what happened to the rest, and printing it only on total failure hides it precisely then.
     const auto why = [&](std::ostream& o) {
         o << "  left alone: " << r.rejected_handler << " with an exception handler, "
           << r.rejected_scratch << " using x16 or x17 themselves, "
@@ -415,9 +379,7 @@ int mode_control_flow_flattening() {
             auto eligible = ObfuGuard::filter_functions(functions, binary_path, ObfuGuard::MIN_FUNCTION_SIZE);
             std::cout << "Eligible for CFF after filtering: " << eligible.size() << " function(s).\n";
 
-            // Structural safety gates: x64 unwind data and inbound non-entry branches.
-            // CFF rewrites the instruction stream, so prolog unwind codes cannot be
-            // carried over -- only frames that need no unwind data may be flattened.
+            // Structural safety gates: x64 unwind data and inbound non-entry branches. CFF rewrites the instruction stream, so prolog unwind codes cannot be carried over -- only frames that need no unwind data may be flattened.
             {
                 auto gated = ObfuGuard::apply_safety_gates(
                     eligible, binary_path, ObfuGuard::EngineMode::ControlFlowFlattening,
@@ -438,16 +400,9 @@ int mode_control_flow_flattening() {
                 sym_functions.push_back(sf);
                 // Checked accumulation (avoid uint32 wrap).
                 //
-                // Flattening adds a 14-byte dispatcher entry per basic block plus a
-                // 12-byte transition per outgoing edge, and widens each rel8 jcc by
+                // Flattening adds a 14-byte dispatcher entry per basic block plus a 12-byte transition per outgoing edge, and widens each rel8 jcc by
                 // 4. A function built from 2-byte conditional branches yields about
-                // size/2 blocks with up to two edges each, i.e. roughly 19x the
-                // original -- so the old 4x + 256 reservation tripped "flattened
-                // code exceeds reserved .0Cff section size" on realistic
-                // branch-dense input. The real block and edge counts are not known
-                // until analyze_functions() has run, which is after the section has
-                // to exist, so reserve for the worst case: unused reservation costs
-                // only file size, while under-reserving aborts the whole run.
+                // size/2 blocks with up to two edges each, i.e. roughly 19x the original -- so the old 4x + 256 reservation tripped "flattened code exceeds reserved .0Cff section size" on realistic branch-dense input. The real block and edge counts are not known until analyze_functions() has run, which is after the section has to exist, so reserve for the worst case: unused reservation costs only file size, while under-reserving aborts the whole run.
                 const uint64_t add = static_cast<uint64_t>(f.size) *
                     ObfuGuard::CFF_EXPANSION_FACTOR + 256ull;
                 if (estimated_section_bytes > UINT64_MAX - add)
@@ -488,11 +443,7 @@ int mode_control_flow_flattening() {
             return 1;
         }
 
-        // Write to a temporary first. save_to_disk() opens the final path directly
-        // and throws from a short write, which left a truncated but plausibly
-        // executable .cff.exe behind; and a failure earlier in the run left any
-        // .cff.exe from a previous run in place, one `return 1` away from being
-        // executed as if it were current. Junk mode is already atomic.
+        // Write to a temporary first. save_to_disk() opens the final path directly and throws from a short write, which left a truncated but plausibly executable .cff.exe behind; and a failure earlier in the run left any .cff.exe from a previous run in place, one `return 1` away from being executed as if it were current. Junk mode is already atomic.
         std::string output = build_output_path(binary_path, ".cff");
         const std::string staging = output + ".tmp";
         std::error_code rm_ec;
@@ -505,11 +456,7 @@ int mode_control_flow_flattening() {
             std::filesystem::remove(staging, rm_ec);
             throw;
         }
-        // Same rebuild junk mode does, for the same reason: a relocated body
-        // with no RUNTIME_FUNCTION is a leaf frame to the unwinder, and every
-        // exception or stack walk crossing it pops a return address that was
-        // never pushed. CFF got away without this only because it exclusively
-        // moved functions that had no entry to preserve.
+        // Same rebuild junk mode does, for the same reason: a relocated body with no RUNTIME_FUNCTION is a leaf frame to the unwinder, and every exception or stack walk crossing it pops a return address that was never pushed. CFF got away without this only because it exclusively moved functions that had no entry to preserve.
         ObfuGuard::PdataRebuildStats cff_stats;
         std::string cff_pdata_error;
         if (!ObfuGuard::rebuild_exception_directory(output, obf.get_moved(),
@@ -551,9 +498,7 @@ int mode_trampoline_junkcode() {
     bool is_64_bit = false;
 
     {
-        // An ELF input is handled by its own engine rather than refused: the
-        // tool now writes for both formats, and only the target has to be one
-        // or the other.
+        // An ELF input is handled by its own engine rather than refused: the tool now writes for both formats, and only the target has to be one or the other.
         std::string probe;
         if (!get_file_input("Enter input PE or ELF file path: ", probe)) return 1;
         if (ObfuGuard::looks_like_elf64(probe)) {
@@ -598,9 +543,7 @@ int mode_trampoline_junkcode() {
             return 1;
         }
 
-        // Say which source was used. "from PDB" was printed unconditionally, and
-        // is simply false on the exception-directory path -- which is the only
-        // path off Windows, and the path for any binary that ships no PDB.
+        // Say which source was used. "from PDB" was printed unconditionally, and is simply false on the exception-directory path -- which is the only path off Windows, and the path for any binary that ships no PDB.
         std::cout << "Discovered " << all_functions.size() << " function(s) from "
                   << (names_are_real ? "the PDB" : "the exception directory") << ".\n";
         if (!names_are_real) {
@@ -609,9 +552,7 @@ int mode_trampoline_junkcode() {
                          "  The structural gates below do not use names and still apply.\n";
         }
 
-        // Structural safety gates. Junk mode copies the body verbatim, so functions
-        // whose unwind info is prolog-only can still move; handler/chained data and
-        // inbound non-entry branches cannot be relocated and are rejected here.
+        // Structural safety gates. Junk mode copies the body verbatim, so functions whose unwind info is prolog-only can still move; handler/chained data and inbound non-entry branches cannot be relocated and are rejected here.
         {
             auto gated = ObfuGuard::apply_safety_gates(
                 all_functions, input_pe_path, ObfuGuard::EngineMode::JunkTrampoline,
@@ -664,13 +605,7 @@ int mode_trampoline_junkcode() {
 }
 
 int main() {
-    // Both mode functions open a try block, but only AFTER they have taken a
-    // path from the user and stat'ed it, and main() itself had none at all --
-    // so every throw outside those two blocks reached std::terminate and
-    // aborted the process. For a tool whose whole input is attacker-shaped
-    // that is the wrong last resort: an abort loses the diagnostic, returns a
-    // signal instead of an exit code, and on a crash-reporting host looks like
-    // memory corruption. Report it and exit.
+    // Both mode functions open a try block, but only AFTER they have taken a path from the user and stat'ed it, and main() itself had none at all -- so every throw outside those two blocks reached std::terminate and aborted the process. For a tool whose whole input is attacker-shaped that is the wrong last resort: an abort loses the diagnostic, returns a signal instead of an exit code, and on a crash-reporting host looks like memory corruption. Report it and exit.
     try {
         print_banner();
         print_menu();

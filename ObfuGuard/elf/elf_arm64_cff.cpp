@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "elf_arm64_cff.h"
 
@@ -75,10 +74,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
     }
     cs_option(cs, CS_OPT_DETAIL, CS_OPT_ON);
 
-    // Every direct branch target in the program's code, with where it came
-    // from. A body something enters below its first byte cannot be flattened:
-    // the entry would land in the middle of the dispatcher's blocks, which no
-    // longer sit where the branch expects them.
+    // Every direct branch target in the program's code, with where it came from. A body something enters below its first byte cannot be flattened: the entry would land in the middle of the dispatcher's blocks, which no longer sit where the branch expects them.
     std::vector<std::pair<uint64_t, uint64_t>> targets;
     {
         uint64_t code_addr = 0;
@@ -91,8 +87,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
                     !cs_insn_group(cs, &all[i], ARM64_GRP_CALL))
                     continue;
                 const cs_arm64& a = all[i].detail->arm64;
-                // The last immediate, never the first: tbz and tbnz carry the
-                // bit number ahead of the label.
+                // The last immediate, never the first: tbz and tbnz carry the bit number ahead of the label.
                 for (int k = a.op_count - 1; k >= 0; --k) {
                     if (a.operands[k].type != ARM64_OP_IMM) continue;
                     targets.emplace_back(static_cast<uint64_t>(a.operands[k].imm),
@@ -129,10 +124,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_shape; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_shape; continue; }
         if (entered_below_the_top(e.start, e.size)) { ++rep.rejected_interior_entry; continue; }
-        // A stored pointer into the middle of the function: a table of label
-        // addresses, entered with a br on a value loaded back from it. The
-        // branch looks like any other load-and-jump, so the table is what
-        // gives it away.
+        // A stored pointer into the middle of the function: a table of label addresses, entered with a br on a value loaded back from it. The branch looks like any other load-and-jump, so the table is what gives it away.
         if (w.relative_pointer_inside(e.start, e.start + e.size)) {
             ++rep.rejected_interior_entry;
             continue;
@@ -153,9 +145,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
 
         cs_insn* insn = nullptr;
         const std::size_t n = cs_disasm(cs, body.data(), body.size(), e.start, 0, &insn);
-        // A decode that stops short on a fixed-width machine means the bytes
-        // stopped being instructions: a literal pool, which cannot be taken
-        // apart and put back in a different order.
+        // A decode that stops short on a fixed-width machine means the bytes stopped being instructions: a literal pool, which cannot be taken apart and put back in a different order.
         if (n == 0 || n * kInsn != body.size()) {
             if (n) cs_free(insn, n);
             ++rep.rejected_literal_pool;
@@ -170,28 +160,16 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         const uint64_t lo = e.start, hi = e.start + e.size;
         const uint64_t flat_lo = e.start + keep;
 
-        // The dispatcher borrows x16 and x17. A function that uses either of
-        // them itself cannot lend them, and there is nowhere else to put the
-        // state and the flags without moving SP.
+        // The dispatcher borrows x16 and x17. A function that uses either of them itself cannot lend them, and there is nowhere else to put the state and the flags without moving SP.
         bool scratch = false, indirect = false, inner_ref = false, head_branch = false;
         for (std::size_t i = 0; i < n; ++i) {
             if (arm64::uses_scratch(cs, insn[i])) { scratch = true; break; }
             uint64_t t = 0;
             const arm64::Branch b = arm64::branch_of(insn[i], t);
             if (b == arm64::Branch::Indirect) {
-                // Stricter here than when merely moving a body. Flattening
-                // lays the blocks out in a shuffled order, so a branch whose
-                // base is an adr naming a byte inside the body -- a switch,
-                // indexing a table of offsets from that byte -- no longer
-                // lands on the case it meant. Only an address that came from
-                // memory survives being rearranged.
+                // Stricter here than when merely moving a body. Flattening lays the blocks out in a shuffled order, so a branch whose base is an adr naming a byte inside the body -- a switch, indexing a table of offsets from that byte -- no longer lands on the case it meant. Only an address that came from memory survives being rearranged.
                 //
-                // Belt and braces: the gate below that refuses any adr naming
-                // the body's own bytes already catches every switch of that
-                // shape, and forging this test alone changes no output. It is
-                // kept because the two gates are about different things, and
-                // whichever is relaxed first should not quietly take this
-                // with it.
+                // Belt and braces: the gate below that refuses any adr naming the body's own bytes already catches every switch of that shape, and forging this test alone changes no output. It is kept because the two gates are about different things, and whichever is relaxed first should not quietly take this with it.
                 if (arm64::classify_indirect(cs, insn, n, i, lo, hi) !=
                     arm64::IndirectKind::FromMemory) {
                     indirect = true;
@@ -199,21 +177,14 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
                 }
                 continue;
             }
-            // A call naming a byte inside this body, other than its first,
-            // would still name it after flattening -- and that byte is no
-            // longer the instruction it was. A call to the body's own start
-            // is fine: the trampoline is there and leads to the new copy.
+            // A call naming a byte inside this body, other than its first, would still name it after flattening -- and that byte is no longer the instruction it was. A call to the body's own start is fine: the trampoline is there and leads to the new copy.
             if (b == arm64::Branch::Call && t > lo && t < hi) { inner_ref = true; break; }
             if (i < head && (b == arm64::Branch::Uncond || b == arm64::Branch::Conditional)) {
-                // The prologue stays verbatim at the front and falls into the
-                // dispatcher. A branch out of it would skip that.
+                // The prologue stays verbatim at the front and falls into the dispatcher. A branch out of it would skip that.
                 head_branch = true;
                 break;
             }
-            // An adr or a literal ldr naming the body itself names a byte that
-            // is about to be somewhere else. adrp is exempt: it names a 4 KB
-            // page, and the add that completes the address holds the low bits,
-            // which do not move.
+            // An adr or a literal ldr naming the body itself names a byte that is about to be somewhere else. adrp is exempt: it names a 4 KB page, and the add that completes the address holds the low bits, which do not move.
             if (b == arm64::Branch::None && arm64::is_pc_relative(insn[i])) {
                 const bool adrp = std::strcmp(insn[i].mnemonic, "adrp") == 0;
                 uint64_t at = 0;
@@ -233,8 +204,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         if (head_branch) { give_up(rep.rejected_prologue_branch); continue; }
         if (inner_ref) { give_up(rep.rejected_inner_reference); continue; }
 
-        // Leaders: the first instruction past the prologue, every branch
-        // target inside the flattened part, and whatever follows a branch.
+        // Leaders: the first instruction past the prologue, every branch target inside the flattened part, and whatever follows a branch.
         std::set<uint64_t> leaders{flat_lo};
         bool shape_ok = true;
         for (std::size_t i = head; i < n && shape_ok; ++i) {
@@ -247,8 +217,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
                     if (t % kInsn) { shape_ok = false; break; }
                     leaders.insert(t);
                 } else if (b == arm64::Branch::Conditional) {
-                    // Measured never to happen, and there is no way to give a
-                    // b.cond a longer reach without inventing a landing pad.
+                    // Measured never to happen, and there is no way to give a b.cond a longer reach without inventing a landing pad.
                     shape_ok = false;
                     break;
                 }
@@ -311,17 +280,11 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
                 if (!block_of(t, blk.taken_block)) shape_ok = false;
                 break;
             case arm64::Branch::Indirect:
-                // Only a br through a run-time pointer gets this far, and it
-                // leaves the function exactly as a tail call does. Saying so
-                // matters: the default below would append a transition to the
-                // next block after an instruction that never comes back, and
-                // would reject the function outright when the br happened to
-                // be the last block of all.
+                // Only a br through a run-time pointer gets this far, and it leaves the function exactly as a tail call does. Saying so matters: the default below would append a transition to the next block after an instruction that never comes back, and would reject the function outright when the br happened to be the last block of all.
                 blk.end = End::Tail;
                 break;
             default:
-                // An ordinary instruction, or a call: the block runs on into
-                // whatever follows, which has to exist.
+                // An ordinary instruction, or a call: the block runs on into whatever follows, which has to exist.
                 if (b + 1 >= blocks.size()) { shape_ok = false; break; }
                 blk.end = End::Fallthrough;
                 break;
@@ -338,8 +301,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         }
         if (!shape_ok) { give_up(rep.rejected_shape); continue; }
 
-        // States say nothing about the order the blocks were written in, and
-        // neither does the order they are laid out in.
+        // States say nothing about the order the blocks were written in, and neither does the order they are laid out in.
         std::vector<uint32_t> states(blocks.size());
         for (std::size_t i = 0; i < states.size(); ++i) states[i] = static_cast<uint32_t>(i + 1);
         std::shuffle(states.begin(), states.end(), rng);
@@ -406,8 +368,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         }
         if (!shape_ok) { give_up(rep.rejected_reach); continue; }
 
-        // Nothing should reach this, and if something does it should stop
-        // here rather than run into whatever block was laid out first.
+        // Nothing should reach this, and if something does it should stop here rather than run into whatever block was laid out first.
         {
             const std::size_t at = out.size();
             out.resize(at + kInsn);
@@ -422,10 +383,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
                 uint32_t word = arm64::word_of(body, i * kInsn);
                 if (i == term && blk.end == End::Uncond) break;   // replaced wholesale
                 if (i == term && blk.end == End::Conditional) {
-                    // The branch keeps its meaning and goes to the transition
-                    // for the side it takes; the one for the other side sits
-                    // immediately after it. Both read NZCV, which the branch
-                    // does not disturb.
+                    // The branch keeps its meaning and goes to the transition for the side it takes; the one for the other side sits immediately after it. Both read NZCV, which the branch does not disturb.
                     if (!arm64::set_branch_target(insn[i], pc,
                                                   pc + kInsn + arm64::kTransitionLen, word)) {
                         fail();
@@ -477,8 +435,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         return rep;
     }
 
-    // Only the branch is written. The rest of the body stays as it was,
-    // because an FDE's range is not a promise that it holds one function.
+    // Only the branch is written. The rest of the body stays as it was, because an FDE's range is not a promise that it holds one function.
     for (const Flat& m : done) {
         const std::vector<uint8_t> first = w.read(m.fde->start, kInsn);
         const uint32_t bti = first.size() == kInsn ? arm64::leading_bti(first) : 0;

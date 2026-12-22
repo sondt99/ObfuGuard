@@ -1,5 +1,4 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2025 Thai Son Dinh (sondt)
+// SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "unwind_index.h"
 
@@ -11,13 +10,7 @@ namespace {
 
 // UNWIND_INFO is not declared in winnt.h; layout per the x64 ABI.
 //
-// The flag values, unlike the struct, *are* in winnt.h -- as the object-like
-// macros UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER and UNW_FLAG_CHAININFO, which
-// reach this translation unit through pe.h. Those spellings are therefore
-// unusable as declarators: the preprocessor rewrites them to their values
-// before the compiler sees them. Hence the distinct names below. Keeping our
-// own definitions rather than using the macros also keeps this file building
-// where winnt.h does not define them, since they sit behind an _AMD64_ guard.
+// The flag values, unlike the struct, *are* in winnt.h -- as the object-like macros UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER and UNW_FLAG_CHAININFO, which reach this translation unit through pe.h. Those spellings are therefore unusable as declarators: the preprocessor rewrites them to their values before the compiler sees them. Hence the distinct names below. Keeping our own definitions rather than using the macros also keeps this file building where winnt.h does not define them, since they sit behind an _AMD64_ guard.
 constexpr uint8_t UNWIND_FLAG_EHANDLER = 0x1;
 constexpr uint8_t UNWIND_FLAG_UHANDLER = 0x2;
 constexpr uint8_t UNWIND_FLAG_CHAININFO = 0x4;
@@ -53,8 +46,7 @@ UnwindIndex::UnwindIndex(pe64& pe) {
         return;
 
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
-        // The directory array is shorter than slot 3; reading it would be a
-        // header over-read, and we cannot tell whether unwind data exists.
+        // The directory array is shorter than slot 3; reading it would be a header over-read, and we cannot tell whether unwind data exists.
         malformed_ = true;
         return;
     }
@@ -75,10 +67,7 @@ UnwindIndex::UnwindIndex(pe64& pe) {
     const uint8_t* image = buffer->data();
     const std::size_t image_size = buffer->size();
 
-    // The directory itself must be fully mapped before we walk it. A truncated or
-    // packed .pdata is a malformed image, not an image without unwind data: leaving
-    // available_ false here let every function sail through the gate unchecked
-    // while the report said "image has no exception directory".
+    // The directory itself must be fully mapped before we walk it. A truncated or packed .pdata is a malformed image, not an image without unwind data: leaving available_ false here let every function sail through the gate unchecked while the report said "image has no exception directory".
     if (static_cast<std::size_t>(dir.VirtualAddress) + dir.Size > image_size) {
         malformed_ = true;
         return;
@@ -105,9 +94,7 @@ UnwindIndex::UnwindIndex(pe64& pe) {
         e.unwind_rva = raw.unwind;
         e.cls = UnwindClass::Malformed;
 
-        // An entry whose range is inverted or whose UNWIND_INFO header falls
-        // outside the image is unusable; keep it classified Malformed so that
-        // callers reject the function instead of silently moving it.
+        // An entry whose range is inverted or whose UNWIND_INFO header falls outside the image is unusable; keep it classified Malformed so that callers reject the function instead of silently moving it.
         const bool range_ok = raw.end > raw.begin;
         const bool header_ok =
             raw.unwind != 0 &&
@@ -119,8 +106,7 @@ UnwindIndex::UnwindIndex(pe64& pe) {
             const uint8_t flags = static_cast<uint8_t>(ui[0] >> UNWIND_INFO_FLAGS_SHIFT);
             const uint8_t code_count = ui[2];
 
-            // Unwind codes are padded to an even count; the variable tail must
-            // also be mapped or we cannot trust the classification.
+            // Unwind codes are padded to an even count; the variable tail must also be mapped or we cannot trust the classification.
             const std::size_t padded_codes = (static_cast<std::size_t>(code_count) + 1u) & ~static_cast<std::size_t>(1u);
             const std::size_t body_size =
                 UNWIND_INFO_HEADER_SIZE + padded_codes * UNWIND_CODE_SIZE;
@@ -148,8 +134,7 @@ UnwindIndex::UnwindIndex(pe64& pe) {
 
     by_begin_.reserve(entries_.size());
     for (std::size_t i = 0; i < entries_.size(); ++i) {
-        // Duplicate Begin RVAs would make the lookup ambiguous; keep the first
-        // and let has_inner_entry()/Malformed handling cover the rest.
+        // Duplicate Begin RVAs would make the lookup ambiguous; keep the first and let has_inner_entry()/Malformed handling cover the rest.
         by_begin_.emplace(entries_[i].begin, i);
     }
 }
@@ -245,9 +230,7 @@ bool cff_unwind_allows(const UnwindIndex& idx,
     case UnwindClass::Trivial:
         return true;
     case UnwindClass::PrologOnly:
-        // Flattening reorders the prolog and changes RSP at block boundaries,
-        // so the prolog unwind codes describe an instruction stream that no
-        // longer exists. There is no correct rewrite -- only skipping is safe.
+        // Flattening reorders the prolog and changes RSP at block boundaries, so the prolog unwind codes describe an instruction stream that no longer exists. There is no correct rewrite -- only skipping is safe.
         reason = "prolog unwind codes cannot describe flattened code";
         return false;
     default:
@@ -283,9 +266,7 @@ bool junk_unwind_allows(const UnwindIndex& idx,
     case UnwindClass::None:
     case UnwindClass::Trivial:
     case UnwindClass::PrologOnly:
-        // The body is copied byte-for-byte, so prolog codes stay valid for the
-        // copy; ObfuGuard::rebuild_exception_directory() emits a matching
-        // RUNTIME_FUNCTION for the new range (see common/pdata_builder.h).
+        // The body is copied byte-for-byte, so prolog codes stay valid for the copy; ObfuGuard::rebuild_exception_directory() emits a matching RUNTIME_FUNCTION for the new range (see common/pdata_builder.h).
         return true;
     default:
         reason = to_string(cls);

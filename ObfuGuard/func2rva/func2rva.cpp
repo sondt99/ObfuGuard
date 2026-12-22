@@ -87,11 +87,7 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
                 resolved_functions_list_.push_back(info);
             }
 #else
-            // No DbgHelp here, so take the bounds from the exception directory.
-            // Same source FunctionDiscovery falls back to, so the interactive
-            // resolver and the engines agree on what a function is. Names are
-            // synthetic (sub_<rva>) and the RVA is authoritative rather than
-            // reconstructed from a .text-relative offset.
+            // No DbgHelp here, so take the bounds from the exception directory. Same source FunctionDiscovery falls back to, so the interactive resolver and the engines agree on what a function is. Names are synthetic (sub_<rva>) and the RVA is authoritative rather than reconstructed from a .text-relative offset.
             resolved_functions_list_ = ObfuGuard::functions_from_pdata(*pe_file_handle_);
             if (resolved_functions_list_.empty()) {
                 std::cout << "Info: no functions found in the exception directory of "
@@ -167,8 +163,7 @@ namespace FuncToRVA { // Namespace for resolving functions to RVAs
             std::cin >> choice;
 
             if (std::cin.eof()) {
-                // clear() + ignore() at EOF immediately re-sets failbit, so the
-                // old recovery path looped forever on a closed stdin.
+                // clear() + ignore() at EOF immediately re-sets failbit, so the old recovery path looped forever on a closed stdin.
                 std::cerr << "\nInput stream closed; aborting selection." << std::endl;
                 return false;
             }
