@@ -42,9 +42,19 @@ binary_test/
 ├── sweep_seeds.py              # every gate again, under many different seeds
 ├── chain_corpus.py             # both engines chained over the whole corpus
 ├── selftest_terminal_games.py  # the games' terminal interface, through a pty
+├── verify_elf.py               # structural verifier, ELF
+├── selftest_elf_jumptable.py   # a switch must still reach every one of its cases
+├── selftest_elf_shared.py      # a .so must still dlopen and answer the same
+├── selftest_elf_aarch64.py     # both engines on aarch64, and the refusals
+├── survey_aarch64.py           # the engines' arithmetic, before any image is read
+├── sweep_elf.py                # the ELF engines over a generated corpus
+├── sweep_aarch64.py            # sixty generated aarch64 programs, eight shapes
+├── mobile_corpus.py            # real Android libraries off Maven Central
+├── generate_corpus.py          # build the generated ELF corpus
 ├── match_check.ps1             # the behavioural oracle with no Python installed
 ├── window_check.ps1            # the games' windows must open and keep drawing
 ├── build_tests.ps1             # rebuild the corpus from source (MSVC)
+├── build_generated.ps1         # rebuild the generated corpus (MSVC)
 ├── input.txt                   # shared stdin, used when a program has no inputs/
 ├── exception_throw/
 │   ├── exception_throw.cpp     # source is committed for new programs
@@ -483,6 +493,43 @@ One of these checks could not be written in C at all. The indirect branch an eng
 Without it the engines could trust every indirect branch and the suite would not notice: forging exactly that passes every other check. The reason is worth knowing. An engine that moves a body leaves the original bytes where they were, so even a stale jump table lands on code that still works. What it does not leave behind is the FDE, so that code is no longer described to any unwinder. The damage is to unwinding, not to the answer, which is why only a test aimed at the gate itself can see it.
 
 `sweep_aarch64.py` exists because variety is what finds a bad encoder, and the measurement says so rather than the argument. Turning every `msr nzcv, x17` into a nop -- the dispatcher forgetting to put the flags back before entering a block -- changes the answer in 12 of 38 generated programs. It changed nothing at all in the self-test's single program until that program was given a dense switch, which is what every one of those twelve had.
+
+## Real libraries off the shelf
+
+The generated corpus answers "does the tool handle the shapes a compiler produces". It cannot answer "does it handle the shapes the world ships", because the generator only emits what it was taught to emit. A library pulled off Maven Central was built by someone else, years ago, with flags nobody here chose, and it is the only kind of input that finds the assumptions this project did not know it was making.
+
+```bash
+# downloads four pinned artifacts, obfuscates every .so in them, verifies each result
+python3 binary_test/mobile_corpus.py --tool ./build/ObfuGuard
+
+# keep what it downloaded, and write the per-run table
+python3 binary_test/mobile_corpus.py --tool ./build/ObfuGuard \
+    --corpus /tmp/corpus --csv /tmp/mobile.csv
+
+# re-run against a corpus already on disk, downloading nothing
+python3 binary_test/mobile_corpus.py --tool ./build/ObfuGuard --offline /tmp/corpus
+```
+
+The four artifacts are pinned by sha256, not by version alone: Maven Central is immutable in policy, and the digest is what makes that a fact rather than a promise. They are `org.conscrypt:conscrypt-android` (Google's BoringSSL JNI bridge, shipped in all four Android ABIs), `net.zetetic:sqlcipher-android` (encrypted SQLite, the kind of library an app most wants obfuscated), `com.bytedance.android:shadowhook` (an inline hook runtime, with hand-written aarch64 among the compiler's output), and `org.xerial:sqlite-jdbc` (the same sources built for bionic, glibc, musl and FreeBSD, which is what separates an ABI problem from a libc one). Together they are 32 shared objects across seven machine types.
+
+Everything downloaded is treated as data. The archives are opened with `zipfile`, only `.so` members are extracted, member names are flattened rather than trusted as paths, and nothing extracted is ever executed by the harness.
+
+For every library and both engines, the script asserts four things:
+
+- the tool never claims success without producing a file. A run that exits 0 must leave a non-empty output behind.
+- a refusal says why. Exiting non-zero with nothing on stderr tells a caller that something went wrong and nothing about what.
+- every output it does produce passes `verify_elf.py`, the same structural gate the generated corpus goes through.
+- the tool does not crash. A signal, or an exit code no path returns, is a failure however the input was shaped.
+
+What it deliberately does not assert is which libraries succeed. A refusal with a stated reason is a correct answer -- a 32-bit image genuinely cannot be taken by a 64-bit engine, and an image with no spare program header genuinely has nowhere to map new code -- and pinning the list would turn every honest refusal into a test failure. A floor stands in its place, because a tool that refused everything would satisfy all four invariants: at least twelve runs must produce a verified output.
+
+The numbers, measured on the pinned set: 64 runs over 32 libraries, **18 produced an output and all 18 passed `verify_elf.py`**, and the other 46 refused with a stated reason. By ABI, every real arm64-v8a and x86_64 library in the set was obfuscated by both engines and verified -- `libconscrypt_jni.so`, `libsqlcipher.so`, `libshadowhook.so` and `libsqlitejdbc.so`. The 32-bit images (armeabi-v7a, x86, armv6, armv7) are refused by name, as are ppc64 and riscv64.
+
+Structure is not behaviour, so the aarch64 results were also loaded. `dlopen` with `RTLD_NOW` under `qemu-aarch64` maps the image, resolves every relocation eagerly rather than lazily, and runs `DT_INIT_ARRAY`; the original and both obfuscated variants of the glibc aarch64 `libsqlitejdbc.so` all load and resolve an exported symbol. The Android builds cannot be loaded on a glibc host at all -- the unmodified originals fail the same way, against `/lib/x86_64-linux-gnu/libm.so` -- so that is a limit of the host, not a result about the tool.
+
+The gate was checked against the bug it was written for before it was trusted. Pointed at the tool built from the commit before the fix, it exits 1 and names four failures, every one of them `exited 0 and wrote nothing`; pointed at the fixed tool over the same corpus on disk, it exits 0. A gate that cannot fail proves nothing, and this one was made to fail on demand first.
+
+This is not wired into CI. It needs the network, and a job that fails when Maven Central is slow would make a red tick mean two different things. Run it by hand after a change to either ELF engine.
 
 ## Structural verification (PE)
 

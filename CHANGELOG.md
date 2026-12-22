@@ -6,6 +6,24 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Fixed (a success the tool did not have)
+
+- **Both ELF CFF paths reported writing a file they had not written.** `ElfWriter::save` sets the report's `error` field and returns false when an image has no `PT_NOTE` to convert into the `PT_LOAD` that maps the new code. `run_elf_cff` and `run_arm64_cff` read that field only inside their `flattened == 0` branch, and the save is the last thing either does, so by the time it fails the count is large and the error is never looked at. On `org/sqlite/native/Linux/x86_64/libsqlitejdbc.so` the tool printed "Flattened 1569 of 1839 eligible function(s)", then "Wrote ..._cff.so", then exited **0**, with nothing on disk. The two junk paths check `error` unconditionally and were right all along, which is why the same libraries refused loudly through junk and silently through CFF.
+
+  Both CFF paths now report the error whatever the count. On top of that `announce_written` stats the file before claiming it, so an engine's report is checked against the filesystem rather than believed: every ELF engine ends there, and all four now return non-zero when the output is missing or empty. After the fix that library gives rc=1 and "Flattened 1569 function(s), then could not write the result: no PT_NOTE to convert". A library that does write still writes.
+
+### Added (real libraries, not generated ones)
+
+- **`binary_test/mobile_corpus.py` — four pinned Maven Central artifacts, 32 shared objects, seven machine types.** The generated corpus answers "does the tool handle the shapes a compiler produces"; it cannot answer "does it handle the shapes the world ships", because the generator only emits what it was taught to emit. The artifacts are `conscrypt-android` 2.10.0, `sqlcipher-android` 4.9.0, `shadowhook` 1.1.1 and `sqlite-jdbc` 3.50.3.0, each pinned by sha256 rather than by version alone, and the last of them is the same sources built for bionic, glibc, musl and FreeBSD, which is what separates an ABI problem from a libc one. Everything downloaded is data: archives are opened with `zipfile`, only `.so` members are extracted, member names are flattened rather than trusted as paths, and nothing extracted is executed.
+
+  It asserts a contract rather than a list of winners: the tool never exits 0 without leaving a non-empty file, a refusal says why, every output produced passes `verify_elf.py`, and nothing crashes. Which libraries succeed is deliberately not pinned, because a stated refusal is a correct answer and pinning it would turn every honest one into a failure; a floor of twelve verified outputs stands in its place so a tool that refused everything could not pass.
+
+  Measured on the pinned set: 64 runs over 32 libraries, **18 produced an output and all 18 passed `verify_elf.py`**, 46 refused with a stated reason. Every real arm64-v8a and x86_64 library in the set went through both engines and verified. The 32-bit images, ppc64 and riscv64 are refused by name. The aarch64 results were also loaded rather than only read: `dlopen` with `RTLD_NOW` under `qemu-aarch64` resolves every relocation eagerly and runs `DT_INIT_ARRAY`, and the original and both obfuscated variants of the glibc aarch64 `libsqlitejdbc.so` all load and resolve an exported symbol.
+
+  Checked against the bug it was written for before being trusted: pointed at the tool built from the commit before the fix, it exits 1 and names four failures, every one `exited 0 and wrote nothing`; pointed at the fixed tool over the same corpus on disk, it exits 0.
+
+  Not wired into CI: it needs the network, and a job that fails when Maven Central is slow would make a red tick mean two things.
+
 ### Added (ELF: a second container)
 
 - **`ObfuGuard/elf/` — four engines, one pair per format.** `elf_index` walks `.eh_frame` directly, CIE and FDE, the augmentation string and the `DW_EH_PE` pointer encodings a position-independent image uses for nearly everything, and classifies each entry the way `UnwindIndex` classifies a `RUNTIME_FUNCTION`. No `<elf.h>`: the structures are declared in the repo so the same file compiles on the Windows build. A Linux binary used to be told "Not a valid PE file (Missing MZ signature)", which is true and useless.
