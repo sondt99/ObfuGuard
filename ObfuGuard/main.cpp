@@ -194,9 +194,28 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
 // All four ELF engines close with the same line, so all four reported having
 // written a program that would not start. One place to say it is one place to
 // fix it.
-void announce_written(const std::string& in_path, const std::string& out_path) {
+//
+// It checks the claim before making it. An engine reports a write failure in
+// its report, and a caller that reads that report on only one branch misses
+// it: both CFF paths read `error` only when nothing was flattened, so a run
+// that flattened 1569 functions and then could not save printed "Wrote" and
+// exited 0, with no file on disk. The branch is fixed below; this is the
+// second line of defence, and it is the one that cannot be forgotten by the
+// next engine added, because every engine ends here.
+[[nodiscard]] bool announce_written(const std::string& in_path, const std::string& out_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::uintmax_t size = fs::file_size(out_path, ec);
+    if (ec || size == 0) {
+        std::cerr << "The engine reported success, but " << out_path
+                  << " is not there"
+                  << (ec ? " (" + ec.message() + ")" : " (it is empty)")
+                  << ". Nothing was written; treat this run as failed.\n";
+        return false;
+    }
     mirror_execute_bits(in_path, out_path);
     std::cout << "Wrote " << out_path << "\n";
+    return true;
 }
 
 // Runs the ELF engine on a Linux target. The PE path below needs a PE; this
@@ -235,8 +254,15 @@ void announce_written(const std::string& in_path, const std::string& out_path) {
     if (r.tables_rebuilt)
         std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
                   << r.table_entries << " case(s), each case entering the dispatcher.\n";
-    announce_written(path, out);
-    return 0;
+    // Reached with work done and `error` set when the save failed: an image
+    // with no PT_NOTE has no spare program header to map the new code
+    // through, and that is only discovered after every body is flattened.
+    if (!r.error.empty()) {
+        std::cerr << "Flattened " << r.flattened
+                  << " function(s), then could not write the result: " << r.error << "\n";
+        return 1;
+    }
+    return announce_written(path, out) ? 0 : 1;
 }
 
 [[nodiscard]] int run_arm64_cff(const std::string& path) {
@@ -266,8 +292,12 @@ void announce_written(const std::string& in_path, const std::string& out_path) {
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
     if (r.eligible > r.flattened || r.rejected_scratch || r.rejected_handler) why(std::cout);
-    announce_written(path, out);
-    return 0;
+    if (!r.error.empty()) {
+        std::cerr << "Flattened " << r.flattened
+                  << " function(s), then could not write the result: " << r.error << "\n";
+        return 1;
+    }
+    return announce_written(path, out) ? 0 : 1;
 }
 
 [[nodiscard]] int run_arm64_junk(const std::string& path) {
@@ -294,8 +324,7 @@ void announce_written(const std::string& in_path, const std::string& out_path) {
                   << r.rejected_encoding << " described in a form this cannot re-point, "
                   << r.rejected_size << " too small or overlapping.\n";
     }
-    announce_written(path, out);
-    return 0;
+    return announce_written(path, out) ? 0 : 1;
 }
 
 [[nodiscard]] int run_elf_junk(const std::string& path) {
@@ -324,7 +353,7 @@ void announce_written(const std::string& in_path, const std::string& out_path) {
                   << r.rejected_displacement << " with a displacement that no longer fits, "
                   << r.rejected_size << " too small or overlapping.\n";
     }
-    announce_written(path, out);
+    if (!announce_written(path, out)) return 1;
     return r.moved ? 0 : 1;
 }
 
