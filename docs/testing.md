@@ -45,6 +45,7 @@ binary_test/
 ├── verify_elf.py               # structural verifier, ELF (x86-64, aarch64)
 ├── verify_arm32.py             # structural verifier, 32-bit ARM (.ARM.exidx)
 ├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
+├── selftest_build_parity.py    # CMake and the MSVC project must list the same sources
 ├── selftest_elf_jumptable.py   # a switch must still reach every one of its cases
 ├── selftest_elf_shared.py      # a .so must still dlopen and answer the same
 ├── selftest_elf_aarch64.py     # both engines on aarch64, and the refusals
@@ -635,3 +636,11 @@ It needs an `armhf` binary and there is no cross-compiler on the development hos
 ### A limit worth naming
 
 A C program compiled without exceptions has almost no `.ARM.exidx`. The `armhf` build of `gzip` has exactly one entry, so the engine refuses it and says so. This is not a defect in the engine; it is what the format records. Android native libraries are overwhelmingly C++, which is why the same measurement over 39 shipping `armeabi-v7a` libraries finds 419,317 entries.
+
+## Two build systems, one list of files
+
+`selftest_build_parity.py` compares the sources in `CMakeLists.txt` against those in `ObfuGuard/ObfuGuard.vcxproj`, both directions, and checks that every file either one names is in the tree.
+
+It exists because the 32-bit ARM engine was added to `CMakeLists.txt` and not to the project file. It built clean on Linux, passed every gate, ran against three dozen shipping libraries, and broke the Windows build with `LNK2001: unresolved external symbol ... elf_arm32_inject_junk` -- a definition that was sitting in the repository the whole time, in a file Windows was never told to compile.
+
+The check takes seconds and needs no compiler, so it runs in CI before anything that does. Removing the three ARM32 sources from a copy of the project file reports all three by name and exits 1.

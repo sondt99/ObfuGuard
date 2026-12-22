@@ -6,7 +6,7 @@
 ObfuGuard/
 ├── ObfuGuard.sln
 ├── ObfuGuard/                      # Tool (C++20)
-│   ├── main.cpp                    # CLI, ELF/PE sniff, arch detect, routing to four engines
+│   ├── main.cpp                    # CLI, ELF/PE sniff, arch detect, routing to five engines
 │   ├── constants.h                 # Named limits and section names
 │   ├── blacklist_default.txt       # Optional blacklist seed file
 │   ├── common/
@@ -24,7 +24,7 @@ ObfuGuard/
 │   │   ├── rng.*                   # one seeded stream per decision (OBFUGUARD_SEED)
 │   │   └── byte_access.h           # unaligned load/store + signed-displacement arithmetic
 │   ├── pe/                         # pe64: VA-mapped PE, create_section, save
-│   ├── elf/                        # The ELF half: four engines, two architectures
+│   ├── elf/                        # The ELF half: five engines, three architectures
 │   │   ├── elf_index.*             # ELF64 sniff, e_machine, .eh_frame/FDE index
 │   │   ├── elf_writer.*            # append-only sections, PT_NOTE -> PT_LOAD
 │   │   ├── elf_unwind.*            # rebuilds .eh_frame/.eh_frame_hdr for moved bodies

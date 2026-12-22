@@ -235,7 +235,13 @@ def main() -> int:
             print(log.strip()[-900:], file=sys.stderr)
             return 1
 
-        res = subprocess.run([sys.executable, "-I", str(verifier), str(src), str(out)],
+        # Not -I here, though the sibling harness uses it. -I implies -s, which
+        # drops the per-user site directory, and that is exactly where a CI
+        # runner's `pip install capstone` lands on a system Python that marks
+        # itself externally managed. The harness needs the isolation because it
+        # reads libraries downloaded from the internet; this test reads a file
+        # it wrote itself a few lines earlier.
+        res = subprocess.run([sys.executable, str(verifier), str(src), str(out)],
                              text=True, capture_output=True, timeout=300)
         if res.returncode != 0:
             print("the output did not verify:", file=sys.stderr)

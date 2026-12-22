@@ -319,7 +319,7 @@ Returns `0` on success, non-zero on failure.
 
 ## ELF path
 
-The ELF half shares no header with the PE half. `main.cpp` sniffs ELF64 first, reads `e_machine`, and routes to one of four engines.
+The ELF half shares no header with the PE half. `main.cpp` sniffs ELF64 first, reads `e_machine`, and routes to one of four engines; failing that it sniffs ELF32 and routes a 32-bit ARM image to the fifth, which injects junk through `.ARM.exidx` and has no flattening counterpart.
 
 ```cpp
 // elf_index.h -- read-only: program headers, symbols, .eh_frame
@@ -332,6 +332,18 @@ class ElfIndex {
 };
 
 enum class CfiClass : uint8_t { Simple, Personality, Unreadable, ... };
+
+// elf_arm_exidx.h -- the 32-bit ARM counterpart. A shipping armeabi-v7a
+// library has no .eh_frame worth reading, so function extents come from
+// .ARM.exidx, reached through PT_ARM_EXIDX.
+class ArmExidxIndex {
+    explicit ArmExidxIndex(const std::string& path);
+    bool ok() const noexcept;
+    uint16_t machine() const noexcept;        // EM_ARM (40)
+    const std::vector<ExidxEntry>& entries() const noexcept;
+};
+
+enum class ExidxClass : uint8_t { PlainUnwind, CantUnwind, HasPersonality, Malformed };
 ```
 
 ```cpp
@@ -347,7 +359,7 @@ class ElfWriter {
 ```
 
 ```cpp
-// elf_unwind.h -- shared by all four engines
+// elf_unwind.h -- shared by the four 64-bit engines; 32-bit ARM rebuilds .ARM.exidx instead
 struct MovedBody { uint64_t old_start, new_start, size; };
 bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBody>& moved, ...);
 ```

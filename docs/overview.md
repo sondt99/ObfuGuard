@@ -100,7 +100,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 |---------|---------|
 | [Zydis](https://github.com/zyantific/zydis) | PE CFF disassembly |
 | [AsmJit](https://github.com/asmjit/asmjit) | CFF-related codegen support |
-| [Capstone](https://github.com/capstone-engine/capstone) | PE junk disasm / reloc, and all four ELF engines (x86-64 and aarch64) |
+| [Capstone](https://github.com/capstone-engine/capstone) | PE junk disasm / reloc, and all five ELF engines (x86-64, aarch64, 32-bit ARM) |
 | [Keystone](https://github.com/keystone-engine/keystone) | Junk assembly |
 | [LIEF](https://github.com/lief-project/LIEF) | Junk PE rewrite |
 | DbgHelp (Windows SDK) | PDB enumeration |
@@ -109,7 +109,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 
 - Not a packer or crypter  
 - Not a virtualization / VM-protect engine  
-- Not an any-architecture tool. PE is x86-64 only. ELF is x86-64 and aarch64, both engines on both. An ELF32 image is named and refused — an Android `armeabi-v7a` library gets no further than that  
+- Not an any-architecture tool. PE is x86-64 only. ELF is x86-64 and aarch64 with both engines, and 32-bit ARM with junk injection alone. A 32-bit x86 image is named and refused, and flattening has no 32-bit engine on either machine  
 - Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a rebuilt unwind table would be read by nothing, so such an image is refused rather than written without a usable description  
 - Not a whole-program transform. A body is moved or flattened only when every reference in it can be shown to still mean the same thing afterwards. On aarch64 the question that decides most of the remainder is where an indirect branch gets its address: proven to come from memory, or from a label inside the same body, it moves; unproven, it is left alone  
 - Not a Mach-O tool  

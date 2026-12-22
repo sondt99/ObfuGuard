@@ -20,6 +20,12 @@ Measured over the 32-bit ARM half of the downloaded corpus: **30 libraries obfus
 
 - **`OBFUGUARD_ARM32_MAX_MOVES`** caps how many bodies may move. `OBFUGUARD_SEED` makes a bad image reproducible; this makes one bisectable, which is how the branch bug below was found in six runs.
 
+### Fixed (the Windows build, and the reason nothing noticed)
+
+- **The ARM32 sources were added to `CMakeLists.txt` and not to `ObfuGuard.vcxproj`.** The two build systems keep separate lists, so the engine built clean on Linux, passed every gate, ran against three dozen shipping libraries, and then failed to link on Windows with `LNK2001: unresolved external symbol ... elf_arm32_inject_junk` -- a definition that was in the repository the whole time, in a file Windows was never told to compile. `binary_test/selftest_build_parity.py` compares the two lists in both directions and runs in CI before anything that needs a compiler.
+
+- **The ARM32 gate ran its verifier with `python3 -I`.** Isolated mode implies `-s`, which drops the per-user site directory, and that is exactly where a CI runner's `pip install capstone` lands on a system Python that marks itself externally managed. The harness that reads downloaded libraries keeps `-I`, because there the isolation is the point; the self-test, which reads a file it wrote itself a moment earlier, does not. The gate also installs what it needs rather than inheriting it from an earlier step.
+
 ### Fixed (an engine that passed every structural check and segfaulted)
 
 - **A branch out of a moved body kept its old displacement.** The immediate in a `B` or a `BL` is relative to PC, so the same bytes at a new address name the old target plus the distance moved. The engine checked that the new address could still reach the old target -- a check that establishes the branch *could* be re-encoded -- and then copied the bytes unchanged.

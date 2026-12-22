@@ -170,6 +170,9 @@
     <ClCompile Include="elf\elf_writer.cpp" />
     <ClCompile Include="elf\elf_jumptable.cpp" />
     <ClCompile Include="elf\elf_unwind.cpp" />
+    <ClCompile Include="elf\elf_arm_exidx.cpp" />
+    <ClCompile Include="elf\elf_arm32.cpp" />
+    <ClCompile Include="elf\elf_arm32_junk.cpp" />
     <ClCompile Include="elf\elf_arm64.cpp" />
     <ClCompile Include="elf\elf_arm64_junk.cpp" />
     <ClCompile Include="elf\elf_arm64_cff.cpp" />
@@ -200,6 +203,9 @@
     <ClInclude Include="elf\elf_writer.h" />
     <ClInclude Include="elf\elf_jumptable.h" />
     <ClInclude Include="elf\elf_unwind.h" />
+    <ClInclude Include="elf\elf_arm_exidx.h" />
+    <ClInclude Include="elf\elf_arm32.h" />
+    <ClInclude Include="elf\elf_arm32_junk.h" />
     <ClInclude Include="elf\elf_arm64.h" />
     <ClInclude Include="elf\elf_arm64_junk.h" />
     <ClInclude Include="elf\elf_arm64_cff.h" />

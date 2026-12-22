@@ -171,9 +171,18 @@ jobs:
         run: python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
         shell: bash
 
+      - name: Both build systems must list the same sources
+        # CMake builds on Linux, an MSVC project builds on Windows, and each keeps its own list of files. Adding a source to one and not the other does not fail the build in front of you; it fails the other one, at link time, with an unresolved external naming a function that is sitting right there in the tree. That is how the 32-bit ARM engine broke the Windows build after passing everything here. Seconds, and no compiler.
+        run: python3 binary_test/selftest_build_parity.py
+        shell: bash
+
       - name: A 32-bit ARM image must go through the armeabi-v7a engine and verify
         # The ARM32 engine was built against libraries downloaded from Maven Central, and CI cannot download them: that corpus is how you find out what the world ships, not how you guard a build. There is no arm-linux-gnueabihf-gcc here either, so this builds its own sample the way stress_synthetic_pe.py builds PE files, out of hand-encoded Thumb whose bytes are written out in the script. It is not a smoke test. The four functions in the image are chosen so the engine has to reach a different verdict on each, and the script asserts the verdicts rather than the exit code: the two clean ones must move, the one that branches through a register must be refused, the output must pass verify_arm32.py, and which bodies moved is read back out of the image rather than believed from the log.
-        run: python3 binary_test/selftest_arm32_synthetic.py ./build/ObfuGuard
+        run: |
+          set -uo pipefail
+          # Asked for here rather than relied on from an earlier step. verify_arm32.py needs capstone to read the branches back, and a gate that passes only because some step above it happened to install something is a gate that breaks the day that step moves.
+          python3 -m pip install --quiet capstone pyelftools
+          python3 binary_test/selftest_arm32_synthetic.py ./build/ObfuGuard
         shell: bash
 
       - name: OBFUGUARD_SEED must pin the output
