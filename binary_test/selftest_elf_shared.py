@@ -288,8 +288,14 @@ def main() -> int:
                 name = f"{label}/{engine}"
                 obf, log = obfuscate(args.tool, lib, engine)
                 if obf is None:
+                    # Flattening has no 32-bit engine, so refusing a 32-bit library is the right answer and not a failure. Which is not the same as letting any refusal pass: the tool has to say so in the file's own terms, naming the width and the engine. A refusal with nothing behind it, or one that blamed a missing MZ signature, still fails here.
+                    said = log.strip().splitlines()[-1].strip() if log.strip() else ""
+                    if engine == "cff" and "-m32" in extra and "no 32-bit engine" in log:
+                        print(f"  {name:<16} ok    refused, as it should be: {said[:60]}")
+                        checked += 1
+                        continue
                     print(f"  {name:<16} FAIL  the tool wrote nothing: "
-                          f"{log.strip().splitlines()[-1] if log.strip() else 'no output'}")
+                          f"{said if said else 'no output'}")
                     failures += 1
                     continue
                 checked += 1

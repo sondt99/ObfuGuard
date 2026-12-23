@@ -34,6 +34,8 @@ Measured over the 32-bit ARM half of the downloaded corpus: **30 libraries obfus
 
 - **`verify_elf.py` decoded i386 images as x86-64.** Both capstone handles were opened with `CS_MODE_64` regardless of the image. That does not fail -- it yields instructions, with operands, at plausible addresses, and every branch target it reports is wrong. It turned a correct libconscrypt_jni into "branch at 0x418804 targets 0x11060c08, which is not mapped", 196 MB past the end of a 32-bit library.
 
+- **The shared-library gate counted a correct refusal as a failure.** It drives both engines over every library, and flattening has no 32-bit engine, so five perfectly correct refusals were reported as five failures. A refusal is now the right answer at 32 bits -- but only a refusal that says so in the file's own terms and names the width and the engine. One with nothing behind it, or one blaming a missing MZ signature, still fails.
+
 - **`selftest_elf_shared.py` read every ELF as 64-bit.** Its own header reader used the ELF64 offsets whatever the image, so an i386 library came back with an entry point of 0x3400000000 and the test declared five perfectly good libraries broken for having one. A shared library has no entry point, which is the thing that check exists to confirm.
 
 - **The refusal breakdown did not add up.** Bodies entered below their first byte were counted in no total, so the reported "left alone" number was smaller than the sum of its parts, inviting the reader to assume the difference had been moved.
