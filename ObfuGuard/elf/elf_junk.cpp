@@ -29,10 +29,17 @@ enum class FixResult { Ok, ShortBranchLeaves, DisplacementTooFar, Undecodable, I
 // Moves one body by `delta`. Everything inside it keeps its relative distance and needs no change; only what points out of the body does.
 //
 // A switch is the exception. Its table lives in read-only data, holds deltas from itself to each case, and so keeps naming the bytes the body used to occupy. The table is rebuilt at `table_va` -- the caller places that immediately after the moved body -- and the instruction that loads it is repointed at the copy, which leaves the original table untouched for whatever else may read it.
-// Four bytes: `mov (%esp), reg` then `ret`. The ModRM byte names the destination register and a SIB-escaped [esp], so the test is the opcode, the addressing mode and the return -- not the register.
-[[nodiscard]] bool is_pc_thunk(const ElfWriter& w, uint64_t target) {
+// Four bytes: `mov (%esp), reg` then `ret`. The ModRM byte names the destination register and a SIB-escaped [esp], so the shape is the opcode, the addressing mode and the return. Which register it writes is in the same ModRM byte, and is returned, because the add that follows has to be adding to that one and not to some other.
+[[nodiscard]] unsigned pc_thunk_register(const ElfWriter& w, uint64_t target) {
+    // i386 encodes its registers 0..7 in this order. Capstone numbers them differently, so the ModRM field is mapped rather than cast.
+    static constexpr unsigned kByNumber[8] = {
+        X86_REG_EAX, X86_REG_ECX, X86_REG_EDX, X86_REG_EBX,
+        X86_REG_ESP, X86_REG_EBP, X86_REG_ESI, X86_REG_EDI,
+    };
     const std::vector<uint8_t> t = w.read(target, 4);
-    return t.size() == 4 && t[0] == 0x8B && (t[1] & 0xC7) == 0x04 && t[2] == 0x24 && t[3] == 0xC3;
+    if (t.size() != 4 || t[0] != 0x8B || (t[1] & 0xC7) != 0x04 || t[2] != 0x24 || t[3] != 0xC3)
+        return X86_REG_INVALID;
+    return kByNumber[(t[1] >> 3) & 7];
 }
 
 // Repairs how an i386 body learns its own address, in either of the two forms a compiler emits.
@@ -54,10 +61,12 @@ enum class FixResult { Ok, ShortBranchLeaves, DisplacementTooFar, Undecodable, I
         if (call.op_count != 1 || call.operands[0].type != X86_OP_IMM) continue;
         const uint64_t target = static_cast<uint64_t>(call.operands[0].imm);
         const bool inline_form = (target == insn[i].address + insn[i].size);
-        if (!inline_form && !is_pc_thunk(w, target)) continue;
+        const unsigned thunk_reg = inline_form ? unsigned{X86_REG_INVALID}
+                                               : pc_thunk_register(w, target);
+        if (!inline_form && thunk_reg == X86_REG_INVALID) continue;
 
         std::size_t j = i + 1;
-        unsigned pc_reg = X86_REG_INVALID;
+        unsigned pc_reg = thunk_reg;
         if (inline_form) {
             if (j >= n || insn[j].id != X86_INS_POP) return FixResult::GotSetup;
             const cs_x86& pop = insn[j].detail->x86;
