@@ -646,6 +646,14 @@ It exists because the 32-bit ARM engine was added to `CMakeLists.txt` and not to
 
 The check takes seconds and needs no compiler, so it runs in CI before anything that does. Removing the three ARM32 sources from a copy of the project file reports all three by name and exits 1.
 
+## A prologue that ends on a call
+
+`binary_test/selftest_cff_prologue_call.py` builds an x86-64 program whose functions end their preserved prefix on a direct `call`, flattens it, and runs it.
+
+The shape is written in assembler with the CFI rules placed by hand, because no compiler on a Linux build host reliably emits it. gcc puts a rule in the epilogue, which pushes the last rule to the end of the function and takes it past the depth the engine accepts; clang usually stops after the prologue, which leaves the call as the last thing preserved. The Android libraries that exposed this are clang's.
+
+It is run rather than read. With the prologue copied verbatim, as the engine did before, the program segfaults before writing a byte -- `rc=-11`, empty output -- against six lines and `rc=0` when the prefix is repaired. Ten library builds in `selftest_elf_shared.py` all passed while this was broken, which is why the gate exists separately.
+
 ## Running i386 output, not only reading it
 
 i386 runs natively on an x86-64 kernel, so unlike `armeabi-v7a` there is no emulator between the test and the answer.

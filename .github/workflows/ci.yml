@@ -178,6 +178,13 @@ jobs:
           python3 binary_test/selftest_i386_pic.py ./build/ObfuGuard
         shell: bash
 
+      - name: A flattened prologue that ends on a call must still reach it
+        run: |
+          set -uo pipefail
+          # The engine preserves the bytes up to the last CFI rule and reorders the rest. It used to copy that prefix verbatim, which is right only if nothing in it names an address -- and a direct call does. Whether a call lands in the prefix depends on where the compiler stops emitting CFI: gcc adds a rule in the epilogue and pushes the last rule to the end of the function, clang usually stops after the prologue and leaves the call as the last thing preserved. No gcc here produces the clang shape, so this one is written in assembler, and it is run rather than read: with the prefix copied as it was, it segfaults before writing a byte.
+          python3 binary_test/selftest_cff_prologue_call.py ./build/ObfuGuard
+        shell: bash
+
       - name: Both build systems must list the same sources
         # CMake builds on Linux, an MSVC project builds on Windows, and each keeps its own list of files. Adding a source to one and not the other does not fail the build in front of you; it fails the other one, at link time, with an unresolved external naming a function that is sitting right there in the tree. That is how the 32-bit ARM engine broke the Windows build after passing everything here. Seconds, and no compiler.
         run: python3 binary_test/selftest_build_parity.py

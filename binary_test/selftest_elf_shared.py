@@ -94,6 +94,26 @@ uint32_t og_crc32(const unsigned char* p, size_t n) {
 static const char* const kNames[] = { "alpha", "beta", "gamma", "delta", "epsilon" };
 const char* og_name(int i) { return (i >= 0 && i < 5) ? kNames[i] : "none"; }
 
+/* A big frame and a call early, for the junk engine. gcc puts a CFI rule in the epilogue as well, which makes these too CFI-deep for the flattening engine to accept, so neither of them reaches it -- the prologue-call shape that broke librealm-jni is clang's, and selftest_cff_prologue_call.py builds it by hand because no gcc here will. What these two do cover is a frame large enough to need `sub rsp, imm32` and a call reached before any branch. */
+int og_prologue_call(int n) {
+    volatile int pad[320];
+    int acc = og_opcode(n % 26, n, n + 1);
+    for (int i = 0; i < 320; ++i) pad[i] = acc + i;
+    for (int i = 0; i < 320; i += 7) acc = (acc * 31 + pad[i]) & 0x7fffffff;
+    return acc;
+}
+
+/* The same with nothing between the frame setup and the call: the argument is already in the register the callee wants, so without the stack-protector load gcc emits `endbr64; sub rsp, imm32; call`. One build shape below turns the protector off to get that. */
+int og_sink(int x);
+int og_prologue_call_tight(int n) {
+    volatile int pad[320];
+    int acc = og_sink(n);
+    for (int i = 0; i < 320; ++i) pad[i] = acc + i;
+    for (int i = 0; i < 320; i += 7) acc = (acc * 31 + pad[i]) & 0x7fffffff;
+    return acc;
+}
+int og_sink(int x) { return x * 3 + 1; }
+
 /* The JNI surface, declared by hand so no jni.h is needed to build this. */
 int og_JNI_OnLoad_impl(void) { return 0x00010006; }
 
@@ -126,10 +146,12 @@ int main(int argc, char** argv) {
     uint32_t (*crc)(const unsigned char*, size_t) = dlsym(h, "og_crc32");
     const char* (*name)(int)                      = dlsym(h, "og_name");
     int (*onload)(void)                           = dlsym(h, "og_JNI_OnLoad_impl");
+    int (*prologue_call)(int)                     = dlsym(h, "og_prologue_call");
+    int (*prologue_tight)(int)                    = dlsym(h, "og_prologue_call_tight");
     int (*jni_op)(void*,void*,int,int,int)        = dlsym(h, "Java_com_example_obfuguard_Native_opcode");
     int (*jni_key)(void*,void*,const char*)       = dlsym(h, "Java_com_example_obfuguard_Native_checkKey");
     int (*jni_run)(void*,void*,int,int)           = dlsym(h, "Java_com_example_obfuguard_Native_run");
-    if (!opcode || !check || !run || !crc || !name || !onload ||
+    if (!opcode || !check || !run || !crc || !name || !onload || !prologue_call || !prologue_tight ||
         !jni_op || !jni_key || !jni_run) { fprintf(stderr, "dlsym failed\n"); return 4; }
 
     Dl_info di;
@@ -139,6 +161,10 @@ int main(int argc, char** argv) {
     }
 
     printf("onload %08x\n", onload());
+    for (int n = -4; n <= 60; ++n)
+        printf("prologue_call %d = %d\n", n, prologue_call(n));
+    for (int n = -4; n <= 60; ++n)
+        printf("prologue_tight %d = %d\n", n, prologue_tight(n));
     for (int op = -2; op <= 28; ++op)
         for (int a = -3; a <= 9; ++a)
             for (int b = -3; b <= 9; ++b)
@@ -247,6 +273,8 @@ def main() -> int:
         ("Os", ["-Os"]),
         # What the NDK emits, and what a 16 KB-page device requires.
         ("O2-16k", ["-O2", "-Wl,-z,max-page-size=16384"]),
+        # Without the stack-protector load a call lands directly after the frame setup, which is different code for the junk engine to relocate: ten bodies here rather than six.
+        ("O1-nossp", ["-O1", "-fno-stack-protector"]),
     ]
 
     failures = checked = 0

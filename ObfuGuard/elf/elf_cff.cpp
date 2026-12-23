@@ -352,13 +352,16 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         if (!fits_i32(static_cast<int64_t>(total))) { give_up(rep.rejected_shape); continue; }
 
         // The rebuilt tables sit past the code, outside the range the FDE describes, on a four-byte boundary. Each keeps its own base, because an entry is a delta from the table that was loaded.
+        //
+        // A zero word ends each one. Nothing in the entries says how many there are -- the count lives in the guard branch the dispatcher moved elsewhere -- so packed back to back the tables are not self-delimiting, and a reader walking one runs into the next and measures its first entry from the wrong base. That is not hypothetical: in libopencv_java490 it made entry 8 of a correct eight-entry table resolve 0x20 short of the stub it names, and the structural check reported the function as sending one case of nine somewhere other than the dispatcher. A delta of zero points at the table itself, which is never inside the function, so every such walk now stops where the table does.
+        constexpr std::size_t kTableTerminator = 4;
         const std::size_t tables_at = (total + 3) & ~std::size_t{3};
         std::map<uint64_t, std::size_t> table_of;              // lea address -> offset
         {
             std::size_t off = 0;
             for (const JumpTable& jt : tables) {
                 table_of[jt.lea_addr] = off;
-                off += 4 * jt.targets.size();
+                off += 4 * jt.targets.size() + kTableTerminator;
             }
         }
 
@@ -366,33 +369,6 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         const uint64_t tables_va = new_va + tables_at;
         std::vector<uint8_t> f;
         f.reserve(total);
-        f.insert(f.end(), body.begin(), body.begin() + static_cast<std::ptrdiff_t>(prefix_len));
-
-        const std::size_t dispatcher_at = f.size();
-        emit(f, kSave, kSaveLen);
-        f.push_back(0xB8);
-        push32(f, static_cast<int32_t>(blocks.front().id));   // first block after the prefix
-        const std::size_t arms_at = f.size();
-        for (std::size_t k = 0; k < blocks.size(); ++k) {
-            f.push_back(0x3D);
-            push32(f, 0);                                     // id, patched below
-            f.push_back(0x0F); f.push_back(0x85);
-            push32(f, 0);                                     // jne, patched below
-            emit(f, kRestore, kRestoreLen);
-            f.push_back(0xE9);
-            push32(f, 0);                                     // jmp block, patched below
-        }
-
-        auto transition = [&](uint32_t to_id) {
-            emit(f, kSave, kSaveLen);
-            f.push_back(0xB8);
-            push32(f, static_cast<int32_t>(to_id));
-            f.push_back(0xE9);
-            const std::size_t at = f.size();
-            push32(f, 0);
-            const int64_t rel = static_cast<int64_t>(arms_at) - static_cast<int64_t>(at + 4);
-            put32(f, at, static_cast<int32_t>(rel));
-        };
 
         // Copying a block to a new address is the junk engine's problem again: a RIP-relative operand and a direct call both name where they are, and both have just moved. Instruction by instruction, so the two fields can be found by their own offsets rather than searched for.
         auto emit_insn = [&](const cs_insn& in) {
@@ -432,6 +408,46 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 put32(f, at + x.encoding.imm_offset, static_cast<int32_t>(rel));
             }
             return true;
+        };
+
+
+        // The prologue goes through the same repair as every other block, and used to be copied straight in. It moves exactly as far as the rest of the function does, so a direct call in it named a target that was no longer there: in librealm-jni the prologue of one function ends `call 0x8d7e30`, and those five bytes at their new address mean `call 0xce2550`, three megabytes past the last PT_LOAD. The structural check caught it only because the address happened to be unmapped; a displacement that landed on some other function would have been silent.
+        //
+        // Its length does not change -- a rel32 stays a rel32, a displacement stays four bytes -- so the CFI rules, which is why the prologue is preserved at all, keep meaning what they meant.
+        {
+            bool prologue_ok = true;
+            for (std::size_t i = 0; i < split && prologue_ok; ++i)
+                prologue_ok = emit_insn(insn[i]);
+            if (!prologue_ok || f.size() != prefix_len) {
+                give_up(rep.rejected_prologue_branch);
+                continue;
+            }
+        }
+
+        const std::size_t dispatcher_at = f.size();
+        emit(f, kSave, kSaveLen);
+        f.push_back(0xB8);
+        push32(f, static_cast<int32_t>(blocks.front().id));   // first block after the prefix
+        const std::size_t arms_at = f.size();
+        for (std::size_t k = 0; k < blocks.size(); ++k) {
+            f.push_back(0x3D);
+            push32(f, 0);                                     // id, patched below
+            f.push_back(0x0F); f.push_back(0x85);
+            push32(f, 0);                                     // jne, patched below
+            emit(f, kRestore, kRestoreLen);
+            f.push_back(0xE9);
+            push32(f, 0);                                     // jmp block, patched below
+        }
+
+        auto transition = [&](uint32_t to_id) {
+            emit(f, kSave, kSaveLen);
+            f.push_back(0xB8);
+            push32(f, static_cast<int32_t>(to_id));
+            f.push_back(0xE9);
+            const std::size_t at = f.size();
+            push32(f, 0);
+            const int64_t rel = static_cast<int64_t>(arms_at) - static_cast<int64_t>(at + 4);
+            put32(f, at, static_cast<int32_t>(rel));
         };
 
         bool emitted_ok = true;
@@ -501,6 +517,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 push32(tbytes, static_cast<int32_t>(entry));
             }
             if (!tables_ok) break;
+            push32(tbytes, 0);
         }
         if (!tables_ok) { give_up(rep.rejected_shape); continue; }
 

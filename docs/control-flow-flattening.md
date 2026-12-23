@@ -112,6 +112,23 @@ struct instruction_t {
 };
 ```
 
+## What the ELF engine preserves, and what it has to repair
+
+`elf/elf_cff.cpp` does not reorder a whole function. It keeps the bytes up to the last rule in the function's FDE at their original offsets and reorders everything after, because those offsets are what the unwinder reads: move the frame setup and the rules stop describing it.
+
+Keeping the offsets is not the same as keeping the bytes. The function as a whole moves to the appended `.0cff` section, so anything in that prefix that names an address is now wrong by the distance moved -- a RIP-relative operand and a direct `call` both do. The engine therefore runs the prefix through the same instruction-by-instruction repair as every other block rather than copying it. The repair never changes an instruction's length, so the offsets the prefix is preserved for are untouched.
+
+How much lands in that prefix is a question about the compiler rather than the program:
+
+| Compiler | Last CFI rule | Effect |
+|---|---|---|
+| gcc | in the epilogue, near the end of the function | the function is past the depth this engine accepts and is refused outright |
+| clang | on the frame setup, nothing after | the next instruction, often a call, is the last thing preserved |
+
+Because no gcc on a Linux build host produces the clang shape, ten library builds' worth of behavioural testing passed while this was broken. `binary_test/selftest_cff_prologue_call.py` assembles the shape by hand and runs it.
+
+The rebuilt switch tables sit past the code, each ending in a zero word. Nothing in a table's entries says how many there are -- the count lives in a guard branch the dispatcher moved elsewhere -- so packed back to back the tables would not be self-delimiting, and a reader walking one would run into the next and measure its first entry from the wrong base. A delta of zero points at the table itself, which is never inside the function, so a walk stops where the table does.
+
 ## Safety and limits
 
 | Topic | Behavior |
