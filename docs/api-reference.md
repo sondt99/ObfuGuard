@@ -319,16 +319,17 @@ Returns `0` on success, non-zero on failure.
 
 ## ELF path
 
-The ELF half shares no header with the PE half. `main.cpp` sniffs ELF64 first, reads `e_machine`, and routes to one of four engines; failing that it sniffs ELF32 and routes a 32-bit ARM image to the fifth, which injects junk through `.ARM.exidx` and has no flattening counterpart.
+The ELF half shares no header with the PE half. `main.cpp` sniffs ELF64 first, reads `e_machine`, and routes to one of four engines; failing that it sniffs ELF32. A 32-bit ARM image goes to the fifth engine, which injects junk through `.ARM.exidx` and has no flattening counterpart. An i386 image goes to the same junk engine as x86-64, because `.eh_frame` describes a function the same way at either width -- what differs is the header layout, the relocation shape, and that i386 has no PC-relative addressing and so computes its own address at run time.
 
 ```cpp
 // elf_index.h -- read-only: program headers, symbols, .eh_frame
 class ElfIndex {
     explicit ElfIndex(const std::string& path);
     bool ok() const noexcept;
-    uint16_t machine() const noexcept;        // EM_X86_64 (62) or EM_AARCH64 (183)
+    uint16_t machine() const noexcept;        // EM_386 (3), EM_X86_64 (62), EM_AARCH64 (183)
+    bool is_elf64() const noexcept;           // the engines pick their width from this
     const std::string& error() const noexcept;
-    const std::vector<FdeEntry>& fdes() const noexcept;
+    const std::vector<FdeEntry>& entries() const noexcept;
 };
 
 enum class CfiClass : uint8_t { Simple, Personality, Unreadable, ... };
@@ -355,11 +356,13 @@ class ElfWriter {
     bool patch(uint64_t vaddr, const std::vector<uint8_t>& bytes);
     bool in_primary_code(uint64_t vaddr, uint64_t size) const;
     bool relative_pointer_inside(uint64_t lo, uint64_t hi) const;  // a table of label addresses
+    bool is_elf64() const noexcept;
+    uint16_t machine() const noexcept;        // which relative relocation to look for
 };
 ```
 
 ```cpp
-// elf_unwind.h -- shared by the four 64-bit engines; 32-bit ARM rebuilds .ARM.exidx instead
+// elf_unwind.h -- shared by every engine that reads .eh_frame, i386 included; 32-bit ARM rebuilds .ARM.exidx instead
 struct MovedBody { uint64_t old_start, new_start, size; };
 bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBody>& moved, ...);
 ```
