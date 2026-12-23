@@ -133,7 +133,7 @@ Each ELF engine carries its own gates and reports a count per refusal reason, so
 
 - Banner and menu (`0` / `1` / `2`)  
 - File existence checks; strip quotes from paths  
-- ELF64 sniff and `e_machine` check first, then ELF32 and its `e_machine`, then PE magic / machine detection; a 32-bit ARM image is routed to the junk engine that reads it, and a 32-bit x86 one is refused by name rather than reported as a missing MZ signature  
+- ELF64 sniff and `e_machine` check first, then ELF32 and its `e_machine`, then PE magic / machine detection; a 32-bit ARM image is routed to the engine written for it, an i386 one to the same junk engine that reads x86-64, and anything else 32-bit is refused by name rather than reported as a missing MZ signature  
 - **ELF path:** `ElfIndex` → `ElfWriter` → one of four 64-bit engines → `rebuild_unwind`; or `ArmExidxIndex` → `ElfWriter` → `elf_arm32_junk` → `rebuild_exidx` for 32-bit ARM  
 - **CFF path:** discovery → filter → `pe64` → `obfuscatecff` → save  
 - **Junk path:** discovery → auto/manual → `JunkCodeManager`  

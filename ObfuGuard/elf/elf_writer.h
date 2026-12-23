@@ -99,8 +99,8 @@ private:
 
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
 
-    // The ELF32/REL half of relative_pointer_inside. Split out rather than branched inline because the two read different structures from different sections, and interleaving them would hide both.
-    [[nodiscard]] bool arm_relative_pointer_inside(uint64_t lo, uint64_t hi) const;
+    // The ELF32/REL half of relative_pointer_inside. Split out rather than branched inline because the two read different structures from different sections, and interleaving them would hide both. Named for the width, not the machine: ARM and i386 differ only in the number that means "relative", and the structure walked is the same Elf32_Rel.
+    [[nodiscard]] bool elf32_relative_pointer_inside(uint64_t lo, uint64_t hi) const;
 
     bool ok_ = false;
     std::string error_;

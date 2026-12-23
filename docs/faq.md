@@ -4,7 +4,7 @@
 
 ### What is ObfuGuard?
 
-A post-link obfuscator with two modes — **control-flow flattening** and **junk + trampoline** relocation — behind five engines: two for Windows PE (x86-64 only), two for 64-bit ELF (x86-64 and aarch64, executables and `.so`), and one that injects junk into 32-bit ARM ELF (Android `armeabi-v7a`). 32-bit x86 ELF is named and refused, and so is a statically linked 64-bit program, which has no `PT_GNU_EH_FRAME`.
+A post-link obfuscator with two modes — **control-flow flattening** and **junk + trampoline** relocation — behind five engines: two for Windows PE (x86-64 only), two for 64-bit ELF (x86-64 and aarch64, executables and `.so`), and one that injects junk into 32-bit ARM ELF (Android `armeabi-v7a`). The ELF junk engine reads i386 as well as x86-64, because `.eh_frame` says the same thing at either width. A statically linked program is refused, having no `PT_GNU_EH_FRAME`, and flattening has no 32-bit engine on any machine.
 
 What distinguishes it is that it will not emit a binary whose exception handling it has broken. Moving compiled code invalidates the x64 unwind data in `.pdata`; ObfuGuard classifies each function's `UNWIND_INFO` before touching it, skips what cannot be honoured at a new address, and rebuilds the exception directory for the bodies it does relocate.
 

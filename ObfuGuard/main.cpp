@@ -198,8 +198,8 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
 [[nodiscard]] bool refuse_elf32(const std::string& path) {
     if (ObfuGuard::sniff_elf(path) != ObfuGuard::ElfKind::Elf32) return false;
     std::cerr << "This is a 32-bit ELF image, not a PE.\n"
-                 "  Junk injection reads 32-bit ARM, so armeabi-v7a goes through it; "
-                 "nothing here reads 32-bit x86.\n"
+                 "  Junk injection reads 32-bit ARM and i386, so armeabi-v7a and "
+                 "x86 both go through it.\n"
                  "  Control flow flattening has no 32-bit engine at all, on either "
                  "machine.\n";
     return true;
@@ -347,10 +347,12 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     if (r.tables_rebuilt)
         std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
                   << r.table_entries << " case(s), beside the bodies that read them.\n";
+    // Every counter, so the breakdown adds up to the number in front of it. Two were missing: bodies something enters below their first byte, and on i386 the ones that set up the GOT. A total that does not account for its parts invites the reader to assume the rest were moved.
     const std::size_t refused = r.rejected_handler + r.rejected_encoding +
                                 r.rejected_short_branch + r.rejected_displacement +
                                 r.rejected_size + r.rejected_not_code +
-                                r.rejected_indirect + r.rejected_not_pure_code;
+                                r.rejected_indirect + r.rejected_not_pure_code +
+                                r.rejected_interior_entry + r.rejected_got_thunk;
     if (refused) {
         std::cout << "Left alone (" << refused << "): "
                   << r.rejected_handler << " with a personality routine, "
@@ -359,6 +361,8 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
                   << r.rejected_not_pure_code << " whose decode did not hold up, "
                   << r.rejected_short_branch << " with a short branch leaving the body, "
                   << r.rejected_displacement << " with a displacement that no longer fits, "
+                  << r.rejected_interior_entry << " entered below the first byte, "
+                  << r.rejected_got_thunk << " setting up the GOT, "
                   << r.rejected_size << " too small or overlapping.\n";
     }
     if (!announce_written(path, out)) return 1;
@@ -554,6 +558,9 @@ int mode_trampoline_junkcode() {
         if (ObfuGuard::sniff_elf(probe) == ObfuGuard::ElfKind::Elf32) {
             if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_ARM)
                 return run_arm32_junk(probe);
+            // i386 goes through the same engine as x86-64: .eh_frame says the same thing at either width, and the trampoline is the same five bytes.
+            if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_386)
+                return run_elf_junk(probe);
             if (refuse_elf32(probe)) return 1;
         }
         input_pe_path = probe;

@@ -124,7 +124,7 @@ ARTIFACTS = (
      "compression, tight inner loops"),
 )
 
-# A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Eighteen is a measured number, not a guess: it is what the first four pinned artifacts produced, six aarch64 libraries and three x86_64 ones through two engines each. Those four are still in the list, so the floor still holds now that the list is twenty-one and the 32-bit ARM engine takes armeabi-v7a as well. It is deliberately a floor and not an expectation: which libraries succeed is not pinned, because a stated refusal is a correct answer and pinning it would turn every honest one into a failure.
+# A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Eighteen is a measured number, not a guess: it is what the first four pinned artifacts produced, six aarch64 libraries and three x86_64 ones through two engines each. Those four are still in the list, so the floor still holds now that the list is twenty-one and the engines take armeabi-v7a and i386 as well -- both of which only add to what clears it. It is deliberately a floor and not an expectation: which libraries succeed is not pinned, because a stated refusal is a correct answer and pinning it would turn every honest one into a failure.
 MIN_OBFUSCATED = 18
 
 EM = {0x03: "x86", 0x28: "arm", 0x3E: "x86_64", 0xB7: "aarch64",

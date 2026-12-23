@@ -218,7 +218,10 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tool", required=True, type=Path, help="the built ObfuGuard")
     ap.add_argument("--compiler", default="cc")
+    # So the same exhaustive call test can be pointed at a width other than the host's. `--cflags -m32` builds i386 libraries and an i386 driver, which run natively on an x86-64 kernel -- no emulator, the real loader. Writing a second synthetic builder for 32-bit would have tested the builder, not the engine.
+    ap.add_argument("--cflags", default="", help="extra flags for every compile, e.g. -m32")
     args = ap.parse_args()
+    extra = args.cflags.split()
     # The tool runs with its own directory as the working directory, so a relative path would be resolved against that one and not against here.
     args.tool = args.tool.resolve()
 
@@ -238,15 +241,17 @@ def main() -> int:
         (d / "lib.c").write_text(LIBRARY)
         (d / "drv.c").write_text(DRIVER)
         driver = d / "drv"
-        if subprocess.run([args.compiler, "-O1", "-o", str(driver), str(d / "drv.c"), "-ldl"],
+        if subprocess.run([args.compiler, "-O1", *extra, "-o", str(driver),
+                           str(d / "drv.c"), "-ldl"],
                           capture_output=True).returncode != 0:
             print("the driver would not build - the test did not run")
             return 2
 
         for label, flags in shapes:
             lib = d / f"lib{label.replace('-', '_')}.so"
-            if subprocess.run([args.compiler, "-fPIC", "-shared", *flags, "-o", str(lib),
-                               str(d / "lib.c")], capture_output=True).returncode != 0:
+            if subprocess.run([args.compiler, "-fPIC", "-shared", *extra, *flags,
+                               "-o", str(lib), str(d / "lib.c")],
+                              capture_output=True).returncode != 0:
                 print(f"  {label:<16} skip  this compiler would not build it")
                 continue
 

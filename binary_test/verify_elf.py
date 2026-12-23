@@ -88,6 +88,17 @@ class Elf:
     def is_arm64(self) -> bool:
         return self.machine in ("EM_AARCH64", 183)
 
+    @property
+    def is_i386(self) -> bool:
+        return self.machine in ("EM_386", 3)
+
+    @property
+    def x86_mode(self):
+        """The capstone mode for this image's width.
+
+        Decoding an i386 image as x86-64 does not fail. It produces instructions, with operands, at plausible addresses -- and every branch target it reports is wrong. Reading libconscrypt_jni that way turned a correct image into 'branch at 0x418804 targets 0x11060c08, which is not mapped', an address 196 MB past the end of a 32-bit library."""
+        return capstone.CS_MODE_32 if self.is_i386 else capstone.CS_MODE_64
+
     def section_of(self, addr: int):
         for name, s in self.sections.items():
             if s["addr"] and s["addr"] <= addr < s["addr"] + s["size"]:
@@ -398,7 +409,7 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
         grp_jump, grp_call = capstone.arm64.ARM64_GRP_JUMP, capstone.arm64.ARM64_GRP_CALL
         op_imm = capstone.arm64.ARM64_OP_IMM
     else:
-        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        md = capstone.Cs(capstone.CS_ARCH_X86, obf.x86_mode)
         grp_jump, grp_call = capstone.x86.X86_GRP_JUMP, capstone.x86.X86_GRP_CALL
         op_imm = capstone.x86.X86_OP_IMM
     md.detail = True
@@ -529,7 +540,7 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
               if any(lo <= a < hi for lo, hi in spans)]
     if not bodies:
         return
-    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md = capstone.Cs(capstone.CS_ARCH_X86, obf.x86_mode)
     md.detail = True
     x86 = capstone.x86
 

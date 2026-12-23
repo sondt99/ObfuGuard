@@ -253,3 +253,47 @@ All eleven refusals are the same fact about the format rather than eleven separa
 ### Verifying the result
 
 `binary_test/verify_arm32.py` is the ARM32 counterpart of `verify_elf.py`, restated against the index this format actually has. It checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before, that every moved body has an entry at its new address, the rebuilt table is sorted, every prel31 resolves where it should, `PT_ARM_EXIDX` covers the table exactly, each vacated entry is `EXIDX_CANTUNWIND`, each trampoline decodes to a load of the right destination with the right interworking bit, and no relocation points into a body that moved.
+
+## i386
+
+i386 needed no new engine. `.eh_frame` describes a function the same way at either width, the trampoline is the same five bytes of `jmp rel32`, and `.eh_frame_hdr` is built from four-byte entries on ELF32 and ELF64 alike. What it needed was for `ElfIndex` to read an ELF32 header, for `ElfWriter` to know that `R_386_RELATIVE` is 8 where `R_ARM_RELATIVE` is 23, and for one thing that does not exist on x86-64 at all.
+
+### Finding out where you are
+
+x86-64 has RIP-relative addressing: an instruction can name a nearby address directly, and moving it means fixing a displacement the instruction already carries. i386 has no such mode. A position-independent i386 function obtains its own address at run time and adds a link-time constant to reach the GOT, in one of two forms:
+
+```
+    call  __x86.get_pc_thunk.bx     # gcc: a four-byte function, `mov (%esp),%ebx; ret`
+    add   $_GLOBAL_OFFSET_TABLE_, %ebx
+```
+
+```
+    call  .L0$pb                    # clang: the call targets the next instruction,
+.L0$pb:                             # so the pushed return address IS the program counter
+    pop   %ebx
+    add   $_GLOBAL_OFFSET_TABLE_, %ebx
+```
+
+Both leave the address of the instruction after the call in a register, then add a constant computed at link time from exactly that address. Move the body and the register holds an address too high by the distance moved, so the add yields the GOT plus that distance. Every global the function touches is then read from the wrong place.
+
+The repair is one subtraction: the add's four-byte immediate becomes `imm - delta`. After the add the register holds an absolute address, which does not care where the body sits — so the entire exposure is the window between obtaining the program counter and the add. The engine therefore requires the add to be the next instruction and refuses the body otherwise. Measured over five shipping i386 images, 8602 of 8617 bodies that do this have the add adjacent; 15 do not.
+
+### Why this is not a structural question
+
+Nothing in the output is wrong to look at. The call still targets the same place, the add is not a branch, and `verify_elf.py` reported every check passing on libconscrypt_jni with 5975 bodies relocated and the inline form unhandled — which is to say, with most of the library broken.
+
+It was caught by measurement, not by inspection: counting which idiom each body uses showed 5467 of 6369 conscrypt bodies and 2618 of 2875 sqlcipher bodies using the inline form, in an engine that only recognised the thunk. The behavioural rig had not caught it either, because Debian builds `xz` and `liblzma` with gcc, which emits the form the engine already handled.
+
+`binary_test/selftest_i386_pic.py` closes that gap. It assembles an i386 program whose every function obtains its own address the clang way, derives a pointer to its own message, and writes it; then it obfuscates the program and runs it. With the repair disabled the program writes nothing at all.
+
+### Measured yields
+
+| Library | Bodies relocated | Of eligible |
+|---|---|---|
+| `libconscrypt_jni.so` (Android x86) | 5975 | 6136 |
+| `libsqlcipher.so` (Android x86) | 2700 | 2819 |
+| `liblzma.so.5` (Debian i386) | 327 | 347 |
+| `libjnidispatch.so` (Android x86) | 144 | 161 |
+| `xz` (Debian i386) | 133 | 140 |
+
+Both Debian images were exercised through nineteen workloads before and after, output and exit code compared byte for byte, running natively on an x86-64 kernel rather than under emulation. All nineteen were identical for the obfuscated library and again for the obfuscated executable.

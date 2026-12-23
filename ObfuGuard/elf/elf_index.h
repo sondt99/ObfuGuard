@@ -51,6 +51,7 @@ struct FdeEntry {
 };
 
 // e_machine values the engines are written against. An image of any other machine is read anyway -- .eh_frame says nothing about the instruction set -- and refused by whichever engine was asked for it.
+inline constexpr uint16_t EM_386 = 3;
 inline constexpr uint16_t EM_X86_64 = 62;
 inline constexpr uint16_t EM_AARCH64 = 183;
 
@@ -61,6 +62,8 @@ public:
 
     [[nodiscard]] bool ok() const noexcept { return ok_; }
     [[nodiscard]] uint16_t machine() const noexcept { return machine_; }
+    // Whether the image is 64-bit. The engines ask, because the trampoline, the pointer width in a rebuilt .eh_frame and the relocation shape all differ.
+    [[nodiscard]] bool is_elf64() const noexcept { return elf64_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
     [[nodiscard]] bool is_pie() const noexcept { return pie_; }
     [[nodiscard]] uint64_t entry() const noexcept { return entry_; }
@@ -76,6 +79,7 @@ public:
 
 private:
     bool ok_ = false;
+    bool elf64_ = true;
     bool pie_ = false;
     uint16_t machine_ = 0;
     uint64_t entry_ = 0;

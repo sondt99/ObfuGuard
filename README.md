@@ -12,7 +12,7 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 |---|---|
 | **Version** | 4.2.0 |
 | **License** | MIT |
-| **Target** | Windows PE32+ (x86-64); ELF64 on x86-64 and aarch64; ELF32 on ARM (Android `armeabi-v7a`), junk injection only. 32-bit x86 ELF and statically linked ELF images are named and refused. |
+| **Target** | Windows PE32+ (x86-64); ELF64 on x86-64 and aarch64; ELF32 on ARM (Android `armeabi-v7a`) and i386, junk injection only. Statically linked ELF images are named and refused. |
 | **Build** | Windows (MSVC v143 / VS 2022) **and Linux** (g++/clang + CMake). See [Installation](docs/installation.md). |
 | **Linux caveat** | PDB reading needs DbgHelp, so off Windows function bounds come from the exception directory instead and names are synthetic — which makes the name blacklist inert there. The four structural gates do not use names and are unaffected. |
 | **Author** | [sondt99](https://github.com/sondt99) |

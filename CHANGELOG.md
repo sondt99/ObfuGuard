@@ -20,6 +20,22 @@ Measured over the 32-bit ARM half of the downloaded corpus: **30 libraries obfus
 
 - **`OBFUGUARD_ARM32_MAX_MOVES`** caps how many bodies may move. `OBFUGUARD_SEED` makes a bad image reproducible; this makes one bisectable, which is how the branch bug below was found in six runs.
 
+### Added (i386)
+
+- **The ELF junk engine reads i386.** No new engine: `.eh_frame` describes a function the same way at either width, and the trampoline is the same five bytes. `ElfIndex` was taught to read ELF32 headers and four-byte `absptr` pointers -- checked against pyelftools over 496098 FDEs in 27 shipping i386 libraries, with no disagreement -- and `ElfWriter::arm_relative_pointer_inside` became `elf32_relative_pointer_inside`, picking `R_386_RELATIVE` or `R_ARM_RELATIVE` by machine instead of being named after one of them.
+
+- **The thing i386 has that x86-64 does not.** A position-independent i386 function obtains its own address and adds a link-time constant to reach the GOT, either by calling a four-byte thunk (gcc) or by calling the next instruction and popping the pushed return address (clang). Move the body and that constant is wrong by the distance moved. The engine subtracts the distance from the add's immediate, and refuses the body when the add is not the next instruction -- 8602 of 8617 bodies across five shipping images have it adjacent.
+
+- **Measured yields.** libconscrypt_jni 5975 of 6136, libsqlcipher 2700 of 2819, liblzma.so.5 327 of 347, libjnidispatch 144 of 161, xz 133 of 140.
+
+### Fixed (an i386 engine that passed every structural check and wrote nothing)
+
+- **Only the gcc idiom was recognised.** The clang one -- `call` to the next instruction, then `pop` -- was invisible, and it is what the Android libraries use exclusively: 5467 of 6369 bodies in libconscrypt_jni, 2618 of 2875 in libsqlcipher. All of them were relocated, and `verify_elf.py` reported every check passing, because no structural check can see it: the call still targets the same place and the add is not a branch. The behavioural rig did not catch it either, because Debian builds `xz` and `liblzma` with gcc. It was found by counting which idiom each body uses. `binary_test/selftest_i386_pic.py` now assembles an i386 program that uses the clang form, runs it, obfuscates it and runs it again; with the repair removed the program writes nothing.
+
+- **`verify_elf.py` decoded i386 images as x86-64.** Both capstone handles were opened with `CS_MODE_64` regardless of the image. That does not fail -- it yields instructions, with operands, at plausible addresses, and every branch target it reports is wrong. It turned a correct libconscrypt_jni into "branch at 0x418804 targets 0x11060c08, which is not mapped", 196 MB past the end of a 32-bit library.
+
+- **The refusal breakdown did not add up.** Bodies entered below their first byte were counted in no total, so the reported "left alone" number was smaller than the sum of its parts, inviting the reader to assume the difference had been moved.
+
 ### Fixed (the Windows build, and the reason nothing noticed)
 
 - **The ARM32 sources were added to `CMakeLists.txt` and not to `ObfuGuard.vcxproj`.** The two build systems keep separate lists, so the engine built clean on Linux, passed every gate, ran against three dozen shipping libraries, and then failed to link on Windows with `LNK2001: unresolved external symbol ... elf_arm32_inject_junk` -- a definition that was in the repository the whole time, in a file Windows was never told to compile. `binary_test/selftest_build_parity.py` compares the two lists in both directions and runs in CI before anything that needs a compiler.

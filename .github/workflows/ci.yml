@@ -171,6 +171,22 @@ jobs:
         run: python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
         shell: bash
 
+      - name: An i386 image that computes its own address must still compute it after moving
+        run: |
+          set -uo pipefail
+          # An i386 function reaches global data by obtaining its own address and adding a link-time constant to it. Move the body and the constant is wrong by the distance moved. Nothing structural sees this -- the call still targets the same place and the add is not a branch -- so the only test that counts runs the program. i386 runs natively on the x86-64 runner, no emulator.
+          python3 binary_test/selftest_i386_pic.py ./build/ObfuGuard
+        shell: bash
+
+      - name: The exhaustive library call test must pass at 32 bits too
+        run: |
+          set -euo pipefail
+          # The same rig as the 64-bit shared-library gate, pointed at i386. gcc-multilib is what lets the driver link; without it the test reports that it did not run and exits nonzero, rather than passing quietly.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-multilib
+          python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard --cflags=-m32
+        shell: bash
+
       - name: Both build systems must list the same sources
         # CMake builds on Linux, an MSVC project builds on Windows, and each keeps its own list of files. Adding a source to one and not the other does not fail the build in front of you; it fails the other one, at link time, with an unresolved external naming a function that is sitting right there in the tree. That is how the 32-bit ARM engine broke the Windows build after passing everything here. Seconds, and no compiler.
         run: python3 binary_test/selftest_build_parity.py

@@ -11,6 +11,21 @@ namespace {
 
 // ELF64 header and section header, by the spec rather than by <elf.h>, so this compiles the same on a host that has no ELF headers at all -- which is the Windows build.
 #pragma pack(push, 1)
+// One shape for both widths. The fields are the ELF64 ones because they are the wider of the two; an ELF32 image is read into the same shape with narrower loads. ELF32's header is 52 bytes against 64, its section header 40 against 64, and its e_entry, e_phoff and e_shoff are four bytes rather than eight -- so a memcpy of the ELF64 struct over an ELF32 file does not fail, it reads the wrong fields and keeps going.
+[[nodiscard]] inline uint16_t rd16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+[[nodiscard]] inline uint32_t rd32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+[[nodiscard]] inline uint64_t rd64(const uint8_t* p) {
+    return static_cast<uint64_t>(rd32(p)) | (static_cast<uint64_t>(rd32(p + 4)) << 32);
+}
+[[nodiscard]] inline uint64_t rdw(const uint8_t* p, bool is64) {
+    return is64 ? rd64(p) : rd32(p);
+}
+
 struct Elf64Header {
     uint8_t  ident[16];
     uint16_t type;
@@ -114,7 +129,11 @@ public:
         case DW_EH_PE_sdata2: { int16_t v; if (!read(v)) return false; sraw = v; is_signed = true; break; }
         case DW_EH_PE_sdata4: { int32_t v; if (!read(v)) return false; sraw = v; is_signed = true; break; }
         case DW_EH_PE_sdata8: { int64_t v; if (!read(v)) return false; sraw = v; is_signed = true; break; }
-        case 0x00: { uint64_t v; if (!read(v)) return false; raw = v; break; }   // absptr
+        case 0x00: {                                     // absptr: as wide as the image
+            if (ptr_bytes_ == 4) { uint32_t v; if (!read(v)) return false; raw = v; }
+            else { uint64_t v; if (!read(v)) return false; raw = v; }
+            break;
+        }
         default: return false;
         }
         const uint64_t value = is_signed ? static_cast<uint64_t>(sraw) : raw;
@@ -122,11 +141,54 @@ public:
         return true;
     }
 
+    void set_pointer_width(unsigned bytes) { ptr_bytes_ = bytes; }
+
 private:
     const uint8_t* p_;
     std::size_t n_;
     std::size_t at_ = 0;
+    unsigned ptr_bytes_ = 8;
 };
+
+constexpr std::size_t kEhdr32 = 52, kEhdr64 = 64;
+constexpr std::size_t kShdr32 = 40, kShdr64 = 64;
+
+Elf64Header read_ehdr(const uint8_t* p, bool is64) {
+    Elf64Header e{};
+    std::memcpy(e.ident, p, 16);
+    e.type = rd16(p + 16);
+    e.machine = rd16(p + 18);
+    e.version = rd32(p + 20);
+    const std::size_t w = is64 ? 8 : 4;
+    e.entry = rdw(p + 24, is64);
+    e.phoff = rdw(p + 24 + w, is64);
+    e.shoff = rdw(p + 24 + 2 * w, is64);
+    const uint8_t* q = p + 24 + 3 * w;
+    e.flags = rd32(q);
+    e.ehsize = rd16(q + 4);
+    e.phentsize = rd16(q + 6);
+    e.phnum = rd16(q + 8);
+    e.shentsize = rd16(q + 10);
+    e.shnum = rd16(q + 12);
+    e.shstrndx = rd16(q + 14);
+    return e;
+}
+
+Elf64Section read_shdr(const uint8_t* p, bool is64) {
+    Elf64Section s{};
+    s.name = rd32(p);
+    s.type = rd32(p + 4);
+    if (is64) {
+        s.flags = rd64(p + 8);  s.addr = rd64(p + 16); s.offset = rd64(p + 24);
+        s.size = rd64(p + 32);  s.link = rd32(p + 40); s.info = rd32(p + 44);
+        s.addralign = rd64(p + 48); s.entsize = rd64(p + 56);
+    } else {
+        s.flags = rd32(p + 8);  s.addr = rd32(p + 12); s.offset = rd32(p + 16);
+        s.size = rd32(p + 20);  s.link = rd32(p + 24); s.info = rd32(p + 28);
+        s.addralign = rd32(p + 32); s.entsize = rd32(p + 36);
+    }
+    return s;
+}
 
 } // namespace
 
@@ -156,15 +218,21 @@ ElfIndex::ElfIndex(const std::string& path) {
     if (!in) { error_ = "cannot open " + path; return; }
     std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)),
                              std::istreambuf_iterator<char>());
-    if (buf.size() < sizeof(Elf64Header)) { error_ = "file is shorter than an ELF header"; return; }
-
-    Elf64Header eh{};
-    std::memcpy(&eh, buf.data(), sizeof(eh));
-    if (!(eh.ident[0] == 0x7F && eh.ident[1] == 'E' && eh.ident[2] == 'L' &&
-          eh.ident[3] == 'F' && eh.ident[4] == 2)) {
-        error_ = "not an ELF64 image";
+    if (buf.size() < kEhdr32) { error_ = "file is shorter than an ELF header"; return; }
+    if (!(buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F')) {
+        error_ = "not an ELF image";
         return;
     }
+    if (buf[4] != 1 && buf[4] != 2) { error_ = "not an ELF32 or ELF64 image"; return; }
+    // Little-endian only, and said rather than assumed. Every byte read below is assembled little-endian, so a big-endian image would parse into plausible nonsense instead of failing.
+    if (buf[5] != 1) { error_ = "this reads little-endian images, and this one is not"; return; }
+    elf64_ = (buf[4] == 2);
+    if (buf.size() < (elf64_ ? kEhdr64 : kEhdr32)) {
+        error_ = "file is shorter than an ELF header";
+        return;
+    }
+
+    const Elf64Header eh = read_ehdr(buf.data(), elf64_);
     // The machine is recorded, not judged. Nothing below this line reads instructions: .eh_frame describes where functions begin and end and how to unwind out of them, in a form that is the same on every machine. The engines ask what machine it is and refuse what they cannot write.
     machine_ = eh.machine;
     pie_ = (eh.type == ET_DYN);
@@ -173,15 +241,14 @@ ElfIndex::ElfIndex(const std::string& path) {
     if (eh.shoff == 0 || eh.shnum == 0) { error_ = "no section headers"; return; }
     const std::size_t sh_end = static_cast<std::size_t>(eh.shoff) +
                                static_cast<std::size_t>(eh.shnum) * eh.shentsize;
-    if (sh_end > buf.size() || eh.shentsize < sizeof(Elf64Section)) {
+    if (sh_end > buf.size() || eh.shentsize < (elf64_ ? kShdr64 : kShdr32)) {
         error_ = "section table runs past the end of the file";
         return;
     }
 
     auto section = [&](uint16_t i) {
-        Elf64Section s{};
-        std::memcpy(&s, buf.data() + eh.shoff + static_cast<std::size_t>(i) * eh.shentsize, sizeof(s));
-        return s;
+        return read_shdr(buf.data() + eh.shoff + static_cast<std::size_t>(i) * eh.shentsize,
+                         elf64_);
     };
     if (eh.shstrndx >= eh.shnum) { error_ = "bad section-name index"; return; }
     const Elf64Section shstr = section(eh.shstrndx);
@@ -206,6 +273,7 @@ ElfIndex::ElfIndex(const std::string& path) {
     }
 
     Reader r(buf.data() + ehframe.offset, static_cast<std::size_t>(ehframe.size));
+    r.set_pointer_width(elf64_ ? 8u : 4u);
     // Per CIE: the FDE pointer encoding, and whether an LSDA travels with it.
     struct CieInfo { uint8_t fde_enc = 0x00; uint8_t lsda_enc = 0x00;
                      bool has_lsda = false; bool ok = false;

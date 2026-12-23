@@ -109,7 +109,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 
 - Not a packer or crypter  
 - Not a virtualization / VM-protect engine  
-- Not an any-architecture tool. PE is x86-64 only. ELF is x86-64 and aarch64 with both engines, and 32-bit ARM with junk injection alone. A 32-bit x86 image is named and refused, and flattening has no 32-bit engine on either machine  
+- Not an any-architecture tool. PE is x86-64 only. ELF is x86-64 and aarch64 with both engines, and 32-bit ARM and i386 with junk injection alone. Flattening has no 32-bit engine on any machine  
 - Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a rebuilt unwind table would be read by nothing, so such an image is refused rather than written without a usable description  
 - Not a whole-program transform. A body is moved or flattened only when every reference in it can be shown to still mean the same thing afterwards. On aarch64 the question that decides most of the remainder is where an indirect branch gets its address: proven to come from memory, or from a label inside the same body, it moves; unproven, it is left alone  
 - Not a Mach-O tool  

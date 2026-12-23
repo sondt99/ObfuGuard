@@ -46,6 +46,7 @@ binary_test/
 ├── verify_arm32.py             # structural verifier, 32-bit ARM (.ARM.exidx)
 ├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
 ├── selftest_build_parity.py    # CMake and the MSVC project must list the same sources
+├── selftest_i386_pic.py        # an i386 program that computes its own address, run before and after
 ├── selftest_elf_jumptable.py   # a switch must still reach every one of its cases
 ├── selftest_elf_shared.py      # a .so must still dlopen and answer the same
 ├── selftest_elf_aarch64.py     # both engines on aarch64, and the refusals
@@ -644,3 +645,15 @@ A C program compiled without exceptions has almost no `.ARM.exidx`. The `armhf` 
 It exists because the 32-bit ARM engine was added to `CMakeLists.txt` and not to the project file. It built clean on Linux, passed every gate, ran against three dozen shipping libraries, and broke the Windows build with `LNK2001: unresolved external symbol ... elf_arm32_inject_junk` -- a definition that was sitting in the repository the whole time, in a file Windows was never told to compile.
 
 The check takes seconds and needs no compiler, so it runs in CI before anything that does. Removing the three ARM32 sources from a copy of the project file reports all three by name and exits 1.
+
+## Running i386 output, not only reading it
+
+i386 runs natively on an x86-64 kernel, so unlike `armeabi-v7a` there is no emulator between the test and the answer.
+
+`selftest_i386_pic.py` assembles a small i386 program with the assembler, links it `-nostdlib` with raw syscalls, runs it, obfuscates it and runs it again. Every function in it obtains its own address the way clang does -- `call` to the next instruction, `pop`, then an add -- and uses the result to find its own message. A body moved without correcting that add produces a pointer that is wrong by the distance moved, and the program writes nothing. That is what it does with the repair removed, and the test reports the difference.
+
+The host needs no clang, no 32-bit libc and no emulator: `gcc -m32 -c` and `ld -m elf_i386` are enough, and both ship with ordinary binutils on an x86-64 machine.
+
+`selftest_elf_shared.py --cflags=-m32` points the exhaustive library-call rig at i386. That one does need 32-bit libc to link its driver; where it is absent the test says it did not run and exits nonzero, so a missing toolchain cannot be mistaken for a pass.
+
+Beyond the gates, the i386 engine was measured against Debian's `xz` and `liblzma.so.5`: nineteen workloads, output and exit code compared byte for byte, obfuscating the library and the executable separately. All nineteen matched in both cases. The inputs are generated once with a fixed seed -- an earlier version of that rig made them from `/dev/urandom` on every run and reported eleven differences that were entirely its own.

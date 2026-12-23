@@ -2,6 +2,9 @@
 
 #include "elf_writer.h"
 
+#include "elf_arm_exidx.h"   // EM_ARM
+#include "elf_index.h"       // EM_386
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -468,7 +471,7 @@ bool ElfWriter::save(const std::string& path) {
 
 bool ElfWriter::relative_pointer_inside(uint64_t lo, uint64_t hi) const {
     // ARM32 uses REL, not RELA: there is no addend field, and the value the loader will bias is already sitting at the place the relocation points to. So the question is the same but the answer is read from a different place, and that is handled below rather than here.
-    if (!elf64_) return arm_relative_pointer_inside(lo, hi);
+    if (!elf64_) return elf32_relative_pointer_inside(lo, hi);
 
     // The one relocation that stores a plain address with no symbol: the loader adds the load bias to the addend and writes it down. Every other kind names a symbol, and a symbol names a function's start.
     constexpr uint32_t R_X86_64_RELATIVE = 8;
@@ -499,11 +502,20 @@ bool ElfWriter::relative_pointer_inside(uint64_t lo, uint64_t hi) const {
     return false;
 }
 
-bool ElfWriter::arm_relative_pointer_inside(uint64_t lo, uint64_t hi) const {
-    // R_ARM_RELATIVE with no symbol is ARM's equivalent of the two above, and the only kind that names an address rather than a symbol. REL has no addend field: the value to be biased is stored at the address the relocation points at, so it is read out of the image rather than out of the relocation.
+bool ElfWriter::elf32_relative_pointer_inside(uint64_t lo, uint64_t hi) const {
+    // The relative relocation with no symbol is the only kind that names an address rather than a symbol, and it is what the two 64-bit cases above look for as well. REL has no addend field: the value to be biased is stored at the address the relocation points at, so it is read out of the image rather than out of the relocation.
+    //
+    // The number differs per machine and nothing else does. Getting it wrong does not fail: it matches no relocation, the scan reports that nothing points into the body, and a jump table in .data.rel.ro keeps pointing at bytes that have been overwritten with a trampoline.
     constexpr uint32_t R_ARM_RELATIVE = 23;
+    constexpr uint32_t R_386_RELATIVE = 8;
     constexpr uint32_t SHT_REL = 9;
     constexpr uint64_t kRelSize = 8;
+
+    uint32_t relative = 0;
+    if (machine_ == EM_ARM) relative = R_ARM_RELATIVE;
+    else if (machine_ == EM_386) relative = R_386_RELATIVE;
+    // An ELF32 machine this does not know the number for. Saying so beats guessing: the caller treats a true as "do not move this body", which is the safe answer.
+    else return true;
 
     for (const SectionRec& s : sections_) {
         if (s.type != SHT_REL || s.entsize != kRelSize || s.nobits()) continue;
@@ -515,7 +527,7 @@ bool ElfWriter::arm_relative_pointer_inside(uint64_t lo, uint64_t hi) const {
             const std::size_t at = base + i * static_cast<std::size_t>(kRelSize);
             const uint32_t where = rd32(data_.data() + at);
             const uint32_t info = rd32(data_.data() + at + 4);
-            if ((info & 0xFFu) != R_ARM_RELATIVE) continue;
+            if ((info & 0xFFu) != relative) continue;
             uint64_t slot = 0;
             if (!file_offset_of(where, 4, slot)) continue;
             const uint64_t target = rd32(data_.data() + static_cast<std::size_t>(slot));
