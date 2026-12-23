@@ -178,15 +178,6 @@ jobs:
           python3 binary_test/selftest_i386_pic.py ./build/ObfuGuard
         shell: bash
 
-      - name: The exhaustive library call test must pass at 32 bits too
-        run: |
-          set -euo pipefail
-          # The same rig as the 64-bit shared-library gate, pointed at i386. gcc-multilib is what lets the driver link; without it the test reports that it did not run and exits nonzero, rather than passing quietly.
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-multilib
-          python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard --cflags=-m32
-        shell: bash
-
       - name: Both build systems must list the same sources
         # CMake builds on Linux, an MSVC project builds on Windows, and each keeps its own list of files. Adding a source to one and not the other does not fail the build in front of you; it fails the other one, at link time, with an unresolved external naming a function that is sitting right there in the tree. That is how the 32-bit ARM engine broke the Windows build after passing everything here. Seconds, and no compiler.
         run: python3 binary_test/selftest_build_parity.py
@@ -270,6 +261,17 @@ jobs:
             echo "no junk output was produced; the tool ran but obfuscated nothing"
             exit 1
           fi
+        shell: bash
+
+      - name: The exhaustive library call test must pass at 32 bits too
+        run: |
+          set -euo pipefail
+          # The same rig as the 64-bit shared-library gate, pointed at i386. gcc-multilib is what lets the driver link; without it the test reports that it did not run and exits nonzero, rather than passing quietly.
+          #
+          # Last in the job on purpose. Installing gcc-multilib removes gcc-aarch64-linux-gnu, which two steps above this one need, and apt does it without being asked. Nothing may run after this that wants a cross compiler.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-multilib
+          python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard --cflags=-m32
         shell: bash
 
   build:

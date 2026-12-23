@@ -164,16 +164,31 @@ int main(int argc, char** argv) {
 
 
 def load_segments(path: Path) -> tuple[int, list[tuple[int, int, int, int]]]:
-    """(e_entry, [(type, offset, vaddr, align)]) straight out of the headers."""
+    """(e_entry, [(type, offset, vaddr, align)]) straight out of the headers.
+
+    Both widths, because reading one as the other does not fail. An ELF32
+    library read with the 64-bit offsets reported an entry point of
+    0x3400000000 and the test declared five perfectly good libraries broken
+    for having one.
+    """
     b = path.read_bytes()
-    entry, phoff = struct.unpack_from("<QQ", b, 0x18)
-    phentsize, phnum = struct.unpack_from("<HH", b, 0x36)
+    is64 = b[4] == 2
+    if is64:
+        entry, phoff = struct.unpack_from("<QQ", b, 0x18)
+        phentsize, phnum = struct.unpack_from("<HH", b, 0x36)
+    else:
+        entry, phoff = struct.unpack_from("<II", b, 0x18)
+        phentsize, phnum = struct.unpack_from("<HH", b, 0x2A)
     out = []
     for i in range(phnum):
         o = phoff + i * phentsize
         p_type, = struct.unpack_from("<I", b, o)
-        p_offset, p_vaddr = struct.unpack_from("<QQ", b, o + 0x08)
-        p_align, = struct.unpack_from("<Q", b, o + 0x30)
+        if is64:
+            p_offset, p_vaddr = struct.unpack_from("<QQ", b, o + 0x08)
+            p_align, = struct.unpack_from("<Q", b, o + 0x30)
+        else:
+            p_offset, p_vaddr = struct.unpack_from("<II", b, o + 0x04)
+            p_align, = struct.unpack_from("<I", b, o + 0x1C)
         out.append((p_type, p_offset, p_vaddr, p_align))
     return entry, out
 
