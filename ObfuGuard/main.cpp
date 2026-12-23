@@ -197,7 +197,9 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
 // Runs the ELF engine on a Linux target. The PE path below needs a PE; this one is reached before any of it, because a different executable format is not a malformed PE. True when the file is a 32-bit ELF that the engine being asked for cannot take: junk injection reads ARM and i386 and never arrives here, flattening reads neither and always does. Said in the file's own terms: without this the PE path reports a missing MZ signature, which sends the reader hunting for a problem that is not there. An Android armeabi-v7a library lands here, and that is still a shipping ABI.
 [[nodiscard]] bool refuse_elf32(const std::string& path) {
     if (ObfuGuard::sniff_elf(path) != ObfuGuard::ElfKind::Elf32) return false;
-    std::cerr << "This is a 32-bit ELF image, not a PE.\n"
+    const uint16_t m = ObfuGuard::elf32_machine(path);
+    std::cerr << "This is a 32-bit " << ObfuGuard::machine_name(m)
+              << " ELF image, not a PE.\n"
                  "  Junk injection reads 32-bit ARM and i386, so armeabi-v7a and "
                  "x86 both go through it.\n"
                  "  Control flow flattening has no 32-bit engine at all, on any "

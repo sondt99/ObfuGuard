@@ -3,6 +3,7 @@
 #include "elf_index.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 
@@ -429,6 +430,27 @@ std::size_t ElfIndex::count(CfiClass c) const {
     std::size_t n = 0;
     for (const FdeEntry& e : fdes_) if (e.cls == c) ++n;
     return n;
+}
+
+const char* machine_name(uint16_t machine) noexcept {
+    switch (machine) {
+    case 3:   return "i386";
+    case 8:   return "MIPS";
+    case 18:  return "SPARC32PLUS";
+    case 20:  return "PowerPC";
+    case 21:  return "PowerPC64";
+    case 22:  return "S/390";
+    case 40:  return "ARM";
+    case 62:  return "x86-64";
+    case 183: return "AArch64";
+    case 243: return "RISC-V";
+    case 258: return "LoongArch";
+    default:  break;
+    }
+    // Not a name, but the number is what a reader needs to look it up, and it is stable for the life of the process.
+    static thread_local char hex[16];
+    std::snprintf(hex, sizeof hex, "e_machine %u", static_cast<unsigned>(machine));
+    return hex;
 }
 
 uint16_t elf32_machine(const std::string& path) {

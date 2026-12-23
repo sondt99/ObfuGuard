@@ -256,7 +256,8 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
     if (!idx.ok()) { rep.error = idx.error(); return rep; }
     const bool i386 = (idx.machine() == EM_386);
     if (idx.machine() != EM_X86_64 && !i386) {
-        rep.error = "this engine reads x86-64 and i386, and this image is neither";
+        rep.error = std::string("this engine reads x86-64 and i386, and this image is ") +
+                    machine_name(idx.machine());
         return rep;
     }
     // Said rather than assumed. Everything below picks its decode width, its relocation shape and its pointer size from one of these two fields, and an image whose machine and class disagree would have them picked inconsistently -- quietly, and only some of the time.
