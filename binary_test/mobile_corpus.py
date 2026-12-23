@@ -191,8 +191,12 @@ def run_engine(tool: str, choice: str, target: pathlib.Path, timeout: int):
 
 def verify(python: str, verifier: pathlib.Path, original: pathlib.Path,
            obfuscated: pathlib.Path, timeout: int):
-    p = subprocess.run([python, "-I", str(verifier), str(original), str(obfuscated)],
-                       capture_output=True, text=True, timeout=timeout)
+    try:
+        p = subprocess.run([python, "-I", str(verifier), str(original), str(obfuscated)],
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # A failure, not a crash. run_engine has always caught this and the verify beside it had not, so one slow verification ended the whole sweep with a traceback two hours in -- and the libraries after it were never looked at. A verification that does not finish has not said the output is correct, so it counts against the run; it just does not take the run with it.
+        return False, f"the verifier did not finish within {timeout}s"
     tail = ""
     for line in reversed((p.stdout + p.stderr).strip().splitlines()):
         if line.strip():
