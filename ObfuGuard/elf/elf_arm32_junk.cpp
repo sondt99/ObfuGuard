@@ -116,6 +116,9 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
             continue;
         }
         if (e.size < opts.min_size) { ++rep.rejected_size; continue; }
+        // A Thumb literal load reads from Align(PC, 4), so what a literal offset means depends on the body's address modulo four. Nothing here re-encodes one -- a body may move only while its PC-relative references stay inside it, and those keep their meaning because the distance did not change, which for a Thumb literal holds only while the rounding lands the same way. Every copy goes to a sixteen-byte boundary, so requiring the original to be word-aligned is what makes that true.
+        //
+        // It was worth asking what this costs, because a Thumb function may start on any halfword and 33734 of the 410280 index entries across the 32-bit ARM corpus do, 8.2% of them. The answer, measured, is nothing. Placing each copy at the original's residue instead admits them all and relocates no more: librealm-jni goes from 2134 eligible to 2641 and stays at 871 moved, libpytorch_jni_lite from 5117 to 6252 and stays at 783. They are refused a step later for reasons of their own -- a label table, an entry below the top, a branch leaving the body -- so the alignment was never the binding constraint.
         if (e.start % 4) { ++rep.rejected_alignment; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_inner; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_not_code; continue; }
