@@ -73,6 +73,11 @@ enum class FixResult { Ok, ShortBranchLeaves, DisplacementTooFar, Undecodable, I
         if (pc_reg != X86_REG_INVALID && add.operands[0].reg != pc_reg)
             return FixResult::GotSetup;
 
+        // What the add actually names, which is what decides whether to touch it. `call .L0$pb / pop / add` computes "the address after the call, plus a constant". When that lands outside the body it is an absolute address -- the GOT, or anything else the linker fixed -- and it has to be corrected for the move. When it lands inside the body it is a position within the function, a local table or label, and it moved along with everything else: correcting it would be the bug.
+        const uint64_t pc = insn[i].address + insn[i].size;
+        const uint64_t names = pc + static_cast<uint64_t>(add.operands[1].imm);
+        if (names >= old_va && names < old_va + body.size()) continue;
+
         const std::size_t at = static_cast<std::size_t>(insn[j].address - old_va) +
                                add.encoding.imm_offset;
         if (at + 4 > body.size()) return FixResult::GotSetup;
