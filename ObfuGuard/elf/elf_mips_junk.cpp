@@ -18,7 +18,15 @@ namespace {
 constexpr uint8_t DW_EH_PE_pcrel_sdata4 = 0x1B;
 
 constexpr std::size_t kInsn = 4;              // every MIPS instruction is a word
-constexpr std::size_t kTrampoline = 16;       // lui, ori, jr, delay slot
+// Two trampolines, because there are two right answers and which one applies is a property of the image.
+//
+// In an ET_EXEC the addresses in the file are the addresses at run time, so the jump can name its destination outright: lui, ori, jr, delay slot.
+//
+// In an ET_DYN -- every shared library, which is what this engine is for -- the loader adds a bias to everything, and a jump naming a link-time address lands in whatever happens to be mapped there. It has to compute the destination instead, and the one thing it can compute from is $t9: position-independent MIPS requires the caller to put the callee's address there, which after the move is still the original address, so the new body is exactly a fixed distance away. lui, ori, addu $at $t9, jr, delay slot.
+//
+// $t9 itself is left alone by both, because the body's first three instructions build $gp out of it.
+constexpr std::size_t kTrampolineFixed = 16;
+constexpr std::size_t kTrampolineRelocatable = 20;
 
 [[nodiscard]] uint32_t rd32le(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
@@ -114,15 +122,28 @@ enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged 
 }
 
 // lui $at, hi; ori $at, $at, lo; jr $at; nop. $at is the assembler's scratch and is dead at a function entry; $t9 is deliberately untouched, because the body about to run builds $gp out of it.
-[[nodiscard]] std::vector<uint8_t> trampoline(uint64_t to) {
+[[nodiscard]] std::vector<uint8_t> trampoline(uint64_t from, uint64_t to, bool relocatable) {
     constexpr uint32_t kAt = 1;
-    const uint32_t hi = static_cast<uint32_t>((to >> 16) & 0xFFFF);
-    const uint32_t lo = static_cast<uint32_t>(to & 0xFFFF);
-    std::vector<uint8_t> t(kTrampoline, 0);
-    wr32le(t.data() + 0, (0x0Fu << 26) | (0u << 21) | (kAt << 16) | hi);        // lui   $at, hi
-    wr32le(t.data() + 4, (0x0Du << 26) | (kAt << 21) | (kAt << 16) | lo);       // ori   $at, $at, lo
-    wr32le(t.data() + 8, (kAt << 21) | 0x08u);                                  // jr    $at
-    wr32le(t.data() + 12, 0u);                                                  // nop
+    constexpr uint32_t kT9 = 25;
+    // In the relocatable form this is a distance, taken modulo 2^32 so a body placed below the original still comes out right: ori zero-extends and addu wraps, so the two together add the distance whatever its sign.
+    const uint32_t value = relocatable
+                               ? static_cast<uint32_t>((to - from) & 0xFFFFFFFFu)
+                               : static_cast<uint32_t>(to & 0xFFFFFFFFu);
+    const uint32_t hi = (value >> 16) & 0xFFFF;
+    const uint32_t lo = value & 0xFFFF;
+    std::vector<uint8_t> t(relocatable ? kTrampolineRelocatable : kTrampolineFixed, 0);
+    std::size_t at = 0;
+    wr32le(t.data() + at, (0x0Fu << 26) | (0u << 21) | (kAt << 16) | hi);       // lui   $at, hi
+    at += 4;
+    wr32le(t.data() + at, (0x0Du << 26) | (kAt << 21) | (kAt << 16) | lo);      // ori   $at, $at, lo
+    at += 4;
+    if (relocatable) {
+        wr32le(t.data() + at, (kAt << 21) | (kT9 << 16) | (kAt << 11) | 0x21u); // addu  $at, $at, $t9
+        at += 4;
+    }
+    wr32le(t.data() + at, (kAt << 21) | 0x08u);                                 // jr    $at
+    at += 4;
+    wr32le(t.data() + at, 0u);                                                  // nop
     return t;
 }
 
@@ -168,6 +189,8 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
     }
     cs_option(cs, CS_OPT_DETAIL, CS_OPT_ON);
 
+    const std::size_t tramp_size = w.relocatable() ? kTrampolineRelocatable : kTrampolineFixed;
+
     // Every direct branch target in the primary code section, so a body something enters below its first byte can be left alone. Same reasoning as the other engines: a trampoline at the top is reached only by what targets the top.
     std::vector<std::pair<uint64_t, uint64_t>> targets;
     {
@@ -191,6 +214,19 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
         std::sort(targets.begin(), targets.end());
         targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
     }
+    // In a relocatable image the trampoline computes its destination from $t9, so it is only right for a body entered the way position-independent MIPS enters one: through the GOT, with $t9 holding the callee's address. A PC-relative call or tail-call -- `bal`, or a plain branch into another function's first byte -- sets no $t9 and would arrive at a trampoline that adds a distance to whatever was left in it.
+    //
+    // This is not theoretical and it is also not common: the one 32-bit MIPS library in the corpus has 1,576 PC-relative branches that stay inside their own body and exactly 1 that leaves one. Refusing the bodies anything branches into directly costs that, and buys an image that survives being loaded somewhere other than where it was linked.
+    auto entered_by_a_direct_branch = [&](uint64_t start, uint64_t size) {
+        auto it = std::lower_bound(targets.begin(), targets.end(),
+                                   std::make_pair(start, uint64_t{0}));
+        for (; it != targets.end() && it->first == start; ++it) {
+            const uint64_t from = it->second;
+            if (from < start || from >= start + size) return true;
+        }
+        return false;
+    };
+
     auto entered_below_the_top = [&](uint64_t start, uint64_t size) {
         auto it = std::upper_bound(targets.begin(), targets.end(),
                                    std::make_pair(start, std::numeric_limits<uint64_t>::max()));
@@ -216,11 +252,15 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
             (e.lsda_at == 0 || (e.lsda_enc & 0x0F) != 0x0B))
             { ++rep.rejected_handler; continue; }
         if (e.fde_enc != DW_EH_PE_pcrel_sdata4) { ++rep.rejected_encoding; continue; }
-        if (e.size < opts.min_size || e.size < kTrampoline) { ++rep.rejected_size; continue; }
+        if (e.size < opts.min_size || e.size < tramp_size) { ++rep.rejected_size; continue; }
         if (e.start % kInsn || e.size % kInsn) { ++rep.rejected_encoding; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_size; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_not_code; continue; }
         if (entered_below_the_top(e.start, e.size)) { ++rep.rejected_interior_entry; continue; }
+        if (w.relocatable() && entered_by_a_direct_branch(e.start, e.size)) {
+            ++rep.rejected_interior_entry;
+            continue;
+        }
         // A pointer into the middle of this body is a table of labels, and moving the body would leave it naming the old addresses.
         if (w.relative_pointer_inside(e.start, e.start + e.size)) {
             ++rep.rejected_indirect;
@@ -259,10 +299,11 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
         return rep;
     }
 
-    // Only now the trampolines, so a failure above leaves the image whole. Sixteen bytes and no more: an FDE's range is not a promise that it holds exactly one function, and filling the rest would erase code nothing here can see.
+    // Only now the trampolines, so a failure above leaves the image whole. Exactly as many bytes as the jump needs and no more: an FDE's range is not a promise that it holds exactly one function, and filling the rest would erase code nothing here can see.
     for (const Move& m : moves) {
-        if (m.fde->size < kTrampoline) continue;
-        if (w.patch(m.fde->start, trampoline(m.new_va))) {
+        if (m.fde->size < tramp_size) continue;
+        if (w.patch(m.fde->start,
+                    trampoline(m.fde->start, m.new_va, w.relocatable()))) {
             ++rep.moved;
             rep.moves.emplace_back(m.fde->start, m.new_va);
         }

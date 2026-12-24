@@ -12,7 +12,7 @@ What it checks, for an original and an obfuscated copy of the same library:
   * the rebuilt table is sorted by function address. The unwinder binary-searches it; an unsorted table returns the wrong entry rather than failing, which is the worst way for this to break.
   * every prel31 offset in the rebuilt table resolves to the address it is supposed to, recomputed here from the table's own position rather than copied from the tool.
   * PT_ARM_EXIDX covers the rebuilt table exactly, because the unwinder reaches it through that segment and nothing else.
-  * the entry left behind at each old address is EXIDX_CANTUNWIND, which is what an eight-byte trampoline that establishes no frame deserves.
+  * the entry left behind at each old address is EXIDX_CANTUNWIND, which is what a twelve-byte trampoline that establishes no frame deserves.
   * each trampoline decodes to a load of the right destination, in the right instruction set, with the Thumb bit set when and only when the body is Thumb.
   * every direct branch in a moved body points where the same branch pointed before the move. This is the check the first version of this file did not have, and the engine shipped a bug straight past it: a BL copied verbatim to a new address kept its PC-relative immediate and so called a function about 790 KB away from the one it meant. Every structural check passed on that image and busybox segfaulted on everything but `echo`.
   * no relocation points into a body that moved.
@@ -30,9 +30,13 @@ from capstone.arm import ARM_GRP_CALL, ARM_GRP_JUMP, ARM_OP_IMM
 from elftools.elf.elffile import ELFFile
 
 EXIDX_CANTUNWIND = 1
-# LDR.W PC, [PC, #0] and LDR PC, [PC, #-4]: the two trampolines the engine emits.
-THUMB_TRAMPOLINE = bytes((0xDF, 0xF8, 0x00, 0xF0))
-ARM_TRAMPOLINE = struct.pack("<I", 0xE51FF004)
+# The two trampolines the engine emits, each twelve bytes and each carrying a distance rather than an address, because the loader may map the image anywhere and a distance is the one thing that survives it.
+#
+#   Thumb:  LDR.W IP, [PC, #4] / ADD IP, PC / BX IP / .word target|1 - (at + 8)
+#   ARM:    LDR IP, [PC, #0]   / ADD PC, PC, IP     / .word target - (at + 12)
+TRAMPOLINE_SIZE = 12
+THUMB_TRAMPOLINE = bytes((0xDF, 0xF8, 0x04, 0xC0, 0xFC, 0x44, 0x60, 0x47))
+ARM_TRAMPOLINE = struct.pack("<II", 0xE59FC000, 0xE08FF00C)
 
 
 def prel31(word: int, at: int) -> int:
@@ -164,12 +168,17 @@ def main() -> int:
 
         vacated = []
         for old_addr in sites:
-            head = obf.read(old_addr, 8)
-            if head is None or len(head) != 8:
+            head = obf.read(old_addr, TRAMPOLINE_SIZE)
+            if head is None or len(head) != TRAMPOLINE_SIZE:
                 continue
-            if head[:4] not in (THUMB_TRAMPOLINE, ARM_TRAMPOLINE):
+            if head[:8] == THUMB_TRAMPOLINE:
+                bias = 8
+            elif head[:8] == ARM_TRAMPOLINE:
+                bias = 12
+            else:
                 continue
-            dest = struct.unpack_from("<I", head, 4)[0] & ~1
+            (delta,) = struct.unpack_from("<i", head, 8)
+            dest = (old_addr + bias + delta) & 0xFFFFFFFE
             if dest in new_addrs:
                 vacated.append(old_addr)
 
@@ -186,22 +195,24 @@ def main() -> int:
 
         pairs = []
         for old_addr in vacated:
-            tramp = obf.read(old_addr, 8)
-            dest = struct.unpack_from("<I", tramp, 4)[0]
-            if tramp[:4] == THUMB_TRAMPOLINE:
+            tramp = obf.read(old_addr, TRAMPOLINE_SIZE)
+            (delta,) = struct.unpack_from("<i", tramp, 8)
+            if tramp[:8] == THUMB_TRAMPOLINE:
+                dest = (old_addr + 8 + delta) & 0xFFFFFFFF
                 if not dest & 1:
-                    bad.append(f"the Thumb trampoline at {old_addr:#x} loads "
+                    bad.append(f"the Thumb trampoline at {old_addr:#x} reaches "
                                f"{dest:#x}, whose low bit is clear: the processor "
                                "would switch to ARM on the way in")
                 target, thumb = dest & ~1, True
-            elif tramp[:4] == ARM_TRAMPOLINE:
+            elif tramp[:8] == ARM_TRAMPOLINE:
+                dest = (old_addr + 12 + delta) & 0xFFFFFFFF
                 if dest & 1:
-                    bad.append(f"the ARM trampoline at {old_addr:#x} loads "
+                    bad.append(f"the ARM trampoline at {old_addr:#x} reaches "
                                f"{dest:#x}, whose low bit is set")
                 target, thumb = dest & ~1, False
             else:
                 bad.append(f"the bytes at {old_addr:#x} are not either trampoline "
-                           f"this engine emits: {tramp[:4].hex()}")
+                           f"this engine emits: {tramp[:8].hex()}")
                 continue
             if target not in by_addr:
                 bad.append(f"the trampoline at {old_addr:#x} jumps to {target:#x}, "
@@ -289,10 +300,10 @@ def main() -> int:
             sdata, tdata = s.data(), t.data()
             a, n = s.header.sh_addr, s.header.sh_size
             if (s.header.sh_flags & 0x4) or (entry and a <= entry < a + n):
-                # Executable sections are where the trampolines go, so they are expected to change -- but only there. Skipping them outright would let an engine scribble anywhere in the code and still pass, so every differing byte has to fall inside the eight bytes of some trampoline.
+                # Executable sections are where the trampolines go, so they are expected to change -- but only there. Skipping them outright would let an engine scribble anywhere in the code and still pass, so every differing byte has to fall inside the twelve bytes of some trampoline.
                 allowed = set()
                 for old_addr, _new, _t in pairs:
-                    allowed.update(range(old_addr, old_addr + 8))
+                    allowed.update(range(old_addr, old_addr + TRAMPOLINE_SIZE))
                 stray = [a + i for i, (x, y) in enumerate(zip(sdata, tdata))
                          if x != y and (a + i) not in allowed]
                 if stray:

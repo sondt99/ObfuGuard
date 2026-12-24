@@ -133,6 +133,10 @@ def main() -> int:
                      capstone.CS_MODE_MIPS32 | capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
 
+    # ET_DYN. The trampoline's shape follows from it: five words that add $t9 rather than four that name an address.
+    relocatable = orig.elf.header.e_type == "ET_DYN"
+    tramp = 20 if relocatable else 16
+
     old_max = max(s.header.sh_addr + s.header.sh_size for s in orig.alloc)
     old_fdes = dict(orig.fdes())
     new_fdes = obf.fdes()
@@ -144,19 +148,33 @@ def main() -> int:
     # Which body each moved one came from: the FDE the engine copied keeps its length, and the trampoline left behind names the new address.
     pairs = []
     for old_addr, old_len in sorted(old_fdes.items()):
-        head = orig.read(old_addr, 16)
-        now = obf.read(old_addr, 16)
+        head = orig.read(old_addr, tramp)
+        now = obf.read(old_addr, tramp)
         if head is None or now is None or head == now:
             continue
-        words = struct.unpack("<4I", now)
-        lui, ori, jr, nop = words
-        # lui $at, hi / ori $at, $at, lo / jr $at / nop
+        now = now + b"\x00" * (20 - len(now))
+        words = list(struct.unpack("<5I", now))
+        lui, ori = words[0], words[1]
         if (lui >> 26) != 0x0F or ((lui >> 16) & 0x1F) != 1:
             bad.append(f"the bytes at {old_addr:#x} changed but do not begin a trampoline")
             continue
         if (ori >> 26) != 0x0D or ((ori >> 21) & 0x1F) != 1 or ((ori >> 16) & 0x1F) != 1:
             bad.append(f"the trampoline at {old_addr:#x} does not complete its address with ori $at")
             continue
+        value = ((lui & 0xFFFF) << 16) | (ori & 0xFFFF)
+        # In a relocatable image the third word must add $t9, because the loader's bias is in $t9 and in nothing else the trampoline can reach. Its absence is not a style difference: the jump would name a link-time address and land outside the library.
+        if relocatable:
+            addu = words[2]
+            if (addu & 0x3F) != 0x21 or ((addu >> 21) & 0x1F) != 1 or \
+                    ((addu >> 16) & 0x1F) != 25 or ((addu >> 11) & 0x1F) != 1:
+                bad.append(f"the trampoline at {old_addr:#x} is in a relocatable image and "
+                           "does not add $t9, so it names a link-time address")
+                continue
+            jr, nop = words[3], words[4]
+            dest = (old_addr + value) & 0xFFFFFFFF
+        else:
+            jr, nop = words[2], words[3]
+            dest = value
         if (jr & 0x3F) != 0x08 or ((jr >> 21) & 0x1F) != 1:
             bad.append(f"the trampoline at {old_addr:#x} does not jump through $at, "
                        "which is the one register it may use")
@@ -165,7 +183,6 @@ def main() -> int:
             bad.append(f"the trampoline at {old_addr:#x} has something other than nop "
                        "in its delay slot")
             continue
-        dest = ((lui & 0xFFFF) << 16) | (ori & 0xFFFF)
         if dest < old_max:
             bad.append(f"the trampoline at {old_addr:#x} jumps to {dest:#x}, which is not "
                        "in the appended region")
@@ -254,7 +271,7 @@ def main() -> int:
                        "cannot work")
 
     # Nothing outside a trampoline may change in executable memory.
-    tramp = {a for a, _l, _d in pairs}
+    tramp_at = {a for a, _l, _d in pairs}
     for s in orig.alloc:
         if not (s.header.sh_flags & 0x4):
             continue
@@ -269,13 +286,15 @@ def main() -> int:
             continue
         base = s.header.sh_addr
         stray = [base + i for i in range(len(o))
-                 if o[i] != nd[i] and not any(a <= base + i < a + 16 for a in tramp)]
+                 if o[i] != nd[i]
+                 and not any(a <= base + i < a + tramp for a in tramp_at)]
         if stray:
             bad.append(f"section {s.name} changed in {len(stray)} byte(s) outside any "
                        f"trampoline, the first at {stray[0]:#x}")
 
     # What was actually exercised, not just how much of it. A library whose every branch stays inside its own body says nothing about re-encoding however many bodies it has, and reporting the count makes that visible instead of leaving it assumed.
-    print(f"{len(pairs)} relocated bod(ies), {checked} checked, "
+    print(f"{len(pairs)} relocated bod(ies) behind a "
+          f"{'$t9-relative' if relocatable else 'fixed'} trampoline, {checked} checked, "
           f"{len(new_fdes)} FDEs, {len(old_fdes)} before; "
           f"{kinds['in']} branch(es) inside a moved body, {kinds['out']} leaving one, "
           f"{kinds['abs']} j/jal")

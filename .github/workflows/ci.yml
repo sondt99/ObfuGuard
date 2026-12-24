@@ -199,6 +199,16 @@ jobs:
           python3 binary_test/selftest_arm32_synthetic.py ./build/ObfuGuard
         shell: bash
 
+      - name: A 32-bit ARM shared object must still run after it is obfuscated
+        # The gate above asserts the engine's verdicts and hands the output to verify_arm32.py. Both read the image. This one runs it, and it is here because reading was not enough twice: once a BL was copied with a stale displacement, and once -- for the whole life of the engine until this was written -- every trampoline held the address the linker chose rather than the one the loader would use.
+        #
+        # That second bug is why the image is ET_DYN and position-independent. qemu-arm maps an ET_DYN image at a bias; a trampoline carrying a link-time address runs perfectly in a fixed-address executable and jumps into nothing here. Reverting the trampoline to its old form makes this step fail with signal 11 and no output.
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y --no-install-recommends qemu-user
+          python3 binary_test/selftest_arm32_run.py ./build/ObfuGuard
+        shell: bash
+
       - name: A 32-bit MIPS image must go through the MIPS engine and still run
         # The only check here that runs the output rather than reading it. qemu-mipsel executes the program before and after, and the two must print the same six lines: a trampoline that assembles cleanly and lands four bytes off produces a structurally perfect image that dies, and nothing that only inspects bytes will say so.
         #

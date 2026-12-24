@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #pragma once
+#include "elf_arm32.h"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -12,7 +13,7 @@
 namespace ObfuGuard {
 
 struct ElfArm32JunkOptions {
-    std::size_t min_size = 8;        // a body must hold the trampoline
+    std::size_t min_size = arm32::trampoline_size();   // a body must hold the trampoline
     std::size_t max_functions = 0;   // 0 means every eligible one
 };
 

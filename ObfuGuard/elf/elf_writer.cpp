@@ -203,6 +203,7 @@ bool ElfWriter::parse() {
     elf64_ = data_[4] == 2;
     // EI_DATA. Everything below reads multi-byte fields little-endian, so a big-endian image is recorded here and refused by the engine that would have read it wrong.
     little_endian_ = data_[5] == 1;
+    type_ = rd16(data_.data() + 16);
     if (data_[5] != 1) { error_ = "big-endian ELF, which no engine here reads"; return false; }
     if (data_.size() < ehdr_size(elf64_)) { error_ = "shorter than an ELF header"; return false; }
     const Ehdr eh = read_ehdr(data_.data(), elf64_);

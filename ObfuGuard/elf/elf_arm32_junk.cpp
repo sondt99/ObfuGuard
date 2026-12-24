@@ -115,7 +115,11 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
             ++rep.rejected_personality;
             continue;
         }
-        if (e.size < opts.min_size) { ++rep.rejected_size; continue; }
+        // Both bounds, and the second is not redundant: min_size is an option a caller may lower, and a body that cannot hold the trampoline must not be moved whatever it is set to. Letting one through copies the body and describes it at its new address while leaving the original in place with its unwind entry destroyed -- a body that still runs and can no longer be unwound.
+        if (e.size < opts.min_size || e.size < arm32::trampoline_size()) {
+            ++rep.rejected_size;
+            continue;
+        }
         // A Thumb literal load reads from Align(PC, 4), so what a literal offset means depends on the body's address modulo four. Nothing here re-encodes one -- a body may move only while its PC-relative references stay inside it, and those keep their meaning because the distance did not change, which for a Thumb literal holds only while the rounding lands the same way. Every copy goes to a sixteen-byte boundary, so requiring the original to be word-aligned is what makes that true.
         //
         // It was worth asking what this costs, because a Thumb function may start on any halfword and 33734 of the 410280 index entries across the 32-bit ARM corpus do, 8.2% of them. The answer, measured, is nothing. Placing each copy at the original's residue instead admits them all and relocates no more: librealm-jni goes from 2134 eligible to 2641 and stays at 871 moved, libpytorch_jni_lite from 5117 to 6252 and stays at 783. They are refused a step later for reasons of their own -- a label table, an entry below the top, a branch leaving the body -- so the alignment was never the binding constraint.
@@ -170,7 +174,7 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         return rep;
     }
 
-    // Only now the trampolines, so a failure above leaves the image whole. Only the eight bytes the branch occupies are overwritten: an index entry's extent is not a promise that it holds exactly one function, and filling the rest would erase code nothing here can see.
+    // Only now the trampolines, so a failure above leaves the image whole. Only the twelve bytes the jump occupies are overwritten: an index entry's extent is not a promise that it holds exactly one function, and filling the rest would erase code nothing here can see.
     for (const Move& m : moves) {
         std::vector<uint8_t> tramp;
         if (!arm32::trampoline(m.entry->start, m.new_va, m.mode, tramp)) continue;

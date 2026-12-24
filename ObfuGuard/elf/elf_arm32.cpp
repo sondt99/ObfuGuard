@@ -266,15 +266,20 @@ FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
 bool trampoline(uint64_t at, uint64_t to, Mode mode, std::vector<uint8_t>& out) {
     if (mode == Mode::Unknown) return false;
     if (at % 4 != 0) return false;
-    out.assign(8, 0);
+    out.assign(trampoline_size(), 0);
     if (mode == Mode::Thumb) {
-        // LDR.W PC, [PC, #0]. The literal is read from Align(PC,4) + 0, and PC here is the instruction's address plus four, which is already four-byte aligned because `at` is.
-        out[0] = 0xDF; out[1] = 0xF8; out[2] = 0x00; out[3] = 0xF0;
-        put32(out, 4, static_cast<uint32_t>(to) | 1u);   // bit 0: stay in Thumb
+        // LDR.W IP, [PC, #4] -- the literal load's PC is Align(at + 4, 4), which is at + 4 because `at` is word-aligned, so the word read is the one at at + 8.
+        out[0] = 0xDF; out[1] = 0xF8; out[2] = 0x04; out[3] = 0xC0;
+        // ADD IP, PC -- this instruction sits at at + 4, and PC reads as its address plus four, so IP becomes at + 8 plus the literal.
+        out[4] = 0xFC; out[5] = 0x44;
+        // BX IP.
+        out[6] = 0x60; out[7] = 0x47;
+        // Bit 0 set so BX stays in Thumb. IP is the intra-procedure scratch register: AAPCS lets a veneer destroy it, which is exactly what this is.
+        put32(out, 8, static_cast<uint32_t>((to | 1u) - (at + 8)));
     } else {
-        // LDR PC, [PC, #-4]. PC is the address plus eight, so the literal read is the word at at+4.
-        put32(out, 0, 0xE51FF004u);
-        put32(out, 4, static_cast<uint32_t>(to));
+        put32(out, 0, 0xE59FC000u);                      // LDR IP, [PC, #0]  -> the word at at + 8
+        put32(out, 4, 0xE08FF00Cu);                      // ADD PC, PC, IP    -> PC reads as at + 12
+        put32(out, 8, static_cast<uint32_t>(to - (at + 12)));
     }
     return true;
 }

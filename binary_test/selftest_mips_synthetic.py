@@ -49,6 +49,7 @@ same_{n}:
     li    $a0, 1
     lui   $a1, {msg_hi}
     ori   $a1, $a1, {msg_lo}
+    addu  $a1, $a1, $s0
     li    $a2, {length}
     li    $v0, 4004
     syscall
@@ -112,7 +113,7 @@ def pad4(b: bytes, fill: bytes = b"\x00") -> bytes:
     return b + fill * ((-len(b)) % 4)
 
 
-def build(path: Path) -> dict:
+def build(path: Path, pie: bool = False) -> dict:
     """One PT_LOAD holding code, messages, .eh_frame and .eh_frame_hdr."""
     code_at = BASE + 0x1000
 
@@ -121,7 +122,9 @@ def build(path: Path) -> dict:
                                        msg_hi=(msg_at >> 16) & 0xFFFF,
                                        msg_lo=msg_at & 0xFFFF,
                                        length=len(MESSAGES[i])), at)
-        return head + leave_body(at + len(head), epilogue_at, i % 2 == 1)
+        # In a relocatable image `j` is simply wrong: it carries an absolute address that nothing fixes up at load time, which is why the real MIPS library has none. There the exit is always the relative form.
+        return head + leave_body(at + len(head), epilogue_at,
+                                 not pie and i % 2 == 1)
 
     # Sizes do not depend on the operands, so one measuring pass with a placeholder address settles the whole layout.
     cursor, starts, sizes = code_at, [], []
@@ -134,8 +137,18 @@ def build(path: Path) -> dict:
     epilogue = assemble(EPILOGUE, epilogue_at)
     cursor += len(epilogue)
     start_at = cursor
-    start_src = "".join(f"lui $t9, {(s >> 16) & 0xFFFF}\nori $t9, $t9, {s & 0xFFFF}\njalr $t9\n"
-                        for s in starts) + "li $a0, 0\nli $v0, 4001\nsyscall\n"
+    if pie:
+        # $s0 is the load bias, which the program has to work out for itself: `bal` leaves the runtime address of the next instruction in $ra, and what that address was at link time is known here.
+        after_bal = start_at + 8
+        prologue = (f"bal pc_here\npc_here:\nlui $s0, {(after_bal >> 16) & 0xFFFF}\n"
+                    f"ori $s0, $s0, {after_bal & 0xFFFF}\nsubu $s0, $ra, $s0\n")
+        call = "addu $t9, $t9, $s0\njalr $t9\n"
+    else:
+        prologue = "li $s0, 0\n"
+        call = "jalr $t9\n"
+    start_src = prologue + "".join(
+        f"lui $t9, {(a >> 16) & 0xFFFF}\nori $t9, $t9, {a & 0xFFFF}\n{call}"
+        for a in starts) + "li $a0, 0\nli $v0, 4001\nsyscall\n"
     start_body = assemble(start_src, start_at)
     msg_base = (start_at + len(start_body) + 3) & ~3
     msg_addr, off = [], msg_base
@@ -217,7 +230,7 @@ def build(path: Path) -> dict:
 
     ehdr = struct.pack("<16sHHIIIIIHHHHHH",
                        b"\x7fELF\x01\x01\x01\x00" + b"\x00" * 8,
-                       2, EM_MIPS, 1, start_at, ehdr_len, sh_off, 0x1001,
+                       3 if pie else 2, EM_MIPS, 1, start_at, ehdr_len, sh_off, 0x1001,
                        ehdr_len, phdr_len, nph, 40, 6, 5)
     phdrs = (struct.pack("<8I", PT_LOAD, 0, BASE, BASE, total, total, 5, 0x1000) +
              struct.pack("<8I", PT_NOTE, note_off, BASE + note_off, BASE + note_off,
@@ -248,41 +261,43 @@ def main() -> int:
         print("qemu-mipsel is not installed - the test did not run")
         return 2
 
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp)
-        exe = d / "mips"
-        build(exe)
+    want = "".join(MESSAGES)
+    # Both kinds, because the engine writes a different trampoline for each and only one of them is right in either. The relocatable run is the one that matters: every Android library is ET_DYN, and an absolute jump in one lands wherever the loader's bias happens to point. Written as a fixed-address image first, the same program ran perfectly after obfuscation and told nothing.
+    for pie in (False, True):
+        kind = "ET_DYN (the loader may put it anywhere)" if pie else "ET_EXEC (fixed address)"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            exe = d / "mips"
+            build(exe, pie=pie)
 
-        want = "".join(MESSAGES)
-        before = run([qemu, str(exe)])
-        if before.returncode != 0 or before.stdout != want:
-            print(f"the program does not work before obfuscation: rc={before.returncode} "
-                  f"out={before.stdout!r}")
-            return 1
+            before = run([qemu, str(exe)])
+            if before.returncode != 0 or before.stdout != want:
+                print(f"{kind}: the program does not work before obfuscation: "
+                      f"rc={before.returncode} out={before.stdout!r}")
+                return 1
 
-        got = run([str(tool)], input=f"2\n{exe}\n")
-        out = exe.parent / f"{exe.name}_junk"
-        if not out.is_file():
-            print(f"the tool wrote no output:\n{got.stdout}\n{got.stderr}")
-            return 1
-        m = re.search(r"Relocated (\d+) of (\d+) eligible", got.stdout)
-        moved = int(m.group(1)) if m else 0
-        if moved == 0:
-            print(f"no body was moved, so nothing was tested:\n{got.stdout}")
-            return 1
-        out.chmod(0o755)
+            got = run([str(tool)], input=f"2\n{exe}\n")
+            out = exe.parent / f"{exe.name}_junk"
+            if not out.is_file():
+                print(f"{kind}: the tool wrote no output:\n{got.stdout}\n{got.stderr}")
+                return 1
+            m = re.search(r"Relocated (\d+) of (\d+) eligible", got.stdout)
+            moved = int(m.group(1)) if m else 0
+            if moved == 0:
+                print(f"{kind}: no body was moved, so nothing was tested:\n{got.stdout}")
+                return 1
+            out.chmod(0o755)
 
-        after = run([qemu, str(out)])
-        if after.returncode != before.returncode or after.stdout != before.stdout:
-            print(f"the obfuscated program behaves differently\n"
-                  f"  before: rc={before.returncode} {before.stdout!r}\n"
-                  f"  after:  rc={after.returncode} {after.stdout!r}\n"
-                  f"  {moved} body/bodies were relocated")
-            return 1
-
-        print(f"32-bit MIPS image: {moved} body/bodies relocated, output identical "
-              f"before and after, exit code {after.returncode}")
-        return 0
+            after = run([qemu, str(out)])
+            if after.returncode != before.returncode or after.stdout != before.stdout:
+                print(f"{kind}: the obfuscated program behaves differently\n"
+                      f"  before: rc={before.returncode} {before.stdout!r}\n"
+                      f"  after:  rc={after.returncode} {after.stdout!r}\n"
+                      f"  {moved} body/bodies were relocated")
+                return 1
+            print(f"32-bit MIPS {kind}: {moved} body/bodies relocated, output identical "
+                  f"before and after, exit code {after.returncode}")
+    return 0
 
 
 if __name__ == "__main__":

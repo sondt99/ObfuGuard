@@ -67,10 +67,11 @@ def arm_bl(at: int, target: int) -> bytes:
 # out are filled in once the layout is known, because a BL encodes a distance.
 #   0xe3a00001 mov r0, #1    0xe2800001 add r0, r0, #1    0xe12fff1e bx lr
 #   0xe1a00000 nop (mov r0, r0)
+# Each is at least twelve bytes, which is what the trampoline now needs: a shorter one is refused for its size and tests nothing it was written to test.
 BODIES: dict[str, bytes | None] = {
-    "f_movable":   thumb(0x2001, 0x2102, 0x1840, 0x4770),
+    "f_movable":   thumb(0x2001, 0x2102, 0x1840, 0x1840, 0x1840, 0x4770),
     "f_literal":   thumb(0x4801, 0x4770, 0xBF00, 0xBF00) + struct.pack("<I", 0xDEADBEEF),
-    "f_indirect":  thumb(0x2001, 0x4718, 0xBF00, 0x4770),
+    "f_indirect":  thumb(0x2001, 0x4718, 0xBF00, 0xBF00, 0xBF00, 0x4770),
     "f_callout":   None,
     "f_arm_plain": arm(0xE3A00001, 0xE2800001, 0xE12FFF1E),
     "f_arm_call":  None,
@@ -253,14 +254,16 @@ def main() -> int:
         # trampoline, an ARM body the ARM one, and a body that got the other
         # kind would be entered in the wrong instruction set.
         data = out.read_bytes()
-        thumb_tr, arm_tr = bytes((0xDF, 0xF8, 0x00, 0xF0)), struct.pack("<I", 0xE51FF004)
+        # Eight bytes each, because four would not tell the two apart: both begin with a load and the instruction set is decided by the whole sequence. See verify_arm32.py for what each one does.
+        thumb_tr = bytes((0xDF, 0xF8, 0x04, 0xC0, 0xFC, 0x44, 0x60, 0x47))
+        arm_tr = struct.pack("<II", 0xE59FC000, 0xE08FF00C)
         moved = set()
         for name, va in addrs.items():
             want = arm_tr if name in ARM_BODIES else thumb_tr
             other = thumb_tr if name in ARM_BODIES else arm_tr
-            if data[va:va + 4] == want:
+            if data[va:va + 8] == want:
                 moved.add(name)
-            elif data[va:va + 4] == other:
+            elif data[va:va + 8] == other:
                 print(f"{name} was given the trampoline of the other instruction "
                       "set, so it is entered in the wrong one", file=sys.stderr)
                 return 1

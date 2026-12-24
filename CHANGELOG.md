@@ -6,6 +6,22 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Fixed (a trampoline that names an address is wrong in a shared library)
+
+- **The 32-bit ARM engine wrote link-time addresses into its trampolines.** Every Android `.so` is `ET_DYN`, the loader maps it at a bias of its choosing, and the word the trampoline jumped through sat in `.text` with no relocation covering it. Measured on an obfuscated `armeabi-v7a` library: 213 trampolines, 213 absolute addresses, 0 of them fixed up at load time. Every structural check passed on that output and every one of them was right about what it checked; none of them ran it anywhere but where it was linked.
+
+  The behavioural evidence for this engine was an `armhf` build of busybox, a fixed-address executable, where the link-time address is the run-time address and the trampoline is correct. The bug was invisible in the one kind of program used to look for it.
+
+  Both trampolines now carry a distance and get the other end from the program counter: Thumb becomes `LDR.W IP, [PC, #4]` / `ADD IP, PC` / `BX IP`, ARM becomes `LDR IP, [PC, #0]` / `ADD PC, PC, IP`, both twelve bytes instead of eight, both using the register AAPCS reserves for a veneer. A plain relative branch would have been four bytes and does not reach: Thumb's `B.W` spans 16 MB and the largest library in the corpus would need 108 MB.
+
+  This costs bodies of 8 to 11 bytes, **4,399 of the 410,182 index entries in the 32-bit ARM corpus, 1.07%**. Over the 33 32-bit ARM images the corpus holds the result goes from 27 verified and 6 refused to **25 verified, 0 failing, 8 refused**. The 27 it replaces were not 27 working libraries.
+
+- **The same mistake in the MIPS engine, caught before release.** Its trampoline now adds `$t9`, which position-independent MIPS guarantees holds the callee's address -- the guarantee the body's own `$gp` arithmetic already rests on. A body that something enters by a direct branch instead of through the GOT has no such guarantee and is refused in a relocatable image.
+
+- **The ARM32 size filter did not follow the trampoline.** `min_size` was the literal 8 while the trampoline write used `arm32::trampoline_size()`; raising one without the other copied 14 bodies, described them at their new addresses and left the originals in place with their unwind entries destroyed. The filter now asks the trampoline how big it is.
+
+- **`binary_test/selftest_arm32_run.py`**, the gate that would have caught it: a position-independent `ET_DYN` ARM32 image run under `qemu-arm` before and after. Restoring the old trampoline makes it fail with signal 11 and no output.
+
 ### Added (a sixth engine: 32-bit MIPS)
 
 - **32-bit MIPS junk injection.** `ObfuGuard/elf/elf_mips_junk.{h,cpp}`. MIPS finds its functions in `.eh_frame`, so the index, the writer, the unwind rebuild and the trampoline bookkeeping are shared with the x86-64 engine; what is not shared is what a moved instruction means. A conditional branch carries a signed 16-bit word distance and is re-encoded when its target is outside the body, refused when the new distance does not fit. `j` and `jal` carry 26 bits of word address and take the top four bits from the delay slot's own program counter, so they are correct where they land unless the move crossed a 256 MB boundary, which is refused. `jr` and `jalr` are moved only through `$ra` or `$t9`.
@@ -14,7 +30,7 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   On that library -- `libjnidispatch.so` for `mips`, the only 32-bit MIPS binary in the corpus -- 152 of 160 eligible bodies relocate and `verify_mips.py` passes all 152. mips64 is refused by name, from the MIPS engine rather than the x86-64 one, so the refusal says that mips64 has a different ABI and no engine here instead of saying what some other engine happens to read.
 
-- **`binary_test/selftest_mips_synthetic.py`**, the only ELF gate that runs its output instead of reading it: a MIPS32 program built with keystone, executed under `qemu-mipsel` before and after, required to print the same six lines.
+- **`binary_test/selftest_mips_synthetic.py`**, a MIPS32 program built with keystone and executed under `qemu-mipsel` before and after, required to print the same six lines. It is built twice, `ET_EXEC` and `ET_DYN`, because the engine writes a different trampoline for each and only the second kind resembles what ships.
 
   It exists because the corpus cannot test what matters. The MIPS library has 1,576 PC-relative branches that stay inside their own body, exactly 1 that leaves one, and no `j` or `jal`; of the 1,249 branches in the bodies the engine moves, every one is internal and needs no repair. Removing the re-encoding entirely leaves `verify_mips.py` reporting that all 152 bodies passed. The synthetic image therefore ends half its functions with `beq` and half with `j`, both leaving the body for an epilogue no FDE covers. Three deliberate breakages were tried against it and it caught all three.
 

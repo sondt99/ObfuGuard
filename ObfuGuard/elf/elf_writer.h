@@ -75,6 +75,9 @@ public:
     [[nodiscard]] bool is_elf64() const noexcept { return elf64_; }
     [[nodiscard]] uint16_t machine() const noexcept { return machine_; }
 
+    // ET_DYN, meaning the loader may map the image anywhere. An engine that writes an address into the image it produced has to know, because on some machines the only correct answer depends on it: a trampoline holding a link-time address is right in an ET_EXEC and jumps into nothing in a shared library.
+    [[nodiscard]] bool relocatable() const noexcept { return type_ == 3; }
+
     // ARM's unwind index, as PT_ARM_EXIDX describes it. Zero size means the image has none, which on ARM32 means no engine here can find a function boundary: .eh_frame is empty in every shipping library measured, and this table is what replaces it.
     [[nodiscard]] uint64_t arm_exidx_vaddr() const noexcept { return arm_exidx_vaddr_; }
     [[nodiscard]] uint64_t arm_exidx_size() const noexcept { return arm_exidx_size_; }
@@ -118,6 +121,7 @@ private:
     uint64_t load_align_ = 0;
     bool has_eh_frame_hdr_ = false;
     bool little_endian_ = true;
+    uint16_t type_ = 0;
     bool elf64_ = true;
     uint16_t machine_ = 0;
     uint64_t arm_exidx_vaddr_ = 0, arm_exidx_size_ = 0;

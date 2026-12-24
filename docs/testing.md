@@ -696,6 +696,44 @@ The host needs no clang, no 32-bit libc and no emulator: `gcc -m32 -c` and `ld -
 
 Beyond the gates, the i386 engine was measured against Debian's `xz` and `liblzma.so.5`: nineteen workloads, output and exit code compared byte for byte, obfuscating the library and the executable separately. All nineteen matched in both cases. The inputs are generated once with a fixed seed -- an earlier version of that rig made them from `/dev/urandom` on every run and reported eleven differences that were entirely its own.
 
+## A trampoline that holds an address is wrong in a shared library
+
+Found while building the MIPS engine, and present in the 32-bit ARM engine since it was written.
+
+Both engines left a jump behind at the address a body moved from, and both wrote the body's new **link-time** address into it. Every Android `.so` is `ET_DYN`: the loader maps it at a bias of its choosing and adds that bias to every address in it. A jump naming `0xdf000` goes to `0xdf000`, not to `bias + 0xdf000`, and nothing fixes it up -- the word sits in `.text` and no relocation covers it. Measured on an obfuscated `armeabi-v7a` library: 213 trampolines, 213 absolute addresses, **0 of them relocated at load time**, in an image whose `e_type` is `ET_DYN`.
+
+Every structural check passed on that output, and was right about everything it checked. What no check did was run it somewhere other than where it was linked.
+
+### Why it was not caught
+
+`selftest_arm32_synthetic.py` builds an `ET_DYN` image and never executes it. The behavioural evidence for the ARM32 engine was an `armhf` build of busybox, which is a fixed-address executable: there the link-time address is the run-time address and the trampoline is correct. The bug is invisible in exactly the kind of program that was used to look for it.
+
+The MIPS engine had the same shape, and the first version of its synthetic test had the same blind spot -- an `ET_EXEC` image that ran perfectly after obfuscation. Declaring the same bytes `ET_DYN` turned a clean run into `rc=-11`.
+
+### What replaced it
+
+Neither engine can name an address, so both compute one.
+
+| | before | after |
+|---|---|---|
+| ARM32 Thumb | `LDR.W PC, [PC, #0]` + address, 8 bytes | `LDR.W IP, [PC, #4]` / `ADD IP, PC` / `BX IP` + distance, 12 bytes |
+| ARM32 ARM | `LDR PC, [PC, #-4]` + address, 8 bytes | `LDR IP, [PC, #0]` / `ADD PC, PC, IP` + distance, 12 bytes |
+| MIPS | `lui` / `ori` / `jr $at` + address, 16 bytes | `lui` / `ori` / `addu $at, $at, $t9` / `jr $at` + distance, 20 bytes |
+
+A distance between two points in one image is the one thing a load bias does not change. On ARM the program counter supplies the other end, and `IP` is the register AAPCS reserves for exactly this. On MIPS there is no PC-relative form to use, so the trampoline adds `$t9`, which position-independent MIPS guarantees holds the callee's address -- the same guarantee the body's own `$gp` arithmetic already depends on. A body that something enters by a direct branch rather than through the GOT has no such guarantee and is now refused in a relocatable image.
+
+A plain relative branch would have been shorter and does not reach: Thumb's `B.W` spans 16 MB and `libpytorch_jni.so` would need 108 MB.
+
+### What it costs
+
+The ARM32 trampoline grew from 8 bytes to 12, so a body must now be at least 12. **4,399 of the 410,182 index entries across the 32-bit ARM corpus are 8 to 11 bytes, 1.07%.** Across the 33 32-bit ARM images the corpus holds, the result goes from 27 verified and 6 refused to **25 verified, 0 failing and 8 refused**: two libraries whose only otherwise-eligible bodies were in that range.
+
+That is a real loss, and the 27 it replaces were not 27 working libraries. They were 27 libraries that passed every check and would have crashed on a device.
+
+### The gate that would have caught it
+
+`binary_test/selftest_arm32_run.py` builds a position-independent `ET_DYN` ARM32 image -- six Thumb functions, each finding its message through a PC-relative `ADR` and called through a PC-relative `BL` -- runs it under `qemu-arm`, obfuscates it, and runs it again. Putting the old absolute trampoline back makes it fail with signal 11 and no output.
+
 ## Running 32-bit MIPS output, not only reading it
 
 `binary_test/selftest_mips_synthetic.py` is the only ELF gate that executes what the engine produced. It builds a MIPS32 little-endian program, runs it under `qemu-mipsel`, obfuscates it, runs it again, and requires the same six lines and the same exit code.
