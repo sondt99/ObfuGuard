@@ -348,5 +348,13 @@ Left alone (9): 7 with an indirect jump or a label table, 1 with a branch that n
 
 That last clause is the useful part, and it is why there is a synthetic test as well: the only real MIPS library available exercises neither re-encoding nor `j`, so a corpus run passing proves less than it appears to. `selftest_mips_synthetic.py` builds an image where half the functions leave through each form.
 
-mips64 is refused by name. It has a different ABI, and no engine here.
+### mips64
+
+The same engine, opened to the second width rather than copied. Everything it reasons about -- the branch forms, the jump region, which indirect jumps are safe, the `$t9` convention -- is identical at n64. Three things are not, and each needed a change somewhere else:
+
+* The FDE's `initial_location` and `address_range` are eight signed bytes rather than four (`DW_EH_PE_pcrel_sdata8`), so `rebuild_unwind` learned to write both widths. All 149 FDEs in the mips64 library use it.
+* `r_info` is packed unlike any other 64-bit machine: the symbol index in the low four bytes and three one-byte relocation types above it, the first of them in the highest byte. Reading the low byte -- what every other engine wants -- finds 0 on every entry and reports that nothing points anywhere. It is also `REL` and not `RELA` at this width, so the value the loader will bias sits at the address the entry names.
+* The trampoline's add is `daddu`. `addu` adds the low 32 bits and sign-extends, which is the right answer exactly while every address fits in 32 bits, and silently the wrong one when it does not.
+
+On `libjnidispatch.so` for `mips64`: **118 of 149 eligible bodies relocate**, and `verify_mips.py` passes all 118. The 31 left alone are 30 whose decode does not reach the end of the body and 1 whose branch would no longer reach. Unlike the 32-bit library, this one does exercise re-encoding: 652 branches inside a moved body and **2 that leave one**.
 

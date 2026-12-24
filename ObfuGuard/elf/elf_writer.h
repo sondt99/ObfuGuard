@@ -59,6 +59,7 @@ public:
     //
     // What it does not see: the same table in a program that is not position independent, where the addresses are written into the file and no relocation describes them. Finding those would mean reading the table, which means knowing which bytes are one -- the problem this avoids by asking the loader's own record instead. A shared library, which is what this engine is aimed at, always has that record.
     [[nodiscard]] bool relative_pointer_inside(uint64_t lo, uint64_t hi) const;
+    [[nodiscard]] bool mips64_relative_pointer_inside(uint64_t lo, uint64_t hi) const;
 
     // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any work is done rather than after.
     [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }

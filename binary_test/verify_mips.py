@@ -41,6 +41,8 @@ class Image:
     def __init__(self, path: Path):
         self.fh = path.open("rb")
         self.elf = ELFFile(self.fh)
+        self.wide = self.elf.elfclass == 64
+        self.mask = 0xFFFFFFFFFFFFFFFF if self.wide else 0xFFFFFFFF
         self.alloc = [s for s in self.elf.iter_sections()
                       if s.header.sh_flags & 0x2 and s.header.sh_type != "SHT_NOBITS"]
         self.mapped = [(s.header.sh_addr, s.header.sh_size, s.data()) for s in self.alloc]
@@ -66,9 +68,14 @@ class Image:
                     break
                 (cie,) = struct.unpack_from("<I", d, off + 4)
                 if cie != 0:
-                    (pc,) = struct.unpack_from("<i", d, off + 8)
-                    (rng,) = struct.unpack_from("<I", d, off + 12)
-                    out.append(((base + off + 8 + pc) & 0xFFFFFFFF, rng))
+                    # A 64-bit MIPS linker writes initial_location and address_range as eight bytes each. Everything else in the entry is unchanged, including the four-byte CIE pointer.
+                    if self.wide:
+                        (pc,) = struct.unpack_from("<q", d, off + 8)
+                        (rng,) = struct.unpack_from("<Q", d, off + 16)
+                    else:
+                        (pc,) = struct.unpack_from("<i", d, off + 8)
+                        (rng,) = struct.unpack_from("<I", d, off + 12)
+                    out.append(((base + off + 8 + pc) & self.mask, rng))
                 off += 4 + ln
         return out
 
@@ -122,15 +129,17 @@ def main() -> int:
     bad: list[str] = []
 
     for im, name in ((orig, "original"), (obf, "obfuscated")):
-        if im.elf.elfclass != 32 or im.elf.header.e_machine != "EM_MIPS":
-            print(f"the {name} is not a 32-bit MIPS image")
+        if im.elf.header.e_machine != "EM_MIPS":
+            print(f"the {name} is not a MIPS image")
             return 2
         if not im.elf.little_endian:
             print(f"the {name} is big-endian, which this does not read")
             return 2
 
+    wide = orig.wide
     md = capstone.Cs(capstone.CS_ARCH_MIPS,
-                     capstone.CS_MODE_MIPS32 | capstone.CS_MODE_LITTLE_ENDIAN)
+                     (capstone.CS_MODE_MIPS64 if wide else capstone.CS_MODE_MIPS32)
+                     | capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
 
     # ET_DYN. The trampoline's shape follows from it: five words that add $t9 rather than four that name an address.
@@ -165,13 +174,16 @@ def main() -> int:
         # In a relocatable image the third word must add $t9, because the loader's bias is in $t9 and in nothing else the trampoline can reach. Its absence is not a style difference: the jump would name a link-time address and land outside the library.
         if relocatable:
             addu = words[2]
-            if (addu & 0x3F) != 0x21 or ((addu >> 21) & 0x1F) != 1 or \
+            # daddu where the registers are 64 bits: addu would add the low half and sign-extend, which is right only while every address fits in 32 bits.
+            want_funct = 0x2D if wide else 0x21
+            if (addu & 0x3F) != want_funct or ((addu >> 21) & 0x1F) != 1 or \
                     ((addu >> 16) & 0x1F) != 25 or ((addu >> 11) & 0x1F) != 1:
                 bad.append(f"the trampoline at {old_addr:#x} is in a relocatable image and "
                            "does not add $t9, so it names a link-time address")
                 continue
             jr, nop = words[3], words[4]
-            dest = (old_addr + value) & 0xFFFFFFFF
+            # lui/ori builds a sign-extended 32-bit distance, so a body placed below the original comes out right.
+            dest = (old_addr + struct.unpack('<i', struct.pack('<I', value))[0]) & orig.mask
         else:
             jr, nop = words[2], words[3]
             dest = value

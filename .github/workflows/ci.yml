@@ -209,8 +209,10 @@ jobs:
           python3 binary_test/selftest_arm32_run.py ./build/ObfuGuard
         shell: bash
 
-      - name: A 32-bit MIPS image must go through the MIPS engine and still run
-        # The only check here that runs the output rather than reading it. qemu-mipsel executes the program before and after, and the two must print the same six lines: a trampoline that assembles cleanly and lands four bytes off produces a structurally perfect image that dies, and nothing that only inspects bytes will say so.
+      - name: A MIPS image must go through the MIPS engine and still run
+        # Four images, because two things change what the engine writes and each has a wrong answer that still runs. ET_EXEC against ET_DYN decides whether the trampoline may name an address or has to compute one. o32 against n64 decides whether its add is addu or daddu, and addu is right exactly while every address fits in 32 bits -- qemu maps an n64 ET_DYN image well above that, which is what turns the wrong one into a crash instead of a coincidence.
+        #
+        # qemu executes each program before and after and the two must print the same six lines: a trampoline that assembles cleanly and lands four bytes off produces a structurally perfect image that dies, and nothing that only inspects bytes will say so.
         #
         # There is no MIPS cross-compiler on a GitHub runner and none is wanted: keystone assembles the instructions and the script writes the ELF around them, so what is tested is the engine and not a toolchain's habits. Three deliberate breakages were tried against it while it was being written -- the relative branch left un-re-encoded, `j` treated as relative, and the trampoline's low half dropped -- and it caught all three.
         #

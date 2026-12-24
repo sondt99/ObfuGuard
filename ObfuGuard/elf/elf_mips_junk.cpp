@@ -16,6 +16,7 @@ namespace {
 
 // The only FDE pointer encoding either x86-64 or this engine rewrites: pcrel, signed, four bytes. Spelled out here rather than shared with elf_junk.cpp, because the two engines agree by coincidence of what the linker emits and not by design.
 constexpr uint8_t DW_EH_PE_pcrel_sdata4 = 0x1B;
+constexpr uint8_t DW_EH_PE_pcrel_sdata8 = 0x1C;
 
 constexpr std::size_t kInsn = 4;              // every MIPS instruction is a word
 // Two trampolines, because there are two right answers and which one applies is a property of the image.
@@ -122,7 +123,8 @@ enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged 
 }
 
 // lui $at, hi; ori $at, $at, lo; jr $at; nop. $at is the assembler's scratch and is dead at a function entry; $t9 is deliberately untouched, because the body about to run builds $gp out of it.
-[[nodiscard]] std::vector<uint8_t> trampoline(uint64_t from, uint64_t to, bool relocatable) {
+[[nodiscard]] std::vector<uint8_t> trampoline(uint64_t from, uint64_t to, bool relocatable,
+                                             bool wide) {
     constexpr uint32_t kAt = 1;
     constexpr uint32_t kT9 = 25;
     // In the relocatable form this is a distance, taken modulo 2^32 so a body placed below the original still comes out right: ori zero-extends and addu wraps, so the two together add the distance whatever its sign.
@@ -138,7 +140,9 @@ enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged 
     wr32le(t.data() + at, (0x0Du << 26) | (kAt << 21) | (kAt << 16) | lo);      // ori   $at, $at, lo
     at += 4;
     if (relocatable) {
-        wr32le(t.data() + at, (kAt << 21) | (kT9 << 16) | (kAt << 11) | 0x21u); // addu  $at, $at, $t9
+        // addu, or daddu where the registers are 64 bits wide. lui sign-extends and ori sets the low half, so the pair builds a correctly sign-extended 64-bit distance and the add needs no further care about which way the body moved.
+        const uint32_t add_funct = wide ? 0x2Du : 0x21u;
+        wr32le(t.data() + at, (kAt << 21) | (kT9 << 16) | (kAt << 11) | add_funct);
         at += 4;
     }
     wr32le(t.data() + at, (kAt << 21) | 0x08u);                                 // jr    $at
@@ -160,12 +164,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
                     machine_name(idx.machine());
         return rep;
     }
-    // 64-bit MIPS is a different instruction set with a different ABI, and nothing below has been measured against one. Said plainly rather than attempted.
-    if (idx.is_elf64()) {
-        rep.error = "this engine reads 32-bit MIPS; mips64 has a different ABI and "
-                    "no engine here";
-        return rep;
-    }
+    const bool wide = idx.is_elf64();
     ElfWriter w(in_path);
     if (!w.ok()) { rep.error = w.error(); return rep; }
     if (!w.has_eh_frame_hdr()) {
@@ -181,15 +180,19 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
     }
 
     csh cs = 0;
+    const cs_mode width = wide ? CS_MODE_MIPS64 : CS_MODE_MIPS32;
     if (cs_open(CS_ARCH_MIPS,
-                static_cast<cs_mode>(CS_MODE_MIPS32 | CS_MODE_LITTLE_ENDIAN),
+                static_cast<cs_mode>(width | CS_MODE_LITTLE_ENDIAN),
                 &cs) != CS_ERR_OK) {
-        rep.error = "capstone would not open for 32-bit MIPS";
+        rep.error = wide ? "capstone would not open for 64-bit MIPS"
+                         : "capstone would not open for 32-bit MIPS";
         return rep;
     }
     cs_option(cs, CS_OPT_DETAIL, CS_OPT_ON);
 
     const std::size_t tramp_size = w.relocatable() ? kTrampolineRelocatable : kTrampolineFixed;
+    // n64 adds the load bias to a 64-bit register, so the trampoline's add has to be the doubleword form: addu would add the low 32 bits and sign-extend the result, which is the right answer only while every address fits in 32 bits and silently the wrong one when it does not.
+    const bool wide_add = wide;
 
     // Every direct branch target in the primary code section, so a body something enters below its first byte can be left alone. Same reasoning as the other engines: a trampoline at the top is reached only by what targets the top.
     std::vector<std::pair<uint64_t, uint64_t>> targets;
@@ -251,7 +254,11 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
         if (e.cls == CfiClass::HasLsda &&
             (e.lsda_at == 0 || (e.lsda_enc & 0x0F) != 0x0B))
             { ++rep.rejected_handler; continue; }
-        if (e.fde_enc != DW_EH_PE_pcrel_sdata4) { ++rep.rejected_encoding; continue; }
+        // A 64-bit MIPS linker writes the FDE's initial_location as eight signed bytes where the 32-bit one writes four. rebuild_unwind handles both; what neither handles is any other encoding.
+        if (e.fde_enc != DW_EH_PE_pcrel_sdata4 && e.fde_enc != DW_EH_PE_pcrel_sdata8) {
+            ++rep.rejected_encoding;
+            continue;
+        }
         if (e.size < opts.min_size || e.size < tramp_size) { ++rep.rejected_size; continue; }
         if (e.start % kInsn || e.size % kInsn) { ++rep.rejected_encoding; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_size; continue; }
@@ -303,7 +310,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
     for (const Move& m : moves) {
         if (m.fde->size < tramp_size) continue;
         if (w.patch(m.fde->start,
-                    trampoline(m.fde->start, m.new_va, w.relocatable()))) {
+                    trampoline(m.fde->start, m.new_va, w.relocatable(), wide_add))) {
             ++rep.moved;
             rep.moves.emplace_back(m.fde->start, m.new_va);
         }

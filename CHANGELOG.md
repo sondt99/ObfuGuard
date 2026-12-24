@@ -6,6 +6,14 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Added (the MIPS engine reads both widths)
+
+- **mips64.** The same engine opened to n64 rather than a second one written beside it: the branch forms, the jump region, which indirect jumps are safe and the `$t9` convention are all identical at that width. Three things are not. The FDE's `initial_location` and `address_range` are eight signed bytes instead of four, so `rebuild_unwind` learned to write both -- guarded on the encoding, so no other machine's output changes. `r_info` puts the relocation type in the highest byte of eight with the symbol index in the low four, and uses `REL` rather than `RELA`, so reading it the way every other 64-bit machine is read finds nothing and reports that no pointer lands anywhere. And the trampoline's add is `daddu`: `addu` adds the low 32 bits and sign-extends, which is right exactly while every address fits in 32 bits.
+
+  On `libjnidispatch.so` for `mips64`, **118 of 149 eligible bodies relocate** and `verify_mips.py` passes all 118. Unlike the 32-bit library this one exercises branch re-encoding: 652 branches inside a moved body and 2 that leave one.
+
+- **`selftest_mips_synthetic.py` now builds four images** -- o32 and n64, each `ET_EXEC` and `ET_DYN` -- because each of those two choices changes what the engine writes and each has a wrong answer that still runs. Writing `addu` where `daddu` belongs passes three of the four and fails the fourth, which is the only one qemu maps above 4 GB.
+
 ### Fixed (a trampoline that names an address is wrong in a shared library)
 
 - **The 32-bit ARM engine wrote link-time addresses into its trampolines.** Every Android `.so` is `ET_DYN`, the loader maps it at a bias of its choosing, and the word the trampoline jumped through sat in `.text` with no relocation covering it. Measured on an obfuscated `armeabi-v7a` library: 213 trampolines, 213 absolute addresses, 0 of them fixed up at load time. Every structural check passed on that output and every one of them was right about what it checked; none of them ran it anywhere but where it was linked.

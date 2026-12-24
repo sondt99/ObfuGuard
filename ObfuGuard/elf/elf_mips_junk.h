@@ -9,7 +9,7 @@ namespace ObfuGuard {
 
 inline constexpr uint16_t EM_MIPS = 8;
 
-// Moves MIPS function bodies into appended executable memory, leaves a jump behind, and describes each body at its new address.
+// Moves 32- and 64-bit MIPS function bodies into appended executable memory, leaves a jump behind, and describes each body at its new address.
 //
 // MIPS finds its functions the way x86-64 does -- through .eh_frame, reached by PT_GNU_EH_FRAME -- so ElfIndex, ElfWriter and rebuild_unwind are used unchanged and only what the instruction set does differently is written here.
 //

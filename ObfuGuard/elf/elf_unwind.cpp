@@ -14,6 +14,14 @@ namespace {
 
 constexpr uint8_t DW_EH_PE_pcrel_sdata4 = 0x1B;
 
+// pcrel | sdata8, which is what a 64-bit MIPS linker emits where x86-64 and aarch64 emit sdata4. The difference is only in these two fields; the CIE pointer, the LSDA pointer and the search table are four bytes whatever the machine.
+constexpr uint8_t DW_EH_PE_pcrel_sdata8 = 0x1C;
+
+void put64(std::vector<uint8_t>& v, std::size_t at, int64_t value) {
+    if (at + 8 > v.size()) return;
+    std::memcpy(v.data() + at, &value, 8);
+}
+
 void put32(std::vector<uint8_t>& v, std::size_t at, int32_t value) {
     std::memcpy(v.data() + at, &value, 4);
 }
@@ -120,11 +128,17 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
         // initial_location is pcrel: the distance from the field to the body.
         const int64_t rel = static_cast<int64_t>(m.new_va) -
                             static_cast<int64_t>(eh_va + off + m.fde->initial_loc_at);
-        if (!fits_i32(rel)) continue;
-        put32(fde, m.fde->initial_loc_at, static_cast<int32_t>(rel));
-        if (m.new_size) {
-            if (!fits_i32(static_cast<int64_t>(m.new_size))) continue;
-            put32(fde, m.fde->initial_loc_at + 4, static_cast<int32_t>(m.new_size));
+        if (m.fde->fde_enc == DW_EH_PE_pcrel_sdata8) {
+            put64(fde, m.fde->initial_loc_at, rel);
+            if (m.new_size)
+                put64(fde, m.fde->initial_loc_at + 8, static_cast<int64_t>(m.new_size));
+        } else {
+            if (!fits_i32(rel)) continue;
+            put32(fde, m.fde->initial_loc_at, static_cast<int32_t>(rel));
+            if (m.new_size) {
+                if (!fits_i32(static_cast<int64_t>(m.new_size))) continue;
+                put32(fde, m.fde->initial_loc_at + 4, static_cast<int32_t>(m.new_size));
+            }
         }
         if (m.fde->lsda_at && m.fde->lsda_addr) {
             // The LSDA stays where it is -- its call-site table is written in offsets from the function's start and does not care that the function moved -- but the pointer to it is pcrel and does.

@@ -758,6 +758,22 @@ So the synthetic image ends each function with a jump out of itself to a shared 
 
 The first row is the reason the second column exists.
 
+### Four images, not one
+
+The gate builds its program four ways: o32 and n64, each as `ET_EXEC` and as `ET_DYN`. Two things change what the engine writes and each has a wrong answer that still runs.
+
+| mutation | 32-bit ET_EXEC | 32-bit ET_DYN | 64-bit ET_EXEC | 64-bit ET_DYN |
+|---|---|---|---|---|
+| the relative branch is not re-encoded | caught | caught | caught | caught |
+| `j` treated as if it were relative | caught | n/a | caught | n/a |
+| the trampoline's low half dropped | caught | caught | caught | caught |
+| the trampoline names an address | passes | caught | passes | caught |
+| `daddu` written as `addu` | passes | passes | passes | **caught** |
+
+The last row is why the fourth image exists. `addu` adds the low 32 bits and sign-extends; qemu maps an n64 `ET_DYN` image above 4 GB, so there and only there the two differ.
+
+One mutation that was tried and proved vacuous: writing the 8-byte FDE pointer as four. The output was byte-for-byte identical, because the field's upper four bytes already held the sign extension a negative distance needs. The engine writes all eight regardless, which is correct whichever way the body moved; this image simply cannot tell the difference.
+
 ### What verify_mips.py checks
 
 Each moved body against the body it came from: that the sixteen bytes left behind are a `lui`/`ori`/`jr $at`/`nop` trampoline naming an address in the appended region and touching no other register; that the new FDE covers the same length; that the copy decodes end to end; that it keeps no indirect jump through anything but `$ra` or `$t9`; that every branch names the same place, moved with the body if it pointed inside it and unmoved if it pointed out; that no `j` or `jal` changed 256 MB region; that the rebuilt search table indexes every FDE and is sorted; and that nothing in executable memory changed outside a trampoline.

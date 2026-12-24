@@ -584,7 +584,7 @@ int mode_trampoline_junkcode() {
             ObfuGuard::ElfIndex probe_idx(probe);
             if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_AARCH64)
                 return run_arm64_junk(probe);
-            // There is no mips64 engine, but the MIPS one is where that is known and said. Sending the image to the x86-64 engine instead would have it answer that it reads x86-64 and i386, which is true and tells a mips64 user nothing.
+            // mips64 as well as mips: same index, same instruction encodings for everything this engine reasons about, different register width and a different relocation format.
             if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_MIPS)
                 return run_mips_junk(probe);
             return run_elf_junk(probe);

@@ -476,6 +476,7 @@ bool ElfWriter::save(const std::string& path) {
 bool ElfWriter::relative_pointer_inside(uint64_t lo, uint64_t hi) const {
     // ARM32 uses REL, not RELA: there is no addend field, and the value the loader will bias is already sitting at the place the relocation points to. So the question is the same but the answer is read from a different place, and that is handled below rather than here.
     if (!elf64_) return elf32_relative_pointer_inside(lo, hi);
+    if (machine_ == EM_MIPS) return mips64_relative_pointer_inside(lo, hi);
 
     // The one relocation that stores a plain address with no symbol: the loader adds the load bias to the addend and writes it down. Every other kind names a symbol, and a symbol names a function's start.
     constexpr uint32_t R_X86_64_RELATIVE = 8;
@@ -501,6 +502,37 @@ bool ElfWriter::relative_pointer_inside(uint64_t lo, uint64_t hi) const {
             if (static_cast<uint32_t>(r.info & 0xFFFFFFFFu) != want) continue;
             // Strictly inside: the first byte is the function itself, and a pointer to it is ordinary -- a vtable slot, an &f taken.
             if (r.addend > lo && r.addend < hi) return true;
+        }
+    }
+    return false;
+}
+
+bool ElfWriter::mips64_relative_pointer_inside(uint64_t lo, uint64_t hi) const {
+    // MIPS64 packs r_info unlike anything else: the symbol index is the low four bytes and the relocation is three one-byte types above it, applied in order, with the first of them in the highest byte. Reading the low byte -- which is what every other 64-bit machine here wants -- finds 0 on every entry and reports that nothing points anywhere.
+    //
+    // It is also REL and not RELA at this width, so there is no addend and the value the loader will bias is sitting at the address the entry names, as on ARM32 and i386.
+    constexpr uint32_t R_MIPS_REL32 = 3;
+    constexpr uint32_t SHT_REL = 9;
+    constexpr uint64_t kRelSize = 16;
+
+    for (const SectionRec& s : sections_) {
+        if (s.type != SHT_REL || s.entsize != kRelSize || s.nobits()) continue;
+        if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
+
+        const std::size_t base = static_cast<std::size_t>(s.offset);
+        const std::size_t count = static_cast<std::size_t>(s.size / kRelSize);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t at = base + i * static_cast<std::size_t>(kRelSize);
+            uint64_t offset = 0, info = 0;
+            std::memcpy(&offset, data_.data() + at, 8);
+            std::memcpy(&info, data_.data() + at + 8, 8);
+            if (static_cast<uint32_t>((info >> 56) & 0xFF) != R_MIPS_REL32) continue;
+            uint64_t slot = 0;
+            if (!file_offset_of(offset, 8, slot)) continue;
+            uint64_t stored = 0;
+            std::memcpy(&stored, data_.data() + static_cast<std::size_t>(slot), 8);
+            // Strictly inside: a pointer to the first byte is an address taken, a pointer into the middle is a table of labels.
+            if (stored > lo && stored < hi) return true;
         }
     }
     return false;

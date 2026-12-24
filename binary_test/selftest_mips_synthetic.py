@@ -38,8 +38,8 @@ EM_MIPS = 8
 #
 # Every instruction below is a fixed size whatever its operands, which is what lets the addresses be computed in one pass: `li` of a value over 16 bits would quietly become two instructions and move everything after it.
 SPEAKER = """
-    addiu $sp, $sp, -32
-    sw    $ra, 28($sp)
+    {addi}  $sp, $sp, -32
+    {st}    $ra, 24($sp)
     li    $t0, {tag}
     li    $t1, {tag}
     beq   $t0, $t1, same_{n}
@@ -49,9 +49,9 @@ same_{n}:
     li    $a0, 1
     lui   $a1, {msg_hi}
     ori   $a1, $a1, {msg_lo}
-    addu  $a1, $a1, $s0
+    {add}  $a1, $a1, $s0
     li    $a2, {length}
-    li    $v0, 4004
+    li    $v0, {write}
     syscall
 done_{n}:
     nop
@@ -59,10 +59,31 @@ done_{n}:
 
 # Every speaker ends by branching out of itself to this, which no FDE covers and which therefore never moves. That is the point of it: a branch whose target stays put while the branch itself moves is the one thing the engine has to re-encode, and a body whose branches all stay inside it would never exercise that at all. All six keep the same frame, so one epilogue serves them.
 EPILOGUE = """
-    lw    $ra, 28($sp)
-    addiu $sp, $sp, 32
+    {ld}    $ra, 24($sp)
+    {addi}  $sp, $sp, 32
     jr    $ra
 """
+
+# o32 and n64 differ in the register width, the syscall numbers, and nothing else this program does.
+class Abi:
+    def __init__(self, bits: int):
+        self.bits = bits
+        self.wide = bits == 64
+        self.addi = "daddiu" if self.wide else "addiu"
+        self.add = "daddu" if self.wide else "addu"
+        self.sub = "dsubu" if self.wide else "subu"
+        self.st = "sd" if self.wide else "sw"
+        self.ld = "ld" if self.wide else "lw"
+        self.write = 5001 if self.wide else 4004
+        self.exit = 5058 if self.wide else 4001
+        self.ks_mode = (keystone.KS_MODE_MIPS64 if self.wide
+                        else keystone.KS_MODE_MIPS32)
+        self.qemu = "qemu-mips64el" if self.wide else "qemu-mipsel"
+        self.fde_enc = 0x1C if self.wide else 0x1B
+        self.ehdr_len = 64 if self.wide else 52
+        self.phdr_len = 56 if self.wide else 32
+        self.shdr_len = 64 if self.wide else 40
+
 
 MESSAGES = ["mips: one\n", "mips: two\n", "mips: three\n",
             "mips: four\n", "mips: five\n", "mips: six\n"]
@@ -81,9 +102,8 @@ def leave_body(at: int, target: int, absolute: bool) -> bytes:
     return struct.pack("<II", (4 << 26) | (off & 0xFFFF), 0)
 
 
-def assemble(text: str, at: int) -> bytes:
-    ks = keystone.Ks(keystone.KS_ARCH_MIPS,
-                     keystone.KS_MODE_MIPS32 + keystone.KS_MODE_LITTLE_ENDIAN)
+def assemble(text: str, at: int, abi) -> bytes:
+    ks = keystone.Ks(keystone.KS_ARCH_MIPS, abi.ks_mode + keystone.KS_MODE_LITTLE_ENDIAN)
     enc, _ = ks.asm(text, at)
     return bytes(enc)
 
@@ -113,18 +133,19 @@ def pad4(b: bytes, fill: bytes = b"\x00") -> bytes:
     return b + fill * ((-len(b)) % 4)
 
 
-def build(path: Path, pie: bool = False) -> dict:
+def build(path: Path, pie: bool = False, bits: int = 32) -> int:
     """One PT_LOAD holding code, messages, .eh_frame and .eh_frame_hdr."""
+    abi = Abi(bits)
     code_at = BASE + 0x1000
 
     def speaker(i: int, msg_at: int, at: int, epilogue_at: int) -> bytes:
-        head = assemble(SPEAKER.format(n=i, tag=0x1234 + i,
-                                       msg_hi=(msg_at >> 16) & 0xFFFF,
-                                       msg_lo=msg_at & 0xFFFF,
-                                       length=len(MESSAGES[i])), at)
+        head_ = assemble(SPEAKER.format(n=i, tag=0x1234 + i, addi=abi.addi, st=abi.st,
+                                        add=abi.add, write=abi.write,
+                                        msg_hi=(msg_at >> 16) & 0xFFFF,
+                                        msg_lo=msg_at & 0xFFFF,
+                                        length=len(MESSAGES[i])), at, abi)
         # In a relocatable image `j` is simply wrong: it carries an absolute address that nothing fixes up at load time, which is why the real MIPS library has none. There the exit is always the relative form.
-        return head + leave_body(at + len(head), epilogue_at,
-                                 not pie and i % 2 == 1)
+        return head_ + leave_body(at + len(head_), epilogue_at, not pie and i % 2 == 1)
 
     # Sizes do not depend on the operands, so one measuring pass with a placeholder address settles the whole layout.
     cursor, starts, sizes = code_at, [], []
@@ -134,22 +155,24 @@ def build(path: Path, pie: bool = False) -> dict:
         sizes.append(n)
         cursor += n
     epilogue_at = cursor
-    epilogue = assemble(EPILOGUE, epilogue_at)
+    epilogue = assemble(EPILOGUE.format(ld=abi.ld, addi=abi.addi), epilogue_at, abi)
     cursor += len(epilogue)
+
     start_at = cursor
     if pie:
         # $s0 is the load bias, which the program has to work out for itself: `bal` leaves the runtime address of the next instruction in $ra, and what that address was at link time is known here.
         after_bal = start_at + 8
         prologue = (f"bal pc_here\npc_here:\nlui $s0, {(after_bal >> 16) & 0xFFFF}\n"
-                    f"ori $s0, $s0, {after_bal & 0xFFFF}\nsubu $s0, $ra, $s0\n")
-        call = "addu $t9, $t9, $s0\njalr $t9\n"
+                    f"ori $s0, $s0, {after_bal & 0xFFFF}\n{abi.sub} $s0, $ra, $s0\n")
+        call = f"{abi.add} $t9, $t9, $s0\njalr $t9\n"
     else:
         prologue = "li $s0, 0\n"
         call = "jalr $t9\n"
     start_src = prologue + "".join(
         f"lui $t9, {(a >> 16) & 0xFFFF}\nori $t9, $t9, {a & 0xFFFF}\n{call}"
-        for a in starts) + "li $a0, 0\nli $v0, 4001\nsyscall\n"
-    start_body = assemble(start_src, start_at)
+        for a in starts) + f"li $a0, 0\nli $v0, {abi.exit}\nsyscall\n"
+    start_body = assemble(start_src, start_at, abi)
+
     msg_base = (start_at + len(start_body) + 3) & ~3
     msg_addr, off = [], msg_base
     for m in MESSAGES:
@@ -166,20 +189,23 @@ def build(path: Path, pie: bool = False) -> dict:
     code_blob = code + b"\x00" * (msg_base - (code_at + len(code))) + msgs
     blob_end = msg_base + len(msgs)
 
-    # .eh_frame: one CIE saying FDE pointers are pcrel|sdata4, then one FDE per speaker. That encoding is the only one the engine rewrites, and the CIE must carry no personality routine.
-    cie_body = (b"\x01" + b"zR\x00" + uleb(1) + sleb(-4) + uleb(31) +
-                uleb(1) + b"\x1b" + b"\x0c" + uleb(29) + uleb(0))
+    # .eh_frame: one CIE saying how an FDE names its function, then one FDE per speaker. The CIE must carry no personality routine.
+    cie_body = (b"\x01" + b"zR\x00" + uleb(1) + sleb(-8 if abi.wide else -4) + uleb(31) +
+                uleb(1) + bytes((abi.fde_enc,)) + b"\x0c" + uleb(29) + uleb(0))
     cie = pad4(struct.pack("<II", 0, 0) + cie_body)
     cie = struct.pack("<I", len(cie) - 4) + cie[4:]
 
     eh_at = (blob_end + 3) & ~3
     frame = bytearray(cie)
     fde_at = []
-    for s, n in zip(starts, sizes):
+    for a, n in zip(starts, sizes):
         here = eh_at + len(frame)
         fde_at.append(here)
-        body = pad4(struct.pack("<ii", s - (here + 8), n) + uleb(0))
-        frame += struct.pack("<II", len(body) + 4, here + 4 - eh_at) + body
+        # Eight-byte fields at n64, four at o32: the one place in the entry the width shows.
+        pair = (struct.pack("<qQ", a - (here + 8), n) if abi.wide
+                else struct.pack("<iI", a - (here + 8), n))
+        fbody = pad4(pair + uleb(0))
+        frame += struct.pack("<II", len(fbody) + 4, here + 4 - eh_at) + fbody
     frame += struct.pack("<I", 0)            # terminator
     frame = bytes(frame)
 
@@ -187,15 +213,15 @@ def build(path: Path, pie: bool = False) -> dict:
     hdr = bytearray(struct.pack("<BBBB", 1, 0x1B, 0x03, 0x3B))
     hdr += struct.pack("<i", eh_at - (hdr_at + 4))
     hdr += struct.pack("<I", len(starts))
-    for s, f in zip(starts, fde_at):
-        hdr += struct.pack("<ii", s - hdr_at, f - hdr_at)
+    for a, f in zip(starts, fde_at):
+        hdr += struct.pack("<ii", a - hdr_at, f - hdr_at)
     hdr = bytes(hdr)
 
     # The spare program header the engine converts into the load it appends.
     note = struct.pack("<III", 4, 4, 3) + b"GNU\x00" + struct.pack("<I", 0x5EED)
 
-    ehdr_len, phdr_len, nph = 52, 32, 3
-    note_off = ehdr_len + phdr_len * nph
+    nph = 3
+    note_off = abi.ehdr_len + abi.phdr_len * nph
     data = bytearray(b"\x00" * (code_at - BASE))
     data[note_off:note_off + len(note)] = note
     data[code_at - BASE:code_at - BASE + len(code_blob)] = code_blob
@@ -213,11 +239,14 @@ def build(path: Path, pie: bool = False) -> dict:
         shstr += n + b"\x00"
     shstr_off = len(data)
     data += bytes(shstr)
-    sh_off = (len(data) + 3) & ~3
+    sh_off = (len(data) + 7) & ~7
     data = bytearray(bytes(data).ljust(sh_off, b"\x00"))
 
-    def shdr(name, typ, flags, addr, off, size, align, entsize=0):
-        return struct.pack("<10I", name_off[name], typ, flags, addr, off, size,
+    def shdr(name, typ, flags, addr, off_, size, align, entsize=0):
+        if abi.wide:
+            return struct.pack("<IIQQQQIIQQ", name_off[name], typ, flags, addr, off_,
+                               size, 0, 0, align, entsize)
+        return struct.pack("<10I", name_off[name], typ, flags, addr, off_, size,
                            0, 0, align, entsize)
 
     shdrs = (shdr(b"", 0, 0, 0, 0, 0, 0) +
@@ -228,20 +257,34 @@ def build(path: Path, pie: bool = False) -> dict:
              shdr(b".shstrtab", 3, 0, 0, shstr_off, len(shstr), 1))
     data += shdrs
 
-    ehdr = struct.pack("<16sHHIIIIIHHHHHH",
-                       b"\x7fELF\x01\x01\x01\x00" + b"\x00" * 8,
-                       3 if pie else 2, EM_MIPS, 1, start_at, ehdr_len, sh_off, 0x1001,
-                       ehdr_len, phdr_len, nph, 40, 6, 5)
-    phdrs = (struct.pack("<8I", PT_LOAD, 0, BASE, BASE, total, total, 5, 0x1000) +
-             struct.pack("<8I", PT_NOTE, note_off, BASE + note_off, BASE + note_off,
-                         len(note), len(note), 4, 4) +
-             struct.pack("<8I", PT_GNU_EH_FRAME, hdr_at - BASE, hdr_at, hdr_at,
-                         len(hdr), len(hdr), 4, 4))
+    ident = b"\x7fELF" + bytes((2 if abi.wide else 1, 1, 1, 0)) + b"\x00" * 8
+    etype = 3 if pie else 2
+    if abi.wide:
+        ehdr = struct.pack("<16sHHIQQQIHHHHHH", ident, etype, EM_MIPS, 1, start_at,
+                           abi.ehdr_len, sh_off, 0x80000007, abi.ehdr_len,
+                           abi.phdr_len, nph, abi.shdr_len, 6, 5)
+        phdrs = b"".join(
+            # ELF64 puts p_flags second, not second to last: the one field whose move between the widths produces a header that parses and is wrong.
+            struct.pack("<IIQQQQQQ", t, fl, o, v, v, sz, sz, al)
+            for t, fl, o, v, sz, al in (
+                (PT_LOAD, 5, 0, BASE, total, 0x1000),
+                (PT_NOTE, 4, note_off, BASE + note_off, len(note), 4),
+                (PT_GNU_EH_FRAME, 4, hdr_at - BASE, hdr_at, len(hdr), 4)))
+    else:
+        ehdr = struct.pack("<16sHHIIIIIHHHHHH", ident, etype, EM_MIPS, 1, start_at,
+                           abi.ehdr_len, sh_off, 0x1001, abi.ehdr_len,
+                           abi.phdr_len, nph, abi.shdr_len, 6, 5)
+        phdrs = b"".join(
+            struct.pack("<8I", t, o, v, v, sz, sz, fl, al)
+            for t, fl, o, v, sz, al in (
+                (PT_LOAD, 5, 0, BASE, total, 0x1000),
+                (PT_NOTE, 4, note_off, BASE + note_off, len(note), 4),
+                (PT_GNU_EH_FRAME, 4, hdr_at - BASE, hdr_at, len(hdr), 4)))
     data[0:len(ehdr)] = ehdr
-    data[ehdr_len:ehdr_len + len(phdrs)] = phdrs
+    data[abi.ehdr_len:abi.ehdr_len + len(phdrs)] = phdrs
     path.write_bytes(bytes(data))
     path.chmod(0o755)
-    return {"bodies": len(starts)}
+    return len(starts)
 
 
 def run(cmd, **kw):
@@ -256,47 +299,55 @@ def main() -> int:
     if not tool.is_file():
         print(f"{tool} is not there")
         return 2
-    qemu = shutil.which("qemu-mipsel")
-    if not qemu:
-        print("qemu-mipsel is not installed - the test did not run")
-        return 2
 
     want = "".join(MESSAGES)
-    # Both kinds, because the engine writes a different trampoline for each and only one of them is right in either. The relocatable run is the one that matters: every Android library is ET_DYN, and an absolute jump in one lands wherever the loader's bias happens to point. Written as a fixed-address image first, the same program ran perfectly after obfuscation and told nothing.
-    for pie in (False, True):
-        kind = "ET_DYN (the loader may put it anywhere)" if pie else "ET_EXEC (fixed address)"
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            exe = d / "mips"
-            build(exe, pie=pie)
+    ran = 0
+    # Four images, because two things change what the engine writes and each has a wrong answer that runs. ET_EXEC against ET_DYN decides whether the trampoline may name an address or has to compute one -- written as a fixed-address image first, the same program ran perfectly after obfuscation and told nothing. o32 against n64 decides whether the add is addu or daddu, and addu is right exactly while every address fits in 32 bits.
+    for bits in (32, 64):
+        abi = Abi(bits)
+        qemu = shutil.which(abi.qemu)
+        if not qemu:
+            print(f"{abi.qemu} is not installed - the {bits}-bit half did not run")
+            continue
+        for pie in (False, True):
+            kind = (f"{bits}-bit "
+                    + ("ET_DYN (the loader may put it anywhere)" if pie
+                       else "ET_EXEC (fixed address)"))
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / "mips"
+                build(exe, pie=pie, bits=bits)
 
-            before = run([qemu, str(exe)])
-            if before.returncode != 0 or before.stdout != want:
-                print(f"{kind}: the program does not work before obfuscation: "
-                      f"rc={before.returncode} out={before.stdout!r}")
-                return 1
+                before = run([qemu, str(exe)])
+                if before.returncode != 0 or before.stdout != want:
+                    print(f"{kind}: the program does not work before obfuscation: "
+                          f"rc={before.returncode} out={before.stdout!r}")
+                    return 1
 
-            got = run([str(tool)], input=f"2\n{exe}\n")
-            out = exe.parent / f"{exe.name}_junk"
-            if not out.is_file():
-                print(f"{kind}: the tool wrote no output:\n{got.stdout}\n{got.stderr}")
-                return 1
-            m = re.search(r"Relocated (\d+) of (\d+) eligible", got.stdout)
-            moved = int(m.group(1)) if m else 0
-            if moved == 0:
-                print(f"{kind}: no body was moved, so nothing was tested:\n{got.stdout}")
-                return 1
-            out.chmod(0o755)
+                got = run([str(tool)], input=f"2\n{exe}\n")
+                out = exe.parent / f"{exe.name}_junk"
+                if not out.is_file():
+                    print(f"{kind}: the tool wrote no output:\n{got.stdout}\n{got.stderr}")
+                    return 1
+                m = re.search(r"Relocated (\d+) of (\d+) eligible", got.stdout)
+                moved = int(m.group(1)) if m else 0
+                if moved == 0:
+                    print(f"{kind}: no body was moved, so nothing was tested:\n{got.stdout}")
+                    return 1
+                out.chmod(0o755)
 
-            after = run([qemu, str(out)])
-            if after.returncode != before.returncode or after.stdout != before.stdout:
-                print(f"{kind}: the obfuscated program behaves differently\n"
-                      f"  before: rc={before.returncode} {before.stdout!r}\n"
-                      f"  after:  rc={after.returncode} {after.stdout!r}\n"
-                      f"  {moved} body/bodies were relocated")
-                return 1
-            print(f"32-bit MIPS {kind}: {moved} body/bodies relocated, output identical "
-                  f"before and after, exit code {after.returncode}")
+                after = run([qemu, str(out)])
+                if after.returncode != before.returncode or after.stdout != before.stdout:
+                    print(f"{kind}: the obfuscated program behaves differently\n"
+                          f"  before: rc={before.returncode} {before.stdout!r}\n"
+                          f"  after:  rc={after.returncode} {after.stdout!r}\n"
+                          f"  {moved} body/bodies were relocated")
+                    return 1
+                print(f"MIPS {kind}: {moved} body/bodies relocated, output identical "
+                      f"before and after, exit code {after.returncode}")
+                ran += 1
+    if not ran:
+        print("no MIPS emulator is installed - the test did not run")
+        return 2
     return 0
 
 
