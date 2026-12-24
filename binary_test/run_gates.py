@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
+"""Run every gate in binary_test, and refuse to run only some of them.
+
+This exists because of a commit that broke the Windows build. selftest_build_parity.py says exactly what was wrong -- "elf/elf_arm32_cff.cpp is built by CMake and not by MSVC: it will link on Linux and fail on Windows" -- and it had said so for two days, having been added the first time that mistake was made. The commit went out anyway, because thirteen gates were run by hand and that was not one of them. Five red CI runs followed, all of them the same unresolved external.
+
+So the list is not typed here. Every selftest_*.py and sweep_*.py in this directory is discovered, and a file that is not in HOW_TO_RUN below stops the run rather than being skipped quietly: adding a gate forces a line here, and that line is the only place its arguments live.
+
+A gate that cannot run on this machine -- no cross-compiler, no qemu -- says so and does not count as a failure, the same way each gate does when run alone. What counts as a failure is a gate that ran and said no.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+
+
+def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[str]]:
+    """Every gate, and the arguments it takes. A gate missing from this map stops the run."""
+    cross: list[str] = []
+    if args.arm32_compiler:
+        cross = ["--compiler", args.arm32_compiler, "--sysroot", args.arm32_sysroot]
+    return {
+        # The tool as a positional argument.
+        "selftest_arm32_run.py": [str(tool)],
+        "selftest_arm32_synthetic.py": [str(tool)],
+        "selftest_cff_prologue_call.py": [str(tool)],
+        "selftest_determinism.py": [str(tool)],
+        "selftest_i386_pic.py": [str(tool)],
+        "selftest_mips_synthetic.py": [str(tool)],
+        "selftest_pe_reject.py": [str(tool)],
+        # The tool behind --tool.
+        "selftest_elf_aarch64.py": ["--tool", str(tool)],
+        "selftest_elf_jumptable.py": ["--tool", str(tool)],
+        "selftest_elf_shared.py": ["--tool", str(tool)],
+        "sweep_aarch64.py": ["--tool", str(tool), "--count", str(args.sweep_count)],
+        "sweep_arm32.py": ["--tool", str(tool), "--count", str(args.sweep_count)] + cross,
+        # These two take binaries rather than a count. sweep_seeds.py gets the same PE sample CI gives it: it re-runs the obfuscator under many seeds, and the point is the seed space, not the breadth of the corpus.
+        "sweep_elf.py": ["--tool", str(tool)] + args.elf_corpus,
+        "sweep_seeds.py": ["--tool", str(tool), "--seeds", str(args.seed_count),
+                           "--inputs"] + args.seed_inputs,
+        # No tool: these read the repository, or build what they need themselves.
+        "selftest_build_parity.py": [str(ROOT)],
+        "selftest_verify_pe.py": [],
+        "selftest_terminal_games.py": ["--build"],
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("tool", help="the built ObfuGuard binary")
+    ap.add_argument("--python", default=sys.executable,
+                    help="an interpreter with pyelftools, capstone and keystone")
+    ap.add_argument("--sweep-count", type=int, default=40)
+    ap.add_argument("--seed-count", type=int, default=8)
+    ap.add_argument("--arm32-compiler", default=os.environ.get("OBFUGUARD_ARM32_CXX", ""),
+                    help="arm-*-g++, if one is not on PATH under its usual name")
+    ap.add_argument("--arm32-sysroot", default=os.environ.get("OBFUGUARD_ARM32_SYSROOT", ""),
+                    help="the sysroot that goes with it, for qemu-arm")
+    ap.add_argument("--elf-corpus", nargs="*", default=None,
+                    help="ELF binaries for sweep_elf.py (default: a few from /usr/bin)")
+    ap.add_argument("--seed-inputs", nargs="*", default=None,
+                    help="binaries for sweep_seeds.py (default: the PE sample CI uses)")
+    ap.add_argument("--only", default="", help="substring: run just the gates matching it")
+    args = ap.parse_args()
+
+    if args.elf_corpus is None:
+        args.elf_corpus = [p for p in ("/usr/bin/true", "/usr/bin/echo", "/usr/bin/head",
+                                       "/usr/bin/wc", "/usr/bin/sort")
+                           if pathlib.Path(p).is_file()]
+    if args.seed_inputs is None:
+        args.seed_inputs = [str(ROOT / "binary_exeption" / "test_no_pdb.exe")]
+
+    tool = pathlib.Path(args.tool).resolve()
+    if not tool.is_file():
+        print(f"no such tool: {tool}")
+        return 1
+    if args.arm32_compiler and not args.arm32_sysroot:
+        print("--arm32-compiler needs --arm32-sysroot, or qemu-arm cannot run what it builds")
+        return 1
+
+    known = how_to_run(tool, args)
+    found = sorted(p.name for p in HERE.glob("selftest_*.py")) + \
+        sorted(p.name for p in HERE.glob("sweep_*.py"))
+
+    missing = [n for n in found if n not in known]
+    if missing:
+        print("these gates are in binary_test and not in run_gates.py, so this run would "
+              "have been a subset:")
+        for n in missing:
+            print(f"  {n}")
+        print("add each one to HOW_TO_RUN with the arguments it takes")
+        return 1
+
+    names = [n for n in found if args.only in n]
+    if not names:
+        print(f"nothing matches --only {args.only!r}")
+        return 1
+
+    failed: list[str] = []
+    skipped: list[str] = []
+    for name in names:
+        print(f"  {name:<34} ", end="", flush=True)
+        began = time.monotonic()
+        got = subprocess.run([args.python, "-I", str(HERE / name)] + known[name],
+                             capture_output=True, text=True, cwd=str(ROOT))
+        took = time.monotonic() - began
+        out = (got.stdout + got.stderr).strip()
+        if got.returncode == 0:
+            # A gate that found no toolchain reports it and passes; that is not evidence, and it is counted apart from the ones that are.
+            if "skipped:" in out:
+                skipped.append(name)
+                print(f"skipped  {out.splitlines()[-1][:60]}")
+            else:
+                print(f"ok       {took:5.1f}s")
+        else:
+            failed.append(name)
+            print(f"FAILED   {took:5.1f}s")
+            for line in out.splitlines()[-6:]:
+                print(f"      {line[:150]}")
+
+    print(f"\n  {len(names) - len(failed) - len(skipped)} ran and passed, "
+          f"{len(skipped)} could not run here, {len(failed)} failed")
+    if skipped:
+        print(f"  not run: {', '.join(skipped)}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

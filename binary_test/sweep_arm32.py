@@ -33,7 +33,8 @@ def program(seed: int, throws: bool) -> str:
     for i in range(r.randint(4, 9)):
         make = r.choice(SHAPES)[1]
         body, call = make(i, r)
-        funcs.append(body)
+        # Kept out of line. At -O2 a function called twice from one loop is inlined into main, and both engines then see one enormous body instead of eight: the flattener was refusing a single function per program, and the junk engine averaged one and a half.
+        funcs.append("__attribute__((noinline)) " + body)
         calls.append(call)
 
     src = "#include <cstdio>\n#include <stdexcept>\n"
@@ -78,9 +79,8 @@ def main() -> int:
         print(f"skipped: {missing} not installed")
         return 0
 
-    # Both engines, because they fail differently. The junk engine moves a body and leaves it otherwise alone, so what breaks is a reference that still names where the body used to be. The flattener rewrites the interior: the blocks come out in a shuffled order joined by a dispatcher, and what breaks is a transition, or a register the body wanted for itself.
-    engines = (("2", "_junk", "Relocated", Path(__file__).with_name("verify_arm32.py")),
-               ("1", "_cff", "Flattened", Path(__file__).with_name("verify_arm32_cff.py")))
+    # The junk engine only. The flattener was here too and took nothing in forty programs, which is a fact about the programs: both ARM32 engines enumerate bodies out of .ARM.exidx, and g++ describes a function there only when something could unwind through it. A program of pure arithmetic gets one to four entries however it is built -- with exceptions, with -fno-exceptions, with -funwind-tables, with -fasynchronous-unwind-tables, as an executable or as a shared library, all measured -- and each of those few is then refused for an ordinary reason. Real armeabi-v7a libraries carry a full index, which is where the flattener's 93 verified bodies come from. Running it here cost CI time to print a row of zeros.
+    engines = (("2", "_junk", "Relocated", Path(__file__).with_name("verify_arm32.py")),)
     tally = {suffix: [0, 0, 0] for _, suffix, _, _ in engines}   # built, bodies, failing
     skipped = thrown = 0
     refused: dict[str, str] = {}
@@ -91,15 +91,15 @@ def main() -> int:
         for s in range(args.count):
             d = root / f"p{s:03d}"
             d.mkdir()
-            # Thumb and ARM alternate, because which instruction set a body is in is not written anywhere the engine can read except the low bit of a symbol, and a sweep in one set only would never exercise the other. Whether a program throws is on a different period from the instruction set and the optimisation level, so the three vary independently: they were all on s % 2 or s % 4 before, which made every throwing program -marm and every other one -mthumb, and left half the combinations unbuilt.
+            # Thumb and ARM alternate, because which instruction set a body is in is not written anywhere the engine can read except the low bit of a symbol, and a sweep in one set only would never exercise the other. They used to be on the same period as whether the program throws, which made every throwing program -marm and every other one -mthumb and left half the pairs unbuilt.
+            #
+            # Every program throws now. The ones that did not were measured and contributed nothing: not one of them gave the engine a single body, built with exceptions or without. g++ puts a function in .ARM.exidx only when something could unwind through it, so a program that cannot throw has an index of one or two entries whatever the flags say, and the engine enumerates bodies out of that index. Half the programs were compiled and run for nothing.
             iset = "-mthumb" if (s % 2) == 0 else "-marm"
-            throws = (s // 2) % 2 == 1
-            opt = ["-O2", "-O1", "-Os", "-O3"][(s // 4) % 4]
+            throws = True
+            opt = ["-O2", "-O1", "-Os", "-O3"][(s // 2) % 4]
             (d / "a.cpp").write_text(program(s, throws))
-            # A program that does not throw is built without exception support, and that is the only way the flattener sees anything here. g++ gives all but the simplest function an .ARM.extab entry naming a personality routine of the image's own, and beside that routine sits a scope table whose try and catch ranges are offsets from the start of the function. Moving a body whole keeps those offsets true, which is why the junk engine may take it; the flattener puts the blocks back in a different order, which does not.
-            flags = [opt, iset] + ([] if throws else ["-fno-exceptions"])
             prog = d / "a"
-            if subprocess.run([cc, *flags, "-o", str(prog), str(d / "a.cpp")],
+            if subprocess.run([cc, opt, iset, "-o", str(prog), str(d / "a.cpp")],
                               capture_output=True).returncode != 0:
                 skipped += 1
                 continue
@@ -171,7 +171,7 @@ def main() -> int:
     if not any(t[0] for t in tally.values()):
         print("\nnothing was obfuscated at all - this proves nothing")
         return 1
-    # An engine that took nothing here has not been tested here, and the summary says so rather than passing quietly. It is not made fatal: these are small programs, and an engine legitimately finding nothing eligible in them is a fact about the programs. What would be fatal is an engine that produced something and got it wrong, which is counted above.
+    # An engine that took nothing here has not been tested here, and the summary says so rather than passing quietly.
     for _, suffix, _, _ in engines:
         if tally[suffix][1]:
             continue

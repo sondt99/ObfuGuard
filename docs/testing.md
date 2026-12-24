@@ -150,6 +150,26 @@ What the games cost the obfuscator beyond the callback itself:
 
 Full list: every subdirectory of `binary_test/` that contains a `.pdb`.
 
+## Running all of them
+
+`binary_test/run_gates.py <tool>` runs every gate in `binary_test` and prints one line each.
+
+It does not hold a list of which gates exist. It globs `selftest_*.py` and `sweep_*.py`, and a file it finds that is not in its `how_to_run` map stops the run instead of being skipped, so adding a gate forces a line saying what arguments it takes. That is the whole reason it exists: a commit went out that broke the MSVC build, `selftest_build_parity.py` had been saying so since the first time that happened, and the thirteen gates run by hand before pushing did not include it. Five red CI runs followed, every one of them the same unresolved external.
+
+A gate that cannot run here says `skipped` and is counted apart from the ones that passed, because a gate that found no cross-compiler is not evidence of anything.
+
+Everything runs on Linux, including the two that used to need CI. The ARM32 cross-compiler is not in the distribution's repositories here and there is no root to install one, so the toolchain is a Bootlin tarball unpacked anywhere:
+
+```
+curl -LO https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2025.08-1.tar.xz
+tar -xf armv7-eabihf--glibc--stable-2025.08-1.tar.xz
+python3 binary_test/run_gates.py build/ObfuGuard \
+  --arm32-compiler .../bin/arm-buildroot-linux-gnueabihf-g++ \
+  --arm32-sysroot  .../arm-buildroot-linux-gnueabihf/sysroot
+```
+
+Seventeen gates, about four and a half minutes, of which `sweep_elf.py` is four.
+
 ## Scripts
 
 Paths are **repo-relative**. Override the tool:
