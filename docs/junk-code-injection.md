@@ -228,6 +228,23 @@ The destination's low bit still decides the instruction set. `BX IP` reads it fr
 
 `IP` is r12, the intra-procedure scratch register, which AAPCS lets a veneer destroy. That is what makes the long form usable at all: it needs a register, and this is the one no caller expects to survive.
 
+### Code the index does not describe at all
+
+`.ARM.exidx` is where this engine finds functions, so a library whose index describes almost none of its code yields almost nothing. That is not a corner case. A C library built without exceptions has nothing to unwind, and the linker emits a single terminating entry near the end of `.text` and no others. **Six of the forty 32-bit ARM libraries in the pinned corpus are shaped that way**, and the worst of them reaches a fraction of a percent of its own code:
+
+| Library | `.text` | exidx entries | Reached by the index | Sized symbols |
+|---|---|---|---|---|
+| `libsqlitejdbc.so` Linux/armv7 | 842,528 B | 1 | 0.0% | 62 |
+| `libwebp-imageio.so` Linux/armv6 | 288,720 B | 1 | 0.1% | 985 |
+| `libwebp-imageio.so` Linux/arm | 314,192 B | 1 | 0.2% | 1,050 |
+| `libwebp-imageio.so` Linux/armv7 | 296,076 B | 1 | 0.6% | 981 |
+
+The reader already split a long `EXIDX_CANTUNWIND` span on `.dynsym`'s sized functions, because an entry covering a megabyte is the compiler saying "none of this unwinds" rather than "here is a function". The region *before* the first entry says the same thing more strongly -- nothing describes it at all -- and it is now split the same way, above the same four-kilobyte floor.
+
+Adding entries below the first one cannot make unwinding worse. A search for an address in that region found nothing before and finds a span that says it cannot be unwound now, and both answers refuse. What changes is that the engine can see the functions.
+
+Measured: the 32-bit ARM corpus goes from **28 verified, 0 failing, 5 refused** to **31 verified, 0 failing, 2 refused**, and the two that remain are a library whose `.text` is zero bytes and one with no `PT_NOTE` to convert. `selftest_arm32_run.py` builds the shape and runs it: an image whose index names only `_start`, with the speakers reachable through the symbol table alone, moves all seven bodies and prints the same six lines under qemu. Remove the split and it moves one of seven.
+
 ### The index is rebuilt, not patched
 
 Every moved body needs an entry at its new address, the table has to stay sorted, and the new bodies sit above everything the image mapped. Patching in place cannot do that, so the engine writes a whole new table: every original entry, with the moved ones set to `EXIDX_CANTUNWIND` because a trampoline establishes no frame, followed by one entry per moved body in address order. Every prel31 offset is recomputed against the new table's own position, and `PT_ARM_EXIDX` is re-pointed at it.

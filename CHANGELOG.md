@@ -14,6 +14,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Added (the ARM32 engine reads code the index never described)
+
+- **A region before the first `.ARM.exidx` entry is split on sized symbols, the same way a long `EXIDX_CANTUNWIND` span already was.** A C library built without exceptions has nothing to unwind, so the linker emits one terminating entry near the end of `.text` and no others. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped like that; `libwebp-imageio.so` for armv7 reaches 0.6% of its own `.text` while its symbol table sizes 981 functions.
+
+  Adding entries below the first one cannot make unwinding worse: a search for an address there found nothing before and finds a span that says it cannot be unwound now, and both answers refuse.
+
+  The 32-bit ARM corpus goes from **28 verified, 0 failing, 5 refused** to **31 verified, 0 failing, 2 refused**. What is left is one library whose `.text` is zero bytes and one with no `PT_NOTE` to convert.
+
+- **`selftest_arm32_run.py` builds that shape and runs it.** A position-independent image whose index names only `_start`, with six speakers reachable through the symbol table alone, padded past the split's four-kilobyte floor and each carrying its own message as a literal pool. It moves all seven bodies and prints the same six lines under qemu. The test also now requires the exact count rather than "more than zero" -- removing the split leaves one body of seven moved, which the old check passed.
+
 ### Added (the benchmark suite says which machine every row is)
 
 - **An `Arch` column on every CSV, and plotters that refuse to pool two machines into one box.** The suite read x86-64 and aarch64 and recorded neither; it now reads every machine an engine emits -- x86-64, aarch64, i386, 32-bit ARM, MIPS32 and MIPS64 -- and each row says which. `--arch` picks one, and a CSV holding more than one without it stops and lists them.

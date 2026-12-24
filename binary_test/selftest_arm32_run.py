@@ -55,7 +55,13 @@ def adr(at: int, target: int) -> int:
     return 0xA100 | (off // 4)
 
 
-def build(path: Path) -> int:
+def build(path: Path, lean_index: bool = False) -> int:
+    """Write the image. With lean_index, .ARM.exidx names only _start.
+
+    That is what a C library built without exceptions looks like: the linker emits one terminating entry near the end of .text and nothing else, so the index describes none of the code. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped that way, libwebp-imageio.so for armv7 reaching 0.6% of its own .text while its symbol table sizes 981 functions.
+
+    The engine finds those functions by splitting the undescribed region on sized symbols, which only happens above a four-kilobyte floor -- one entry covering less than that is a function, not a statement about a region. So each speaker is padded out here: six of them have to exceed the floor between them before the split is even attempted.
+    """
     ehdr_size, phdr_size, shdr_size, nphdr = 52, 32, 40, 3
     cursor = (ehdr_size + nphdr * phdr_size + 3) & ~3
 
@@ -64,17 +70,22 @@ def build(path: Path) -> int:
     cursor = (note_off + len(note) + 3) & ~3
 
     text_off = cursor
-    # Every speaker is sixteen bytes however long its message is, so one pass settles the layout and the second only fills in addresses that were already reserved.
-    body_size = 16
+    # Every speaker is the same size however long its message is, so one pass settles the layout and the second only fills in addresses that were already reserved. In lean_index mode they are padded past the split's four-kilobyte floor; the padding is nops, which decode, because a body that does not decode end to end is refused for that reason instead.
+    body_size = 1024 if lean_index else 16
     starts = [text_off + i * body_size for i in range(len(MESSAGES))]
     start_at = text_off + len(MESSAGES) * body_size
     start_size = len(MESSAGES) * 4 + 6
-    msg_base = (start_at + start_size + 3) & ~3
 
-    msg_at, off = [], msg_base
-    for m in MESSAGES:
-        msg_at.append(off)
-        off += (len(m) + 3) & ~3
+    # Where each message goes. A Thumb ADR reaches 1020 bytes, so with a padded body the message cannot sit in a pool past the end of every speaker; it goes inside the speaker that names it, right after the sixteen bytes of code, which is also the literal-pool shape a real compiler emits.
+    if lean_index:
+        msg_at = [a + 16 for a in starts]
+        msg_base = None
+    else:
+        msg_base = (start_at + start_size + 3) & ~3
+        msg_at, off = [], msg_base
+        for m in MESSAGES:
+            msg_at.append(off)
+            off += (len(m) + 3) & ~3
     msgs = b"".join(m.encode().ljust((len(m) + 3) & ~3, b"\0") for m in MESSAGES)
 
     text = bytearray()
@@ -88,20 +99,28 @@ def build(path: Path) -> int:
                    0xDF00,                      # svc  #0
                    0xBD00,                      # pop  {pc}
                    0xBF00)                      # nop, to a word boundary
+        if lean_index:
+            blob = m.encode().ljust((len(m) + 3) & ~3, b"\0")
+            text += blob
+            text += hw(*([0xBF00] * ((body_size - 16 - len(blob)) // 2)))
     for i, a in enumerate(starts):
         text += thumb_bl(start_at + i * 4, a)
     text += hw(0x2000, 0x2701, 0xDF00)          # movs r0,#0 / movs r7,#1 / svc #0
-    # An ADR reads words, so the messages start on one; the gap is whatever rounding the exit sequence left.
-    text += b"\0" * (msg_base - (text_off + len(text)))
-    text += msgs
-    if text_off + len(text) != msg_base + len(msgs):
-        raise SystemExit("the generated image did not land where it was laid out")
+    if not lean_index:
+        # An ADR reads words, so the messages start on one; the gap is whatever rounding the exit sequence left.
+        text += b"\0" * (msg_base - (text_off + len(text)))
+        text += msgs
+        if text_off + len(text) != msg_base + len(msgs):
+            raise SystemExit("the generated image did not land where it was laid out")
     cursor = text_off + len(text)
 
     # Only the speakers get an index entry, so only the speakers are what the engine sees as functions. _start is not one, and must not move: nothing would be left to enter the program at.
+    #
+    # With lean_index the index names _start alone, and the speakers are reachable only through the symbol table. _start still must not move, and it does not: it has no sized symbol either.
     exidx_off = cursor
     entries = bytearray()
-    for i, a in enumerate(starts):
+    described = [start_at] if lean_index else list(starts)
+    for i, a in enumerate(described):
         here = exidx_off + i * 8
         entries += struct.pack("<II", (a - here) & 0x7FFFFFFF, EXIDX_CANTUNWIND)
     cursor = exidx_off + len(entries)
@@ -172,7 +191,8 @@ def build(path: Path) -> int:
     put(shoff, sections)
     path.write_bytes(bytes(out))
     path.chmod(0o755)
-    return len(starts)
+    # In lean_index mode the index names _start, so the engine can move that too: seven describable bodies, not six. It still enters at the original address, where a trampoline now is.
+    return len(starts) + (1 if lean_index else 0)
 
 
 def main() -> int:
@@ -188,41 +208,49 @@ def main() -> int:
         print("qemu-arm is not installed - the test did not run")
         return 2
 
-    with tempfile.TemporaryDirectory() as tmp:
-        exe = Path(tmp) / "arm32"
-        count = build(exe)
-        want = "".join(MESSAGES)
+    want = "".join(MESSAGES)
+    results = []
+    for lean, label in ((False, "an index that names every function"),
+                        (True, "an index that names none of them")):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "arm32"
+            count = build(exe, lean_index=lean)
 
-        before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
-        if before.returncode != 0 or before.stdout != want:
-            print(f"the program does not work before obfuscation: "
-                  f"rc={before.returncode} out={before.stdout!r}")
-            return 1
+            before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
+            if before.returncode != 0 or before.stdout != want:
+                print(f"with {label}, the program does not work before obfuscation: "
+                      f"rc={before.returncode} out={before.stdout!r}")
+                return 1
 
-        got = subprocess.run([str(tool)], input=f"2\n{exe}\n",
-                             capture_output=True, text=True)
-        out = exe.parent / f"{exe.name}_junk"
-        if not out.is_file():
-            print(f"the tool wrote no output:\n{got.stdout}\n{got.stderr}")
-            return 1
-        m = re.search(r"Relocated (\d+) of", got.stdout)
-        moved = int(m.group(1)) if m else 0
-        if moved == 0:
-            print(f"no body was moved, so nothing was tested:\n{got.stdout}")
-            return 1
-        out.chmod(0o755)
+            got = subprocess.run([str(tool)], input=f"2\n{exe}\n",
+                                 capture_output=True, text=True)
+            out = exe.parent / f"{exe.name}_junk"
+            if not out.is_file():
+                print(f"with {label}, the tool wrote no output:\n"
+                      f"{got.stdout}\n{got.stderr}")
+                return 1
+            m = re.search(r"Relocated (\d+) of", got.stdout)
+            moved = int(m.group(1)) if m else 0
+            # Every body in this image is movable by construction, so the count is exact and not a floor. "More than zero" is what this used to ask, and it passes with one body moved out of seven -- which is what removing the split that finds functions in an undescribed region looks like.
+            if moved != count:
+                print(f"with {label}, {moved} of {count} body/bodies moved; "
+                      f"every one of them should have:\n{got.stdout}")
+                return 1
+            out.chmod(0o755)
 
-        after = subprocess.run([qemu, str(out)], capture_output=True, text=True)
-        if after.returncode != before.returncode or after.stdout != before.stdout:
-            print(f"the obfuscated program behaves differently\n"
-                  f"  before: rc={before.returncode} {before.stdout!r}\n"
-                  f"  after:  rc={after.returncode} {after.stdout!r}\n"
-                  f"  {moved} of {count} body/bodies were relocated")
-            return 1
+            after = subprocess.run([qemu, str(out)], capture_output=True, text=True)
+            if after.returncode != before.returncode or after.stdout != before.stdout:
+                print(f"with {label}, the obfuscated program behaves differently\n"
+                      f"  before: rc={before.returncode} {before.stdout!r}\n"
+                      f"  after:  rc={after.returncode} {after.stdout!r}\n"
+                      f"  {moved} of {count} body/bodies were relocated")
+                return 1
+            results.append((label, moved, count, after.returncode))
 
-        print(f"32-bit ARM ET_DYN image: {moved} of {count} body/bodies relocated, "
-              f"output identical before and after, exit code {after.returncode}")
-        return 0
+    for label, moved, count, rc in results:
+        print(f"32-bit ARM ET_DYN image with {label}: {moved} of {count} "
+              f"body/bodies relocated, output identical before and after, exit code {rc}")
+    return 0
 
 
 if __name__ == "__main__":

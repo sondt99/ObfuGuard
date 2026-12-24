@@ -783,6 +783,7 @@ The first answer was twelve bytes everywhere, and that cost bodies of 8 to 11 by
 | eight-byte absolute, before today | 213 | 27 verified, 6 refused -- every output broken under a load bias |
 | twelve-byte computed | 199 | 25 verified, 8 refused |
 | four bytes where it reaches | **256** | **28 verified, 0 failing, 5 refused** |
+| plus splitting code the index never described | 256 | **31 verified, 0 failing, 2 refused** |
 
 ### Why the record matters
 

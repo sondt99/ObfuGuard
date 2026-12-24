@@ -92,10 +92,12 @@ bool ArmExidxIndex::parse(const std::string& path) {
     }
     sections_ = std::move(sections);
 
-    // The last entry's extent runs to the end of the code it describes, and the only honest bound on that is the end of the executable bytes.
+    // The last entry's extent runs to the end of the code it describes, and the only honest bound on that is the end of the executable bytes. The first byte is wanted for the same reason at the other end: what lies before the first entry is code no entry describes.
     for (const Section& s : sections_) {
-        if ((s.flags & SHF_ALLOC) && (s.flags & SHF_EXECINSTR) && s.type != SHT_NOBITS)
+        if ((s.flags & SHF_ALLOC) && (s.flags & SHF_EXECINSTR) && s.type != SHT_NOBITS) {
             code_end_ = std::max(code_end_, s.addr + s.size);
+            code_start_ = code_start_ ? std::min(code_start_, s.addr) : s.addr;
+        }
     }
 
     const Section* exidx = nullptr;
@@ -234,19 +236,16 @@ void ArmExidxIndex::split_cant_unwind_spans() {
     if (sized_.empty()) return;
 
     std::vector<ExidxEntry> added;
-    for (std::size_t i = 0; i < entries_.size(); ++i) {
-        const ExidxEntry& e = entries_[i];
-        if (e.word1 != kExidxCantUnwind) continue;
-        const uint64_t end = (i + 1 < entries_.size()) ? entries_[i + 1].start : code_end_;
-        if (end <= e.start || end - e.start <= kSpanIsNotOneFunction) continue;
 
-        auto it = std::lower_bound(sized_.begin(), sized_.end(), e.start,
+    auto split = [&](uint64_t start, uint64_t end, bool start_has_an_entry, ExidxClass cls) {
+        if (end <= start || end - start <= kSpanIsNotOneFunction) return;
+        auto it = std::lower_bound(sized_.begin(), sized_.end(), start,
                                    [](const std::pair<uint64_t, uint64_t>& a, uint64_t v) {
                                        return a.first < v;
                                    });
         for (; it != sized_.end() && it->first < end; ++it) {
-            // The span's own start already has an entry; only what lies strictly inside it is new. A symbol whose extent runs past the span is describing something this split does not understand, and is left alone.
-            if (it->first <= e.start) continue;
+            // Where the span's own start already has an entry, only what lies strictly inside it is new. A symbol whose extent runs past the span is describing something this split does not understand, and is left alone.
+            if (start_has_an_entry && it->first <= start) continue;
             if (it->second > end - it->first) continue;
             ExidxEntry n;
             n.start = it->first;
@@ -255,10 +254,23 @@ void ArmExidxIndex::split_cant_unwind_spans() {
             n.word1 = kExidxCantUnwind;
             n.entry_vaddr = 0;
             n.extab_vaddr = 0;
-            n.cls = e.cls;
+            n.cls = cls;
             n.from_symbol = true;
             added.push_back(n);
         }
+    };
+
+    // Code before the first entry is described by nothing at all, which is a stronger statement than EXIDX_CANTUNWIND and is read the same way: there is no frame to unwind here. Six of the forty 32-bit ARM libraries in the corpus are shaped like this -- one entry near the end of .text and nothing else, which is what a C library built without exceptions looks like when the linker emits a single terminating entry. libwebp-imageio.so for armv7 reaches 0.6% of its own .text that way, while its symbol table sizes 981 functions.
+    //
+    // Adding entries below the first one cannot make unwinding worse. A search for an address in that region found nothing before and finds a span that says it cannot be unwound now, and both answers refuse.
+    if (!entries_.empty())
+        split(code_start_, entries_.front().start, false, entries_.front().cls);
+
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const ExidxEntry& e = entries_[i];
+        if (e.word1 != kExidxCantUnwind) continue;
+        const uint64_t end = (i + 1 < entries_.size()) ? entries_[i + 1].start : code_end_;
+        split(e.start, end, true, e.cls);
     }
     if (added.empty()) return;
     entries_.insert(entries_.end(), added.begin(), added.end());

@@ -101,6 +101,7 @@ private:
     uint16_t machine_ = 0;
     uint64_t entry_ = 0;
     uint64_t table_vaddr_ = 0, table_size_ = 0;
+    uint64_t code_start_ = 0;        // first executable byte, bounds the region before the first entry
     uint64_t code_end_ = 0;          // bounds the last entry's extent
     std::vector<uint8_t> data_;
     std::vector<Section> sections_;
