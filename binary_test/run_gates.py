@@ -58,6 +58,7 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
                            "--inputs"] + args.seed_inputs,
         # No tool: these read the repository, or build what they need themselves.
         "selftest_build_parity.py": [str(ROOT)],
+        "selftest_workflow_yaml.py": [],
         "selftest_verify_pe.py": [],
         "selftest_terminal_games.py": ["--build"],
     }

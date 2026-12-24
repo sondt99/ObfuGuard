@@ -175,7 +175,6 @@ jobs:
           python3 -m pip install --quiet capstone pyelftools
           python3 binary_test/selftest_arm64_sdata8.py --tool ./build/ObfuGuard
         shell: bash
-        shell: bash
 
       - name: Many shapes of aarch64 program must survive both engines
         # The flattener emits instructions rather than only moving them, and a mis-encoded immediate decodes as a different address instead of failing to decode. One program at four optimisation levels does not reach enough shapes to find that; sixty generated ones do.
@@ -194,6 +193,11 @@ jobs:
           set -uo pipefail
           # The engine preserves the bytes up to the last CFI rule and reorders the rest. It used to copy that prefix verbatim, which is right only if nothing in it names an address -- and a direct call does. Whether a call lands in the prefix depends on where the compiler stops emitting CFI: gcc adds a rule in the epilogue and pushes the last rule to the end of the function, clang usually stops after the prologue and leaves the call as the last thing preserved. No gcc here produces the clang shape, so this one is written in assembler, and it is run rather than read: with the prefix copied as it was, it segfaults before writing a byte.
           python3 binary_test/selftest_cff_prologue_call.py ./build/ObfuGuard
+        shell: bash
+
+      - name: Every workflow must parse the way GitHub parses it
+        # A duplicate key is the one YAML mistake PyYAML keeps quiet about and GitHub refuses outright: the run fails in zero seconds, no step executes, the log says only that there is a workflow file issue, and the owner gets an email about it. Two runs went that way from one stray shell: bash left behind when a step was inserted ahead of another, while a yaml.safe_load check on the same file reported it valid. Seconds, and nothing to build.
+        run: python3 binary_test/selftest_workflow_yaml.py
         shell: bash
 
       - name: Both build systems must list the same sources
