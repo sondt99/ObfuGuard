@@ -237,7 +237,8 @@ void ArmExidxIndex::split_cant_unwind_spans() {
 
     std::vector<ExidxEntry> added;
 
-    auto split = [&](uint64_t start, uint64_t end, bool start_has_an_entry, ExidxClass cls) {
+    // A synthesized entry says EXIDX_CANTUNWIND, so its class is CantUnwind and not whatever the neighbour it was derived from happens to be. Inheriting that class matters: the junk engine refuses a body whose entry carries a personality routine, so an entry that inherited HasPersonality from the first real entry would be skipped for a reason that was never true of it.
+    auto split = [&](uint64_t start, uint64_t end, bool start_has_an_entry) {
         if (end <= start || end - start <= kSpanIsNotOneFunction) return;
         auto it = std::lower_bound(sized_.begin(), sized_.end(), start,
                                    [](const std::pair<uint64_t, uint64_t>& a, uint64_t v) {
@@ -254,7 +255,7 @@ void ArmExidxIndex::split_cant_unwind_spans() {
             n.word1 = kExidxCantUnwind;
             n.entry_vaddr = 0;
             n.extab_vaddr = 0;
-            n.cls = cls;
+            n.cls = ExidxClass::CantUnwind;
             n.from_symbol = true;
             added.push_back(n);
         }
@@ -264,13 +265,13 @@ void ArmExidxIndex::split_cant_unwind_spans() {
     //
     // Adding entries below the first one cannot make unwinding worse. A search for an address in that region found nothing before and finds a span that says it cannot be unwound now, and both answers refuse.
     if (!entries_.empty())
-        split(code_start_, entries_.front().start, false, entries_.front().cls);
+        split(code_start_, entries_.front().start, false);
 
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         const ExidxEntry& e = entries_[i];
         if (e.word1 != kExidxCantUnwind) continue;
         const uint64_t end = (i + 1 < entries_.size()) ? entries_[i + 1].start : code_end_;
-        split(e.start, end, true, e.cls);
+        split(e.start, end, true);
     }
     if (added.empty()) return;
     entries_.insert(entries_.end(), added.begin(), added.end());

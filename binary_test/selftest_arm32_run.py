@@ -55,7 +55,7 @@ def adr(at: int, target: int) -> int:
     return 0xA100 | (off // 4)
 
 
-def build(path: Path, lean_index: bool = False) -> int:
+def build(path: Path, lean_index: bool = False, personality: bool = False) -> int:
     """Write the image. With lean_index, .ARM.exidx names only _start.
 
     That is what a C library built without exceptions looks like: the linker emits one terminating entry near the end of .text and nothing else, so the index describes none of the code. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped that way, libwebp-imageio.so for armv7 reaching 0.6% of its own .text while its symbol table sizes 981 functions.
@@ -120,10 +120,16 @@ def build(path: Path, lean_index: bool = False) -> int:
     exidx_off = cursor
     entries = bytearray()
     described = [start_at] if lean_index else list(starts)
+    extab_off = exidx_off + len(described) * 8 if personality else None
     for i, a in enumerate(described):
         here = exidx_off + i * 8
-        entries += struct.pack("<II", (a - here) & 0x7FFFFFFF, EXIDX_CANTUNWIND)
+        # With personality, the one real entry points at an .ARM.extab word whose top bit is clear, which is how an image names an unwind routine of its own. The engine refuses a body described that way, because the pointer travels with the entry and not with the body. What it must not do is let that refusal spread to the entries it synthesizes for the region before this one, which say EXIDX_CANTUNWIND and name nothing.
+        word1 = (((extab_off - (here + 4)) & 0x7FFFFFFF) if personality
+                 else EXIDX_CANTUNWIND)
+        entries += struct.pack("<II", (a - here) & 0x7FFFFFFF, word1)
     cursor = exidx_off + len(entries)
+    extab = struct.pack("<I", 0) if personality else b""
+    cursor += len(extab)
 
     dynstr, str_off = bytearray(b"\0"), []
     for i in range(len(MESSAGES)):
@@ -141,6 +147,8 @@ def build(path: Path, lean_index: bool = False) -> int:
     cursor = dynsym_off + len(syms)
 
     names = ["", ".text", ".ARM.exidx", ".note.arm", ".dynsym", ".dynstr", ".shstrtab"]
+    if personality:
+        names.insert(3, ".ARM.extab")
     shstr, name_off = bytearray(), {}
     for n in names:
         name_off[n] = len(shstr)
@@ -157,6 +165,8 @@ def build(path: Path, lean_index: bool = False) -> int:
         shdr("", 0, 0, 0, 0, 0),
         shdr(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_off, len(text), 4),
         shdr(".ARM.exidx", SHT_PROGBITS, SHF_ALLOC, exidx_off, len(entries), 4, 8),
+        *((shdr(".ARM.extab", SHT_PROGBITS, SHF_ALLOC, extab_off, len(extab), 4),)
+          if personality else ()),
         shdr(".note.arm", SHT_NOTE, SHF_ALLOC, note_off, len(note), 4),
         shdr(".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsym_off, len(syms), 4, 16, link=5, info=1),
         shdr(".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr_off, len(dynstr), 1),
@@ -185,13 +195,17 @@ def build(path: Path, lean_index: bool = False) -> int:
     put(note_off, note)
     put(text_off, bytes(text))
     put(exidx_off, bytes(entries))
+    if personality:
+        put(extab_off, extab)
     put(dynstr_off, bytes(dynstr))
     put(dynsym_off, bytes(syms))
     put(shstr_off, bytes(shstr))
     put(shoff, sections)
     path.write_bytes(bytes(out))
     path.chmod(0o755)
-    # In lean_index mode the index names _start, so the engine can move that too: seven describable bodies, not six. It still enters at the original address, where a trampoline now is.
+    # In lean_index mode the index names _start, so the engine can move that too: seven describable bodies, not six. It still enters at the original address, where a trampoline now is. With personality that one entry is refused, which leaves the six speakers the split found.
+    if personality:
+        return len(starts)
     return len(starts) + (1 if lean_index else 0)
 
 
@@ -210,11 +224,13 @@ def main() -> int:
 
     want = "".join(MESSAGES)
     results = []
-    for lean, label in ((False, "an index that names every function"),
-                        (True, "an index that names none of them")):
+    shapes = ((False, False, "an index that names every function"),
+              (True, False, "an index that names none of them"),
+              (True, True, "an index that names none of them and unwinds through a routine of its own"))
+    for lean, personality, label in shapes:
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "arm32"
-            count = build(exe, lean_index=lean)
+            count = build(exe, lean_index=lean, personality=personality)
 
             before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
             if before.returncode != 0 or before.stdout != want:

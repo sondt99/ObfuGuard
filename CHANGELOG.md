@@ -22,6 +22,8 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The 32-bit ARM corpus goes from **28 verified, 0 failing, 5 refused** to **31 verified, 0 failing, 2 refused**. What is left is one library whose `.text` is zero bytes and one with no `PT_NOTE` to convert.
 
+- **A synthesized entry carries its own class, not the neighbour's.** It says `EXIDX_CANTUNWIND`, so it is `CantUnwind`. Inheriting the class of the entry it was derived from mattered in one case: the junk engine refuses a body whose entry names a personality routine, because that pointer travels with the entry and not with the body, and an entry that inherited `HasPersonality` was skipped for a reason that was never true of it. No library in the corpus is shaped that way, so nothing measured changes; `selftest_arm32_run.py` builds the shape, and without the fix every one of the six bodies is refused.
+
 - **`selftest_arm32_run.py` builds that shape and runs it.** A position-independent image whose index names only `_start`, with six speakers reachable through the symbol table alone, padded past the split's four-kilobyte floor and each carrying its own message as a literal pool. It moves all seven bodies and prints the same six lines under qemu. The test also now requires the exact count rather than "more than zero" -- removing the split leaves one body of seven moved, which the old check passed.
 
 ### Added (the benchmark suite says which machine every row is)
