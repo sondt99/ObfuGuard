@@ -6,6 +6,14 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Fixed (two libraries could share one row's name)
+
+- **A library is identified by its path in the corpus, not by its filename.** The sweep called each library `so.name.replace("__", "/")`, which reads back the path only because the extractor flattens an archive member's path into the name. Twenty-eight of the 141 files in the pinned corpus share a filename with another -- `libc++_shared.so` ships in three of the AARs, at four ABIs each -- so 141 libraries were reported as 125, and the verdict kept for each collapsed name was whichever row was written last.
+
+  Point `--offline` at a tree that was unpacked normally rather than flattened and it is worse: every build of a library collapses to one name. The new corpus directory held `libwebp-imageio.so` seven times, one per machine, under a single label. A per-ABI gap can hide inside that, which is exactly what the Android coverage report added above is supposed to find.
+
+  The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
+
 ### Added (the benchmark suite says which machine every row is)
 
 - **An `Arch` column on every CSV, and plotters that refuse to pool two machines into one box.** The suite read x86-64 and aarch64 and recorded neither; it now reads every machine an engine emits -- x86-64, aarch64, i386, 32-bit ARM, MIPS32 and MIPS64 -- and each row says which. `--arch` picks one, and a CSV holding more than one without it stops and lists them.

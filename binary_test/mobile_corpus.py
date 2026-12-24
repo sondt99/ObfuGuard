@@ -193,6 +193,17 @@ def download(group: str, artifact: str, version: str, packaging: str,
     return archive
 
 
+def origin_of(so: pathlib.Path, root: pathlib.Path) -> str:
+    """What to call one library, uniquely, in the report and the CSV.
+
+    It used to be the file's own name with "__" read back as "/", which works only because extract_shared_objects flattens an archive member's path into the name. Point --offline at a directory that holds the archive's real tree instead and every build of a library collapses to one string: seven libwebp-imageio.so, one per machine, reported as one library whose verdict is whichever row was written last. A per-ABI gap can hide inside that.
+
+    The path relative to the corpus root is unique by construction, and it names the artifact the library came from, which the old string did not.
+    """
+    rel = so.relative_to(root)
+    return "/".join(part.replace("__", "/") for part in rel.parts)
+
+
 def extract_shared_objects(archive: pathlib.Path, into: pathlib.Path) -> list[pathlib.Path]:
     """Pull out the .so members, flattening names rather than trusting them."""
     into.mkdir(parents=True, exist_ok=True)
@@ -310,7 +321,7 @@ def main() -> int:
     if args.offline:
         for so in sorted(root.rglob("*.so")):
             if not so.name.endswith(("_cff.so", "_junk.so")):
-                libraries.append((so.name.replace("__", "/"), so))
+                libraries.append((origin_of(so, root), so))
         if not libraries:
             print(f"No .so under {root}.", file=sys.stderr)
             return 2
@@ -320,7 +331,7 @@ def main() -> int:
             home = root / f"{artifact}-{version}"
             archive = download(group, artifact, version, packaging, digest, home)
             for so in extract_shared_objects(archive, home / "extracted"):
-                libraries.append((so.name.replace("__", "/"), so))
+                libraries.append((origin_of(so, root), so))
         print()
 
     rows = []

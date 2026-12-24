@@ -554,6 +554,39 @@ So the case was built. One spare symbol in `libwebp-imageio.so`'s symbol table w
 
 The relaxation is strictly narrower than what it replaced and loses nothing: it shrinks the compared span only when the symbol's own size says it owns fewer bytes, or when another symbol or FDE starts inside the eight. What it gives up is bytes that were never the symbol's to begin with.
 
+## From the smallest library in the corpus to the largest
+
+"Does it handle binaries of every size" is a question with an answer, so here it is measured rather than asserted. The five smallest and two largest libraries of every machine in the pinned corpus, run through the junk engine:
+
+| Machine | Smallest it obfuscates | Largest | Bodies moved at each end |
+|---|---|---|---|
+| 32-bit ARM | **5,448 B** | 59.1 MB | 1 → 539 |
+| i386 | 6,420 B | 83.3 MB | 14 → 94,327 |
+| x86-64 | 7,872 B | 80.3 MB | 6 → 100,751 |
+| aarch64 | 8,080 B | 76.1 MB | 11 → 35,406 |
+| MIPS32 | 130.6 KB | 130.6 KB | 152 (one library) |
+| MIPS64 | 150.3 KB | 150.3 KB | 118 (one library) |
+
+Size is not the limit at either end. A 5.4 KB library with one movable function is obfuscated, and so is an 83 MB one with ninety-four thousand. The ARM figure is new: before the four-byte trampoline the smallest 32-bit ARM library the engine took was 38.7 KB.
+
+Below that floor there is nothing to refuse. The two smallest files in the corpus are 1,112 and 704 bytes, both named `libshadowhook_nothing.so`, and both have a `.text` of **zero bytes**. One is turned away for having no `PT_GNU_EH_FRAME` and the other for having no `.ARM.exidx`, which is the correct answer in each case: a file with no code in it records no function boundaries because it has no functions.
+
+What does stop the tool is the machine, not the size. Six of them have no engine of any kind, and every library built for one is refused at every size from 51 KB to 21.7 MB:
+
+| Machine | In the corpus | Why |
+|---|---|---|
+| ppc64le | 6 | no engine; the junk engine reads x86-64 and i386 |
+| riscv64 | 4 | no engine |
+| s390x | 3 | no engine, and big-endian besides |
+| ppc64 | 1 | no engine, and big-endian |
+| ppc (32-bit) | 1 | no engine, and big-endian |
+| sparc32plus | 1 | no engine, and big-endian |
+| loongarch64 | 1 | no engine |
+
+None of these is an Android ABI, and none is a target the project claims. They are in the corpus because the artifacts that ship Android libraries ship desktop and server ones in the same jar, and refusing them with a reason is the point.
+
+A size in the working range is also no guarantee on its own. Three of the non-Linux `libsnappyjava` builds -- FreeBSD x86, FreeBSD x86-64, SunOS x86 and SunOS x86-64, between 40 and 48 KB -- are refused for structure rather than machine: two have no `PT_GNU_EH_FRAME`, so there is no unwind table to rebuild, and two have no `PT_NOTE`, so there is no spare program header to map new code through.
+
 ## What the corpus covers, and what it does not
 
 The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **154 obfuscated and structurally verified, 128 refused with a reason, 0 verification failures**.
