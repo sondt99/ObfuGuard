@@ -14,6 +14,12 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Fixed (the corpus sweep judged flattened 32-bit ARM with the junk engine's verifier)
+
+- `mobile_corpus.py` chose a verifier by machine alone, so an armeabi-v7a library flattened by the new ARM32 engine was checked by `verify_arm32.py`, which holds a body's branches to being the same branches afterwards. That is right for a body that moved whole and wrong for one the flattener took apart.
+
+- Measured: it reported `libzstd-jni-1.6.0-3.so` armeabi-v7a as broken, and the library then counted as one **no engine could take** -- the same sweep's junk output passes. Two libraries moved from the obfuscated column to the refused one for no reason in the engines at all.
+
 ### Changed (handler pointers eight bytes wide, which is what the Android NDK writes)
 
 - **42,485 bodies across 8 arm64-v8a libraries where it moved 33,429**, 61.5 per cent of what they describe to 78.2, all 8 still passing `verify_elf.py`.

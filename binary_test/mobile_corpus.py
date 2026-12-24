@@ -362,6 +362,7 @@ def main() -> int:
         return 2
     here = pathlib.Path(__file__).resolve().parent
     verifiers = {"elf": here / "verify_elf.py", "arm32": here / "verify_arm32.py",
+                 "arm32_cff": here / "verify_arm32_cff.py",
                  "mips": here / "verify_mips.py"}
     for name, path in verifiers.items():
         if not path.is_file():
@@ -427,7 +428,11 @@ def main() -> int:
                     # 32-bit ARM is verified against .ARM.exidx and everything else against .eh_frame, because those are the indexes the two have. Handing an armeabi-v7a library to verify_elf.py would find no unwind information and report success.
                     #
                     # MIPS does use .eh_frame, but every instruction verify_elf.py decodes is an x86 one, so it would read a MIPS body as undecodable rather than as wrong.
-                    which = ("arm32" if header["bits"] == 32 and header["machine"] == "arm"
+                    #
+                    # The two ARM32 engines need different verifiers and used not to get them. verify_arm32.py holds a body's branches to being the same branches afterwards, which is right for a body that moved whole and wrong for one the flattener took apart: it reported libzstd-jni's flattened armeabi-v7a as broken, and because the junk engine was judged by the same run the library came out as one no engine could take. It was a verifier reading the wrong kind of output.
+                    arm32 = header["bits"] == 32 and header["machine"] == "arm"
+                    which = ("arm32_cff" if arm32 and kind == "cff"
+                             else "arm32" if arm32
                              else "mips" if header["bits"] == 32 and header["machine"] == "mips"
                              else "elf")
                     ok, tail = verify(args.verifier_python, verifiers[which], lib,
