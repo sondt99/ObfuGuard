@@ -215,24 +215,28 @@ This was not the first design. The engine originally checked that the new addres
 
 ### The trampolines
 
-Eight bytes, four-byte aligned, in the body's own instruction set:
+Two forms, four-byte aligned, in the body's own instruction set. The engine tries the short one first and uses the long one only where it does not reach.
 
-| Mode | Bytes | Meaning |
+| Mode | Short, 4 bytes | Long, 12 bytes |
 |---|---|---|
-| Thumb | `DF F8 00 F0` + address | `LDR.W PC, [PC, #0]` |
-| ARM | `04 F0 1F E5` + address | `LDR PC, [PC, #-4]` |
+| Thumb | `B.W` to the body, ±16 MB | `LDR.W IP, [PC, #4]` · `ADD IP, PC` · `BX IP` + distance |
+| ARM | `B` to the body, ±32 MB | `LDR IP, [PC, #0]` · `ADD PC, PC, IP` + distance |
 
-The stored address carries the interworking bit: low bit set for a Thumb destination, clear for ARM. Getting that bit wrong does not fault at the jump -- the processor switches instruction set and decodes the body as the other one.
+Both forms carry a distance, never an address. An address is wrong in any `ET_DYN` image, which every Android `.so` is: the loader adds a bias, and a word sitting in `.text` with no relocation covering it does not get it. That was a real shipped bug, and `docs/testing.md` has the measurement that found it.
+
+The destination's low bit still decides the instruction set. `BX IP` reads it from the register, so the long Thumb form folds it into the stored distance; the short forms are branches that stay in the set they are already in, which is the set the body is in, so there is nothing to get wrong. Getting it wrong does not fault at the jump -- the processor switches instruction set and decodes the body as the other one.
+
+`IP` is r12, the intra-procedure scratch register, which AAPCS lets a veneer destroy. That is what makes the long form usable at all: it needs a register, and this is the one no caller expects to survive.
 
 ### The index is rebuilt, not patched
 
-Every moved body needs an entry at its new address, the table has to stay sorted, and the new bodies sit above everything the image mapped. Patching in place cannot do that, so the engine writes a whole new table: every original entry, with the moved ones set to `EXIDX_CANTUNWIND` because eight bytes of trampoline establish no frame, followed by one entry per moved body in address order. Every prel31 offset is recomputed against the new table's own position, and `PT_ARM_EXIDX` is re-pointed at it.
+Every moved body needs an entry at its new address, the table has to stay sorted, and the new bodies sit above everything the image mapped. Patching in place cannot do that, so the engine writes a whole new table: every original entry, with the moved ones set to `EXIDX_CANTUNWIND` because a trampoline establishes no frame, followed by one entry per moved body in address order. Every prel31 offset is recomputed against the new table's own position, and `PT_ARM_EXIDX` is re-pointed at it.
 
 ### What it refuses
 
 A body is left alone if it has a personality routine in `.ARM.extab`, if its instruction set could not be established, if it names bytes outside itself through a PC-relative load, if it contains an indirect branch or a `TBB`/`TBH` label table, if a branch out of it would not re-encode and verify, if something branches into it below its first instruction, if it is not four-byte aligned, or if it is smaller than the trampoline that would replace it. Each refusal is counted and printed, on a failed run as well as a successful one -- a library where everything was refused for one reason is saying something about the compiler that built it, and that is exactly the run where the breakdown is worth reading.
 
-An interior entry is refused even though the eight bytes of the trampoline are the only ones overwritten, so a branch landing past them would still run the original instructions at their original addresses. The reason is the unwinding, not the control flow: the body's index entry becomes `EXIDX_CANTUNWIND`, and a frame executing those surviving bytes would be unwound by an entry that says it cannot be.
+An interior entry is refused even though the four or twelve bytes of the trampoline are the only ones overwritten, so a branch landing past them would still run the original instructions at their original addresses. The reason is the unwinding, not the control flow: the body's index entry becomes `EXIDX_CANTUNWIND`, and a frame executing those surviving bytes would be unwound by an entry that says it cannot be.
 
 ### What it manages on real libraries
 
@@ -252,7 +256,7 @@ All eleven refusals are the same fact about the format rather than eleven separa
 
 ### Verifying the result
 
-`binary_test/verify_arm32.py` is the ARM32 counterpart of `verify_elf.py`, restated against the index this format actually has. It checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before, that every moved body has an entry at its new address, the rebuilt table is sorted, every prel31 resolves where it should, `PT_ARM_EXIDX` covers the table exactly, each vacated entry is `EXIDX_CANTUNWIND`, each trampoline decodes to a load of the right destination with the right interworking bit, and no relocation points into a body that moved.
+`binary_test/verify_arm32.py` is the ARM32 counterpart of `verify_elf.py`, restated against the index this format actually has. It checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before, that every moved body has an entry at its new address, the rebuilt table is sorted, every prel31 resolves where it should, `PT_ARM_EXIDX` covers the table exactly, each vacated entry is `EXIDX_CANTUNWIND`, each trampoline decodes -- as a relative branch or as a load-and-add, whichever form the engine chose -- to the right destination with the right interworking bit, and no relocation points into a body that moved.
 
 ## i386
 

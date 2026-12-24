@@ -45,12 +45,15 @@ A run that finds no pair now **exits non-zero, says so, and leaves no file behin
 python benchlib.py --self-test
 ```
 
-A wrong discovery rule does not raise. It measures a smaller corpus, or none, and the CSV still looks like a result — which is how all three scripts came to recognise only `*.exe` and report success on an empty ELF run. The self-test writes magic headers into a temporary directory and asserts what comes back; it needs no binary, no build and no angr. CI runs it on every push, and it is verified by mutation: restoring the `.exe` filter, pinning the aarch64 immediate, or letting an empty corpus through each makes it fail.
+A wrong discovery rule does not raise. It measures a smaller corpus, or none, and the CSV still looks like a result — which is how all three scripts came to recognise only `*.exe` and report success on an empty ELF run. The self-test writes magic headers into a temporary directory and asserts what comes back; it needs no binary, no build and no angr. CI runs it on every push, and it is verified by mutation: restoring the `.exe` filter, pinning the aarch64 immediate, misnaming a machine in either of the two tables that name one, or letting an empty corpus through each makes it fail.
 
 ### Scope, honestly
 
+Every row carries `Format` and `Arch`, and the plotters refuse to draw one box over two machines. See `docs/benchmarking.md` for why that refusal is the point and not a nuisance.
+
 * **ELF x86-64** — measured end to end on this suite.
-* **ELF aarch64** — `benchmark.py` and `benchmark_time_pro.py` read it (capstone is selected from `project.arch`, and the function-entry scan matches the aarch64 frame-setup encoding rather than an x86 byte string). `benchmark_runtime.py` cannot time it on an x86-64 host, because the host cannot start it; it reports that per binary instead of counting it as a failed run.
+* **ELF aarch64, i386, 32-bit ARM, MIPS32 and MIPS64** — `benchmark.py` and `benchmark_time_pro.py` read all of them. capstone is selected from `project.arch`, and the function-entry scan matches each machine's own frame setup rather than an x86 byte string: a masked `stp x29, x30, [sp, #-N]!` on aarch64, `push {..., lr}` in both Thumb and ARM encodings on 32-bit ARM, `addiu`/`daddiu $sp, $sp, -N` on MIPS. `benchmark_runtime.py` cannot time any of them on an x86-64 host, because the host cannot start them; it reports that per binary instead of counting it as a failed run.
+* **Machines with no engine** — ppc64, ppc64le, riscv64, s390x, loongarch64 and sparc are all present in the pinned mobile corpus and none of them is obfuscated, so none of them produces a pair. They never reach this suite, and `--arch` does not offer them.
 * **PE** — the naming rules are exercised, the analysis path is unchanged from the version that produced the original results, but the corpus is built by MSVC and is not committed, so the numbers come from a Windows host.
 
 ## Evaluation criteria

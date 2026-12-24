@@ -79,7 +79,7 @@ def percent_diff(new, old):
     return 0.0 if old == 0 else (new - old) / old * 100.0
 
 def write_csv_header(path):
-    fieldnames = ["Original", "Variant", "Type", "Format"]
+    fieldnames = ["Original", "Variant", "Type", "Format", "Arch"]
     metrics = ["time_load", "time_cfg", "time_disasm", "time_total"]
     for m in metrics:
         fieldnames += [f"{m}_orig", f"{m}_variant", f"{m}_diff(%)"]
@@ -92,6 +92,7 @@ def append_comparison_row(out_path, pair, base_metrics, variant_metrics):
         "Variant": os.path.basename(pair.variant),
         "Type": pair.kind,
         "Format": pair.fmt,
+        "Arch": benchlib.sniff_arch(pair.original) or "unknown",
     }
     for key in ["time_load", "time_cfg", "time_disasm", "time_total"]:
         orig = base_metrics[key]

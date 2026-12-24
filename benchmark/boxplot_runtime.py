@@ -10,7 +10,8 @@ args = benchlib.add_plot_arguments(parser, "benchmark_runtime_only.csv").parse_a
 df = benchlib.load_results(args.csv)
 # One figure per container. The suite reads PE and ELF now, so "every row in the file" stopped being a single population.
 df, fmt_label = benchlib.restrict_to_format(df, args.format)
-print(f"{len(df)} row(s), format: {fmt_label}")
+df, arch_label = benchlib.restrict_to_arch(df, args.arch)
+print(f"{len(df)} row(s), format: {fmt_label}, machine: {arch_label}")
 
 # 2. Label techniques in English
 technique_labels = {

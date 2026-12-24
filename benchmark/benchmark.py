@@ -98,6 +98,7 @@ def analyze_binary_full(path):
 
     return {
         "path": path,
+        "arch": benchlib.arch_name(project),
         "file_size": os.path.getsize(path),
         "branches": branches,
         "instructions": total_insns,
@@ -123,8 +124,8 @@ def main():
         "file_size", "branches", "instructions", "branch_density",
         "cyclomatic_complexity", "functions", "blocks", "nodes", "edges"
     ]
-    # Format is recorded per row because the suite now reads two of them, and a mixed CSV whose rows do not say which is which cannot be split again.
-    fieldnames = ["Original", "Variant", "Type", "Format"]
+    # Format and Arch are recorded per row because the suite now reads two containers and six machines, and a mixed CSV whose rows do not say which is which cannot be split again. Arch matters more than Format: pooling aarch64 with x86-64 averages two instruction sets into one box and calls the result a property of the technique.
+    fieldnames = ["Original", "Variant", "Type", "Format", "Arch"]
     for m in metrics:
         fieldnames.extend([f"{m}_orig", f"{m}_variant", f"{m}_diff(%)"])
     # Find the corpus before touching the output file. The other order leaves an empty CSV on disk when the run refuses -- which is the exact artefact the refusal exists to prevent anyone from citing.
@@ -153,11 +154,17 @@ def main():
             print(f"[!] Error analyzing variant {pair.variant}: {e}")
             continue
 
+        if variant["arch"] != base["arch"]:
+            print(f"[!] {os.path.basename(pair.original)} is {base['arch']} but its "
+                  f"variant is {variant['arch']}: not a pair, skipped")
+            continue
+
         row = {
             "Original": os.path.basename(pair.original),
             "Variant": os.path.basename(pair.variant),
             "Type": pair.kind,
             "Format": pair.fmt,
+            "Arch": base["arch"],
         }
         for m in metrics:
             b = base[m]

@@ -24,9 +24,11 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 | Mode | What it does | Targets |
 |------|----------------|---------|
 | **Control Flow Flattening (CFF)** | Basic blocks → shuffled dispatcher state machine (flags preserved: the red zone on x86-64, `x16`/`x17` on aarch64) | PE x86-64 · ELF x86-64 · ELF aarch64 |
-| **Junk Code + Trampoline** | Relocate functions to new sections; trampoline + neutral junk at the original address | PE x86-64 · ELF x86-64 · ELF aarch64 · ELF ARM 32-bit |
+| **Junk Code + Trampoline** | Relocate functions to new sections; trampoline + neutral junk at the original address | PE x86-64 · ELF x86-64 · ELF i386 · ELF aarch64 · ELF ARM 32-bit · ELF MIPS 32- and 64-bit |
 
-There are five engines. The PE engines are x86-64 only; both ELF engines read x86-64 and aarch64; the fifth reads 32-bit ARM and injects junk, which is the only transform that format has. Flattening has no 32-bit engine on either machine.
+There are six engines. The PE engines are x86-64 only. The ELF flattening engine reads x86-64 and aarch64; the ELF junk engine reads x86-64 and i386; a fifth reads 32-bit ARM through `.ARM.exidx` and a sixth reads MIPS at both widths, and for those two machines junk injection is the only transform there is. Flattening has no 32-bit engine on any machine.
+
+Between them the engines cover every ABI Android has ever shipped: `arm64-v8a`, `armeabi-v7a`, `armeabi`, `x86`, `x86_64`, and the `mips` and `mips64` the NDK dropped in r17.
 
 Also included:
 

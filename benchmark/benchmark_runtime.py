@@ -258,7 +258,7 @@ def write_csv_headers(out_path, detailed_path):
     """Create headers for both CSV files"""
     # Main CSV (summary)
     fieldnames_main = [
-        "Original", "Variant", "Type", "Format",
+        "Original", "Variant", "Type", "Format", "Arch",
         "runtime_orig_mean", "runtime_variant_mean", "runtime_diff(%)",
         "orig_cv(%)", "variant_cv(%)"
     ]
@@ -298,6 +298,8 @@ def append_comparison_row(out_path, pair, orig_stats, variant_stats):
         "Variant": os.path.basename(pair.variant),
         "Type": pair.kind,
         "Format": pair.fmt,
+        # Read from the header, not from a loaded image: this collector runs binaries, it never loads one, and the machine still has to be on the row or the rows cannot be split again.
+        "Arch": benchlib.sniff_arch(pair.original) or "unknown",
         "runtime_orig_mean": round(orig_stats['mean'], 3),
         "runtime_variant_mean": round(variant_stats['mean'], 3),
         "runtime_diff(%)": round(percent_diff(variant_stats['mean'], orig_stats['mean']), 2),

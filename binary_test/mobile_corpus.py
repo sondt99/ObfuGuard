@@ -43,9 +43,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
 import hashlib
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
@@ -142,8 +144,20 @@ ARTIFACTS = (
 # A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Eighteen is a measured number, not a guess: it is what the first four pinned artifacts produced, six aarch64 libraries and three x86_64 ones through two engines each. Those four are still in the list, so the floor still holds now that the list is twenty-one and the engines take armeabi-v7a and i386 as well -- both of which only add to what clears it. It is deliberately a floor and not an expectation: which libraries succeed is not pinned, because a stated refusal is a correct answer and pinning it would turn every honest one into a failure.
 MIN_OBFUSCATED = 18
 
-EM = {0x03: "x86", 0x08: "mips", 0x28: "arm", 0x3E: "x86_64", 0xB7: "aarch64",
-      0xF3: "riscv64", 0x15: "ppc64", 0x16: "ppc64le"}
+# Every machine the pinned artifacts actually contain, not only the ones an engine reads. A sweep that summarises a refusal under "0x102" reports something nobody can act on, and loongarch64, 32-bit PowerPC and SPARC were all being named that way.
+#
+# Two of these were worse than unnamed, they were wrong. 0x16 is EM_S390, and the table called it ppc64le; the three s390x libraries in the corpus were reported as PowerPC. ppc64 and ppc64le share one e_machine, 0x15, and are told apart by EI_DATA, so four real ppc64le libraries were reported as ppc64 at the same time. Endianness is part of the name here for that reason and for no other.
+EM = {0x02: "sparc", 0x03: "x86", 0x08: "mips", 0x12: "sparc32plus",
+      0x14: "ppc", 0x15: "ppc64", 0x16: "s390x", 0x28: "arm", 0x2A: "superh",
+      0x3E: "x86_64", 0xB7: "aarch64", 0xF3: "riscv64", 0x102: "loongarch64"}
+
+
+def machine_name(machine: int, little_endian: bool) -> str:
+    """The machine's name, with the endianness folded in where it is part of the ABI."""
+    name = EM.get(machine, hex(machine))
+    if machine == 0x15 and little_endian:
+        return "ppc64le"
+    return name
 ET = {1: "REL", 2: "EXEC", 3: "DYN", 4: "CORE"}
 ENGINES = (("1", "cff", "_cff"), ("2", "junk", "_junk"))
 
@@ -157,7 +171,7 @@ def elf_header(path: pathlib.Path) -> dict | None:
     etype, machine = struct.unpack(end + "HH", head[16:20])
     return {"bits": 64 if head[4] == 2 else 32,
             "type": ET.get(etype, str(etype)),
-            "machine": EM.get(machine, hex(machine))}
+            "machine": machine_name(machine, head[5] == 1)}
 
 
 def download(group: str, artifact: str, version: str, packaging: str,
@@ -229,6 +243,35 @@ def last_meaningful_line(output: str) -> str:
         if stripped and not stripped.startswith("="):
             return stripped
     return ""
+
+
+# Every ABI Android has ever shipped, including the three it has dropped. A library built for one of these is what the project is for, so the sweep states its coverage of them separately rather than leaving it to be counted by hand.
+ANDROID_ABI = ("arm64-v8a", "armeabi-v7a", "armeabi", "x86", "x86_64", "mips", "mips64")
+ANDROID_PATH = re.compile(r"(?:^|[/_])jni[/_]+(" + "|".join(ANDROID_ABI) + r")[/_]+")
+
+
+def report_android_coverage(rows: list[dict[str, object]]) -> None:
+    """How many Android-ABI libraries came out obfuscated, and which did not.
+
+    The path has to be an actual jni/<abi>/ directory. Matching the bare ABI name anywhere counts native/Linux/x86/libwebp-imageio.so as an Android library, which it is not, and "x86" matches inside "x86_64" as well.
+
+    A library listed here as taken by no engine is not automatically a gap: two in the pinned corpus have a .text of zero bytes, and refusing a file with no code in it is the right answer. The point of printing them is that "the engine cannot" and "there is nothing there" are different claims, and only one of them is work to do.
+    """
+    engines = collections.defaultdict(set)
+    seen = set()
+    for r in rows:
+        if not ANDROID_PATH.search(r["library"]):
+            continue
+        seen.add(r["library"])
+        if r["verdict"] == "obfuscated" and r.get("verify") != "FAIL":
+            engines[r["library"]].add(r["engine"])
+    if not seen:
+        return
+    both = sum(1 for lib in engines if len(engines[lib]) > 1)
+    print(f"Android ABIs: {len(seen)} librar(ies), {len(engines)} obfuscated by at least "
+          f"one engine, {both} by both, {len(seen) - len(engines)} by none")
+    for lib in sorted(seen - set(engines)):
+        print(f"  no engine took {lib}")
 
 
 def main() -> int:
@@ -350,6 +393,8 @@ def main() -> int:
     print(f"\n{len(rows)} run(s) over {len(libraries)} librar(ies): "
           f"{obfuscated} obfuscated and structurally verified, "
           f"{sum(1 for r in rows if r['verdict'] == 'refused')} refused with a reason")
+
+    report_android_coverage(rows)
 
     if temporary and not args.keep:
         shutil.rmtree(root, ignore_errors=True)

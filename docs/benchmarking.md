@@ -21,11 +21,41 @@ Typical packages: `angr`, `capstone`, `psutil`, `matplotlib` (see `requirements.
 
 Defaults are relative to `benchmark/`: the collectors walk `../binary_test`, the plotters read their CSV from the current directory. Run them from inside `benchmark/` and nothing needs editing. Both are overridable — `--root` and `--out` on a collector, `--csv` and `--format` on a plotter.
 
-The suite reads **PE and ELF**, x86-64 and aarch64. Discovery is by the file's first four bytes rather than its extension, since a Linux executable usually has none: a PE `<name>.exe` pairs with `<name>.cff.exe` and `<name>.junk.exe`, an ELF `<name>` with `<name>_cff` and `<name>_junk`, and a library `libfoo.so` with `libfoo_cff.so` and `libfoo_junk.so`. The disassembler comes from `project.arch`, so aarch64 is decoded as aarch64 rather than as x86 bytes that happen to decode.
+The suite reads **PE and ELF** across every machine an engine emits: x86-64, aarch64, i386, 32-bit ARM, and MIPS at both widths. Discovery is by the file's first four bytes rather than its extension, since a Linux executable usually has none: a PE `<name>.exe` pairs with `<name>.cff.exe` and `<name>.junk.exe`, an ELF `<name>` with `<name>_cff` and `<name>_junk`, and a library `libfoo.so` with `libfoo_cff.so` and `libfoo_junk.so`. The disassembler comes from `project.arch`, so aarch64 is decoded as aarch64 rather than as x86 bytes that happen to decode.
+
+## Every row says which machine it is
+
+A result is per machine, and the CSVs carry an `Arch` column saying which. This is not bookkeeping. An aarch64 instruction is four bytes and an x86-64 one is between one and fifteen, so instruction counts, branch density and the fraction of functions angr recovers all differ by machine before any obfuscation happens. A boxplot drawn over pooled rows is a picture of that difference wearing a technique's label.
+
+The plotters therefore refuse to pool. Pass `--arch` to pick one; a CSV holding more than one machine and no `--arch` stops with the list:
+
+```
+$ python boxplot_tech.py --format elf
+This CSV holds aarch64, arm32, i386, mips32, mips64, x86-64 rows. Pass --arch to pick one.
+  Pooling them into one box would put two instruction sets in the
+  same distribution and label the result by technique.
+```
+
+Function recovery is per machine too. angr's CFG misses functions it never reaches, and finding the leftovers means recognising a frame setup -- which is a different pattern on every machine. `push rbp; mov rbp, rsp` on x86-64, `push ebp; mov ebp, esp` on i386, pre-indexed `stp x29, x30, [sp, #-N]!` on aarch64 matched by mask because the frame size varies, `push {..., lr}` on 32-bit ARM in both its Thumb and ARM encodings, and `addiu`/`daddiu $sp, $sp, -N` on MIPS. Running one machine's scan over another's bytes does not fail; it returns the rate at which four fixed bytes happen to appear in unrelated code, and that number lands in the same column as a real recovery rate.
+
+Eight pairs over the six machines, from the pinned mobile corpus, at one library each -- a demonstration that the split works, not a result, since one library is not a distribution:
+
+| Machine | Container | Engine | Instructions in the original | Branches |
+|---|---|---|---|---|
+| aarch64 | ELF | CFF | 11,181 | 2,010 |
+| aarch64 | ELF | junk | 11,181 | 2,010 |
+| arm32 | ELF | junk | 7,721 | 1,467 |
+| i386 | ELF | junk | 24,355 | 3,348 |
+| mips32 | ELF | junk | 16,424 | 2,744 |
+| mips64 | ELF | junk | 16,581 | 2,694 |
+| x86-64 | ELF | CFF | 19,618 | 2,954 |
+| x86-64 | ELF | junk | 19,618 | 2,954 |
+
+A machine with no engine -- ppc64, ppc64le, riscv64, s390x, loongarch64 and sparc all ship inside the artifacts the mobile corpus pins -- produces no variant, so no pair, so it never reaches a disassembler. `--arch` will not accept one either: the choices are the machines that have an engine.
 
 A run that finds no pair exits non-zero, says what it expected, and leaves no CSV behind. It used to write a header, find nothing, and print a green tick.
 
-One gap remains: `benchmark_runtime.py` starts each binary, so it cannot time an aarch64 image on an x86-64 host. It probes once and names the reason — one line per binary — rather than recording thirteen failed runs.
+One gap remains: `benchmark_runtime.py` starts each binary, so on an x86-64 host it can time only x86-64 and i386 images. aarch64, 32-bit ARM and MIPS are all read by the other two collectors and none of them can be run here. It probes once and names the reason — one line per binary — rather than recording a column of failed runs.
 
 ## Scripts
 

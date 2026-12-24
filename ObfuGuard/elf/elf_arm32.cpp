@@ -273,28 +273,32 @@ FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
 bool trampoline(uint64_t at, uint64_t to, Mode mode, std::vector<uint8_t>& out) {
     if (mode == Mode::Unknown) return false;
     if (at % 4 != 0) return false;
-    // The short form first: a branch that reaches needs no literal and no scratch register, and it keeps the instruction set, which is what makes it safe for Thumb and ARM alike.
-    const int64_t rel = static_cast<int64_t>(to) - (static_cast<int64_t>(at) + 8);
+    // The short form first: a branch that reaches needs no literal and no scratch register, and it keeps the instruction set it is already in, which is the set the body is in. It is also what nearly every body gets -- the appended region sits a few megabytes past the original code, and these branches span sixteen and thirty-two.
     if (mode == Mode::Thumb) {
+        // B.W reaches an even address and stays in Thumb, so the destination's interworking bit is not encoded, it is implied.
         const int64_t off = static_cast<int64_t>(to & ~uint64_t{1}) -
                             (static_cast<int64_t>(at) + 4);
         if (off >= -0x1000000 && off < 0x1000000 && (off % 2) == 0) {
-            // B.W, the same split immediate as BL with one bit of the second halfword clear.
+            // T4: the same split immediate as BL, with bit 12 of the second halfword set and bit 14 clear. J1 and J2 are stored inverted against the sign, so a short forward branch encodes as 1 and sign extension still works.
             const uint32_t u = static_cast<uint32_t>(off);
             const uint32_t s_bit = (u >> 24) & 1;
             const uint32_t i1 = (u >> 23) & 1, i2 = (u >> 22) & 1;
             const uint32_t j1 = (~i1 ^ s_bit) & 1, j2 = (~i2 ^ s_bit) & 1;
-            out.assign(4, 0);
+            out.assign(short_trampoline_size(), 0);
             put16(out, 0, static_cast<uint16_t>(0xF000u | (s_bit << 10) |
                                                 ((u >> 12) & 0x3FF)));
             put16(out, 2, static_cast<uint16_t>(0x9000u | (j1 << 13) | (j2 << 11) |
                                                 ((u >> 1) & 0x7FF)));
             return true;
         }
-    } else if (rel >= -0x2000000 && rel < 0x2000000 && (rel % 4) == 0) {
-        out.assign(4, 0);
-        put32(out, 0, 0xEA000000u | ((static_cast<uint32_t>(rel) >> 2) & 0x00FFFFFFu));
-        return true;
+    } else {
+        const int64_t rel = static_cast<int64_t>(to) - (static_cast<int64_t>(at) + 8);
+        if (rel >= -0x2000000 && rel < 0x2000000 && (rel % 4) == 0) {
+            out.assign(short_trampoline_size(), 0);
+            put32(out, 0,
+                  0xEA000000u | ((static_cast<uint32_t>(rel) >> 2) & 0x00FFFFFFu));
+            return true;
+        }
     }
 
     out.assign(trampoline_size(), 0);

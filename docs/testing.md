@@ -537,6 +537,23 @@ The gate was checked against the bug it was written for before it was trusted. P
 
 This is not wired into CI. It needs the network, and a job that fails when Maven Central is slow would make a red tick mean two different things. Run it by hand after a change to either ELF engine.
 
+## A check with nothing to catch is not a check that passes
+
+`verify_elf.py` has a check named `check_functions_survive`, for a hazard that is real and invisible: a function with no FDE of its own, sitting inside another function's described range. In a static glibc binary `_dl_tlsdesc_undefweak` is at `0x463800` inside the FDE at `0x4637f9`; on aarch64 the FDE for `_start` covers `__wrap_main` the same way. Both are reached through a pointer, so neither is a branch target anything can follow, and an engine that fills a moved body's whole range erases them. `_dl_tlsdesc_undefweak` only runs for an undefined weak TLS symbol, so running the program proves nothing either.
+
+The check read eight bytes at every function symbol that was not itself an FDE start. On i386 that is too many: `__x86.get_pc_thunk.dx` is four bytes -- `mov (%esp),%edx; ret` -- and the next function begins immediately after it. `libwebp-imageio.so` for x86 failed on exactly that, with the thunk itself untouched and the four bytes past it holding a trampoline the next function was entitled to. A symbol is now compared over its own length, and never past the start of the next thing the image describes.
+
+Relaxing a check invites the question of whether it still catches anything, so the obvious mutation was tried: make the engine fill each moved body's whole range with `0xCC` instead of writing five bytes of trampoline. It passed. **That proved nothing** -- across all 141 libraries in the corpus, the number of function symbols sitting inside another function's FDE range is **zero**. The corpus has never exercised this check at all; it was written from two binaries that are not in it.
+
+So the case was built. One spare symbol in `libwebp-imageio.so`'s symbol table was repointed to eight bytes inside a 399-byte body the engine relocates, with `st_size` zeroed, and both engines run against the result:
+
+| | verdict |
+|---|---|
+| the engine as it ships | passes |
+| the engine filling each moved range | **`deregister_tm_clones at 0x9ad8 was overwritten`** |
+
+The relaxation is strictly narrower than what it replaced and loses nothing: it shrinks the compared span only when the symbol's own size says it owns fewer bytes, or when another symbol or FDE starts inside the eight. What it gives up is bytes that were never the symbol's to begin with.
+
 ## What the corpus covers, and what it does not
 
 The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **154 obfuscated and structurally verified, 128 refused with a reason, 0 verification failures**.

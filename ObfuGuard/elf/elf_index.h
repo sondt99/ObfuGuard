@@ -94,7 +94,18 @@ enum class ElfKind { NotElf, Elf32, Elf64 };
 
 [[nodiscard]] ElfKind sniff_elf(const std::string& path);
 
-// Which machine a 32-bit ELF names. main() needs it to route an ARM image to the engine that reads it rather than refusing every ELF32 alike: armeabi-v7a has an engine now, and 32-bit x86 does not. Zero when the file is not a readable ELF32.
+// What a 32-bit ELF says about itself. `valid` is false when the file is not a readable ELF32 at all.
+struct Elf32Ident {
+    uint16_t machine = 0;
+    bool little_endian = false;
+    bool valid = false;
+};
+
+[[nodiscard]] Elf32Ident elf32_identify(const std::string& path);
+
+// Which machine a 32-bit ELF names, for routing. main() needs it to send an ARM image to the engine that reads it rather than refusing every ELF32 alike: armeabi-v7a has an engine now, and 32-bit x86 does not.
+//
+// Zero for a big-endian image as well as for a file that is not an ELF32, and that is deliberate: no 32-bit engine reads big-endian, so routing one to an engine by its machine alone would hand it to a reader that assumes the other byte order. A message that wants to name the machine anyway should call elf32_identify, which does not conflate the two.
 [[nodiscard]] uint16_t elf32_machine(const std::string& path);
 
 // The e_machine number as a name a reader will recognise, for messages that would otherwise say only that the engine cannot take this image. Covers what the corpus holds; anything else comes back as a hex number, which is still more than nothing.

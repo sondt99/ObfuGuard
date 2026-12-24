@@ -36,7 +36,7 @@ jobs:
         run: python -m compileall -q binary_test benchmark
 
       - name: Self-test the benchmark corpus discovery
-        # benchlib decides what the benchmark suite measures. A wrong rule here does not raise -- it measures a smaller corpus, or none, and the CSV still looks like a result. That is exactly how all three scripts came to recognise only *.exe and report success on an empty ELF run. Verified by mutation: restoring the .exe filter, fixing the aarch64 immediate, or letting an empty corpus through each makes this fail.
+        # benchlib decides what the benchmark suite measures and which machine each row is attributed to. A wrong rule here does not raise -- it measures a smaller corpus, or none, or files a MIPS result under aarch64, and the CSV still looks like a result. That is exactly how all three scripts came to recognise only *.exe and report success on an empty ELF run. Verified by mutation: restoring the .exe filter, fixing the aarch64 immediate, misnaming a machine in either of the two tables that name one, or letting an empty corpus through each makes this fail.
         run: python benchmark/benchlib.py --self-test
 
       - name: The aarch64 survey must read aarch64 correctly

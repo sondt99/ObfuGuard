@@ -453,15 +453,27 @@ const char* machine_name(uint16_t machine) noexcept {
     return hex;
 }
 
-uint16_t elf32_machine(const std::string& path) {
+Elf32Ident elf32_identify(const std::string& path) {
+    Elf32Ident id;
     std::ifstream in(path, std::ios::binary);
-    if (!in) return 0;
+    if (!in) return id;
     uint8_t head[20]{};
     in.read(reinterpret_cast<char*>(head), sizeof(head));
-    if (in.gcount() != static_cast<std::streamsize>(sizeof(head))) return 0;
-    if (!(head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F')) return 0;
-    if (head[4] != 1 || head[5] != 1) return 0;   // ELF32, little-endian
-    return static_cast<uint16_t>(head[18] | (head[19] << 8));
+    if (in.gcount() != static_cast<std::streamsize>(sizeof(head))) return id;
+    if (!(head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F')) return id;
+    if (head[4] != 1) return id;                  // ELF32
+    id.valid = true;
+    id.little_endian = head[5] == 1;
+    // e_machine is stored in the file's own byte order, so reading it one way only reports 0 for every big-endian image -- which is how a SPARC library came to be refused as "e_machine 0".
+    id.machine = id.little_endian
+                     ? static_cast<uint16_t>(head[18] | (head[19] << 8))
+                     : static_cast<uint16_t>((head[18] << 8) | head[19]);
+    return id;
+}
+
+uint16_t elf32_machine(const std::string& path) {
+    const Elf32Ident id = elf32_identify(path);
+    return (id.valid && id.little_endian) ? id.machine : 0;
 }
 
 } // namespace ObfuGuard

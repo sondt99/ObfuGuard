@@ -88,6 +88,55 @@ def sniff_format(path: str) -> Optional[str]:
     return None
 
 
+# The machine each container names in its header, mapped to the same short labels _ARCH_TABLE uses. This is the cheap path: it needs no angr, so the runtime collector -- which never loads a binary, it runs one -- can record the machine too.
+#
+# ELF e_machine, from the ABI supplement. PE IMAGE_FILE_MACHINE, from winnt.h. A machine absent here has no engine and no suite support, and sniff_arch returns None for it rather than guessing.
+_ELF_MACHINE = {
+    0x03: "i386", 0x08: "mips", 0x28: "arm32", 0x3E: "x86-64", 0xB7: "aarch64",
+}
+_PE_MACHINE = {
+    0x014C: "i386", 0x01C0: "arm32", 0x01C4: "arm32",
+    0x8664: "x86-64", 0xAA64: "aarch64",
+}
+
+
+def sniff_arch(path: str) -> Optional[str]:
+    """The machine a file's own header names, or None if nothing here reads it.
+
+    MIPS is the one case the header's machine field does not settle on its own: e_machine is 8 at both widths, and o32 and n64 are told apart by EI_CLASS. Every other machine in the table has one width.
+    """
+    fmt = sniff_format(path)
+    if fmt is None:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(0x40)
+    except OSError:
+        return None
+
+    if fmt == Format.ELF:
+        if len(head) < 20 or head[5] != 1:     # little-endian only, as the engines are
+            return None
+        machine = struct.unpack_from("<H", head, 18)[0]
+        label = _ELF_MACHINE.get(machine)
+        if label == "mips":
+            return "mips64" if head[4] == 2 else "mips32"
+        return label
+
+    if len(head) < 0x40:
+        return None
+    pe_at = struct.unpack_from("<I", head, 0x3C)[0]
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(pe_at)
+            sig = handle.read(6)
+    except OSError:
+        return None
+    if len(sig) < 6 or sig[:4] != b"PE\0\0":
+        return None
+    return _PE_MACHINE.get(struct.unpack_from("<H", sig, 4)[0])
+
+
 def _is_variant(stem: str, fmt: str) -> bool:
     return any(stem.endswith(suffix) for suffix, _ in VARIANT_SUFFIXES[fmt])
 
@@ -155,22 +204,52 @@ def text_section(project):
     )
 
 
-# archinfo's name for each architecture the tool can emit, mapped to the capstone that reads it. ELF32 and PE32 are refused by the tool itself, but a corpus can still hold one, and decoding 32-bit code as 64-bit silently produces nonsense rather than an error -- so the mapping is explicit and anything absent from it raises.
-_CAPSTONE_BY_ARCH = {
-    "AMD64": (capstone.CS_ARCH_X86, capstone.CS_MODE_64),
-    "X86": (capstone.CS_ARCH_X86, capstone.CS_MODE_32),
-    "AARCH64": (capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM),
+# archinfo's name for each architecture the tool can emit, mapped to the capstone that reads it and to the short label the CSVs carry. Decoding one machine's bytes as another's silently produces nonsense rather than an error, so the mapping is explicit and anything absent from it raises.
+#
+# The list is the engines' list: x86-64 and aarch64 have both transforms, i386, 32-bit ARM and MIPS at both widths have junk injection only. A corpus can hold a machine with no engine at all -- ppc64, riscv64, s390x all ship in the artifacts the mobile corpus pins -- and for those there is no variant to pair an original with, so they never reach a disassembler. Raising is still right: it means a pair was built for a machine nobody taught this suite to read.
+_ARCH_TABLE = {
+    "AMD64":   (capstone.CS_ARCH_X86,   capstone.CS_MODE_64,                          "x86-64"),
+    "X86":     (capstone.CS_ARCH_X86,   capstone.CS_MODE_32,                          "i386"),
+    "AARCH64": (capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM,                         "aarch64"),
+    "ARMEL":   (capstone.CS_ARCH_ARM,   capstone.CS_MODE_ARM,                         "arm32"),
+    "ARMHF":   (capstone.CS_ARCH_ARM,   capstone.CS_MODE_ARM,                         "arm32"),
+    "ARMCortexM": (capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB,                      "arm32"),
+    "MIPS32":  (capstone.CS_ARCH_MIPS,  capstone.CS_MODE_MIPS32 | capstone.CS_MODE_LITTLE_ENDIAN, "mips32"),
+    "MIPS64":  (capstone.CS_ARCH_MIPS,  capstone.CS_MODE_MIPS64 | capstone.CS_MODE_LITTLE_ENDIAN, "mips64"),
 }
+
+# Every short label the suite can produce, in the order a reader wants them: widest coverage first, then the junk-only machines.
+ARCH_LABELS = ("x86-64", "aarch64", "i386", "arm32", "mips32", "mips64")
+
+
+def arch_name(project) -> str:
+    """The short label for a loaded binary's machine.
+
+    Recorded per row for the same reason Format is: a boxplot drawn over x86-64 and aarch64 rows together is a distribution of two different machines labelled as one technique. That is a worse pooling than PE with ELF, because the instruction count, the branch density and the function recovery rate all differ by machine before any obfuscation happens.
+
+    A big-endian MIPS image would decode as little-endian nonsense, so it is named rather than silently mapped: the engine refuses big-endian too, and for the same reason.
+    """
+    arch = project.arch.name
+    if arch not in _ARCH_TABLE:
+        raise ValueError(
+            f"No architecture label configured for {arch}. Add it to _ARCH_TABLE "
+            "rather than letting an unnamed machine be pooled with a named one."
+        )
+    if arch in ("MIPS32", "MIPS64") and project.arch.memory_endness != "Iend_LE":
+        raise ValueError(
+            f"{arch} big-endian is not read by this suite, and the engine refuses it too."
+        )
+    return _ARCH_TABLE[arch][2]
 
 
 def disassembler_for(project) -> capstone.Cs:
     arch = project.arch.name
-    if arch not in _CAPSTONE_BY_ARCH:
+    if arch not in _ARCH_TABLE:
         raise ValueError(
-            f"No disassembler configured for {arch}. Add it to _CAPSTONE_BY_ARCH "
+            f"No disassembler configured for {arch}. Add it to _ARCH_TABLE "
             "rather than letting the x86-64 default decode it into noise."
         )
-    cs_arch, cs_mode = _CAPSTONE_BY_ARCH[arch]
+    cs_arch, cs_mode, _label = _ARCH_TABLE[arch]
     md = capstone.Cs(cs_arch, cs_mode)
     md.skipdata = True
     md.detail = True
@@ -190,9 +269,48 @@ _X86_32_PROLOGUES = (
 _A64_STP_FRAME_MASK = 0xFFC07FFF
 _A64_STP_FRAME_VALUE = 0xA9807BFD   # e.g. 0xA9BF7BFD = stp x29, x30, [sp, #-16]!
 
+# 32-bit ARM stores the link register on the way in, and the register list is a bitmask, so the immediate that varies is the list itself. Match the opcode and the LR bit and leave the rest free. The ARM form is a word; the Thumb form is a halfword, and because an image mixes the two the scan steps by two and tries both -- a word-aligned ARM prologue is also found by the halfword step, and a Thumb one at an odd halfword is not missed.
+_A32_PUSH_LR_MASK = 0xFFFFC000
+_A32_PUSH_LR_VALUE = 0xE92D4000     # push {..., lr}
+_T16_PUSH_LR_MASK = 0xFF00
+_T16_PUSH_LR_VALUE = 0xB500         # push {..., lr}
+_T32_PUSH_LR = (0xE92D, 0x4000)     # push.w {..., lr}: mask the second halfword's LR bit
+
+# MIPS opens a frame by moving the stack pointer down, and the immediate is the frame size. `addiu $sp, $sp, -N` at o32 and `daddiu $sp, $sp, -N` at n64; the sign bit of the immediate is what separates a prologue from the epilogue that undoes it.
+_MIPS_SP_ADJUST = {0x27BD, 0x67BD}  # addiu / daddiu, both with rs = rt = $sp
+
+
+def _arm32_entries(code: bytes, vaddr: int, known) -> set:
+    found = set()
+    for offset in range(0, len(code) - 3, 2):
+        half = struct.unpack_from("<H", code, offset)[0]
+        hit = half & _T16_PUSH_LR_MASK == _T16_PUSH_LR_VALUE
+        if not hit and half == _T32_PUSH_LR[0]:
+            second = struct.unpack_from("<H", code, offset + 2)[0]
+            hit = bool(second & _T32_PUSH_LR[1])
+        if not hit and offset % 4 == 0:
+            word = struct.unpack_from("<I", code, offset)[0]
+            hit = word & _A32_PUSH_LR_MASK == _A32_PUSH_LR_VALUE
+        if hit and vaddr + offset not in known:
+            found.add(vaddr + offset)
+    return found
+
+
+def _mips_entries(code: bytes, vaddr: int, known) -> set:
+    found = set()
+    for offset in range(0, len(code) - 3, 4):
+        word = struct.unpack_from("<I", code, offset)[0]
+        if (word >> 16) in _MIPS_SP_ADJUST and (word & 0x8000):
+            if vaddr + offset not in known:
+                found.add(vaddr + offset)
+    return found
+
 
 def extra_function_addrs(project, code: bytes, vaddr: int, known) -> set:
-    """Addresses that look like a function entry and are not already known."""
+    """Addresses that look like a function entry and are not already known.
+
+    Every machine needs its own answer. Running the x86 byte scan over aarch64 or MIPS does not fail, it reports a number -- the rate at which four fixed bytes happen to appear in unrelated code -- and that number goes into the same column as a real recovery rate.
+    """
     arch = project.arch.name
     found = set()
 
@@ -204,6 +322,12 @@ def extra_function_addrs(project, code: bytes, vaddr: int, known) -> set:
                 if addr not in known:
                     found.add(addr)
         return found
+
+    if arch in ("ARMEL", "ARMHF", "ARMCortexM"):
+        return _arm32_entries(code, vaddr, known)
+
+    if arch in ("MIPS32", "MIPS64"):
+        return _mips_entries(code, vaddr, known)
 
     prologues = _X86_PROLOGUES if arch == "AMD64" else _X86_32_PROLOGUES
     longest = max(len(p) for p in prologues)
@@ -261,7 +385,38 @@ def add_plot_arguments(parser, default_csv: str):
     parser.add_argument("--format", choices=("pe", "elf"), default=None,
                         help="which container's rows to draw; required when the "
                              "CSV holds both")
+    parser.add_argument("--arch", choices=ARCH_LABELS, default=None,
+                        help="which machine's rows to draw; required when the "
+                             "CSV holds more than one")
     return parser
+
+
+def restrict_to_arch(df, requested: Optional[str]):
+    """Keep one machine's rows, and refuse to pool two into one box.
+
+    The same rule as restrict_to_format and for a stronger reason. Two containers of the same machine at least measure the same instruction set; two machines do not. An aarch64 function is a fixed four bytes per instruction and an x86-64 one is not, so instruction counts, branch density and the fraction of functions angr recovers all differ before any obfuscation happens. A box drawn over both is a distribution of that difference, labelled as a technique.
+
+    A CSV written before the suite recorded Arch has no such column. Those rows are x86-64 and aarch64 pooled together, which is exactly what this refuses, so they are passed through with the gap named rather than silently relabelled.
+    """
+    if "Arch" not in df.columns:
+        return df, "machine not recorded"
+
+    present = sorted(set(df["Arch"].dropna()))
+    if requested is None:
+        if len(present) > 1:
+            raise SystemExit(
+                f"This CSV holds {', '.join(present)} rows. Pass --arch to pick one.\n"
+                "  Pooling them into one box would put two instruction sets in the\n"
+                "  same distribution and label the result by technique."
+            )
+        requested = present[0] if present else "x86-64"
+
+    out = df[df["Arch"] == requested]
+    if out.empty:
+        raise SystemExit(
+            f"No {requested} rows in this CSV (it holds: {', '.join(present) or 'nothing'})."
+        )
+    return out, requested
 
 
 def restrict_to_format(df, requested: Optional[str]):
@@ -366,12 +521,65 @@ def _self_test() -> int:
         got = (word & _A64_STP_FRAME_MASK) == _A64_STP_FRAME_VALUE
         check(f"a64 mask on {what}", got, want)
 
+    # The two tables that name a machine have to name the same set. One is keyed by archinfo's name and feeds capstone; the other is keyed by the number in the file's own header and feeds the collectors that never load a binary. A label in one and not the other means a row says a machine the plotter's --arch cannot select.
+    from_table = {label for _a, _m, label in _ARCH_TABLE.values()}
+    from_header = set(_ELF_MACHINE.values()) - {"mips"} | {"mips32", "mips64"}
+    from_header |= set(_PE_MACHINE.values())
+    check("every machine the disassembler reads has a header entry",
+          sorted(from_table - from_header), [])
+    check("every machine a header names can be disassembled",
+          sorted(from_header - from_table), [])
+    check("ARCH_LABELS lists exactly those", sorted(ARCH_LABELS), sorted(from_table))
+
+    # sniff_arch against real headers, built byte by byte. e_machine alone does not settle MIPS: 8 is both widths, and EI_CLASS is what separates them.
+    def elf_header(cls, machine, little=1):
+        h = bytearray(b"\x7fELF" + bytes([cls, little, 1]) + b"\0" * 9)
+        h += struct.pack("<HH", 3, machine)
+        return bytes(h) + b"\0" * 32
+
+    with tempfile.TemporaryDirectory() as root:
+        def put_raw(name, blob):
+            path = os.path.join(root, name)
+            with open(path, "wb") as h:
+                h.write(blob)
+            return path
+
+        for name, blob, want in (
+            ("a64", elf_header(2, 0xB7), "aarch64"),
+            ("x64", elf_header(2, 0x3E), "x86-64"),
+            ("i386", elf_header(1, 0x03), "i386"),
+            ("arm", elf_header(1, 0x28), "arm32"),
+            ("mips32", elf_header(1, 0x08), "mips32"),
+            ("mips64", elf_header(2, 0x08), "mips64"),
+            ("ppc64", elf_header(2, 0x15), None),
+            ("mips-be", elf_header(1, 0x08, little=2), None),
+        ):
+            check(f"sniff_arch on {name}", sniff_arch(put_raw(name, blob)), want)
+
+        # A PE names its machine at the signature, which the e_lfanew at 0x3C points to.
+        pe_blob = bytearray(b"MZ" + b"\0" * 0x3E)
+        struct.pack_into("<I", pe_blob, 0x3C, 0x40)
+        pe_blob += b"PE\0\0" + struct.pack("<H", 0x8664)
+        check("sniff_arch on a PE", sniff_arch(put_raw("win.exe", bytes(pe_blob))), "x86-64")
+
+    # The 32-bit ARM and MIPS entry scans, against encodings taken from the manuals.
+    check("arm32 finds push {r4-r7, lr} and push {r11, lr}",
+          sorted(_arm32_entries(struct.pack("<HHI", 0xB5F0, 0xBF00, 0xE92D4800), 0x1000, set())),
+          [0x1000, 0x1004])
+    check("arm32 ignores a nop and a pop",
+          sorted(_arm32_entries(struct.pack("<HH", 0xBF00, 0xBD10), 0x1000, set())), [])
+    check("mips finds addiu $sp and daddiu $sp going down",
+          sorted(_mips_entries(struct.pack("<II", 0x27BDFFE0, 0x67BDFF80), 0x2000, set())),
+          [0x2000, 0x2004])
+    check("mips ignores the epilogue that undoes it",
+          sorted(_mips_entries(struct.pack("<I", 0x27BD0020), 0x2000, set())), [])
+
     if failures:
         print(f"benchlib self-test: {len(failures)} failure(s)")
         for f in failures:
             print("  -", f)
         return 1
-    print("benchlib self-test: discovery, refusal and the aarch64 mask all hold")
+    print("benchlib self-test: discovery, refusal, the machine tables and every entry scan all hold")
     return 0
 
 

@@ -6,6 +6,22 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Added (the benchmark suite says which machine every row is)
+
+- **An `Arch` column on every CSV, and plotters that refuse to pool two machines into one box.** The suite read x86-64 and aarch64 and recorded neither; it now reads every machine an engine emits -- x86-64, aarch64, i386, 32-bit ARM, MIPS32 and MIPS64 -- and each row says which. `--arch` picks one, and a CSV holding more than one without it stops and lists them.
+
+  This is the same rule `--format` already enforced, for a stronger reason. An aarch64 instruction is four bytes and an x86-64 one is between one and fifteen, so instruction counts, branch density and the fraction of functions angr recovers all differ by machine before any obfuscation happens. A box drawn over pooled rows is a picture of that difference wearing a technique's label.
+
+- **Function-entry recognition per machine.** angr's CFG misses functions it never reaches, and the scan that finds the rest matched x86 prologues or, on aarch64, a masked `stp x29, x30, [sp, #-N]!`. Running either over 32-bit ARM or MIPS does not fail -- it returns the rate at which some fixed bytes happen to appear in unrelated code, and that lands in the same column as a real recovery rate. 32-bit ARM now matches `push {..., lr}` in both its Thumb and ARM encodings, MIPS matches `addiu`/`daddiu $sp, $sp, -N` with the sign bit set, and both are checked against hand-assembled encodings in the self-test CI already runs.
+
+- Measured end to end on eight pairs across all six machines, built from the pinned mobile corpus.
+
+### Fixed (three machines were named wrongly, and two were not named at all)
+
+- **`0x16` is EM_S390, not PowerPC64 little-endian.** `mobile_corpus.py` called it `ppc64le`, so the corpus's three s390x libraries were reported as PowerPC; and because `ppc64` and `ppc64le` share `e_machine` `0x15` and are told apart by `EI_DATA`, four real `ppc64le` libraries were reported as `ppc64` at the same time. The table now folds endianness in where it is part of the ABI, and `loongarch64`, 32-bit `ppc` and `sparc` -- all present in the artifacts, all previously summarised as a hex number -- are named.
+
+- **A 32-bit big-endian image was refused as "e_machine 0".** `elf32_machine` read the machine little-endian only and returned zero for anything else, which is every SPARC and 32-bit PowerPC library in the corpus. It now reads the field in the file's own byte order through a new `elf32_identify`, and the refusal says both the machine and that the image is big-endian -- a separate reason worth stating, since the machine may well be one an engine reads. Routing is unchanged: `elf32_machine` still reports zero for a big-endian image on purpose, because no 32-bit engine reads one and handing it to a reader that assumes the other byte order would be worse than refusing it.
+
 ### Changed (the ARM32 trampoline is four bytes where it reaches)
 
 - **A relative branch, falling back to the twelve-byte form only where it does not reach.** The twelve-byte computed jump the previous entry introduced is correct everywhere and needed nowhere most of the time: within a library of ordinary size the appended region is a few megabytes away, and `B.W` spans 16 MB. So the engine emits four bytes when the branch reaches and twelve when it does not, and the floor on a body's size drops from twelve to four.
