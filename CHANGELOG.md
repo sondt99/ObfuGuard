@@ -14,6 +14,12 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (a library with no code in it is not a library the engines failed on)
+
+- **`mobile_corpus.py` separates "no engine took this" from "there was nothing to take".** Two Android libraries in the pinned corpus are taken by no engine, and both are `libshadowhook_nothing.so`: the only executable section is `.text`, its size is zero, and there are no function symbols with a size. The summary used to print them exactly like a library an engine had refused.
+
+- The summary line now counts them (`... N by none, of which M hold no executable byte`) and names which is which, so the distinction is in the output rather than in a docstring.
+
 ### Changed (the documented reason the ARM32 engine refuses a library was wrong)
 
 - **Thirty-nine of the forty ARM refusals are `PT_NOTE`, not a missing index.** The docs said the refusals were C libraries built without exceptions, so they had no `.ARM.exidx` worth reading. Measured over the 76 32-bit ARM images in the corpus, exactly one refusal is that. The other thirty-nine have no `PT_NOTE` to convert and no spare program header, so the run stops before a single body is looked at -- one of them has 23,769 bodies waiting behind that one structural fact.

@@ -174,6 +174,40 @@ def elf_header(path: pathlib.Path) -> dict | None:
             "machine": machine_name(machine, head[5] == 1)}
 
 
+def executable_bytes(path: pathlib.Path) -> int | None:
+    """How many bytes of the image are in a section marked executable.
+
+    This exists so the summary can tell two things apart that print identically: an engine that will not touch a library, and a library with nothing in it to touch. Reading the section headers is enough, and it avoids a pyelftools dependency in a script that otherwise only needs struct.
+    """
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return None
+    wide = data[4] == 2
+    end = "<" if data[5] == 1 else ">"
+    try:
+        if wide:
+            shoff, = struct.unpack_from(end + "Q", data, 0x28)
+            entsize, num = struct.unpack_from(end + "HH", data, 0x3A)
+        else:
+            shoff, = struct.unpack_from(end + "I", data, 0x20)
+            entsize, num = struct.unpack_from(end + "HH", data, 0x2E)
+        total = 0
+        for i in range(num):
+            at = shoff + i * entsize
+            if wide:
+                flags, = struct.unpack_from(end + "Q", data, at + 8)
+                size, = struct.unpack_from(end + "Q", data, at + 32)
+            else:
+                flags, = struct.unpack_from(end + "I", data, at + 8)
+                size, = struct.unpack_from(end + "I", data, at + 20)
+            if flags & 0x4:                     # SHF_EXECINSTR
+                total += size
+        return total
+    except struct.error:
+        return None
+
+
 def download(group: str, artifact: str, version: str, packaging: str,
              digest: str, into: pathlib.Path) -> pathlib.Path:
     """Fetch one artifact into its own empty directory and check its digest."""
@@ -261,13 +295,15 @@ ANDROID_ABI = ("arm64-v8a", "armeabi-v7a", "armeabi", "x86", "x86_64", "mips", "
 ANDROID_PATH = re.compile(r"(?:^|[/_])jni[/_]+(" + "|".join(ANDROID_ABI) + r")[/_]+")
 
 
-def report_android_coverage(rows: list[dict[str, object]]) -> None:
+def report_android_coverage(rows: list[dict[str, object]],
+                            paths: dict[str, pathlib.Path] | None = None) -> None:
     """How many Android-ABI libraries came out obfuscated, and which did not.
 
     The path has to be an actual jni/<abi>/ directory. Matching the bare ABI name anywhere counts native/Linux/x86/libwebp-imageio.so as an Android library, which it is not, and "x86" matches inside "x86_64" as well.
 
     A library listed here as taken by no engine is not automatically a gap: two in the pinned corpus have a .text of zero bytes, and refusing a file with no code in it is the right answer. The point of printing them is that "the engine cannot" and "there is nothing there" are different claims, and only one of them is work to do.
     """
+    paths = paths or {}
     engines = collections.defaultdict(set)
     seen = set()
     for r in rows:
@@ -279,10 +315,18 @@ def report_android_coverage(rows: list[dict[str, object]]) -> None:
     if not seen:
         return
     both = sum(1 for lib in engines if len(engines[lib]) > 1)
+    untouched = sorted(seen - set(engines))
+    # Separated rather than described, so the line says which of the two it is without anyone having to go and look.
+    empty = {lib: paths[lib] for lib in untouched
+             if lib in paths and executable_bytes(paths[lib]) == 0}
     print(f"Android ABIs: {len(seen)} librar(ies), {len(engines)} obfuscated by at least "
-          f"one engine, {both} by both, {len(seen) - len(engines)} by none")
-    for lib in sorted(seen - set(engines)):
-        print(f"  no engine took {lib}")
+          f"one engine, {both} by both, {len(untouched)} by none, of which "
+          f"{len(empty)} hold no executable byte")
+    for lib in untouched:
+        if lib in empty:
+            print(f"  holds no code at all, so there was nothing to take: {lib}")
+        else:
+            print(f"  no engine took {lib}")
 
 
 def main() -> int:
@@ -335,6 +379,7 @@ def main() -> int:
         print()
 
     rows = []
+    where: dict[str, pathlib.Path] = {}
     failures: list[str] = []
     obfuscated = 0
     for origin, lib in libraries:
@@ -387,6 +432,7 @@ def main() -> int:
             note = f"  {size / 1e6:.2f} MB" if size else f"  {reason[:110]}"
             print(f"      {kind:5} {verdict:11} rc={rc}{note}"
                   + (f"  verify={checked}" if checked else ""))
+            where.setdefault(origin, lib)
             rows.append({"library": origin, "bits": header["bits"],
                          "machine": header["machine"], "type": header["type"],
                          "input_bytes": lib.stat().st_size, "engine": kind,
@@ -405,7 +451,7 @@ def main() -> int:
           f"{obfuscated} obfuscated and structurally verified, "
           f"{sum(1 for r in rows if r['verdict'] == 'refused')} refused with a reason")
 
-    report_android_coverage(rows)
+    report_android_coverage(rows, where)
 
     if temporary and not args.keep:
         shutil.rmtree(root, ignore_errors=True)
