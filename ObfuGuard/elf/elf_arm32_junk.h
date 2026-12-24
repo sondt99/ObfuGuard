@@ -30,6 +30,7 @@ struct ElfArm32JunkReport {
     std::size_t rejected_undecodable = 0;
     std::size_t rejected_indirect = 0;
     std::size_t rejected_pcrel = 0;
+    std::size_t rejected_pc_unresolved = 0;
     std::size_t rejected_branch_out = 0;    // a branch leaving the body would not re-encode and verify
     std::size_t rejected_alignment = 0;
     std::size_t thumb_moved = 0;

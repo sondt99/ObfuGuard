@@ -103,6 +103,7 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         std::vector<uint8_t> body;
         uint64_t new_va = 0;
         arm32::Mode mode = arm32::Mode::Unknown;
+        uint64_t new_size = 0;
     };
     std::vector<Move> moves;
     std::vector<uint8_t> region;
@@ -144,18 +145,21 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         ++rep.eligible;
 
         const uint64_t new_va = code_va + region.size();
-        switch (arm32::fix_body(dec, mode, body, e.start, new_va)) {
+        switch (arm32::fix_body(dec, w, mode, body, e.start, new_va)) {
         case arm32::FixResult::Ok: break;
         case arm32::FixResult::Undecodable:    ++rep.rejected_undecodable; continue;
         case arm32::FixResult::IndirectBranch: ++rep.rejected_indirect; continue;
         case arm32::FixResult::PcRelative:     ++rep.rejected_pcrel; continue;
+        case arm32::FixResult::PcUnresolved:   ++rep.rejected_pc_unresolved; continue;
         case arm32::FixResult::OutOfRange:     ++rep.rejected_branch_out; continue;
         case arm32::FixResult::ModeUnknown:    ++rep.rejected_mode; continue;
         }
 
+        // The body may have grown by the pool words fix_body copied onto it, so the extent the index will describe is the body's own size and not the entry's.
+        const uint64_t new_size = body.size();
         region.insert(region.end(), body.begin(), body.end());
         region.resize((region.size() + 15) & ~std::size_t{15}, 0x00);
-        moves.push_back({&e, std::move(body), new_va, mode});
+        moves.push_back({&e, std::move(body), new_va, mode, new_size});
     }
     arm32::close_decoders(dec);
 
@@ -179,7 +183,7 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
     std::vector<arm32::MovedBody> described;
     described.reserve(moves.size());
     for (const Move& m : moves)
-        described.push_back({m.entry, m.new_va, m.entry->size});
+        described.push_back({m.entry, m.new_va, m.new_size});
     if (!arm32::rebuild_exidx(w, idx, described)) {
         rep.error = "the unwind index could not be rebuilt";
         return rep;

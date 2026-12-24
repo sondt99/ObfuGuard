@@ -315,7 +315,8 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     const std::size_t refused = r.rejected_personality + r.rejected_mode + r.rejected_size +
                                 r.rejected_not_code + r.rejected_inner +
                                 r.rejected_interior_entry + r.rejected_undecodable +
-                                r.rejected_indirect + r.rejected_pcrel + r.rejected_branch_out +
+                                r.rejected_indirect + r.rejected_pcrel +
+                                r.rejected_pc_unresolved + r.rejected_branch_out +
                                 r.rejected_alignment;
     // The breakdown comes first, before the error is handled, because the run that most needs it is the one that failed. "No body was eligible" on its own says nothing a person can act on; the same run saying every body was refused for one reason says what the image is.
     if (refused) {
@@ -323,6 +324,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
                   << r.rejected_personality << " with a personality routine, "
                   << r.rejected_mode << " whose instruction set could not be established, "
                   << r.rejected_pcrel << " naming bytes outside their own body, "
+                  << r.rejected_pc_unresolved << " reading the pc as a plain register, "
                   << r.rejected_indirect << " with an indirect branch or a label table, "
                   << r.rejected_undecodable << " whose decode did not hold up, "
                   << r.rejected_branch_out << " that branch outside their own body, "

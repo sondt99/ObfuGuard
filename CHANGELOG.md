@@ -14,6 +14,14 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Fixed (a patch never lands on a byte the body reads as data)
+
+- **The ARM32 engine no longer writes into its own constant pool.** A pool word is four bytes that may decode as a perfectly good instruction: `0x474e4c43`, four bytes of a string in `libsqlcipher`, reads in Thumb as `ldr r4, [pc, #0x10c]`, and `cs_disasm` walks straight through it. Nothing can tell code from data there, so the rule is narrower and provable -- a byte some instruction in the body loads as a literal is never written to. Branch re-encoding had the same exposure and no body in the corpus ever hit it; the guard now covers both.
+
+- **`verify_arm32.py` checks what a literal load reads, not just that its bytes are allowed to differ.** For every word loaded through the pc it resolves the address before and after the move and compares the four bytes found there. This is the check that caught the bug above, on the first library it was run against.
+
+- **`rejected_pcrel` is split in two.** "Naming bytes outside their own body" is a literal the body reads from a pool it does not own; "reading the pc as a plain register" is `add rX, pc` completing a PIC address, where nothing static can say what was meant. Measured across four armeabi-v7a libraries, the first is **0** and the second is 358, 517, 2042 and 1213. The pool-copying path added for the first category therefore copies nothing today; it is kept because the PIC case needs exactly that machinery, with the copied word adjusted by the distance moved.
+
 ### Added (the ARM32 engine reads code the index never described)
 
 - **A region before the first `.ARM.exidx` entry is split on sized symbols, the same way a long `EXIDX_CANTUNWIND` span already was.** A C library built without exceptions has nothing to unwind, so the linker emits one terminating entry near the end of `.text` and no others. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped like that; `libwebp-imageio.so` for armv7 reaches 0.6% of its own `.text` while its symbol table sizes 981 functions.

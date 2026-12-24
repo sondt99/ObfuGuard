@@ -155,7 +155,8 @@ const char* to_string(FixResult r) noexcept {
         case FixResult::Ok:             return "ok";
         case FixResult::Undecodable:    return "undecodable";
         case FixResult::IndirectBranch: return "indirect branch";
-        case FixResult::PcRelative:     return "pc-relative reference out of the body";
+        case FixResult::PcRelative:     return "a literal outside the body that would not copy";
+        case FixResult::PcUnresolved:   return "the pc read as a plain register";
         case FixResult::OutOfRange:     return "branch out of range from the new address";
         case FixResult::ModeUnknown:    return "instruction set not established";
     }
@@ -202,8 +203,48 @@ Mode decide_mode(const Decoders& d, const std::vector<uint8_t>& body, uint64_t a
     return as_thumb ? Mode::Thumb : Mode::Arm;
 }
 
-FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
-                   uint64_t old_addr, uint64_t new_addr) {
+// Puts one literal load back together so it reads a word at a new place.
+//
+// Same bargain as reencode_branch, and the same reason for the second step: keystone is asked for `ldr <rd>, [pc, #<disp>]` at the instruction's new address, the answer is accepted only at exactly the length it replaces, and then it is disassembled again and the address it actually computes is compared against the one it was asked for. A narrow Thumb literal load reaches 1020 bytes forward and a wide one 4095 either way, so the length test is what refuses a body whose pool copy landed out of reach instead of silently widening the instruction over the one after it.
+bool reencode_literal_load(const Decoders& d, Mode mode, const cs_insn& in, uint64_t at,
+                           uint64_t target, std::vector<uint8_t>& out) {
+    ks_engine* ks = (mode == Mode::Thumb) ? d.ks_thumb : d.ks_arm;
+    const csh cs = (mode == Mode::Thumb) ? d.thumb : d.arm;
+
+    const cs_arm& a = in.detail->arm;
+    if (a.op_count < 1 || a.operands[0].type != ARM_OP_REG) return false;
+    const char* rd = cs_reg_name(cs, a.operands[0].reg);
+    if (!rd) return false;
+
+    const uint64_t pc = (at + (mode == Mode::Thumb ? 4u : 8u)) & ~uint64_t{3};
+    const int64_t disp = static_cast<int64_t>(target) - static_cast<int64_t>(pc);
+
+    char text[64];
+    const int written = std::snprintf(text, sizeof(text), "ldr %s, [pc, #%lld]", rd,
+                                      static_cast<long long>(disp));
+    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(text)) return false;
+
+    unsigned char* enc = nullptr;
+    std::size_t len = 0, count = 0;
+    if (ks_asm(ks, text, at, &enc, &len, &count) != KS_ERR_OK) return false;
+    if (count != 1 || len != in.size) { ks_free(enc); return false; }
+
+    cs_insn* check = nullptr;
+    const std::size_t n = cs_disasm(cs, enc, len, at, 0, &check);
+    bool good = false;
+    if (n == 1 && check[0].size == in.size && check[0].id == in.id) {
+        uint64_t got = 0;
+        bool have = false;
+        if (reads_pc(check[0], mode, got, have) && have) good = got == target;
+    }
+    if (n) cs_free(check, n);
+    if (good) out.assign(enc, enc + len);
+    ks_free(enc);
+    return good;
+}
+
+FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
+                   std::vector<uint8_t>& body, uint64_t old_addr, uint64_t new_addr) {
     if (mode == Mode::Unknown) return FixResult::ModeUnknown;
     const csh cs = (mode == Mode::Thumb) ? d.thumb : d.arm;
 
@@ -215,6 +256,13 @@ FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
 
     const uint64_t lo = old_addr, hi = old_addr + body.size();
     FixResult result = FixResult::Ok;
+    // A literal this body reads from a pool outside itself, and which instruction read it. The pool is shared between the functions the compiler emitted around it, so the body cannot take it along; a copy of the word goes on the end of the body instead and the load is pointed at that. Collected first and appended once, because two loads of the same constant should not get two copies, and because nothing may be appended until the body is known to be worth moving at all.
+    std::vector<uint64_t> literals;
+    std::vector<std::pair<std::size_t, uint64_t>> loads;   // instruction index, target
+    // Where this body reads its own words. A constant pool is data, but a pool word is four bytes that may decode as a perfectly good instruction -- 0x474e4c43, four bytes of a string in libsqlcipher, reads in Thumb as `ldr r4, [pc, #0x10c]` -- and cs_disasm walks straight through it. Nothing can tell code from data here, so the rule is narrower and provable: a byte some instruction in this body loads as a literal is never written to. Re-encoding one is how a copy of that string came out with its first byte replaced.
+    std::vector<uint64_t> own_literals;
+    // Patches are gathered and applied at the end, because a patch site can only be checked against that set once the whole body has been read.
+    std::vector<std::pair<std::size_t, uint64_t>> branch_patches;
     // How many instructions an IT still covers. IT takes up to four, and the count is read off the mnemonic: "it", "itt", "ittee" and so on, one letter per instruction after the first two characters, plus the IT itself.
     int it_left = 0;
 
@@ -229,10 +277,22 @@ FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
         uint64_t pc_target = 0;
         bool have_target = false;
         if (reads_pc(in, mode, pc_target, have_target)) {
-            // Inside its own body, a PC-relative reference keeps its meaning because the distance did not change. Outside it, the distance did, and nothing here re-encodes an ARM32 literal load.
-            if (!have_target || pc_target < lo || pc_target >= hi) {
-                result = FixResult::PcRelative;
+            // Inside its own body, a PC-relative reference keeps its meaning because the distance did not change.
+            if (!have_target) {
+                // PC read as a plain register: `add rX, pc` completing a PIC address, or worse. The value it produces depends on where the instruction is, and this cannot say what it was meant to name.
+                result = FixResult::PcUnresolved;
                 break;
+            }
+            if (pc_target >= lo && pc_target < hi) own_literals.push_back(pc_target);
+            if (pc_target < lo || pc_target >= hi) {
+                // Outside. A plain word load can be given a copy of that word; anything else -- a halfword or byte load, a doubleword, a VFP load, or a load whose condition comes from an IT -- is refused rather than guessed at.
+                if (in.id != ARM_INS_LDR || in_it_block) {
+                    result = FixResult::PcRelative;
+                    break;
+                }
+                if (std::find(literals.begin(), literals.end(), pc_target) == literals.end())
+                    literals.push_back(pc_target);
+                loads.emplace_back(i, pc_target);
             }
         }
 
@@ -249,16 +309,56 @@ FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
                 if (target >= lo && target < hi) break;      // stays inside, moves with it
                 // A conditional branch inside an IT block takes its condition from the IT, and writing it again from capstone's text would re-encode it as a standalone conditional. The whole body is refused rather than work out which branches are covered.
                 if (in_it_block) { result = FixResult::OutOfRange; break; }
-                std::vector<uint8_t> patch;
-                const uint64_t at = in.address - old_addr + new_addr;
-                if (!reencode_branch(d, mode, in, at, target, patch)) {
-                    result = FixResult::OutOfRange;
-                    break;
-                }
-                std::copy(patch.begin(), patch.end(),
-                          body.begin() + static_cast<std::ptrdiff_t>(in.address - old_addr));
+                branch_patches.emplace_back(i, target);
                 break;
             }
+        }
+    }
+
+    // No patch may land on a byte this body reads as a literal.
+    const auto writes_into_data = [&](const cs_insn& in) {
+        for (const uint64_t at : own_literals)
+            if (in.address < at + 4 && at < in.address + in.size) return true;
+        return false;
+    };
+    for (const auto& [idx, target] : branch_patches) {
+        if (result != FixResult::Ok) break;
+        const cs_insn& in = insns[idx];
+        std::vector<uint8_t> patch;
+        if (writes_into_data(in) ||
+            !reencode_branch(d, mode, in, in.address - old_addr + new_addr, target, patch)) {
+            result = FixResult::OutOfRange;
+            break;
+        }
+        std::copy(patch.begin(), patch.end(),
+                  body.begin() + static_cast<std::ptrdiff_t>(in.address - old_addr));
+    }
+
+    // The pool copies go on last. After the loop, so that a body refused for any other reason never grows; past the final instruction, so that nothing executable is displaced; and all at once, so two loads of the same constant share one copy.
+    if (result == FixResult::Ok && !loads.empty()) {
+        std::vector<std::pair<uint64_t, uint64_t>> placed;   // where the word was, where its copy is
+        body.resize((body.size() + 3) & ~std::size_t{3}, 0);
+        for (const uint64_t t : literals) {
+            const std::vector<uint8_t> word = w.read(t, 4);
+            if (word.size() != 4) { result = FixResult::PcRelative; break; }
+            placed.emplace_back(t, new_addr + body.size());
+            body.insert(body.end(), word.begin(), word.end());
+        }
+        for (const auto& [idx, target] : loads) {
+            if (result != FixResult::Ok) break;
+            uint64_t to = 0;
+            for (const auto& [was, now] : placed)
+                if (was == target) { to = now; break; }
+            const cs_insn& in = insns[idx];
+            std::vector<uint8_t> patch;
+            if (!to || writes_into_data(in) ||
+                !reencode_literal_load(d, mode, in, in.address - old_addr + new_addr,
+                                       to, patch)) {
+                result = FixResult::PcRelative;
+                break;
+            }
+            std::copy(patch.begin(), patch.end(),
+                      body.begin() + static_cast<std::ptrdiff_t>(in.address - old_addr));
         }
     }
 

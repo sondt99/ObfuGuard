@@ -45,7 +45,8 @@ enum class FixResult : uint8_t {
     Ok = 0,
     Undecodable,     // capstone could not read every byte in the chosen mode
     IndirectBranch,  // control leaves through a register or a table
-    PcRelative,      // a load or an address that names bytes outside the body
+    PcRelative,      // a literal outside the body that could not be copied along
+    PcUnresolved,    // the PC is read as a plain register, so what it names cannot be said
     OutOfRange,      // a branch out of the body could not be put back together
     ModeUnknown,     // neither decode settled it, so nothing may be written
 };
@@ -57,8 +58,10 @@ enum class FixResult : uint8_t {
 // ARM32 keeps its constants in literal pools inside the function, so a reference from the body to its own pool means the same thing after the whole body moves as one piece. That is why most of a body needs no work at all.
 //
 // What does need work is every direct branch that leaves the body. Its immediate is relative to PC, so the same bytes at a new address name a different place -- the old target plus the distance moved. Each one is assembled again for the new address with keystone and written back, and the result is then disassembled and compared against the target it was supposed to get. Anything that will not re-encode to exactly the same number of bytes, or does not come back pointing where it was asked to, refuses the body rather than guessing.
-[[nodiscard]] FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
-                                 uint64_t old_addr, uint64_t new_addr);
+// The body may come back longer than it went in: a literal it reads from a pool outside itself gets a copy on the end, and the load is pointed at the copy. The caller must lay the body out at its returned size.
+[[nodiscard]] FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
+                                 std::vector<uint8_t>& body, uint64_t old_addr,
+                                 uint64_t new_addr);
 
 // The branch left where the body was. Eight bytes in either mode: a load of the destination straight into PC, with the destination word behind it. Loading an address into PC interworks on bit 0, which is how a Thumb body is still entered in Thumb after it has moved.
 //

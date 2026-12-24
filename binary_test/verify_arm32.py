@@ -26,7 +26,8 @@ import struct
 import sys
 
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
-from capstone.arm import ARM_GRP_CALL, ARM_GRP_JUMP, ARM_OP_IMM
+from capstone.arm import (ARM_GRP_CALL, ARM_GRP_JUMP, ARM_INS_LDR, ARM_OP_IMM,
+                          ARM_OP_MEM, ARM_REG_INVALID, ARM_REG_PC)
 from elftools.elf.elffile import ELFFile
 
 EXIDX_CANTUNWIND = 1
@@ -291,6 +292,27 @@ def main() -> int:
                 pos += n
             return found
 
+        def literal_loads(dec, blob, addr, thumb):
+            """Word loads through the pc as {offset: (size, target)}, scanning past stops."""
+            found, pos = {}, 0
+            while pos < len(blob):
+                n = 0
+                for ins in dec.disasm(blob[pos:], addr + pos):
+                    n = ins.address + ins.size - (addr + pos)
+                    if ins.id != ARM_INS_LDR:
+                        continue
+                    for op in ins.operands:
+                        if (op.type == ARM_OP_MEM and op.mem.base == ARM_REG_PC
+                                and op.mem.index == ARM_REG_INVALID):
+                            pc = (ins.address + (4 if thumb else 8)) & ~3
+                            found[ins.address - addr] = (ins.size,
+                                                         (pc + op.mem.disp) & 0xFFFFFFFF)
+                            break
+                if n == 0:
+                    break
+                pos += n
+            return found
+
         for old_addr, new_addr, thumb in pairs:
             size = old_sizes.get(old_addr, 0)
             if size < 8:
@@ -302,10 +324,19 @@ def main() -> int:
                            "addresses")
                 continue
             was = branches(md[thumb], before, old_addr)
-            # A byte may differ only inside a branch this engine was entitled to
-            # rewrite. Everywhere else the body is a copy.
+            # A literal the body reads from a pool outside itself cannot travel with
+            # it, so the engine puts a copy of the word on the end of the body and
+            # points the load at the copy. That rewrites the load, and the check that
+            # matters is not that the bytes are allowed to differ but that the value
+            # reaching the register is the same one.
+            was_lit = literal_loads(md[thumb], before, old_addr, thumb)
+            now_lit = literal_loads(md[thumb], after, new_addr, thumb)
+            # A byte may differ only inside a branch or a literal load this engine was
+            # entitled to rewrite. Everywhere else the body is a copy.
             writable = set()
             for off, (isize, _t) in was.items():
+                writable.update(range(off, off + isize))
+            for off, (isize, _t) in was_lit.items():
                 writable.update(range(off, off + isize))
             stray = [i for i, (x, y) in enumerate(zip(before, after))
                      if x != y and i not in writable]
@@ -313,6 +344,23 @@ def main() -> int:
                 bad.append(f"the body moved from {old_addr:#x} to {new_addr:#x} "
                            f"differs in {len(stray)} byte(s) that are not part of any "
                            f"branch, the first at offset {stray[0]}")
+
+            for off, (_isize, old_target) in was_lit.items():
+                if off not in now_lit:
+                    bad.append(f"the literal load at offset {off} of the body from "
+                               f"{old_addr:#x} is not a literal load any more")
+                    continue
+                new_target = now_lit[off][1]
+                old_word = orig.read(old_target, 4)
+                new_word = obf.read(new_target, 4)
+                if old_word is None or new_word is None:
+                    bad.append(f"the literal load at offset {off} of the body from "
+                               f"{old_addr:#x} reads an address that is not mapped")
+                elif old_word != new_word:
+                    bad.append(f"the literal load at offset {off} of the body moved "
+                               f"from {old_addr:#x} to {new_addr:#x} read "
+                               f"{old_word.hex()} at {old_target:#x} and now reads "
+                               f"{new_word.hex()} at {new_target:#x}")
 
             now = branches(md[thumb], after, new_addr)
             for off, (_isize, target) in was.items():
