@@ -14,6 +14,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (the junk engine moves a body that unwinds through a routine of its own)
+
+- **16,212 bodies across 23 `armeabi-v7a` libraries where it moved 14,451 two changes ago**, all 22 obfuscatable ones still passing `verify_arm32.py`.
+
+- The refusal said the prel31 reaching the personality routine would change meaning if the bytes holding it moved. Those bytes are in `.ARM.extab`, which does not move: the body moves, the rebuilt index recomputes the word reaching the extab entry, and the scope table beside the routine holds offsets from the start of the function, which a whole-body move keeps true.
+
+- `sweep_arm32.py` throws three frames deep through **25 programs' worth of moved bodies described exactly that way**, catching outside them, and nothing fails. That test could not be run at all until there was an ARM32 toolchain on this machine, which is why the refusal stood.
+
+- The flattener still refuses them, and now for the stated reason: it puts the blocks back in a different order, so a try or catch range that was contiguous is not any more.
+
 ### Changed (a body nothing can unwind through may be entered from anywhere)
 
 - **The ARM32 junk engine moves 14,896 bodies across 23 `armeabi-v7a` libraries where it moved 14,451**, all 22 obfuscatable ones still passing `verify_arm32.py`.

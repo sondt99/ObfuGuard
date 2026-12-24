@@ -217,7 +217,7 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
     extab_off = exidx_off + len(described) * 8 if personality else None
     for i, a in enumerate(described):
         here = exidx_off + i * 8
-        # With personality, the one real entry points at an .ARM.extab word whose top bit is clear, which is how an image names an unwind routine of its own. The engine refuses a body described that way, because the pointer travels with the entry and not with the body. What it must not do is let that refusal spread to the entries it synthesizes for the region before this one, which say EXIDX_CANTUNWIND and name nothing.
+        # With personality, the one real entry points at an .ARM.extab word whose top bit is clear, which is how an image names an unwind routine of its own. That word stays where it is and so does what it points at; the rebuilt index recomputes the prel31 reaching it. What the engine must not do is let a refusal spread to the entries it synthesizes for the region before this one, which say EXIDX_CANTUNWIND and name nothing.
         word1 = (((extab_off - (here + 4)) & 0x7FFFFFFF) if personality
                  else EXIDX_CANTUNWIND)
         entries += struct.pack("<II", (a - here) & 0x7FFFFFFF, word1)
@@ -299,9 +299,9 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
     put(shoff, sections)
     path.write_bytes(bytes(out))
     path.chmod(0o755)
-    # In lean_index mode the index names _start, so the engine can move that too: seven describable bodies, not six. It still enters at the original address, where a trampoline now is. With personality that one entry is refused, which leaves the six speakers the split found.
-    if personality:
-        return len(starts)
+    # In lean_index mode the index names _start, so the engine can move that too: seven describable bodies, not six. It still enters at the original address, where a trampoline now is.
+    #
+    # The personality shape used to expect six, because the one entry naming an unwind routine of its own was refused. It is not any more: the routine is named by a prel31 inside .ARM.extab, and .ARM.extab does not move, while the rebuilt index recomputes the word pointing at it from wherever the new table sits. So seven, the same as without it, and a count that drops back to six is that refusal returning.
     return len(starts) + (1 if lean_index else 0)
 
 

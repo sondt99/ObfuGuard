@@ -24,7 +24,7 @@ enum class ExidxClass : uint8_t {
     PlainUnwind = 0,
     // EXIDX_CANTUNWIND. There are no rules, and an exception crossing this range terminates. Moving such a body changes nothing a unwinder reads, so it is the easiest case rather than the hardest.
     CantUnwind,
-    // An .ARM.extab entry naming a personality routine of its own. The pointer to it is prel31 and therefore changes meaning if the bytes holding it move, which is what makes this the case to refuse.
+    // An .ARM.extab entry naming a personality routine of its own, and beside the routine a scope table whose try and catch ranges are offsets from the start of the function. Moving a body whole keeps those offsets true and the pointer reaching the routine is recomputed with the rebuilt index, so the junk engine takes these. The flattener does not: it puts the blocks back in a different order, and a range that was contiguous is not any more.
     HasPersonality,
     Malformed,
 };

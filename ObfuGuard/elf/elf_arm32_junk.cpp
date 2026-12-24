@@ -123,7 +123,8 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
     for (const ExidxEntry& e : idx.entries()) {
         if (opts.max_functions && moves.size() >= opts.max_functions) break;
         // A personality routine is named by a prel31 pointer that travels with the index entry rather than with the body, so moving the body would leave that pointer meaning a different address.
-        if (e.cls == ExidxClass::HasPersonality || e.cls == ExidxClass::Malformed) {
+        // An entry the reader could not make sense of, and only that. A body naming a personality routine of its own used to be refused here as well, on the grounds that the pointer reaching the routine is prel31 and would change meaning if the bytes holding it moved. Those bytes are in .ARM.extab and .ARM.extab does not move: what moves is the body, the rebuilt index recomputes the word reaching the extab entry, and the scope table beside the routine holds offsets from the start of the function, which a whole-body move keeps true. Measured over 23 armeabi-v7a libraries that refusal cost 1,316 bodies, and sweep_arm32.py now throws three frames deep through 25 programs' worth of moved bodies described exactly this way.
+        if (e.cls == ExidxClass::Malformed) {
             ++rep.rejected_personality;
             continue;
         }

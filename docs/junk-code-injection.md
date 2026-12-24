@@ -263,6 +263,14 @@ That is why an interior entry was refused outright -- and it is the wrong reason
 
 A branch landing inside the jump is still refused for every body, because what it arrives at is half an instruction. The bound is twelve bytes, the longest trampoline, since which one a body gets is not known until its new address is.
 
+## A personality routine is not a reason to refuse
+
+An entry naming an unwind routine of the image's own was refused because the prel31 that reaches it would change meaning if the bytes holding it moved. Those bytes are in `.ARM.extab`, and `.ARM.extab` does not move. What moves is the body; the rebuilt index recomputes the word that reaches the extab entry, and the scope table beside the routine holds its try and catch ranges as offsets from the start of the function, which a whole-body move keeps true.
+
+Measured over 23 `armeabi-v7a` libraries: **14,896 bodies to 16,212**, all 22 obfuscatable ones still verifying. `sweep_arm32.py` throws three frames deep through 25 programs' worth of moved bodies described this way and catches outside them.
+
+The flattener still refuses them, for the reason this one does not hold against: reordering the blocks makes a contiguous try range non-contiguous.
+
 ## Two refusals that were measured and kept
 
 Two of the gates above were tested by removing them and measuring what came back, over 23 `armeabi-v7a` libraries. Both are kept, and the reason is the same in each case.
