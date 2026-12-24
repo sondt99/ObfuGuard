@@ -622,22 +622,24 @@ A size in the working range is also no guarantee on its own. Three of the non-Li
 
 ## What the corpus covers, and what it does not
 
-The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **154 obfuscated and structurally verified, 128 refused with a reason, 0 verification failures**.
+The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **170 obfuscated and structurally verified, 112 refused with a reason, 0 verification failures.**
 
-Of those 141 libraries, 75 are built for an Android ABI. **70 of the 75 are obfuscated by at least one engine; 33 by both.** The five that no engine takes are worth stating individually, because "the engine cannot" and "the file has nothing in it" are different claims and only one of them is a gap:
+Of those 141 libraries, 79 are built for an Android ABI. **77 of the 79 are obfuscated by at least one engine; 43 by both.** The two that no engine takes hold no executable byte between them:
 
 | Library | ABI | `.text` | Unwind entries | Sized `STT_FUNC` | Why |
 |---|---|---|---|---|---|
 | `libshadowhook_nothing.so` | arm64-v8a | **0 B** | 0 | 0 | no code at all; the whole file is 1,112 bytes |
 | `libshadowhook_nothing.so` | armeabi-v7a | **0 B** | 0 | 0 | no code at all; the whole file is 704 bytes |
-| `libimagepipeline.so` | armeabi-v7a | 1,048 B | 18 exidx | 1 | 18 described bodies, every one refused for a reason of its own |
-| `libsqlitejdbc.so` | Linux-Android/arm | 1,044,684 B | **7 exidx** | 63 | **now obfuscated** -- see below |
-| `libjnidispatch.so` | mips | 65,696 B | 161 FDEs | 262 | no MIPS engine |
-| `libjnidispatch.so` | mips64 | 67,440 B | 149 FDEs | 264 | no MIPS engine |
 
-The first two are not a limitation: a library whose `.text` is zero bytes has nothing to obfuscate, and the tool saying so is the correct answer. The two MIPS libraries are a real engine gap, on an ABI the Android NDK dropped in r17.
+Neither is a limitation: a library whose `.text` is zero bytes has nothing to obfuscate, and the tool saying so is the correct answer. **Every Android native library in this corpus that contains a single executable byte is obfuscated by at least one engine, and 43 of 79 by both.**
 
-`libimagepipeline.so` was the one place the ARM32 word-alignment filter had a real chance of mattering, since 3 of its 18 bodies were refused for it and 3 of 18 is a sixth of the library. Lifting the filter was tried: all three move straight to another refusal -- two to a label table, one to sitting outside the program's own code section -- and the library still has no eligible body. Its eighteen bodies break down as 7 with an indirect branch or a label table, 4 entered below the top, 3 too small, 2 whose instruction set could not be established, 1 branching outside its own body and 1 outside the code section.
+Outside the Android ABIs the corpus still holds two MIPS libraries, `libjnidispatch.so` for mips and mips64, which no engine takes. That is a real gap, on an ABI the NDK dropped in r17.
+
+Three libraries that used to sit in this table have come out of it one at a time, and what moved each is recorded below because the reasons do not generalise.
+
+`libimagepipeline.so` is obfuscated now and was not. It is 5,448 bytes of code in eighteen described bodies, and the thing that had refused four of them was the branch scan reading Thumb bytes as ARM: with each body read in its own instruction set, **not one of its eighteen is refused for being entered below the top**, and the junk engine moves one body of seven eligible. What stops the rest is unrelated and real -- 9 with an indirect branch or a label table, 4 whose instruction set cannot be established at all, 3 not four-byte aligned, 1 branching outside its own body.
+
+It had also been the one place the word-alignment filter had a real chance of mattering, 3 of 18 bodies being a sixth of the library. Lifting it was tried and all three moved straight to another refusal, two to a label table and one to sitting outside the program's own code section, so the filter stays.
 
 `libsqlitejdbc.so` was the one worth coming back to, and it has been. All seven of its index entries are `EXIDX_CANTUNWIND`, and one of them spans 1,044,616 of its 1,044,684 bytes of code: the index exists only to say "do not unwind here", which is what a C library built without exceptions looks like. Read literally that is one body the size of the library, which nothing can move. Inside such a span there is no unwind contract to break, so the reader now splits it on `.dynsym`'s sized functions and nowhere else -- a span with real rules keeps whatever the table said, because there the table is the authority and a symbol is not. With a pinned seed that is **libtorrent4j 347 to 399 bodies, libopencv_java490 for ARMv7 805 to 1009, and libsqlitejdbc from refused to obfuscated**, with all 27 obfuscatable ARM32 libraries in the corpus still passing `verify_arm32.py` and none failing.
 
