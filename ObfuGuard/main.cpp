@@ -26,6 +26,7 @@
 #include "elf/elf_arm64_junk.h"
 #include "elf/elf_index.h"
 #include "elf/elf_junk.h"
+#include "elf/elf_mips_junk.h"
 #include "elf/elf_cff.h"
 #include "common/pdata_builder.h"
 #include "junkcode/junkcode.h"
@@ -200,8 +201,8 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     const uint16_t m = ObfuGuard::elf32_machine(path);
     std::cerr << "This is a 32-bit " << ObfuGuard::machine_name(m)
               << " ELF image, not a PE.\n"
-                 "  Junk injection reads 32-bit ARM and i386, so armeabi-v7a and "
-                 "x86 both go through it.\n"
+                 "  Junk injection reads 32-bit ARM, i386 and MIPS, so armeabi-v7a, "
+                 "x86 and mips all go through it.\n"
                  "  Control flow flattening has no 32-bit engine at all, on any "
                  "machine.\n";
     return true;
@@ -367,6 +368,34 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
                   << r.rejected_got_thunk << " setting up the GOT, "
                   << r.rejected_size << " too small or overlapping.\n";
     }
+    if (!announce_written(path, out)) return 1;
+    return r.moved ? 0 : 1;
+}
+
+[[nodiscard]] int run_mips_junk(const std::string& path) {
+    const std::string out = build_output_path(path, "_junk");
+    const ObfuGuard::ElfJunkReport r = ObfuGuard::elf_mips_inject_junk(path, out, {});
+    const std::size_t refused = r.rejected_handler + r.rejected_encoding +
+                                r.rejected_short_branch + r.rejected_displacement +
+                                r.rejected_size + r.rejected_not_code +
+                                r.rejected_indirect + r.rejected_interior_entry;
+    // Before the error, for the same reason the ARM32 path does it: the run that most needs the breakdown is the one that produced nothing.
+    if (refused) {
+        std::cout << "Left alone (" << refused << "): "
+                  << r.rejected_handler << " with a personality routine, "
+                  << r.rejected_indirect << " with an indirect jump or a label table, "
+                  << r.rejected_not_code << " outside the program's own code section, "
+                  << r.rejected_encoding << " whose decode or encoding was not understood, "
+                  << r.rejected_short_branch << " with a branch that no longer reaches, "
+                  << r.rejected_displacement << " that would cross a 256 MB region, "
+                  << r.rejected_interior_entry << " entered below the first byte, "
+                  << r.rejected_size << " too small or overlapping.\n";
+    }
+    if (!r.error.empty()) {
+        std::cerr << "MIPS junk injection failed: " << r.error << "\n";
+        return 1;
+    }
+    std::cout << "Relocated " << r.moved << " of " << r.eligible << " eligible body/bodies.\n";
     if (!announce_written(path, out)) return 1;
     return r.moved ? 0 : 1;
 }
@@ -555,6 +584,9 @@ int mode_trampoline_junkcode() {
             ObfuGuard::ElfIndex probe_idx(probe);
             if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_AARCH64)
                 return run_arm64_junk(probe);
+            // There is no mips64 engine, but the MIPS one is where that is known and said. Sending the image to the x86-64 engine instead would have it answer that it reads x86-64 and i386, which is true and tells a mips64 user nothing.
+            if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_MIPS)
+                return run_mips_junk(probe);
             return run_elf_junk(probe);
         }
         if (ObfuGuard::sniff_elf(probe) == ObfuGuard::ElfKind::Elf32) {
@@ -563,6 +595,9 @@ int mode_trampoline_junkcode() {
             // i386 goes through the same engine as x86-64: .eh_frame says the same thing at either width, and the trampoline is the same five bytes.
             if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_386)
                 return run_elf_junk(probe);
+            // 32-bit MIPS also finds its functions in .eh_frame, but almost nothing else about it is the same, so it has an engine of its own.
+            if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_MIPS)
+                return run_mips_junk(probe);
             if (refuse_elf32(probe)) return 1;
         }
         input_pe_path = probe;

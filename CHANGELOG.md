@@ -6,6 +6,20 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Added (a sixth engine: 32-bit MIPS)
+
+- **32-bit MIPS junk injection.** `ObfuGuard/elf/elf_mips_junk.{h,cpp}`. MIPS finds its functions in `.eh_frame`, so the index, the writer, the unwind rebuild and the trampoline bookkeeping are shared with the x86-64 engine; what is not shared is what a moved instruction means. A conditional branch carries a signed 16-bit word distance and is re-encoded when its target is outside the body, refused when the new distance does not fit. `j` and `jal` carry 26 bits of word address and take the top four bits from the delay slot's own program counter, so they are correct where they land unless the move crossed a 256 MB boundary, which is refused. `jr` and `jalr` are moved only through `$ra` or `$t9`.
+
+  Position-independent MIPS needs no repair at all for the global pointer, which is why this was worth building. A function computes `$gp` from `$t9` and a link-time constant measured from its own first byte; the caller loads that first byte out of the GOT, so entering a trampoline at the original address leaves `$t9` holding exactly what the arithmetic expects. The trampoline is sixteen bytes through `$at`, the one register the ABI lets a call destroy. 117 of the 161 functions in the MIPS library in the corpus build `$gp` that way, and all 117 move.
+
+  On that library -- `libjnidispatch.so` for `mips`, the only 32-bit MIPS binary in the corpus -- 152 of 160 eligible bodies relocate and `verify_mips.py` passes all 152. mips64 is refused by name, from the MIPS engine rather than the x86-64 one, so the refusal says that mips64 has a different ABI and no engine here instead of saying what some other engine happens to read.
+
+- **`binary_test/selftest_mips_synthetic.py`**, the only ELF gate that runs its output instead of reading it: a MIPS32 program built with keystone, executed under `qemu-mipsel` before and after, required to print the same six lines.
+
+  It exists because the corpus cannot test what matters. The MIPS library has 1,576 PC-relative branches that stay inside their own body, exactly 1 that leaves one, and no `j` or `jal`; of the 1,249 branches in the bodies the engine moves, every one is internal and needs no repair. Removing the re-encoding entirely leaves `verify_mips.py` reporting that all 152 bodies passed. The synthetic image therefore ends half its functions with `beq` and half with `j`, both leaving the body for an epilogue no FDE covers. Three deliberate breakages were tried against it and it caught all three.
+
+- **`binary_test/verify_mips.py`**, the structural check, wired into `mobile_corpus.py` so MIPS is no longer handed to a verifier that decodes x86. It now also reports how many branches it saw inside a moved body, leaving one, and as `j`/`jal`, so a run that exercised nothing says so rather than reporting a large number of bodies checked.
+
 ### Added (a fifth engine: Android `armeabi-v7a`)
 
 - **32-bit ARM junk injection.** `ObfuGuard/elf/elf_arm32.{h,cpp}`, `elf_arm32_junk.{h,cpp}` and `elf_arm_exidx.{h,cpp}`, with `ElfWriter` taught to read and write ELF32 alongside ELF64. A 32-bit ARM image is routed to it instead of refused; 32-bit x86 is still refused by name, and flattening still has no 32-bit engine on either machine.

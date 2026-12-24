@@ -297,3 +297,56 @@ It was caught by measurement, not by inspection: counting which idiom each body 
 | `xz` (Debian i386) | 133 | 140 |
 
 Both Debian images were exercised through nineteen workloads before and after, output and exit code compared byte for byte, running natively on an x86-64 kernel rather than under emulation. All nineteen were identical for the obfuscated library and again for the obfuscated executable.
+
+## 32-bit MIPS
+
+A sixth engine, `ObfuGuard/elf/elf_mips_junk.{h,cpp}`, covering the one Android ABI in the corpus that no engine read. It is the last machine among the 75 mobile libraries measured in `docs/testing.md` for which a complete engine was possible; what remains uncovered after it is three libraries whose contents are the reason, not their machine.
+
+MIPS finds its functions where x86-64 does, in `.eh_frame`, so the index, the writer, the unwind rebuild and the trampoline bookkeeping are all shared. What is not shared is everything about what a moved instruction means.
+
+### Why a moved body needs no repair to find the global pointer
+
+Position-independent MIPS code reaches its globals through `$gp`, and a function builds `$gp` for itself out of `$t9` in its first three instructions:
+
+```
+lui   $gp, %hi(_gp_disp)
+addiu $gp, $gp, %lo(_gp_disp)
+addu  $gp, $gp, $t9
+```
+
+`_gp_disp` is a link-time constant: the distance from the function's own first byte to `_gp`. The caller is required to put the callee's address in `$t9` before transferring control, and the loader fills the GOT entry the caller reads. So after a move, the caller still loads the original address, still enters the trampoline with `$t9` holding it, and the three instructions still compute `_gp` — because `_gp_disp` was measured from the address `$t9` holds, which did not change.
+
+This only holds while the trampoline leaves `$t9` alone. It is sixteen bytes and uses `$at`, the assembler's scratch register, which no ABI-conforming code expects to survive a call:
+
+```
+lui $at, %hi(new)
+ori $at, $at, %lo(new)
+jr  $at
+nop
+```
+
+117 of the 161 functions in the MIPS library in the corpus build `$gp` this way in their first six instructions, and all 117 are among the bodies the engine moves.
+
+### What a moved word can mean somewhere else
+
+| Form | Carries | After a move |
+|---|---|---|
+| `beq`, `bne`, `b`, … | a signed 16-bit word distance, ±128 KB | correct as it stands if the target is inside the body; re-encoded if not; refused if the new distance does not fit |
+| `j`, `jal` | 26 bits of word address, top four bits taken from the delay slot's own PC | correct as it stands, unless the move crossed a 256 MB boundary, which is refused |
+| `jr`, `jalr` | a register | moved only through `$ra` (a return) or `$t9` (a call or tail-call); anything else is a dispatch whose table the engine cannot see, and is refused |
+
+### What it does on a real library
+
+`libjnidispatch.so` for `mips`, from the Java Native Access artifact on Maven Central, is the only 32-bit MIPS library in the corpus. It has 161 FDEs, all at least 16 bytes, median 108.
+
+```
+Relocated 152 of 160 eligible body/bodies.
+Left alone (9): 7 with an indirect jump or a label table, 1 with a branch that no longer reaches, 1 entered below the first byte
+```
+
+`verify_mips.py` reads the output and reports `152 relocated bod(ies), 152 checked, 313 FDEs, 161 before; 1249 branch(es) inside a moved body, 0 leaving one, 0 j/jal`.
+
+That last clause is the useful part, and it is why there is a synthetic test as well: the only real MIPS library available exercises neither re-encoding nor `j`, so a corpus run passing proves less than it appears to. `selftest_mips_synthetic.py` builds an image where half the functions leave through each form.
+
+mips64 is refused by name. It has a different ABI, and no engine here.
+

@@ -695,3 +695,34 @@ The host needs no clang, no 32-bit libc and no emulator: `gcc -m32 -c` and `ld -
 `selftest_elf_shared.py --cflags=-m32` points the exhaustive library-call rig at i386. That one does need 32-bit libc to link its driver; where it is absent the test says it did not run and exits nonzero, so a missing toolchain cannot be mistaken for a pass.
 
 Beyond the gates, the i386 engine was measured against Debian's `xz` and `liblzma.so.5`: nineteen workloads, output and exit code compared byte for byte, obfuscating the library and the executable separately. All nineteen matched in both cases. The inputs are generated once with a fixed seed -- an earlier version of that rig made them from `/dev/urandom` on every run and reported eleven differences that were entirely its own.
+
+## Running 32-bit MIPS output, not only reading it
+
+`binary_test/selftest_mips_synthetic.py` is the only ELF gate that executes what the engine produced. It builds a MIPS32 little-endian program, runs it under `qemu-mipsel`, obfuscates it, runs it again, and requires the same six lines and the same exit code.
+
+There is no MIPS cross-compiler on the build host or on a GitHub runner, and none is wanted: keystone assembles the instructions and the script writes the ELF header, the three program headers, `.eh_frame`, `.eh_frame_hdr` and the six section headers around them. What is tested is the engine, not a toolchain's habits.
+
+Three things had to be fixed before it worked, all of them keystone's conventions rather than the engine's: `li` of a value over 16 bits silently becomes two instructions and moves everything after it, so every operand in the generated program is a fixed-width form; keystone fills delay slots itself, so no `nop` is written; and `jal label` expands into the position-independent call sequence, which needs a `$gp` the program never sets up, so calls go through `lui`/`ori`/`jalr $t9` instead — which is also the convention the engine depends on.
+
+### What the test covers that the corpus cannot
+
+The MIPS library in the corpus has 161 functions holding **1,576 PC-relative branches that stay inside their own body, exactly 1 that leaves one, and no `j` or `jal` at all**. Of the 152 bodies the engine moves, **1,249 branches, every one of them internal**. An internal branch needs no repair, so a corpus run that passes says nothing about the two paths where the engine actually rewrites or has to reason about an instruction.
+
+So the synthetic image ends each function with a jump out of itself to a shared epilogue that no FDE covers and that therefore never moves — through `beq` in half of them and `j` in the other half.
+
+### Three deliberate breakages, and what caught them
+
+| Breakage | `verify_mips.py` on the real library | the synthetic test |
+|---|---|---|
+| the relative branch is not re-encoded | **passed** | caught: output reordered and truncated |
+| `j` treated as if it were relative | not reached | caught: SIGSEGV after two lines |
+| the trampoline's low half dropped | caught: jumps outside the appended region | caught: SIGILL, nothing written |
+
+The first row is the reason the second column exists.
+
+### What verify_mips.py checks
+
+Each moved body against the body it came from: that the sixteen bytes left behind are a `lui`/`ori`/`jr $at`/`nop` trampoline naming an address in the appended region and touching no other register; that the new FDE covers the same length; that the copy decodes end to end; that it keeps no indirect jump through anything but `$ra` or `$t9`; that every branch names the same place, moved with the body if it pointed inside it and unmoved if it pointed out; that no `j` or `jal` changed 256 MB region; that the rebuilt search table indexes every FDE and is sorted; and that nothing in executable memory changed outside a trampoline.
+
+Two of its own first readings were wrong and the engine was right: a branch into the body's own interior is supposed to move with the body, and the rebuilt header's table is `DW_EH_PE_datarel`, measured from the section rather than from the entry. Read as `pcrel` the addresses are plausible and sorted and every one of them is 12 to 24 bytes past the function it names.
+

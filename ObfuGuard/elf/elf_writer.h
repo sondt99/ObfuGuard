@@ -63,6 +63,9 @@ public:
     // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any work is done rather than after.
     [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }
 
+    // Big-endian ELF exists and ships -- MIPS and PowerPC both -- and an engine that reads words one way only has to be able to ask.
+    [[nodiscard]] bool little_endian() const noexcept { return little_endian_; }
+
     bool save(const std::string& path);
 
     [[nodiscard]] uint64_t entry() const noexcept { return entry_; }
@@ -114,6 +117,7 @@ private:
     // What the loader will be asked to map on, taken from the image rather than assumed: Android builds every segment to 16 KB and a device with 16 KB pages cannot map a segment that is only 4 KB congruent.
     uint64_t load_align_ = 0;
     bool has_eh_frame_hdr_ = false;
+    bool little_endian_ = true;
     bool elf64_ = true;
     uint16_t machine_ = 0;
     uint64_t arm_exidx_vaddr_ = 0, arm_exidx_size_ = 0;

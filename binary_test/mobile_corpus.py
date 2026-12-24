@@ -127,7 +127,7 @@ ARTIFACTS = (
 # A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Eighteen is a measured number, not a guess: it is what the first four pinned artifacts produced, six aarch64 libraries and three x86_64 ones through two engines each. Those four are still in the list, so the floor still holds now that the list is twenty-one and the engines take armeabi-v7a and i386 as well -- both of which only add to what clears it. It is deliberately a floor and not an expectation: which libraries succeed is not pinned, because a stated refusal is a correct answer and pinning it would turn every honest one into a failure.
 MIN_OBFUSCATED = 18
 
-EM = {0x03: "x86", 0x28: "arm", 0x3E: "x86_64", 0xB7: "aarch64",
+EM = {0x03: "x86", 0x08: "mips", 0x28: "arm", 0x3E: "x86_64", 0xB7: "aarch64",
       0xF3: "riscv64", 0x15: "ppc64", 0x16: "ppc64le"}
 ET = {1: "REL", 2: "EXEC", 3: "DYN", 4: "CORE"}
 ENGINES = (("1", "cff", "_cff"), ("2", "junk", "_junk"))
@@ -236,7 +236,8 @@ def main() -> int:
         print(f"No tool at {tool}. Build it first.", file=sys.stderr)
         return 2
     here = pathlib.Path(__file__).resolve().parent
-    verifiers = {"elf": here / "verify_elf.py", "arm32": here / "verify_arm32.py"}
+    verifiers = {"elf": here / "verify_elf.py", "arm32": here / "verify_arm32.py",
+                 "mips": here / "verify_mips.py"}
     for name, path in verifiers.items():
         if not path.is_file():
             print(f"{path.name} is missing beside {__file__}.", file=sys.stderr)
@@ -298,13 +299,16 @@ def main() -> int:
                 else:
                     obfuscated += 1
                     # 32-bit ARM is verified against .ARM.exidx and everything else against .eh_frame, because those are the indexes the two have. Handing an armeabi-v7a library to verify_elf.py would find no unwind information and report success.
+                    #
+                    # MIPS does use .eh_frame, but every instruction verify_elf.py decodes is an x86 one, so it would read a MIPS body as undecodable rather than as wrong.
                     which = ("arm32" if header["bits"] == 32 and header["machine"] == "arm"
+                             else "mips" if header["bits"] == 32 and header["machine"] == "mips"
                              else "elf")
                     ok, tail = verify(args.verifier_python, verifiers[which], lib,
                                       produced, args.timeout)
                     checked = "pass" if ok else "FAIL"
                     if not ok:
-                        failures.append(f"{origin} [{kind}]: verify_elf said {tail}")
+                        failures.append(f"{origin} [{kind}]: {verifiers[which].stem} said {tail}")
             else:
                 verdict = "refused"
                 if not reason:

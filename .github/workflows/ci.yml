@@ -111,7 +111,7 @@ jobs:
             ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
           fi
           ./vcpkg/vcpkg install --triplet x64-linux \
-            'capstone[core,x86,arm,arm64]' keystone lief asmjit zydis
+            'capstone[core,x86,arm,arm64,mips]' keystone lief asmjit zydis
         shell: bash
 
       - name: Save vcpkg binary cache
@@ -197,6 +197,19 @@ jobs:
           # Asked for here rather than relied on from an earlier step. verify_arm32.py needs capstone to read the branches back, and a gate that passes only because some step above it happened to install something is a gate that breaks the day that step moves.
           python3 -m pip install --quiet capstone pyelftools
           python3 binary_test/selftest_arm32_synthetic.py ./build/ObfuGuard
+        shell: bash
+
+      - name: A 32-bit MIPS image must go through the MIPS engine and still run
+        # The only check here that runs the output rather than reading it. qemu-mipsel executes the program before and after, and the two must print the same six lines: a trampoline that assembles cleanly and lands four bytes off produces a structurally perfect image that dies, and nothing that only inspects bytes will say so.
+        #
+        # There is no MIPS cross-compiler on a GitHub runner and none is wanted: keystone assembles the instructions and the script writes the ELF around them, so what is tested is the engine and not a toolchain's habits. Three deliberate breakages were tried against it while it was being written -- the relative branch left un-re-encoded, `j` treated as relative, and the trampoline's low half dropped -- and it caught all three.
+        #
+        # Half the functions leave through `j` and half through `beq`, because those are two separate paths in the engine and the real MIPS library this was built against turned out to contain 1,249 branches that all stay inside their own body, 0 that leave one and no `j` at all. A corpus can tell you what the world ships without telling you what your code does.
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y --no-install-recommends qemu-user
+          python3 -m pip install --quiet keystone-engine capstone pyelftools
+          python3 binary_test/selftest_mips_synthetic.py ./build/ObfuGuard
         shell: bash
 
       - name: OBFUGUARD_SEED must pin the output

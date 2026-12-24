@@ -4,6 +4,7 @@
 
 #include "elf_arm_exidx.h"   // EM_ARM
 #include "elf_index.h"       // EM_386
+#include "elf_mips_junk.h"   // EM_MIPS
 
 #include <algorithm>
 #include <array>
@@ -200,6 +201,8 @@ bool ElfWriter::parse() {
     }
     if (data_[4] != 1 && data_[4] != 2) { error_ = "neither ELF32 nor ELF64"; return false; }
     elf64_ = data_[4] == 2;
+    // EI_DATA. Everything below reads multi-byte fields little-endian, so a big-endian image is recorded here and refused by the engine that would have read it wrong.
+    little_endian_ = data_[5] == 1;
     if (data_[5] != 1) { error_ = "big-endian ELF, which no engine here reads"; return false; }
     if (data_.size() < ehdr_size(elf64_)) { error_ = "shorter than an ELF header"; return false; }
     const Ehdr eh = read_ehdr(data_.data(), elf64_);
@@ -511,9 +514,13 @@ bool ElfWriter::elf32_relative_pointer_inside(uint64_t lo, uint64_t hi) const {
     constexpr uint32_t SHT_REL = 9;
     constexpr uint64_t kRelSize = 8;
 
+    // R_MIPS_REL32 is MIPS's relative relocation, and unlike the other two it is also what the loader uses for an ordinary symbol reference, so a hit here is read exactly as it is elsewhere: a pointer into the middle of a body means that body does not move.
+    constexpr uint32_t R_MIPS_REL32 = 3;
+
     uint32_t relative = 0;
     if (machine_ == EM_ARM) relative = R_ARM_RELATIVE;
     else if (machine_ == EM_386) relative = R_386_RELATIVE;
+    else if (machine_ == EM_MIPS) relative = R_MIPS_REL32;
     // An ELF32 machine this does not know the number for. Saying so beats guessing: the caller treats a true as "do not move this body", which is the safe answer.
     else return true;
 
