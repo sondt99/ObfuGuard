@@ -52,6 +52,31 @@ int main(void) {
 '''
 
 
+def cxx_includes(sysroot: str, given: str) -> list[str]:
+    """Where the aarch64 libstdc++ headers are, as -isystem arguments.
+
+    clang finds them unaided on some layouts and not on others: under --sysroot it looks in <sysroot>/usr/include/c++, and Debian's cross packages put them in <sysroot>/include/c++/<version> with the target's own subdirectory beside. Guessing wrong means the gate skips with 'cstdio not found' and nothing is tested, so the directories are looked for instead.
+    """
+    if given:
+        roots = [Path(given)]
+    else:
+        roots = []
+        for base in (Path(sysroot), Path(sysroot).parent, Path("/usr/aarch64-linux-gnu")):
+            found = sorted((base / "include" / "c++").glob("*"))
+            found += sorted((base / "usr" / "include" / "c++").glob("*"))
+            roots += [d for d in found if d.is_dir()]
+    out: list[str] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        out += ["-isystem", str(root)]
+        # The target subdirectory holds bits/c++config.h, and <cstdio> is unusable without it.
+        for sub in root.glob("aarch64-*"):
+            if sub.is_dir():
+                out += ["-isystem", str(sub)]
+    return out
+
+
 def personality_width(readelf: str, path: Path) -> int | None:
     """The low nibble of the P encoding in the first zPLR CIE, or None."""
     got = subprocess.run([readelf, "--debug-dump=frames", str(path)],
@@ -79,6 +104,8 @@ def main() -> int:
     ap.add_argument("--cxx-include", default="", help="extra -isystem for libstdc++ headers")
     ap.add_argument("--verifier-python", default=sys.executable)
     args = ap.parse_args()
+    # The tool is run with its own directory as the working directory, so a relative --tool would be looked for inside itself.
+    args.tool = args.tool.resolve()
 
     tools = {n: shutil.which(v) for n, v in (("clang", args.clang),
                                              ("linker", args.linker),
@@ -92,16 +119,15 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         (d / "u.cpp").write_text(SOURCE)
-        compile_cmd = [tools["clang"], "--target=aarch64-linux-gnu",
-                       f"--sysroot={args.sysroot}", "-O2", "-c",
-                       "-o", str(d / "u.o"), str(d / "u.cpp")]
-        for inc in (args.cxx_include, f"{args.cxx_include}/aarch64-buildroot-linux-gnu"):
-            if args.cxx_include:
-                compile_cmd[-3:-3] = ["-isystem", inc]
+        includes = cxx_includes(args.sysroot, args.cxx_include)
+        compile_cmd = ([tools["clang"], "--target=aarch64-linux-gnu",
+                        f"--sysroot={args.sysroot}", "-O2", "-c"] + includes +
+                       ["-o", str(d / "u.o"), str(d / "u.cpp")])
         built = subprocess.run(compile_cmd, capture_output=True, text=True)
         if built.returncode != 0:
-            print(f"skipped: clang would not build for aarch64 here\n"
-                  f"{built.stderr.strip()[:400]}")
+            where = " ".join(includes[1::2]) or "nowhere it would say"
+            print(f"skipped: clang would not build for aarch64 here, having looked for "
+                  f"libstdc++ in {where}\n{built.stderr.strip()[:400]}")
             return 0
         prog = d / "u"
         linked = subprocess.run([tools["linker"], "-o", str(prog), str(d / "u.o")],

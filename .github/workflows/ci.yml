@@ -173,7 +173,10 @@ jobs:
           set -uo pipefail
           sudo apt-get install -y -qq g++-aarch64-linux-gnu qemu-user clang
           python3 -m pip install --quiet capstone pyelftools
-          python3 binary_test/selftest_arm64_sdata8.py --tool ./build/ObfuGuard
+          out=$(python3 binary_test/selftest_arm64_sdata8.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
+          echo "$out"
+          # A skip is the honest answer on a machine missing a toolchain and the wrong one here, where clang, the cross g++ and qemu are installed just above. Green has to mean the gate ran.
+          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
         shell: bash
 
       - name: Many shapes of aarch64 program must survive both engines
@@ -197,7 +200,13 @@ jobs:
 
       - name: Every workflow must parse the way GitHub parses it
         # A duplicate key is the one YAML mistake PyYAML keeps quiet about and GitHub refuses outright: the run fails in zero seconds, no step executes, the log says only that there is a workflow file issue, and the owner gets an email about it. Two runs went that way from one stray shell: bash left behind when a step was inserted ahead of another, while a yaml.safe_load check on the same file reported it valid. Seconds, and nothing to build.
-        run: python3 binary_test/selftest_workflow_yaml.py
+        run: |
+          set -uo pipefail
+          python3 -m pip install --quiet pyyaml
+          out=$(python3 binary_test/selftest_workflow_yaml.py) || { echo "$out"; exit 1; }
+          echo "$out"
+          # Without PyYAML this gate says so and returns 0, which is right on a machine that has not got it and useless here.
+          case "$out" in skipped:*) echo "::error::the workflow check needs PyYAML and this runner has none"; exit 1;; esac
         shell: bash
 
       - name: Both build systems must list the same sources
@@ -247,7 +256,10 @@ jobs:
           set -uo pipefail
           sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
           python3 -m pip install --quiet capstone pyelftools
-          python3 binary_test/selftest_arm32_cold_entry.py --tool ./build/ObfuGuard
+          out=$(python3 binary_test/selftest_arm32_cold_entry.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
+          echo "$out"
+          # A skip is the honest answer on a machine missing a toolchain and the wrong one here, where the cross g++ and qemu are installed just above. Green has to mean the gate ran.
+          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
         shell: bash
 
       - name: A MIPS image must go through the MIPS engine and still run

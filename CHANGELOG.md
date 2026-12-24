@@ -14,6 +14,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Fixed (a gate that skips on a machine built to run it is not a gate)
+
+- Both gates added today ran the tool with its own directory as the working directory while passing `--tool` through unchanged, so CI's `./build/ObfuGuard` was looked for inside `build/`. Three older scripts already call `.resolve()`; these two did not.
+
+- `selftest_arm64_sdata8.py` looked for libstdc++ where clang would, and Debian's cross packages put it somewhere else, so on CI it skipped with `cstdio not found` and tested nothing while the run stayed green. It now looks in the three places those headers live.
+
+- **A skip is now a failure on CI**, for all three of the new gates: the runner installs everything each one asks for, so a skip there means the gate is decoration. Locally, where a toolchain may be missing, a skip is still the honest answer.
+
+- `selftest_workflow_yaml.py` had the same hole and was found by it: the local run reported `skipped: PyYAML is not installed`.
+
 ### Fixed (the corpus sweep judged flattened 32-bit ARM with the junk engine's verifier)
 
 - `mobile_corpus.py` chose a verifier by machine alone, so an armeabi-v7a library flattened by the new ARM32 engine was checked by `verify_arm32.py`, which holds a body's branches to being the same branches afterwards. That is right for a body that moved whole and wrong for one the flattener took apart.

@@ -104,6 +104,8 @@ def main() -> int:
     ap.add_argument("--sysroot", default="/usr/arm-linux-gnueabihf")
     ap.add_argument("--verifier-python", default=sys.executable)
     args = ap.parse_args()
+    # The tool is run with its own directory as the working directory, so a relative --tool would be looked for inside itself.
+    args.tool = args.tool.resolve()
 
     cc, qemu = shutil.which(args.compiler), shutil.which(args.qemu)
     if not cc or not qemu:
