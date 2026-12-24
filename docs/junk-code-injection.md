@@ -271,6 +271,22 @@ Measured over 23 `armeabi-v7a` libraries: **14,896 bodies to 16,212**, all 22 ob
 
 The flattener still refuses them, for the reason this one does not hold against: reordering the blocks makes a contiguous try range non-contiguous.
 
+## The largest refusal left, and what it would take
+
+With the two refusals above lifted, the engine moves 16,212 bodies of the 395,379 that 23 `armeabi-v7a` libraries describe. What stops the rest, in order:
+
+| Refused for | Bodies |
+|---|---|
+| entered below the top | 258,207 |
+| an indirect branch or a label table | 58,129 |
+| not four-byte aligned | 33,549 |
+| branching outside their own body | 14,751 |
+| an instruction set that could not be established | 13,117 |
+
+Sixty-five percent of every body in the corpus is refused for being entered below its first instruction, and most of that is an artefact of how the branches are found. The scan decodes the whole of `.text` twice, once as Thumb and once as ARM, and merges the results, because which instruction set a run of bytes is in cannot be known before the bodies are classified and a branch missed through the wrong decoder is a body wrongly judged safe. Over the first six of those libraries that yields 1,888,658 distinct targets from the Thumb pass and 269,242 from the ARM pass, of which **63,470 appear in both**. These libraries are almost entirely Thumb, so the great majority of what the ARM pass contributes is a branch that is not there.
+
+Scanning each body's range with the decoder that body's own entry names would remove them. It is not done here, for a reason worth stating rather than leaving as an omission: it trades a conservative scan for a sharper one, and the failure it risks is silent. A body wrongly judged safe is moved, and whatever branched into it lands on a jump. The structural verifier cannot see that, and these libraries cannot be run. The evidence that would justify it is a compiled program built to be entered below the top of a function that then throws, which needs the branch written in assembly -- and until that test exists, the measurement above is a reason to build it, not a reason to change the gate.
+
 ## Two refusals that were measured and kept
 
 Two of the gates above were tested by removing them and measuring what came back, over 23 `armeabi-v7a` libraries. Both are kept, and the reason is the same in each case.
