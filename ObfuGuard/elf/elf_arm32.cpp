@@ -17,6 +17,12 @@ void put16(std::vector<uint8_t>& v, std::size_t at, uint16_t h) {
     v[at + 1] = static_cast<uint8_t>(h >> 8);
 }
 
+uint32_t rd32le(const std::vector<uint8_t>& v, std::size_t at) {
+    return static_cast<uint32_t>(v[at]) | (static_cast<uint32_t>(v[at + 1]) << 8) |
+           (static_cast<uint32_t>(v[at + 2]) << 16) |
+           (static_cast<uint32_t>(v[at + 3]) << 24);
+}
+
 void put32(std::vector<uint8_t>& v, std::size_t at, uint32_t word) {
     v[at] = static_cast<uint8_t>(word);
     v[at + 1] = static_cast<uint8_t>(word >> 8);
@@ -257,12 +263,26 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
     const uint64_t lo = old_addr, hi = old_addr + body.size();
     FixResult result = FixResult::Ok;
     // A literal this body reads from a pool outside itself, and which instruction read it. The pool is shared between the functions the compiler emitted around it, so the body cannot take it along; a copy of the word goes on the end of the body instead and the load is pointed at that. Collected first and appended once, because two loads of the same constant should not get two copies, and because nothing may be appended until the body is known to be worth moving at all.
-    std::vector<uint64_t> literals;
     std::vector<std::pair<std::size_t, uint64_t>> loads;   // instruction index, target
     // Where this body reads its own words. A constant pool is data, but a pool word is four bytes that may decode as a perfectly good instruction -- 0x474e4c43, four bytes of a string in libsqlcipher, reads in Thumb as `ldr r4, [pc, #0x10c]` -- and cs_disasm walks straight through it. Nothing can tell code from data here, so the rule is narrower and provable: a byte some instruction in this body loads as a literal is never written to. Re-encoding one is how a copy of that string came out with its first byte replaced.
     std::vector<uint64_t> own_literals;
     // Patches are gathered and applied at the end, because a patch site can only be checked against that set once the whole body has been read.
     std::vector<std::pair<std::size_t, uint64_t>> branch_patches;
+
+    // The PIC pair. ARM has no adrp, so a compiler reaches anything outside the function by loading a constant and adding the pc to it: `ldr r3, .LC0` then `add r3, pc`. The constant is an offset measured from that add, so it stays right only while the add stays put, and moving the body by delta makes every such address wrong by delta.
+    //
+    // It is repaired by changing the constant rather than the code: the body gets its own copy of the word holding `V - delta`, and the add is left exactly as it was. What that needs is certainty about which load fed which add, so each literal is classified by how its value is used, and a word wanted both as a PIC base and as a plain constant is refused rather than guessed at.
+    constexpr std::size_t kNoDef = static_cast<std::size_t>(-1);
+    std::vector<std::size_t> def_of(ARM_REG_ENDING, kNoDef);   // register -> the literal load that last wrote it
+    // capstone numbers registers in a signed enum, and a register it does not know is not a register this can track.
+    const auto slot = [](int reg) -> std::size_t {
+        return (reg > 0 && reg < ARM_REG_ENDING) ? static_cast<std::size_t>(reg)
+                                                 : static_cast<std::size_t>(0);
+    };
+    std::vector<uint64_t> lit_target(n, 0);
+    std::vector<bool> is_lit_load(n, false), lit_pic(n, false), lit_plain(n, false);
+    std::vector<std::size_t> pic_add_of(n, kNoDef);            // literal load -> the add that consumes it
+    std::vector<uint64_t> inner_branch_targets;
     // How many instructions an IT still covers. IT takes up to four, and the count is read off the mnemonic: "it", "itt", "ittee" and so on, one letter per instruction after the first two characters, plus the IT itself.
     int it_left = 0;
 
@@ -274,26 +294,59 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
         // Returns are let through. POP {..., PC} and BX LR both jump to an address the caller put there, and a move does not touch it; is_indirect_transfer knows the second of those, and capstone never calls the first a branch.
         if (is_indirect_transfer(cs, in)) { result = FixResult::IndirectBranch; break; }
 
+        cs_regs reads{}, writes{};
+        uint8_t n_read = 0, n_write = 0;
+        if (cs_regs_access(cs, &in, reads, &n_read, writes, &n_write) != CS_ERR_OK) {
+            result = FixResult::Undecodable;
+            break;
+        }
+
         uint64_t pc_target = 0;
         bool have_target = false;
+        bool is_pic_add = false;
         if (reads_pc(in, mode, pc_target, have_target)) {
             // Inside its own body, a PC-relative reference keeps its meaning because the distance did not change.
             if (!have_target) {
-                // PC read as a plain register: `add rX, pc` completing a PIC address, or worse. The value it produces depends on where the instruction is, and this cannot say what it was meant to name.
-                result = FixResult::PcUnresolved;
-                break;
+                // PC read as a plain register. The one shape that can be put right is the second half of the PIC pair: an add whose other input came from a literal load in this same body, where correcting the constant corrects the address. Anything else -- the pc read into an arithmetic chain, a pc-relative address this cannot follow -- is refused.
+                const cs_arm& a = in.detail->arm;
+                if (in.id == ARM_INS_ADD && !in_it_block && a.op_count >= 2 &&
+                    a.operands[0].type == ARM_OP_REG) {
+                    const std::size_t def = def_of[slot(a.operands[0].reg)];
+                    if (def != kNoDef) {
+                        lit_pic[def] = true;
+                        pic_add_of[def] = i;
+                        is_pic_add = true;
+                    }
+                }
+                if (!is_pic_add) { result = FixResult::PcUnresolved; break; }
             }
-            if (pc_target >= lo && pc_target < hi) own_literals.push_back(pc_target);
-            if (pc_target < lo || pc_target >= hi) {
+            if (have_target && pc_target >= lo && pc_target < hi)
+                own_literals.push_back(pc_target);
+            if (have_target && (pc_target < lo || pc_target >= hi)) {
                 // Outside. A plain word load can be given a copy of that word; anything else -- a halfword or byte load, a doubleword, a VFP load, or a load whose condition comes from an IT -- is refused rather than guessed at.
                 if (in.id != ARM_INS_LDR || in_it_block) {
                     result = FixResult::PcRelative;
                     break;
                 }
-                if (std::find(literals.begin(), literals.end(), pc_target) == literals.end())
-                    literals.push_back(pc_target);
                 loads.emplace_back(i, pc_target);
             }
+        }
+
+        // Every other read of a register a literal load wrote is a plain use of that constant, and a constant wanted plain cannot also be shifted for a PIC add.
+        if (!is_pic_add)
+            for (uint8_t k = 0; k < n_read; ++k) {
+                const std::size_t def = def_of[reads[k]];
+                if (def != kNoDef) lit_plain[def] = true;
+            }
+
+        const bool this_is_a_literal_load =
+            have_target && in.id == ARM_INS_LDR && !in_it_block &&
+            in.detail->arm.op_count >= 1 && in.detail->arm.operands[0].type == ARM_OP_REG;
+        for (uint8_t k = 0; k < n_write; ++k) def_of[writes[k]] = kNoDef;
+        if (this_is_a_literal_load) {
+            is_lit_load[i] = true;
+            lit_target[i] = pc_target;
+            def_of[slot(in.detail->arm.operands[0].reg)] = i;
         }
 
         // A direct branch that leaves the body is written again for the new address.
@@ -306,7 +359,10 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
             for (uint8_t k = 0; k < a.op_count; ++k) {
                 if (a.operands[k].type != ARM_OP_IMM) continue;
                 const uint64_t target = static_cast<uint64_t>(a.operands[k].imm);
-                if (target >= lo && target < hi) break;      // stays inside, moves with it
+                if (target >= lo && target < hi) {
+                    inner_branch_targets.push_back(target);
+                    break;                                   // stays inside, moves with it
+                }
                 // A conditional branch inside an IT block takes its condition from the IT, and writing it again from capstone's text would re-encode it as a standalone conditional. The whole body is refused rather than work out which branches are covered.
                 if (in_it_block) { result = FixResult::OutOfRange; break; }
                 branch_patches.emplace_back(i, target);
@@ -334,25 +390,63 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
                   body.begin() + static_cast<std::ptrdiff_t>(in.address - old_addr));
     }
 
-    // The pool copies go on last. After the loop, so that a body refused for any other reason never grows; past the final instruction, so that nothing executable is displaced; and all at once, so two loads of the same constant share one copy.
+    const uint32_t delta = static_cast<uint32_t>(new_addr - old_addr);
+
+    // A constant feeding an add of the pc has to move with the body; the same constant wanted plain must not. One load cannot serve both, and neither can one in-body word read by two loads that disagree.
+    for (std::size_t i = 0; i < n && result == FixResult::Ok; ++i) {
+        if (!lit_pic[i]) continue;
+        if (lit_plain[i]) { result = FixResult::PcUnresolved; break; }
+        // The add has to follow the load with nothing branching in between it, or the register may hold something else by the time it runs.
+        const uint64_t from = insns[i].address, to = insns[pic_add_of[i]].address;
+        if (to <= from) { result = FixResult::PcUnresolved; break; }
+        for (const uint64_t t : inner_branch_targets)
+            if (t > from && t <= to) { result = FixResult::PcUnresolved; break; }
+    }
+    for (std::size_t i = 0; i < n && result == FixResult::Ok; ++i) {
+        if (!is_lit_load[i] || lit_target[i] < lo || lit_target[i] >= hi) continue;
+        for (std::size_t j = i + 1; j < n; ++j)
+            if (is_lit_load[j] && lit_target[j] == lit_target[i] && lit_pic[j] != lit_pic[i]) {
+                result = FixResult::PcUnresolved;
+                break;
+            }
+    }
+
+    // What the pair computes decides whether its constant moves at all. The offset is measured from the add, so an address inside this same body keeps its meaning -- both ends travel together and the distance between them does not change -- while an address outside does not travel, and the constant has to come back by delta to still name it. Subtracting unconditionally would break every local jump of this shape.
+    const auto pic_adjustment = [&](std::size_t i, uint32_t value) -> uint32_t {
+        const cs_insn& add = insns[pic_add_of[i]];
+        const uint64_t add_pc = add.address + (mode == Mode::Thumb ? 4u : 8u);
+        const uint64_t computed = (value + add_pc) & 0xFFFFFFFFu;
+        return (computed >= lo && computed < hi) ? 0u : delta;
+    };
+
+    // A PIC base the body already carries is corrected where it lies: the word travels with the body, so at most its value is wrong.
+    for (std::size_t i = 0; i < n && result == FixResult::Ok; ++i) {
+        if (!lit_pic[i] || lit_target[i] < lo || lit_target[i] >= hi) continue;
+        const std::size_t off = static_cast<std::size_t>(lit_target[i] - old_addr);
+        if (off + 4 > body.size()) { result = FixResult::PcRelative; break; }
+        const uint32_t v = rd32le(body, off);
+        put32(body, off, v - pic_adjustment(i, v));
+    }
+
+    // The pool copies go on last. After the loop, so that a body refused for any other reason never grows; past the final instruction, so that nothing executable is displaced. Each load gets its own copy rather than sharing one, because two loads of the same address may want it two different ways and a copy each costs four bytes.
     if (result == FixResult::Ok && !loads.empty()) {
-        std::vector<std::pair<uint64_t, uint64_t>> placed;   // where the word was, where its copy is
         body.resize((body.size() + 3) & ~std::size_t{3}, 0);
-        for (const uint64_t t : literals) {
-            const std::vector<uint8_t> word = w.read(t, 4);
-            if (word.size() != 4) { result = FixResult::PcRelative; break; }
-            placed.emplace_back(t, new_addr + body.size());
-            body.insert(body.end(), word.begin(), word.end());
-        }
         for (const auto& [idx, target] : loads) {
-            if (result != FixResult::Ok) break;
-            uint64_t to = 0;
-            for (const auto& [was, now] : placed)
-                if (was == target) { to = now; break; }
+            const std::vector<uint8_t> word = w.read(target, 4);
             const cs_insn& in = insns[idx];
+            if (word.size() != 4 || writes_into_data(in)) {
+                result = FixResult::PcRelative;
+                break;
+            }
+            const uint64_t to = new_addr + body.size();
+            const std::size_t at = body.size();
+            body.insert(body.end(), word.begin(), word.end());
+            if (lit_pic[idx]) {
+                const uint32_t v = rd32le(body, at);
+                put32(body, at, v - pic_adjustment(idx, v));
+            }
             std::vector<uint8_t> patch;
-            if (!to || writes_into_data(in) ||
-                !reencode_literal_load(d, mode, in, in.address - old_addr + new_addr,
+            if (!reencode_literal_load(d, mode, in, in.address - old_addr + new_addr,
                                        to, patch)) {
                 result = FixResult::PcRelative;
                 break;

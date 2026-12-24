@@ -55,7 +55,8 @@ def adr(at: int, target: int) -> int:
     return 0xA100 | (off // 4)
 
 
-def build(path: Path, lean_index: bool = False, personality: bool = False) -> int:
+def build(path: Path, lean_index: bool = False, personality: bool = False,
+          pic: bool = False) -> int:
     """Write the image. With lean_index, .ARM.exidx names only _start.
 
     That is what a C library built without exceptions looks like: the linker emits one terminating entry near the end of .text and nothing else, so the index describes none of the code. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped that way, libwebp-imageio.so for armv7 reaching 0.6% of its own .text while its symbol table sizes 981 functions.
@@ -71,26 +72,59 @@ def build(path: Path, lean_index: bool = False, personality: bool = False) -> in
 
     text_off = cursor
     # Every speaker is the same size however long its message is, so one pass settles the layout and the second only fills in addresses that were already reserved. In lean_index mode they are padded past the split's four-kilobyte floor; the padding is nops, which decode, because a body that does not decode end to end is refused for that reason instead.
-    body_size = 1024 if lean_index else 16
+    body_size = 1024 if lean_index else (64 if pic else 16)
     starts = [text_off + i * body_size for i in range(len(MESSAGES))]
     start_at = text_off + len(MESSAGES) * body_size
     start_size = len(MESSAGES) * 4 + 6
 
-    # Where each message goes. A Thumb ADR reaches 1020 bytes, so with a padded body the message cannot sit in a pool past the end of every speaker; it goes inside the speaker that names it, right after the sixteen bytes of code, which is also the literal-pool shape a real compiler emits.
+    # In pic mode a speaker reaches its message the way a compiler without adrp does: load a constant, then add the pc. Half the speakers name a message inside their own body and half name one in a pool past every speaker, because those two cases want opposite treatment. Both ends of an inside address travel together when the body moves, so the constant must be left exactly as it is; an outside address does not travel, so the constant has to come back by the distance moved. An engine that subtracts from both breaks the first kind, and this is the image that says so.
+    if pic:
+        msg_at = []
+        pool = []
+        for i, m in enumerate(MESSAGES):
+            if i % 2 == 0:
+                msg_at.append(starts[i] + 20)          # inside this speaker's own body
+            else:
+                msg_at.append(None)                    # filled in once the pool is placed
+                pool.append(i)
     if lean_index:
         msg_at = [a + 16 for a in starts]
         msg_base = None
+    elif pic:
+        msg_base = (start_at + start_size + 3) & ~3
+        off = msg_base
+        for i in pool:
+            msg_at[i] = off
+            off += (len(MESSAGES[i]) + 3) & ~3
+        msgs = b"".join(MESSAGES[i].encode().ljust((len(MESSAGES[i]) + 3) & ~3, b"\0")
+                        for i in pool)
     else:
         msg_base = (start_at + start_size + 3) & ~3
         msg_at, off = [], msg_base
         for m in MESSAGES:
             msg_at.append(off)
             off += (len(m) + 3) & ~3
-    msgs = b"".join(m.encode().ljust((len(m) + 3) & ~3, b"\0") for m in MESSAGES)
+    if not pic:
+        msgs = b"".join(m.encode().ljust((len(m) + 3) & ~3, b"\0") for m in MESSAGES)
 
     text = bytearray()
     for i, m in enumerate(MESSAGES):
         a = starts[i]
+        if pic:
+            # ldr r1, [pc, #8] reads from Align(a + 4 + 4, 4), which is a + 8 because every speaker starts on a word, so the constant eight bytes further on is at a + 16. add r1, pc at a + 6 reads a + 10.
+            text += hw(0xB500,                  # push {lr}
+                       0x2001,                  # movs r0, #1     (stdout)
+                       0x4902,                  # ldr  r1, [pc, #8]
+                       0x4479,                  # add  r1, pc
+                       0x2200 | len(m),         # movs r2, #len
+                       0x2704,                  # movs r7, #4     (write)
+                       0xDF00,                  # svc  #0
+                       0xBD00)                  # pop  {pc}
+            text += struct.pack("<I", (msg_at[i] - (a + 10)) & 0xFFFFFFFF)
+            blob = (m.encode().ljust((len(m) + 3) & ~3, b"\0") if i % 2 == 0 else b"")
+            text += blob
+            text += hw(*([0xBF00] * ((body_size - 20 - len(blob)) // 2)))
+            continue
         text += hw(0xB500,                      # push {lr}
                    0x2001,                      # movs r0, #1     (stdout)
                    adr(a + 4, msg_at[i]),       # adr  r1, msg
@@ -168,7 +202,9 @@ def build(path: Path, lean_index: bool = False, personality: bool = False) -> in
         *((shdr(".ARM.extab", SHT_PROGBITS, SHF_ALLOC, extab_off, len(extab), 4),)
           if personality else ()),
         shdr(".note.arm", SHT_NOTE, SHF_ALLOC, note_off, len(note), 4),
-        shdr(".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsym_off, len(syms), 4, 16, link=5, info=1),
+        # The link is the index of .dynstr, worked out rather than written down: the personality shape inserts a section ahead of it and a fixed 5 then names .dynsym itself. Nothing at run time reads section headers, so qemu was happy with that and only a tool that walks the symbol table noticed.
+        shdr(".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsym_off, len(syms), 4, 16,
+             link=names.index(".dynstr"), info=1),
         shdr(".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr_off, len(dynstr), 1),
         shdr(".shstrtab", SHT_STRTAB, 0, shstr_off, len(shstr), 1),
     ))
@@ -224,13 +260,16 @@ def main() -> int:
 
     want = "".join(MESSAGES)
     results = []
-    shapes = ((False, False, "an index that names every function"),
-              (True, False, "an index that names none of them"),
-              (True, True, "an index that names none of them and unwinds through a routine of its own"))
-    for lean, personality, label in shapes:
+    shapes = ((False, False, False, "an index that names every function"),
+              (True, False, False, "an index that names none of them"),
+              (True, True, False,
+               "an index that names none of them and unwinds through a routine of its own"),
+              (False, False, True,
+               "every address reached by loading a constant and adding the pc"))
+    for lean, personality, pic, label in shapes:
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "arm32"
-            count = build(exe, lean_index=lean, personality=personality)
+            count = build(exe, lean_index=lean, personality=personality, pic=pic)
 
             before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
             if before.returncode != 0 or before.stdout != want:
@@ -260,6 +299,16 @@ def main() -> int:
                       f"  before: rc={before.returncode} {before.stdout!r}\n"
                       f"  after:  rc={after.returncode} {after.stdout!r}\n"
                       f"  {moved} of {count} body/bodies were relocated")
+                return 1
+            # Running it is not enough on its own. The engine leaves the original body in place behind its trampoline, so a reference that wrongly keeps naming the old address still finds what it was looking for and the program prints the right thing. Only the structural check compares what each address resolves to before and after.
+            check = subprocess.run([sys.executable, "-I",
+                                    str(Path(__file__).with_name("verify_arm32.py")),
+                                    str(exe), str(out)],
+                                   capture_output=True, text=True)
+            if check.returncode != 0:
+                head = (check.stdout + check.stderr).strip().splitlines()
+                print(f"with {label}, the obfuscated image runs but does not verify:\n"
+                      + "\n".join("  " + l for l in head[:6]))
                 return 1
             results.append((label, moved, count, after.returncode))
 

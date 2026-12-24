@@ -14,6 +14,20 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Added (the ARM32 engine follows a constant that completes a pc-relative address)
+
+- **`ldr rX, .LC0` followed by `add rX, pc` is now understood and repaired.** ARM has no `adrp`, so this pair is how a compiler reaches anything outside the function, and it was the single biggest reason the engine left bodies alone: measured across four armeabi-v7a libraries, 358, 517, 2042 and 1213 refusals against 0 for every other pc-relative shape.
+
+  The repair changes the constant, not the code. The body gets its own copy of the word and the add is left exactly as it was.
+
+- **Whether the constant moves depends on what the pair names.** The offset is measured from the add, so an address inside the same body keeps its meaning -- both ends travel together -- while an address outside does not travel and the constant has to come back by the distance moved. Subtracting from both would break every local reference of this shape.
+
+- **Measured.** Across 23 armeabi-v7a libraries the junk engine goes from **9,860 bodies relocated to 14,451**, every one structurally verified. The pinned 32-bit ARM corpus goes from **10,928 to 15,698**, still 31 verified, 0 failing, 2 refused.
+
+- **`verify_arm32.py` checks the address the pair produces**, working the pair out from the disassembly on its own rather than taking the engine's word for how a constant should have changed. An address that was inside the body must follow the body; one outside must stay where it is.
+
+- **`selftest_arm32_run.py` gained a fourth shape and now verifies as well as runs.** Half its speakers reach a message inside their own body and half reach one in a pool past every speaker, because those two want opposite treatment. Running it is not enough on its own: the engine leaves the original body behind its trampoline, so a reference that wrongly keeps naming the old address still finds what it wants and the program prints the right thing. Both directions of getting the adjustment wrong pass under qemu and are caught by the structural check.
+
 ### Fixed (a patch never lands on a byte the body reads as data)
 
 - **The ARM32 engine no longer writes into its own constant pool.** A pool word is four bytes that may decode as a perfectly good instruction: `0x474e4c43`, four bytes of a string in `libsqlcipher`, reads in Thumb as `ldr r4, [pc, #0x10c]`, and `cs_disasm` walks straight through it. Nothing can tell code from data there, so the rule is narrower and provable -- a byte some instruction in the body loads as a literal is never written to. Branch re-encoding had the same exposure and no body in the corpus ever hit it; the guard now covers both.

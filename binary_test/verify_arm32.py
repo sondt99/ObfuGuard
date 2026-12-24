@@ -26,8 +26,9 @@ import struct
 import sys
 
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
-from capstone.arm import (ARM_GRP_CALL, ARM_GRP_JUMP, ARM_INS_LDR, ARM_OP_IMM,
-                          ARM_OP_MEM, ARM_REG_INVALID, ARM_REG_PC)
+from capstone.arm import (ARM_GRP_CALL, ARM_GRP_JUMP, ARM_INS_ADD, ARM_INS_LDR,
+                          ARM_OP_IMM, ARM_OP_MEM, ARM_OP_REG, ARM_REG_INVALID,
+                          ARM_REG_PC)
 from elftools.elf.elffile import ELFFile
 
 EXIDX_CANTUNWIND = 1
@@ -292,6 +293,45 @@ def main() -> int:
                 pos += n
             return found
 
+        def pic_bases(dec, blob, addr, thumb):
+            """Offsets of literal loads whose value is completed by an add of the pc.
+
+            ARM has no adrp, so a compiler reaches anything outside the function by loading a constant and adding the pc: `ldr r3, .LC0` then `add r3, pc`. The constant is measured from that add, so moving the body by delta makes it wrong by delta and the engine is entitled -- required -- to change it.
+
+            Returns {offset of the load: the pc the add reads}, so the caller can work out the address the pair produces rather than take the engine's word for how the constant should have changed.
+
+            Worked out here from the disassembly alone, walking back from each add to the nearest instruction that wrote its register. That is a blunter rule than the engine's, which also refuses an add reachable by a branch and an add inside an IT block. Blunter in the safe direction: this calls a load a PIC base in cases the engine declines to touch, and a word the engine then leaves alone is reported as one that should have moved.
+            """
+            ins = []
+            pos = 0
+            while pos < len(blob):
+                n = 0
+                for x in dec.disasm(blob[pos:], addr + pos):
+                    n = x.address + x.size - (addr + pos)
+                    ins.append(x)
+                if n == 0:
+                    break
+                pos += n
+            lit_at = {}
+            found = {}
+            for x in ins:
+                _r, w = x.regs_access()
+                if (x.id == ARM_INS_ADD and len(x.operands) >= 2
+                        and x.operands[0].type == ARM_OP_REG
+                        and any(op.type == ARM_OP_REG and op.reg == ARM_REG_PC
+                                for op in x.operands)):
+                    src = lit_at.get(x.operands[0].reg)
+                    if src is not None:
+                        found[src] = x.address + (4 if thumb else 8)
+                for reg in w:
+                    lit_at.pop(reg, None)
+                for op in x.operands:
+                    if (op.type == ARM_OP_MEM and op.mem.base == ARM_REG_PC
+                            and op.mem.index == ARM_REG_INVALID
+                            and x.id == ARM_INS_LDR and x.operands[0].type == ARM_OP_REG):
+                        lit_at[x.operands[0].reg] = x.address - addr
+            return found
+
         def literal_loads(dec, blob, addr, thumb):
             """Word loads through the pc as {offset: (size, target)}, scanning past stops."""
             found, pos = {}, 0
@@ -323,16 +363,36 @@ def main() -> int:
                 bad.append(f"the body from {old_addr:#x} could not be read at both "
                            "addresses")
                 continue
+            def at_same_boundary(blob, base, off, isize):
+                """The one instruction occupying [off, off+isize) of the moved copy.
+
+                The engine replaces an instruction only with one of exactly the same length, so the copy has the boundaries the original had. Decoding the copy from its own start instead would resynchronise differently wherever a word changed, and then every offset after that point names a different instruction in the two bodies -- which reads as dozens of branches that stopped being branches.
+                """
+                for x in md[thumb].disasm(blob[off:off + isize], base + off):
+                    return x if x.size == isize else None
+                return None
+
             was = branches(md[thumb], before, old_addr)
             # A literal the body reads from a pool outside itself cannot travel with it, so the engine puts a copy of the word on the end of the body and points the load at the copy. That rewrites the load, and the check that matters is not that the bytes are allowed to differ but that the value reaching the register is the same one.
             was_lit = literal_loads(md[thumb], before, old_addr, thumb)
-            now_lit = literal_loads(md[thumb], after, new_addr, thumb)
+            pic = pic_bases(md[thumb], before, old_addr, thumb)
+            delta = (new_addr - old_addr) & 0xFFFFFFFF
+            # A pool word is four bytes that may decode as a perfectly good branch, or as a perfectly good literal load, and one the engine corrected decodes as something else afterwards. Bytes this body reads as a literal are data, whatever they disassemble to, so they are left out of both comparisons.
+            data = set()
+            for _off, (_isize, target) in was_lit.items():
+                if old_addr <= target < old_addr + size:
+                    data.update(range(target - old_addr, target - old_addr + 4))
+
             # A byte may differ only inside a branch or a literal load this engine was entitled to rewrite. Everywhere else the body is a copy.
             writable = set()
             for off, (isize, _t) in was.items():
                 writable.update(range(off, off + isize))
             for off, (isize, _t) in was_lit.items():
                 writable.update(range(off, off + isize))
+            # A PIC base the body carries itself is corrected where it lies, so those four bytes are allowed to change too. What they changed to is checked below.
+            for off, (_isize, target) in was_lit.items():
+                if off in pic and old_addr <= target < old_addr + size:
+                    writable.update(range(target - old_addr, target - old_addr + 4))
             stray = [i for i, (x, y) in enumerate(zip(before, after))
                      if x != y and i not in writable]
             if stray:
@@ -340,32 +400,73 @@ def main() -> int:
                            f"differs in {len(stray)} byte(s) that are not part of any "
                            f"branch, the first at offset {stray[0]}")
 
-            for off, (_isize, old_target) in was_lit.items():
-                if off not in now_lit:
+            # A pool word the engine corrected can stop looking like the load it never was, so the same exclusion applies here.
+            for off, (isize, _t) in list(was_lit.items()):
+                if data & set(range(off, off + isize)):
+                    del was_lit[off]
+            for off, (isize, old_target) in was_lit.items():
+                moved = at_same_boundary(after, new_addr, off, isize)
+                new_target = None
+                if moved is not None and moved.id == ARM_INS_LDR:
+                    for op in moved.operands:
+                        if (op.type == ARM_OP_MEM and op.mem.base == ARM_REG_PC
+                                and op.mem.index == ARM_REG_INVALID):
+                            pc = (moved.address + (4 if thumb else 8)) & ~3
+                            new_target = (pc + op.mem.disp) & 0xFFFFFFFF
+                            break
+                if new_target is None:
                     bad.append(f"the literal load at offset {off} of the body from "
                                f"{old_addr:#x} is not a literal load any more")
                     continue
-                new_target = now_lit[off][1]
                 old_word = orig.read(old_target, 4)
                 new_word = obf.read(new_target, 4)
                 if old_word is None or new_word is None:
                     bad.append(f"the literal load at offset {off} of the body from "
                                f"{old_addr:#x} reads an address that is not mapped")
-                elif old_word != new_word:
-                    bad.append(f"the literal load at offset {off} of the body moved "
-                               f"from {old_addr:#x} to {new_addr:#x} read "
-                               f"{old_word.hex()} at {old_target:#x} and now reads "
-                               f"{new_word.hex()} at {new_target:#x}")
+                else:
+                    was_v = int.from_bytes(old_word, "little")
+                    now_v = int.from_bytes(new_word, "little")
+                    if off not in pic:
+                        if now_v != was_v:
+                            bad.append(f"the literal load at offset {off} of the body "
+                                       f"moved from {old_addr:#x} to {new_addr:#x} read "
+                                       f"{was_v:#010x} and now reads {now_v:#010x}; it is "
+                                       "a plain constant and should not have changed")
+                        continue
+                    # What matters is the address the pair produces, not how the constant got there. An address inside the body has to follow the body; one outside has to stay where it is.
+                    was_pc = pic[off]
+                    now_pc = (was_pc - old_addr + new_addr) & 0xFFFFFFFF
+                    was_addr = (was_v + was_pc) & 0xFFFFFFFF
+                    now_addr = (now_v + now_pc) & 0xFFFFFFFF
+                    inside = old_addr <= was_addr < old_addr + size
+                    want = ((was_addr - old_addr + new_addr) & 0xFFFFFFFF) if inside \
+                        else was_addr
+                    if now_addr != want:
+                        bad.append(f"the pc-relative pair at offset {off} of the body "
+                                   f"moved from {old_addr:#x} to {new_addr:#x} named "
+                                   f"{was_addr:#x} and now names {now_addr:#x}, "
+                                   f"{abs(now_addr - want)} byte(s) from where it should; "
+                                   f"the address it named was "
+                                   f"{'inside' if inside else 'outside'} the body")
 
-            now = branches(md[thumb], after, new_addr)
-            for off, (_isize, target) in was.items():
-                if off not in now:
+            for off, (isize, _t) in list(was.items()):
+                if data & set(range(off, off + isize)):
+                    del was[off]
+            for off, (isize, target) in was.items():
+                moved = at_same_boundary(after, new_addr, off, isize)
+                got = None
+                if moved is not None and (moved.group(ARM_GRP_JUMP)
+                                          or moved.group(ARM_GRP_CALL)):
+                    for op in moved.operands:
+                        if op.type == ARM_OP_IMM:
+                            got = op.imm & 0xFFFFFFFF
+                            break
+                if got is None:
                     bad.append(f"the branch at offset {off} of the body from "
                                f"{old_addr:#x} is not a branch any more after the move")
                     continue
                 inside = old_addr <= target < old_addr + size
                 want = (target - old_addr + new_addr) if inside else target
-                got = now[off][1]
                 if got != want:
                     bad.append(f"the branch at offset {off} of the body moved from "
                                f"{old_addr:#x} to {new_addr:#x} went to {target:#x} "
