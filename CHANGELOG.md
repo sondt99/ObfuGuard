@@ -14,6 +14,18 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (the 32-bit ARM flattener reaches fifteen times as many bodies)
+
+- **6 flattened bodies across 2 libraries became 93 across 9**, over the same 23 `armeabi-v7a` libraries, and all 93 pass `verify_arm32_cff.py`.
+
+- **`pop {r4, pc}` is a return, not a pc-relative reference.** Capstone does not file it under the jump group, so the gate that refuses a body for reading the pc was refusing every function that returns that way: 1,963 bodies of the eight libraries measured, more than any other pc shape.
+
+- **A literal a body reads from inside itself now travels with it.** The word is copied into a pool past the last block and the load is re-encoded to reach the copy, always in the wide form so the layout can be computed before anything is assembled.
+
+- **`r12` is only taken when the body leaves it alone.** Calling nothing frees `r12` from the ABI, not from the function: a leaf may use it as a scratch register, and if it carries a value from one block to another the transition between them destroys it. `libc++_shared.so` did exactly that, and the structural check found it.
+
+- **The synthetic image gained a sixth shape** whose bodies carry a value in `r12` across a block boundary. Every one has to be refused; with the gate removed they are flattened and the program prints `aarm:arm:arm:ararm: six` -- each `write` taking a state number for its length.
+
 ### Added (a structural check for flattened 32-bit ARM, and the first real libraries through it)
 
 - **`binary_test/verify_arm32_cff.py`.** Running a flattened body proves it on the paths that ran. This reads every state the dispatcher tests and every state any block assigns, and says whether those two sets agree. A block that assigns a state the dispatcher never tests is a jump into the trap, and at run time it shows up only on the input that takes that path.

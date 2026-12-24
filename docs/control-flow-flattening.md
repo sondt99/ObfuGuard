@@ -135,7 +135,11 @@ Where a dispatcher keeps its state is the whole of the difference between the en
 
 So the ARM32 engine takes the state from one of two places and refuses the body when it can have neither. A body that calls nothing uses `r12` for its whole length. A body that calls something uses a callee-saved register its own prologue already pushes and its code never touches: the push is already there, the recipe already accounts for it, and nothing about the frame changes.
 
-Measured over 1,518 flattenable bodies in eight `armeabi-v7a` libraries: 219 call nothing, 301 have a pushed register they never use, 477 have one or the other. Of those 477, 143 make no pc-relative reference at all, and those are the ones this engine takes today. The remaining 334 need the literal and pc-pair repair the junk engine does to a moved body, applied once per block with that block's own displacement, which is a separate piece of work.
+Calling nothing frees `r12` from the ABI, not from the function. A leaf may use `r12` as a scratch register, and if it carries a value in one from one block to another, the transition that sits between them writes the state there and destroys it. So `r12` is taken only when the body never touches it.
+
+A literal the body reads from inside itself travels with it: the word is copied into a pool past the last block, and the load is re-encoded in the wide form to reach the copy. Always the wide form, because a narrow Thumb literal load is two bytes and reaches 1020 bytes forward only, and letting keystone choose would decide how long a block is after the block had been placed.
+
+Over 23 `armeabi-v7a` libraries the engine flattens 93 bodies across 9 of them, and all 93 pass `verify_arm32_cff.py`. What still refuses most bodies, in order of how much: a body smaller than 48 bytes or not word-aligned, a body something branches into below its first instruction, a personality routine, and an `adr` or an `add rX, pc` -- the second half of a pc-relative pair, which needs the constant adjusted by the distance that particular block moved.
 
 ### What the emitter learned the hard way
 

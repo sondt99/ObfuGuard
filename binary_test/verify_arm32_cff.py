@@ -43,21 +43,52 @@ def decoders() -> dict:
     return made
 
 
-def trampoline_targets(before: dict, after: dict, dec: dict) -> list[tuple[int, int, str]]:
-    """Every address whose first instruction changed into a branch, and where it now goes."""
+def function_starts(before: dict) -> list[int]:
+    """Where .ARM.exidx says each function begins, which is where a trampoline would go.
+
+    Asked of the index rather than guessed from which bytes changed. A four-byte window of Thumb code that happens to differ will decode as some ARM instruction, and often as a branch to an address far outside the image; going by that reported nine trampolines that were not there.
+    """
+    if ".ARM.exidx" not in before:
+        return []
+    addr, data = before[".ARM.exidx"]
+    out = []
+    for i in range(0, len(data) - 7, 8):
+        here = addr + i
+        word0 = int.from_bytes(data[i:i + 4], "little")
+        if word0 & 0x80000000:
+            continue
+        offset = word0 - 0x80000000 if word0 & 0x40000000 else word0
+        out.append((here + offset) & 0xFFFFFFFF)
+    return out
+
+
+def trampoline_targets(before: dict, after: dict, dec: dict,
+                       flat: tuple[int, int]) -> tuple[list, list]:
+    """For each function the index names whose first bytes changed: where it now goes."""
     addr, old = before[".text"]
     _, new = after[".text"]
-    found = []
-    for off in range(0, min(len(old), len(new)) - 4, 4):
+    base, size = flat
+    found, bad = [], []
+    for start in function_starts(before):
+        off = start - addr
+        if off < 0 or off + 4 > min(len(old), len(new)):
+            continue
         if old[off:off + 4] == new[off:off + 4]:
             continue
+        hit = None
         for name, d in dec.items():
-            ins = list(d.disasm(new[off:off + 4], addr + off))
-            if (len(ins) == 1 and ins[0].id == ARM_INS_B and ins[0].operands
-                    and ins[0].operands[0].type == ARM_OP_IMM):
-                found.append((addr + off, ins[0].operands[0].imm, name))
+            ins = list(d.disasm(new[off:off + 4], start))
+            if (ins and ins[0].id == ARM_INS_B and ins[0].operands
+                    and ins[0].operands[0].type == ARM_OP_IMM
+                    and base <= ins[0].operands[0].imm < base + size):
+                hit = (start, ins[0].operands[0].imm, name)
                 break
-    return found
+        if hit:
+            found.append(hit)
+        else:
+            bad.append(f"{start:#x}: its first bytes changed but no branch into the "
+                       f"flattened section is there")
+    return found, bad
 
 
 def check_body(blob: bytes, base: int, start: int, d, name: str) -> list[str]:
@@ -161,18 +192,13 @@ def main() -> int:
     base, blob = after[flat]
     dec = decoders()
 
-    tramps = trampoline_targets(before, after, dec)
+    tramps, bad = trampoline_targets(before, after, dec, (base, len(blob)))
     if not tramps:
         print("no trampoline was found, so nothing was flattened")
         return 1
 
-    bad: list[str] = []
     checked = 0
     for old_addr, target, name in tramps:
-        if not base <= target < base + len(blob):
-            bad.append(f"{old_addr:#x}: its trampoline names {target:#x}, which is not in "
-                       f"the flattened section")
-            continue
         checked += 1
         bad += check_body(blob, base, target, dec[name], name)
 

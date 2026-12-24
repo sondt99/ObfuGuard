@@ -56,7 +56,7 @@ def adr(at: int, target: int) -> int:
 
 
 def build(path: Path, lean_index: bool = False, personality: bool = False,
-          pic: bool = False, branchy: bool = False) -> int:
+          pic: bool = False, branchy: bool = False, scratch_clash: bool = False) -> int:
     """Write the image. With lean_index, .ARM.exidx names only _start.
 
     That is what a C library built without exceptions looks like: the linker emits one terminating entry near the end of .text and nothing else, so the index describes none of the code. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped that way, libwebp-imageio.so for armv7 reaching 0.6% of its own .text while its symbol table sizes 981 functions.
@@ -112,6 +112,23 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
     text = bytearray()
     for i, m in enumerate(MESSAGES):
         a = starts[i]
+        if branchy and scratch_clash:
+            # The same shape, except that the length is carried in ip from the first block to the last. ip is what the flattener wants for its state when a body calls nothing, and a body that calls nothing is still entitled to use it: between those two blocks sits a transition, and a transition that writes ip destroys what this put there.
+            #
+            # Writing ip inside one block would prove nothing, because the transition at the end of that block overwrites it anyway. Carrying it across a boundary is the shape that breaks, and the engine has to refuse every body here.
+            text += hw(*([0xBF00] * 14))
+            text += hw(0xF04F, 0x0C00 | len(m))  # mov.w ip, #len
+            text += hw(0x2301,                  # movs r3, #1
+                       0x2B00,                  # cmp  r3, #0
+                       0xD001,                  # beq  L2
+                       0x2001,                  # movs r0, #1
+                       0xE000,                  # b    L3
+                       0x2001,                  # movs r0, #1     (L2)
+                       0x4662,                  # mov  r2, ip     (L3, the length again)
+                       0x2704,                  # movs r7, #4
+                       0xDF00,                  # svc  #0
+                       0x4770)                  # bx   lr
+            continue
         if branchy:
             # Seventeen nops, then a conditional branch, an unconditional one and the return: leaders at a+0, a+40, a+44 and a+46, which is four blocks where the engine asks for three. r1 and r2 arrive from _start.
             text += hw(*([0xBF00] * 17))
@@ -317,6 +334,30 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             return 1
         print(f"32-bit ARM ET_DYN image shaped for the flattener: {flattened} of "
               f"{count - 1} body/bodies flattened, and it prints what it printed before")
+
+    # The same shape again, except that every body carries a value in ip from its first block to its last. ip is where the dispatcher wants to keep its state when a body calls nothing, and a body that calls nothing may still use it -- between those two blocks sits a transition, and a transition that writes ip destroys what the body put there. Every one of these has to be refused.
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "arm32"
+        build(exe, branchy=True, scratch_clash=True)
+        before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
+        if before.returncode != 0 or before.stdout != want:
+            print(f"the ip-carrying image does not work before obfuscation: "
+                  f"rc={before.returncode} out={before.stdout!r}")
+            return 1
+        got = subprocess.run([str(tool)], input=f"1\n{exe}\n", capture_output=True, text=True)
+        out = exe.parent / f"{exe.name}_cff"
+        m = re.search(r"Flattened (\d+) of", got.stdout)
+        flattened = int(m.group(1)) if m else 0
+        if flattened or out.is_file():
+            after = (subprocess.run([qemu, str(out)], capture_output=True, text=True)
+                     if out.is_file() else None)
+            print(f"{flattened} body/bodies that carry a value in ip across a block "
+                  f"boundary were flattened; every one should have been refused"
+                  + (f"\n  the result prints {after.stdout!r} where it printed "
+                     f"{before.stdout!r}" if after else ""))
+            return 1
+        print("32-bit ARM ET_DYN image whose bodies carry a value in ip across a block "
+              "boundary: all refused, as they have to be")
     return 0
 
 

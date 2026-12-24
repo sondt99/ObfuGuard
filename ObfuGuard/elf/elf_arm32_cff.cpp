@@ -138,6 +138,52 @@ bool emit_branch(ks_engine* ks, csh cs, const char* mnemonic, uint64_t target, u
     return false;
 }
 
+// The word a pc-relative load reads, if that is what this is. The pc a Thumb load sees is its own address plus four, rounded down to a word; in ARM it is plus eight and already aligned.
+bool literal_address(const cs_insn& in, uint64_t* out) {
+    const cs_arm& a = in.detail->arm;
+    for (uint8_t k = 0; k < a.op_count; ++k) {
+        if (a.operands[k].type != ARM_OP_MEM) continue;
+        if (a.operands[k].mem.base != ARM_REG_PC) continue;
+        if (a.operands[k].mem.index != ARM_REG_INVALID) return false;
+        const uint64_t pc = (in.size == 4 && in.address % 4 == 0)
+                                ? in.address + 8
+                                : (in.address + 4) & ~uint64_t{3};
+        const int64_t disp = a.operands[k].mem.disp;
+        *out = static_cast<uint64_t>(static_cast<int64_t>(pc) + disp);
+        return true;
+    }
+    return false;
+}
+
+// A pc-relative load of a given word, read back to confirm that is the word it reads.
+//
+// Always the wide form, so the layout can be computed before anything is assembled: a narrow Thumb literal load is two bytes and reaches 1020 forward only, and which one keystone picks would otherwise decide how long the block is after the block has been placed.
+bool emit_literal(ks_engine* ks, csh cs, const char* rd, uint64_t target, uint64_t at,
+                  bool thumb, std::vector<uint8_t>& out) {
+    const uint64_t pc = thumb ? ((at + 4) & ~uint64_t{3}) : (at + 8);
+    const int64_t disp = static_cast<int64_t>(target) - static_cast<int64_t>(pc);
+    if (disp > 4095 || disp < -4095) return false;
+    char text[72];
+    std::snprintf(text, sizeof(text), "ldr%s %s, [pc, #%lld]", thumb ? ".w" : "", rd,
+                  static_cast<long long>(disp));
+    unsigned char* enc = nullptr;
+    std::size_t len = 0, count = 0;
+    if (ks_asm(ks, text, at, &enc, &len, &count) != KS_ERR_OK) return false;
+    bool good = false;
+    if (len == 4 && count == 1) {
+        cs_insn* back = nullptr;
+        const std::size_t n = cs_disasm(cs, enc, len, at, 0, &back);
+        if (n == 1 && back[0].size == 4) {
+            uint64_t got = 0;
+            good = literal_address(back[0], &got) && got == target;
+        }
+        if (n) cs_free(back, n);
+    }
+    if (good) out.insert(out.end(), enc, enc + len);
+    ks_free(enc);
+    return good;
+}
+
 // Whether an instruction names the pc as an operand, which is how a literal load, an adr, or the add that completes a pc-relative address reaches bytes that are about to be somewhere else.
 //
 // Asked of the operands and not of cs_regs_access, which answers a different question. Every relative branch reads the pc to work out where it goes, and svc reads it to record where to come back to; neither names a byte. Going by the register access refused all six speakers of the synthetic image, and 1022 bodies of libsqlcipher, for instructions that would have survived being moved perfectly well.
@@ -300,6 +346,7 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
         // Where the dispatcher keeps its state. A body that calls nothing may use r12 for its whole length: AAPCS makes it call-clobbered, and with no call there is nothing to clobber it. A body that calls something has to borrow a register its own prologue already pushed and its code never reads or writes, so the frame the unwind recipe describes is the frame that exists.
         bool calls = false, reads_pc = false, indirect = false, has_it = false;
         std::set<unsigned> pushed, touched;
+        std::vector<uint64_t> literal_at(n, 0);   // per instruction: the word it reads, or zero
         for (std::size_t i = 0; i < n; ++i) {
             const cs_arm& a = insn[i].detail->arm;
             if (cs_insn_group(cs, &insn[i], ARM_GRP_CALL)) calls = true;
@@ -311,10 +358,20 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                             pushed.insert(static_cast<unsigned>(a.operands[k].reg));
                 continue;
             }
-            if (names_pc_operand(insn[i]) &&
+            // pop {r4, pc} names the pc because that is how a function returns, not because it reads anything relative to it. Capstone does not file it under the jump group, so the test above does not exclude it, and counting it refused 1963 of the bodies in eight libraries -- more than any other pc shape.
+            const bool pops_to_pc = insn[i].id == ARM_INS_POP || insn[i].id == ARM_INS_LDM;
+            if (!pops_to_pc && names_pc_operand(insn[i]) &&
                 !cs_insn_group(cs, &insn[i], ARM_GRP_JUMP) &&
-                !cs_insn_group(cs, &insn[i], ARM_GRP_CALL))
-                reads_pc = true;
+                !cs_insn_group(cs, &insn[i], ARM_GRP_CALL)) {
+                // A literal load reading a word inside this body is the one pc-relative shape that survives being rearranged, because the word can come along. Everything else -- an adr, an add that completes an address, a load from outside the body -- names something this does not move and cannot re-point.
+                uint64_t at = 0;
+                if (insn[i].id == ARM_INS_LDR && literal_address(insn[i], &at) &&
+                    at >= lo && at + 4 <= hi && a.op_count >= 1 &&
+                    a.operands[0].type == ARM_OP_REG)
+                    literal_at[i] = at;
+                else
+                    reads_pc = true;
+            }
             if (insn[i].id == ARM_INS_POP || insn[i].id == ARM_INS_LDM) continue;
             cs_regs reads{}, writes{};
             uint8_t nr = 0, nw = 0;
@@ -352,7 +409,10 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
 
         unsigned state_reg = 0;
         std::size_t head = 0;                    // instructions kept verbatim at the front
-        if (!calls) {
+        // Calling nothing is what frees r12 from the ABI. It does not free it from the function: a leaf is still entitled to use r12 as a scratch register, and a compiler does. Handing the dispatcher a register the body writes gives a body that runs until its own mov lands in the state and the next trip through the dispatcher matches nothing and takes the trap.
+        //
+        // libc++_shared.so had exactly that, and it is why verify_arm32_cff.py checks that every state a block assigns is one the dispatcher tests: the body's own "mov ip, #192" read as a transition to a state that did not exist.
+        if (!calls && !touched.count(ARM_REG_IP)) {
             state_reg = ARM_REG_IP;              // r12
         } else {
             for (const unsigned r : pushed)
@@ -509,7 +569,11 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             }
 
             std::size_t kept = 0;
-            for (std::size_t i = 0; i < blk.count; ++i) kept += insn[blk.first + i].size;
+            for (std::size_t i = 0; i < blk.count; ++i) {
+                const std::size_t at_i = blk.first + i;
+                kept += insn[at_i].size;
+                if (literal_at[at_i] && insn[at_i].size == 2) kept += 2;   // narrow becomes wide
+            }
             switch (blk.end) {
             case End::Return:
             case End::Tail:        blk.bytes = kept; break;
@@ -540,6 +604,17 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
         const std::size_t trap_at = dispatch_at + blocks.size() * per_case;
         std::size_t cursor = trap_at + 4;
         for (const std::size_t i : order) { blocks[i].at = cursor; cursor += blocks[i].bytes; }
+
+        // One copy of every word the body reads through the pc, past the last block so nothing runs into it: every block ends in a branch, a return or a tail call, so control never reaches the end of the layout.
+        std::vector<uint64_t> pool;
+        for (std::size_t i = 0; i < n; ++i)
+            if (literal_at[i] &&
+                std::find(pool.begin(), pool.end(), literal_at[i]) == pool.end())
+                pool.push_back(literal_at[i]);
+        const std::size_t blocks_end = cursor;          // what the emitter must reach exactly
+        cursor = (cursor + 3) & ~std::size_t{3};        // the pool is words, so it starts on one
+        const std::size_t pool_at = cursor;
+        cursor += pool.size() * 4;
         const std::size_t total = cursor;
 
         region.resize((region.size() + 15) & ~std::size_t{15}, 0);
@@ -585,8 +660,19 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             const std::size_t keep_insns =
                 (blk.end == End::Uncond || blk.end == End::Conditional) ? blk.count - 1
                                                                         : blk.count;
-            for (std::size_t i = 0; i < keep_insns; ++i) {
-                const cs_insn& in = insn[blk.first + i];
+            for (std::size_t i = 0; i < keep_insns && shape_ok; ++i) {
+                const std::size_t at_i = blk.first + i;
+                const cs_insn& in = insn[at_i];
+                if (literal_at[at_i]) {
+                    const auto it = std::find(pool.begin(), pool.end(), literal_at[at_i]);
+                    const std::size_t slot =
+                        static_cast<std::size_t>(it - pool.begin()) * 4 + pool_at;
+                    const char* rd =
+                        cs_reg_name(cs, static_cast<unsigned>(in.detail->arm.operands[0].reg));
+                    shape_ok = rd && emit_literal(ks, cs, rd, where(slot), where(out.size()),
+                                                  thumb, out);
+                    continue;
+                }
                 out.insert(out.end(), body.begin() + static_cast<long>(in.address - lo),
                            body.begin() + static_cast<long>(in.address - lo + in.size));
             }
@@ -634,16 +720,26 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             }
             }
         }
+        if (shape_ok && out.size() != blocks_end) shape_ok = false;
+        if (shape_ok) {
+            out.resize(pool_at, 0);
+            for (const uint64_t at_word : pool) {
+                const std::size_t from = static_cast<std::size_t>(at_word - lo);
+                out.insert(out.end(), body.begin() + static_cast<long>(from),
+                           body.begin() + static_cast<long>(from + 4));
+            }
+        }
         if (!shape_ok || out.size() != total) { drop(rep.rejected_reach); continue; }
 
         // Read the whole thing back. Everything above was assembled one line at a time and checked only for length; this asks whether the bytes that came out decode as a body at all.
         {
             cs_insn* back = nullptr;
-            const std::size_t m = cs_disasm(cs, out.data(), out.size(), new_va, 0, &back);
+            // Up to the pool and no further: the words past it are data, and data that happens not to decode is not a fault.
+            const std::size_t m = cs_disasm(cs, out.data(), blocks_end, new_va, 0, &back);
             uint64_t got = 0;
             for (std::size_t i = 0; i < m; ++i) got += back[i].size;
             if (m) cs_free(back, m);
-            if (got != out.size()) { drop(rep.rejected_reach); continue; }
+            if (got != blocks_end) { drop(rep.rejected_reach); continue; }
         }
 
         cs_free(insn, n);
