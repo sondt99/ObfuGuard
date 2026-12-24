@@ -304,6 +304,17 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
                   f"  before: rc={before.returncode} {before.stdout!r}\n"
                   f"  after:  rc={after.returncode} {after.stdout!r}")
             return 1
+        # Running it exercises the paths this image happens to take. The structural check reads every state the dispatcher tests and every state any block assigns, and says whether those two sets agree -- a block that assigns a state nothing tests is a jump into the trap, and it only shows up at run time on the input that takes that path.
+        check = subprocess.run([sys.executable,
+                                str(Path(__file__).with_name("verify_arm32_cff.py")),
+                                str(exe), str(out)], capture_output=True, text=True)
+        if check.returncode != 0:
+            head = (check.stdout + check.stderr).strip().splitlines()
+            blame = ("verify_arm32_cff.py could not run at all -- it needs capstone and "
+                     "pyelftools" if "ModuleNotFoundError" in check.stderr
+                     else "the flattened image runs but does not verify")
+            print(f"{blame}:\n" + "\n".join("  " + l for l in head[:6]))
+            return 1
         print(f"32-bit ARM ET_DYN image shaped for the flattener: {flattened} of "
               f"{count - 1} body/bodies flattened, and it prints what it printed before")
     return 0

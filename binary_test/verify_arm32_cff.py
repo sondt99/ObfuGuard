@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
+"""Read a flattened 32-bit ARM image and say whether the dispatcher it grew is coherent.
+
+Running a flattened body proves it on the inputs that ran. This asks a different question, of every flattened body at once and without running anything: does the thing the engine emitted hold together as a dispatcher?
+
+What it checks, for each body named by a trampoline in the original:
+
+  - The trampoline at the old address is a branch, and it names the new body.
+  - The new body opens by setting the state register and branching to the dispatcher.
+  - The dispatcher is a run of compare-and-branch-if-equal pairs testing that same register, ending in a trap.
+  - Every target the dispatcher names decodes as an instruction, lies inside the new body, and is named exactly once.
+  - Every state the dispatcher tests is distinct, and every state any transition assigns is one the dispatcher tests.
+
+That last pair is the point. A dispatcher that tests a state nothing assigns has a block that can never run; a transition that assigns a state the dispatcher does not test is a jump into the trap. Both produce an image that loads, and the second one produces a program that dies the first time it takes that path -- which may not be the path a test takes.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
+from capstone.arm import ARM_INS_B, ARM_INS_CMP, ARM_INS_MOV, ARM_INS_UDF, ARM_OP_IMM, ARM_OP_REG
+from elftools.elf.elffile import ELFFile
+
+
+def sections(path: Path) -> dict:
+    with open(path, "rb") as fh:
+        elf = ELFFile(fh)
+        out = {}
+        for s in elf.iter_sections():
+            out[s.name] = (s["sh_addr"], s.data())
+        return out
+
+
+def decoders() -> dict:
+    made = {}
+    for name, mode in (("arm", CS_MODE_ARM), ("thumb", CS_MODE_THUMB)):
+        d = Cs(CS_ARCH_ARM, mode)
+        d.detail = True
+        made[name] = d
+    return made
+
+
+def trampoline_targets(before: dict, after: dict, dec: dict) -> list[tuple[int, int, str]]:
+    """Every address whose first instruction changed into a branch, and where it now goes."""
+    addr, old = before[".text"]
+    _, new = after[".text"]
+    found = []
+    for off in range(0, min(len(old), len(new)) - 4, 4):
+        if old[off:off + 4] == new[off:off + 4]:
+            continue
+        for name, d in dec.items():
+            ins = list(d.disasm(new[off:off + 4], addr + off))
+            if (len(ins) == 1 and ins[0].id == ARM_INS_B and ins[0].operands
+                    and ins[0].operands[0].type == ARM_OP_IMM):
+                found.append((addr + off, ins[0].operands[0].imm, name))
+                break
+    return found
+
+
+def check_body(blob: bytes, base: int, start: int, d, name: str) -> list[str]:
+    """One flattened body, read from its first instruction to the trap and the blocks past it."""
+    bad: list[str] = []
+    ins = list(d.disasm(blob[start - base:], start))
+    if len(ins) < 4:
+        return [f"{start:#x}: the body does not decode"]
+
+    # A body that keeps its state in a register the prologue pushed has that prologue in front, verbatim, because the push has to happen before the dispatcher reads the register. So the opening pair is looked for rather than assumed to be first.
+    head = None
+    for k in range(min(6, len(ins) - 1)):
+        one, nxt = ins[k], ins[k + 1]
+        if (one.id == ARM_INS_MOV and len(one.operands) == 2
+                and one.operands[0].type == ARM_OP_REG
+                and one.operands[1].type == ARM_OP_IMM
+                and nxt.id == ARM_INS_B and nxt.cc in (0, 15) and nxt.operands
+                and nxt.operands[0].type == ARM_OP_IMM):
+            head = k
+            break
+    if head is None:
+        return [f"{start:#x}: no mov-then-branch opens the dispatcher; it begins "
+                f"{ins[0].mnemonic} {ins[0].op_str}"]
+    state_reg = ins[head].operands[0].reg
+    first_state = ins[head].operands[1].imm
+    dispatch = ins[head + 1].operands[0].imm
+
+    # The dispatcher: pairs of cmp and beq on the state register, ending at a trap.
+    tested: dict[int, int] = {}
+    at = dispatch
+    guard = 0
+    while guard < 512:
+        guard += 1
+        pair = list(d.disasm(blob[at - base:], at))
+        if not pair:
+            bad.append(f"{at:#x}: the dispatcher does not decode")
+            break
+        if pair[0].id == ARM_INS_UDF:
+            break
+        if pair[0].id != ARM_INS_CMP or pair[0].operands[0].reg != state_reg:
+            bad.append(f"{at:#x}: expected a cmp on the state register, found "
+                       f"{pair[0].mnemonic} {pair[0].op_str}")
+            break
+        if len(pair) < 2 or pair[1].id != ARM_INS_B or pair[1].cc in (0, 15):
+            bad.append(f"{at:#x}: the compare is not followed by a conditional branch")
+            break
+        value = pair[0].operands[1].imm
+        target = pair[1].operands[0].imm
+        if value in tested:
+            bad.append(f"{at:#x}: state {value} is tested twice")
+        tested[value] = target
+        at = pair[1].address + pair[1].size
+
+    if not tested:
+        bad.append(f"{start:#x}: the dispatcher tests nothing")
+        return bad
+    if first_state is not None and first_state not in tested:
+        bad.append(f"{start:#x}: it enters with state {first_state}, which the dispatcher "
+                   f"never tests")
+
+    seen: dict[int, int] = {}
+    for value, target in tested.items():
+        if target < start:
+            bad.append(f"{start:#x}: state {value} jumps to {target:#x}, below the body")
+        if not list(d.disasm(blob[target - base:target - base + 4], target)):
+            bad.append(f"{start:#x}: state {value} jumps to {target:#x}, which does not decode")
+        if target in seen:
+            bad.append(f"{start:#x}: states {seen[target]} and {value} both jump to "
+                       f"{target:#x}")
+        seen[target] = value
+
+    # Every state any block assigns has to be one the dispatcher tests.
+    for value, target in tested.items():
+        block = list(d.disasm(blob[target - base:], target))
+        for k, one in enumerate(block[:64]):
+            if one.id == ARM_INS_B and one.operands and one.operands[0].type == ARM_OP_IMM \
+                    and one.operands[0].imm == dispatch:
+                for j in range(max(0, k - 3), k):
+                    prev = block[j]
+                    if (prev.id == ARM_INS_MOV and len(prev.operands) == 2
+                            and prev.operands[0].type == ARM_OP_REG
+                            and prev.operands[0].reg == state_reg
+                            and prev.operands[1].type == ARM_OP_IMM
+                            and prev.operands[1].imm not in tested):
+                        bad.append(f"{start:#x}: the block for state {value} sets state "
+                                   f"{prev.operands[1].imm}, which the dispatcher never tests")
+                break
+    return bad
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print(__doc__)
+        return 2
+    before_path, after_path = Path(sys.argv[1]), Path(sys.argv[2])
+    before, after = sections(before_path), sections(after_path)
+    flat = next((n for n in after if n.startswith(".0flat")), None)
+    if flat is None:
+        print("the obfuscated image has no flattened section")
+        return 1
+    base, blob = after[flat]
+    dec = decoders()
+
+    tramps = trampoline_targets(before, after, dec)
+    if not tramps:
+        print("no trampoline was found, so nothing was flattened")
+        return 1
+
+    bad: list[str] = []
+    checked = 0
+    for old_addr, target, name in tramps:
+        if not base <= target < base + len(blob):
+            bad.append(f"{old_addr:#x}: its trampoline names {target:#x}, which is not in "
+                       f"the flattened section")
+            continue
+        checked += 1
+        bad += check_body(blob, base, target, dec[name], name)
+
+    print(f"  {checked} flattened body/bodies checked, {len(bad)} problem(s)")
+    for line in bad[:20]:
+        print(f"    X {line}")
+    return 1 if bad or not checked else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

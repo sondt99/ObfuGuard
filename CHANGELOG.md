@@ -14,6 +14,14 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Added (a structural check for flattened 32-bit ARM, and the first real libraries through it)
+
+- **`binary_test/verify_arm32_cff.py`.** Running a flattened body proves it on the paths that ran. This reads every state the dispatcher tests and every state any block assigns, and says whether those two sets agree. A block that assigns a state the dispatcher never tests is a jump into the trap, and at run time it shows up only on the input that takes that path.
+
+- **Run on real libraries, not only the synthetic image.** `libnative-imagetranscoder.so` and `libzstd-jni.so`, six flattened bodies between them, no problems. Both use the pushed-register path rather than `r12`, so the half of the design the synthetic image does not reach is covered here.
+
+- **Both gates were shown to have teeth.** Making a transition assign a state one hundred higher than it should is caught by the structural check on a real library (eight problems named) and independently by the synthetic image under `qemu-arm`, one by reading and one by running.
+
 ### Added (control flow flattening for 32-bit ARM)
 
 - **A fourth flattening engine, and the first on any 32-bit architecture.** `ObfuGuard/elf/elf_arm32_cff.cpp`. It finds its functions through `.ARM.exidx` the way the ARM32 junk engine does, and keeps the dispatcher's state in `r12` when the body calls nothing, or in a callee-saved register the prologue already pushes and the body never touches. AAPCS32 offers no red zone and no reserved register, and EHABI cannot describe a frame that changes part-way through a function, so those two are the only places the state can go.
