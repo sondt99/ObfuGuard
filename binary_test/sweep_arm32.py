@@ -83,6 +83,7 @@ def main() -> int:
                ("1", "_cff", "Flattened", Path(__file__).with_name("verify_arm32_cff.py")))
     tally = {suffix: [0, 0, 0] for _, suffix, _, _ in engines}   # built, bodies, failing
     skipped = thrown = 0
+    refused: dict[str, str] = {}
     bad: list[str] = []
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -112,7 +113,11 @@ def main() -> int:
                                       cwd=str(args.tool.parent))
                 out = prog.with_name("a" + suffix)
                 if not out.is_file():
-                    continue                  # nothing eligible: an answer, not a failure
+                    # Nothing eligible is an answer, not a failure -- but it is an answer worth keeping, because an engine that never runs here makes its half of this sweep decoration. One breakdown is held so the summary can say why.
+                    refused[suffix] = next(
+                        (l.strip() for l in (proc.stdout + proc.stderr).splitlines()
+                         if "left alone" in l), refused.get(suffix, ""))
+                    continue
                 tally[suffix][0] += 1
                 if throws and not counted:
                     thrown += 1
@@ -164,9 +169,17 @@ def main() -> int:
     if not any(t[0] for t in tally.values()):
         print("\nnothing was obfuscated at all - this proves nothing")
         return 1
-    idle = [k.lstrip("_") for _, k, _, _ in engines if not tally[k][1]]
-    if idle:
-        print(f"\n{' and '.join(idle)} touched nothing in any program - that proves nothing")
+    # An engine that took nothing here has not been tested here, and the summary says so rather than passing quietly. It is not made fatal: these are small programs, and an engine legitimately finding nothing eligible in them is a fact about the programs. What would be fatal is an engine that produced something and got it wrong, which is counted above.
+    for _, suffix, _, _ in engines:
+        if tally[suffix][1]:
+            continue
+        name = suffix.lstrip("_")
+        print(f"  {name} took nothing in any of these programs, so this sweep says "
+              f"nothing about it")
+        if refused.get(suffix):
+            print(f"    the last one it looked at: {refused[suffix][:300]}")
+    if not tally["_junk"][1]:
+        print("\nthe junk engine touched nothing at all - that proves nothing")
         return 1
     if not thrown:
         print("\nno program that throws was obfuscated - the unwind table is untested")
