@@ -235,12 +235,12 @@ jobs:
           python3 binary_test/selftest_arm32_run.py ./build/ObfuGuard
         shell: bash
 
-      - name: Many shapes of compiled 32-bit ARM program must survive both engines
+      - name: Many shapes of compiled 32-bit ARM program must survive the junk engine
         # The two steps above build their images by hand, so those images hold the shapes I thought to write. A compiler emits shapes nobody chose -- literal pools inside functions, constants completed by adding the pc, tail calls, switch tables, IT blocks -- at four optimisation levels and in both instruction sets.
         #
-        # Half of them throw. Both engines rewrite .ARM.exidx, and until this existed nothing anywhere ran an exception through a body one of them had changed: the table was checked structurally and never exercised. A table that is well formed and wrong unwinds into the wrong frame, and no structural check can tell the difference. The throw is three frames deep and the catch is outside them, because a table wrong only about the outermost frame still works at depth one.
+        # Every one of them throws. Both engines enumerate bodies from .ARM.exidx, and until this existed nothing anywhere ran an exception through a body either had changed: the table was checked structurally and never exercised. A table that is well formed and wrong unwinds into the wrong frame, and no structural check sees it. They all throw because a sweep where half did measured nothing: the junk engine took no body at all from a program with no exceptions in it, both ways of building one, 0 programs and 0 bodies.
         #
-        # Both engines, because they fail differently. The junk engine moves a body and leaves it otherwise alone, so what breaks is a reference that still names where the body was. The flattener rewrites the interior, so what breaks is a transition, or a register the body wanted for itself. The flattener's own synthetic gate is six hand-built bodies; this is whatever a compiler emits at four optimisation levels in both instruction sets.
+        # The junk engine only. The flattener arm was here and was taken out, because across forty compiled programs at four optimisation levels in both instruction sets it flattened nothing: a step that exercises no code is a step whose green means nothing, and it cost CI minutes to say so. The flattener is covered instead by selftest_arm32_run.py, which builds the shapes it has to refuse as well as the ones it must take and checks the result with verify_arm32_cff.py, and by the mobile corpus, where real libraries have the function shapes a compiler will not produce at this size.
         run: |
           set -uo pipefail
           sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
