@@ -22,6 +22,7 @@
 #include "pdbparser/pdbparser.h"
 #include "obfuscatecff/obfuscatecff.h"
 #include "elf/elf_arm64_cff.h"
+#include "elf/elf_arm32_cff.h"
 #include "elf/elf_arm32_junk.h"
 #include "elf/elf_arm64_junk.h"
 #include "elf/elf_index.h"
@@ -273,6 +274,41 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     return announce_written(path, out) ? 0 : 1;
 }
 
+[[nodiscard]] int run_arm32_cff(const std::string& path) {
+    const std::string out = build_output_path(path, "_cff");
+    const ObfuGuard::ElfArm32CffReport r = ObfuGuard::elf_arm32_flatten(path, out, {});
+    const auto why = [&](std::ostream& o) {
+        o << "  left alone: " << r.rejected_personality << " with a personality routine, "
+          << r.rejected_state_register
+          << " with nowhere to keep the state without moving sp, "
+          << r.rejected_pc_relative << " reading the pc, "
+          << r.rejected_indirect << " with an indirect branch, "
+          << r.rejected_it_block << " holding an it block, "
+          << r.rejected_decode << " that did not decode whole, "
+          << r.rejected_mode << " whose instruction set could not be established, "
+          << r.rejected_blocks << " with too few blocks, "
+          << r.rejected_interior_entry << " entered below the top, "
+          << r.rejected_reach << " that would not assemble as laid out, "
+          << r.rejected_shape << " of a shape this does not emit, "
+          << r.rejected_small << " too small or misaligned.\n";
+    };
+    if (r.flattened == 0) {
+        std::cerr << "No function could be flattened"
+                  << (r.error.empty() ? "" : ": " + r.error) << "\n";
+        why(std::cerr);
+        return 1;
+    }
+    std::cout << "Flattened " << r.flattened << " of " << r.eligible
+              << " eligible function(s).\n";
+    if (r.eligible > r.flattened || r.rejected_state_register) why(std::cout);
+    if (!r.error.empty()) {
+        std::cerr << "Flattened " << r.flattened
+                  << " function(s), then could not write the result: " << r.error << "\n";
+        return 1;
+    }
+    return announce_written(path, out) ? 0 : 1;
+}
+
 [[nodiscard]] int run_arm64_junk(const std::string& path) {
     const std::string out = build_output_path(path, "_junk");
     const ObfuGuard::ElfArm64JunkReport r =
@@ -425,6 +461,9 @@ int mode_control_flow_flattening() {
                 return run_arm64_cff(probe);
             return run_elf_cff(probe);
         }
+        // The 32-bit ARM flattener, which has to be asked for before the blanket refusal below.
+        if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_ARM)
+            return run_arm32_cff(probe);
         if (refuse_elf32(probe)) return 1;
         binary_path = probe;
         if (!detect_pe_architecture(binary_path, is_64_bit)) {

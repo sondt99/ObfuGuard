@@ -14,6 +14,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Added (control flow flattening for 32-bit ARM)
+
+- **A fourth flattening engine, and the first on any 32-bit architecture.** `ObfuGuard/elf/elf_arm32_cff.cpp`. It finds its functions through `.ARM.exidx` the way the ARM32 junk engine does, and keeps the dispatcher's state in `r12` when the body calls nothing, or in a callee-saved register the prologue already pushes and the body never touches. AAPCS32 offers no red zone and no reserved register, and EHABI cannot describe a frame that changes part-way through a function, so those two are the only places the state can go.
+
+- **Measured eligibility.** Of 1,518 flattenable bodies in eight `armeabi-v7a` libraries, 477 have somewhere to keep the state and 143 of those make no pc-relative reference. The engine takes the 143 today.
+
+- **Every branch it emits is read back.** Keystone reads the immediate after `b.w` as an address and the one after `beq.w` as a displacement, and says nothing about which it did. An emitter that checked only the encoding's length flattened five of five bodies in the synthetic image and produced a program that died with `SIGSEGV`.
+
+- **`selftest_arm32_run.py` gained an image shaped for the flattener**, built with four blocks per body and no pc-relative reference, run under `qemu-arm` before and after. Removing the branch-target check makes it fail with signal 11.
+
 ### Added (four more artifacts in the downloaded corpus)
 
 - **`com.datadoghq:dd-sdk-android-ndk`** -- a crash reporter's native half, built to run inside a signal handler, a shape nothing else in the corpus has.

@@ -56,7 +56,7 @@ def adr(at: int, target: int) -> int:
 
 
 def build(path: Path, lean_index: bool = False, personality: bool = False,
-          pic: bool = False) -> int:
+          pic: bool = False, branchy: bool = False) -> int:
     """Write the image. With lean_index, .ARM.exidx names only _start.
 
     That is what a C library built without exceptions looks like: the linker emits one terminating entry near the end of .text and nothing else, so the index describes none of the code. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped that way, libwebp-imageio.so for armv7 reaching 0.6% of its own .text while its symbol table sizes 981 functions.
@@ -72,10 +72,12 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
 
     text_off = cursor
     # Every speaker is the same size however long its message is, so one pass settles the layout and the second only fills in addresses that were already reserved. In lean_index mode they are padded past the split's four-kilobyte floor; the padding is nops, which decode, because a body that does not decode end to end is refused for that reason instead.
-    body_size = 1024 if lean_index else (64 if pic else 16)
+    # A branchy speaker is shaped for the flattener instead: four blocks, no pc-relative reference, and nothing it calls, so r12 is free to carry the dispatcher's state. It ends on its return, because padding after one would put the last block's final instruction somewhere control never reaches and the engine refuses a block with no successor.
+    body_size = 52 if branchy else (1024 if lean_index else (64 if pic else 16))
     starts = [text_off + i * body_size for i in range(len(MESSAGES))]
     start_at = text_off + len(MESSAGES) * body_size
-    start_size = len(MESSAGES) * 4 + 6
+    # With branchy speakers the caller holds the message: a flattenable body may not read the pc, so it cannot reach its own string. _start loads the address and the length and passes them in r1 and r2.
+    start_size = len(MESSAGES) * (8 if branchy else 4) + 6
 
     # In pic mode a speaker reaches its message the way a compiler without adrp does: load a constant, then add the pc. Half the speakers name a message inside their own body and half name one in a pool past every speaker, because those two cases want opposite treatment. Both ends of an inside address travel together when the body moves, so the constant must be left exactly as it is; an outside address does not travel, so the constant has to come back by the distance moved. An engine that subtracts from both breaks the first kind, and this is the image that says so.
     if pic:
@@ -110,6 +112,19 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
     text = bytearray()
     for i, m in enumerate(MESSAGES):
         a = starts[i]
+        if branchy:
+            # Seventeen nops, then a conditional branch, an unconditional one and the return: leaders at a+0, a+40, a+44 and a+46, which is four blocks where the engine asks for three. r1 and r2 arrive from _start.
+            text += hw(*([0xBF00] * 17))
+            text += hw(0x2301,                  # movs r3, #1
+                       0x2B00,                  # cmp  r3, #0
+                       0xD001,                  # beq  L2
+                       0x2001,                  # movs r0, #1     (stdout)
+                       0xE000,                  # b    L3
+                       0x2001,                  # movs r0, #1     (L2)
+                       0x2704,                  # movs r7, #4     (L3, write)
+                       0xDF00,                  # svc  #0
+                       0x4770)                  # bx   lr
+            continue
         if pic:
             # ldr r1, [pc, #8] reads from Align(a + 4 + 4, 4), which is a + 8 because every speaker starts on a word, so the constant eight bytes further on is at a + 16. add r1, pc at a + 6 reads a + 10.
             text += hw(0xB500,                  # push {lr}
@@ -138,6 +153,11 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
             text += blob
             text += hw(*([0xBF00] * ((body_size - 16 - len(blob)) // 2)))
     for i, a in enumerate(starts):
+        if branchy:
+            at = start_at + i * 8
+            text += hw(adr(at, msg_at[i]), 0x2200 | len(MESSAGES[i]))
+            text += thumb_bl(at + 4, a)
+            continue
         text += thumb_bl(start_at + i * 4, a)
     text += hw(0x2000, 0x2701, 0xDF00)          # movs r0,#0 / movs r7,#1 / svc #0
     if not lean_index:
@@ -245,6 +265,50 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
     return len(starts) + (1 if lean_index else 0)
 
 
+def run_flattener(tool: Path, qemu: str, want: str) -> int:
+    """The 32-bit ARM flattener, on an image built to be flattenable.
+
+    Not folded into the loop below it, because the flattener is asked a different question. The junk engine moves a body and leaves it otherwise alone, so running the result proves little on its own and the structural check carries the weight. Flattening rewrites the body: the blocks come out in an order chosen by a shuffle, joined by a dispatcher that did not exist before, and the only thing that can say whether the result still means what it meant is running it.
+
+    It earns its place. The first version of the engine flattened all five bodies here and produced a program that died with SIGSEGV, because keystone reads the immediate after b.w as an address and the one after beq.w as a displacement, and the emitter had checked only that the encoding came out four bytes long.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "arm32"
+        count = build(exe, branchy=True)
+        before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
+        if before.returncode != 0 or before.stdout != want:
+            print(f"the flattenable image does not work before obfuscation: "
+                  f"rc={before.returncode} out={before.stdout!r}")
+            return 1
+
+        got = subprocess.run([str(tool)], input=f"1\n{exe}\n", capture_output=True, text=True)
+        out = exe.parent / f"{exe.name}_cff"
+        if not out.is_file():
+            print("the flattener wrote no output:\n"
+                  + "\n".join(l for l in (got.stdout + got.stderr).splitlines()
+                               if "left alone" in l or "No function" in l))
+            return 1
+        m = re.search(r"Flattened (\d+) of", got.stdout)
+        flattened = int(m.group(1)) if m else 0
+        # Five, not six: the last index entry runs to the end of the code, so it covers _start as well, and _start calls and reads the pc. Asserting the number rather than "more than none" is what notices a gate that has quietly started refusing everything.
+        if flattened != count - 1:
+            print(f"{flattened} of {count - 1} flattenable body/bodies were flattened:\n"
+                  + "\n".join(l for l in (got.stdout + got.stderr).splitlines()
+                               if "left alone" in l))
+            return 1
+        out.chmod(0o755)
+
+        after = subprocess.run([qemu, str(out)], capture_output=True, text=True)
+        if after.returncode != before.returncode or after.stdout != before.stdout:
+            print("the flattened program behaves differently\n"
+                  f"  before: rc={before.returncode} {before.stdout!r}\n"
+                  f"  after:  rc={after.returncode} {after.stdout!r}")
+            return 1
+        print(f"32-bit ARM ET_DYN image shaped for the flattener: {flattened} of "
+              f"{count - 1} body/bodies flattened, and it prints what it printed before")
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
@@ -259,6 +323,8 @@ def main() -> int:
         return 2
 
     want = "".join(MESSAGES)
+    if run_flattener(tool, qemu, want):
+        return 1
     results = []
     shapes = ((False, False, False, "an index that names every function"),
               (True, False, False, "an index that names none of them"),

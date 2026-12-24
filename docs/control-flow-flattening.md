@@ -129,9 +129,25 @@ Because no gcc on a Linux build host produces the clang shape, ten library build
 
 The rebuilt switch tables sit past the code, each ending in a zero word. Nothing in a table's entries says how many there are -- the count lives in a guard branch the dispatcher moved elsewhere -- so packed back to back the tables would not be self-delimiting, and a reader walking one would run into the next and measure its first entry from the wrong base. A delta of zero points at the table itself, which is never inside the function, so a walk stops where the table does.
 
+## The 32-bit ARM engine
+
+Where a dispatcher keeps its state is the whole of the difference between the engines. x86-64 has no free register and uses the System V red zone. AAPCS64 has no red zone but reserves `x16` and `x17`, and a function using neither lends both. AAPCS32 gives neither: `r12` is call-clobbered, so a body that calls anything cannot keep state there, and there is no red zone to spill into. Growing the frame is not a way out either, because ARM EHABI gives a function one unwind recipe with no PC dependence -- there is no way to say "SP is four lower from here on", so a frame that moves part-way through a body cannot be described at all.
+
+So the ARM32 engine takes the state from one of two places and refuses the body when it can have neither. A body that calls nothing uses `r12` for its whole length. A body that calls something uses a callee-saved register its own prologue already pushes and its code never touches: the push is already there, the recipe already accounts for it, and nothing about the frame changes.
+
+Measured over 1,518 flattenable bodies in eight `armeabi-v7a` libraries: 219 call nothing, 301 have a pushed register they never use, 477 have one or the other. Of those 477, 143 make no pc-relative reference at all, and those are the ones this engine takes today. The remaining 334 need the literal and pc-pair repair the junk engine does to a moved body, applied once per block with that block's own displacement, which is a separate piece of work.
+
+### What the emitter learned the hard way
+
+Keystone is not consistent about what the immediate after a branch means. Assembling at `0x200c`, `b.w #0x2046` lands on `0x2046` and `beq.w #0x2046` lands on `0x4056`: the first took the number as an address, the second as a displacement from the Thumb reading of PC. Nothing in the result says which happened.
+
+The first emitter checked that each encoding came out the length the layout was computed from, which both of those satisfy. It flattened five of five bodies in the synthetic image and produced a program that died with `SIGSEGV`. Every branch is now written in all four plausible spellings, disassembled, and kept only when the target it decodes to is the one that was asked for. `binary_test/selftest_arm32_run.py` builds an image shaped for the flattener and runs it under `qemu-arm`; removing the target check makes that step fail with signal 11 and no output.
+
+A conditional Thumb instruction also has to be assembled together with the `it` that covers it. On its own, keystone answers `moveq.w r12, #5` with no bytes at all rather than an error, which is what five of the six speakers were refused for before the two lines were sent as one.
+
 ## What an i386 engine would need
 
-There is no 32-bit flattening engine, and that single fact is 61 of the 128 refusals in the last corpus sweep. The obstacle is specific: the x86-64 ELF engine keeps the dispatcher's state and the saved flags in the **System V red zone**, and i386 System V has no red zone.
+There is no i386 flattening engine. The obstacle is specific: the x86-64 ELF engine keeps the dispatcher's state and the saved flags in the **System V red zone**, and i386 System V has no red zone.
 
 Two ways around it, and one of them is already ruled out by measurement:
 
@@ -142,7 +158,7 @@ Two ways around it, and one of them is already ruled out by measurement:
 
 Both are dead, and the second is the surprise. `common/frame_slot.*` does exactly this for PE and qualifies 28,020 of 56,244 ranges there, 49.8%; on i386 the same shape is 5%. The reason is that x86-64 functions allocate their frame with `sub rsp, N` as a matter of course, while i386 ones mostly do not: 77% of these bodies never touch `esp` with a `sub` in the prologue, because they keep a frame pointer, allocate by pushing callee-saved registers, or are leaves that allocate nothing.
 
-So an i386 flattening engine is buildable and would reach something under one body in twenty, against the one in five the x86-64 engine reaches. It would also change no library's verdict: every `x86` and `armeabi-v7a` library in the corpus is already obfuscated by junk injection, so this is a second engine on covered libraries rather than coverage. Measured, written down, not built.
+So an i386 flattening engine is buildable and would reach something under one body in twenty, against the one in five the x86-64 engine reaches. It would also change no library's verdict: every `x86` library in the corpus is already obfuscated by junk injection, so this is a second engine on covered libraries rather than coverage. Measured, written down, not built.
 
 ## Safety and limits
 
