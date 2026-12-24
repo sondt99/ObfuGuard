@@ -13,7 +13,7 @@
 namespace ObfuGuard {
 
 struct ElfArm32JunkOptions {
-    std::size_t min_size = arm32::trampoline_size();   // a body must hold the trampoline
+    std::size_t min_size = arm32::short_trampoline_size();   // a body must hold the jump left behind
     std::size_t max_functions = 0;   // 0 means every eligible one
 };
 

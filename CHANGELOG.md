@@ -6,6 +6,20 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Changed (the ARM32 trampoline is four bytes where it reaches)
+
+- **A relative branch, falling back to the twelve-byte form only where it does not reach.** The twelve-byte computed jump the previous entry introduced is correct everywhere and needed nowhere most of the time: within a library of ordinary size the appended region is a few megabytes away, and `B.W` spans 16 MB. So the engine emits four bytes when the branch reaches and twelve when it does not, and the floor on a body's size drops from twelve to four.
+
+  This is better than both of the things it replaces. On `libsqlcipher.so`: 213 bodies moved under the old eight-byte absolute form that did not survive a load bias, 199 under the twelve-byte computed form, **256** now. Across the 33 32-bit ARM images in the corpus, **28 verified, 0 failing, 5 refused and 10,925 bodies moved** -- against 27 verified and 6 refused before any of today's work, when every one of those outputs would have crashed on a device.
+
+  Which form a body gets is not known until its new address is, so the engine now drops a body that cannot hold its trampoline in a pass between assigning addresses and rebuilding the index. Doing it later, in the write loop, is what left 14 bodies described at their new address with the originals still in place and their unwind entries destroyed.
+
+### Fixed (two verifiers that reported the wrong thing)
+
+- **`verify_arm32.py` demanded twelve bytes to read a four-byte trampoline.** The last moved body in opencv's ARMv7 build sits ten bytes from the end of `.text`, so the read came back short and a correct trampoline was skipped: 1,049 bodies moved, 1,048 trampolines found. It now reads what is there.
+
+- **`verify_elf.py` compared eight bytes at every function symbol.** On i386, `__x86.get_pc_thunk.dx` is four bytes and the next function begins immediately after it, so the comparison took in half of a neighbour that is entitled to a trampoline. `libwebp-imageio.so` for x86 failed on that while the thunk itself was untouched. Each symbol is now checked over its own length, and never past the start of the next thing the image describes.
+
 ### Added (the MIPS engine reads both widths)
 
 - **mips64.** The same engine opened to n64 rather than a second one written beside it: the branch forms, the jump region, which indirect jumps are safe and the `$t9` convention are all identical at that width. Three things are not. The FDE's `initial_location` and `address_range` are eight signed bytes instead of four, so `rebuild_unwind` learned to write both -- guarded on the encoding, so no other machine's output changes. `r_info` puts the relocation type in the highest byte of eight with the symbol index in the low four, and uses `REL` rather than `RELA`, so reading it the way every other 64-bit machine is read finds nothing and reports that no pointer lands anywhere. And the trampoline's add is `daddu`: `addu` adds the low 32 bits and sign-extends, which is right exactly while every address fits in 32 bits.
@@ -29,6 +43,12 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 - **The ARM32 size filter did not follow the trampoline.** `min_size` was the literal 8 while the trampoline write used `arm32::trampoline_size()`; raising one without the other copied 14 bodies, described them at their new addresses and left the originals in place with their unwind entries destroyed. The filter now asks the trampoline how big it is.
 
 - **`binary_test/selftest_arm32_run.py`**, the gate that would have caught it: a position-independent `ET_DYN` ARM32 image run under `qemu-arm` before and after. Restoring the old trampoline makes it fail with signal 11 and no output.
+
+### Added (five more artifacts in the corpus)
+
+- `com.couchbase.lite:couchbase-lite-android`, `com.microsoft.onnxruntime:onnxruntime-android`, `com.tencent:mmkv-static`, `io.github.webrtc-sdk:android` and `com.github.gotson:webp-imageio`, pinned by sha256 like the rest. They add 27 native libraries across all four Android ABIs plus a desktop build, a second machine learning runtime by a different vendor than pytorch, and one of the largest C++ codebases anyone ships to a phone.
+
+  They were worth adding on their first run: `libwebp-imageio.so` for x86 is what exposed the `verify_elf.py` false positive above, and nothing in the existing 141 libraries had the two adjacent four-byte thunks that triggered it.
 
 ### Added (a sixth engine: 32-bit MIPS)
 

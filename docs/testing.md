@@ -726,9 +726,17 @@ A plain relative branch would have been shorter and does not reach: Thumb's `B.W
 
 ### What it costs
 
-The ARM32 trampoline grew from 8 bytes to 12, so a body must now be at least 12. **4,399 of the 410,182 index entries across the 32-bit ARM corpus are 8 to 11 bytes, 1.07%.** Across the 33 32-bit ARM images the corpus holds, the result goes from 27 verified and 6 refused to **25 verified, 0 failing and 8 refused**: two libraries whose only otherwise-eligible bodies were in that range.
+The first answer was twelve bytes everywhere, and that cost bodies of 8 to 11 bytes -- 4,399 of the 410,182 index entries in the 32-bit ARM corpus, 1.07% -- and two libraries entirely. The second answer costs nothing: a relative branch is four bytes and reaches whenever the appended region is within 16 MB, which in a library of ordinary size it always is, and the twelve-byte form stays for the rest.
 
-That is a real loss, and the 27 it replaces were not 27 working libraries. They were 27 libraries that passed every check and would have crashed on a device.
+| | `libsqlcipher.so` bodies moved | 33 ARM images |
+|---|---|---|
+| eight-byte absolute, before today | 213 | 27 verified, 6 refused -- every output broken under a load bias |
+| twelve-byte computed | 199 | 25 verified, 8 refused |
+| four bytes where it reaches | **256** | **28 verified, 0 failing, 5 refused** |
+
+### Why the record matters
+
+The 27 that the twelve-byte form replaced were not 27 working libraries. They were 27 that passed every structural check and would have crashed the moment a loader put them anywhere but where they were linked. Trading two of them for correctness was the right trade; keeping both by measuring the reach before paying for it was better still, and the only reason the second answer was looked for is that the first one's cost had been written down.
 
 ### The gate that would have caught it
 

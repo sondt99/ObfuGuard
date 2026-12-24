@@ -11,6 +11,12 @@ namespace ObfuGuard {
 namespace arm32 {
 namespace {
 
+void put16(std::vector<uint8_t>& v, std::size_t at, uint16_t h) {
+    if (at + 2 > v.size()) return;
+    v[at] = static_cast<uint8_t>(h & 0xFF);
+    v[at + 1] = static_cast<uint8_t>(h >> 8);
+}
+
 void put32(std::vector<uint8_t>& v, std::size_t at, uint32_t word) {
     v[at] = static_cast<uint8_t>(word);
     v[at + 1] = static_cast<uint8_t>(word >> 8);
@@ -263,9 +269,34 @@ FixResult fix_body(const Decoders& d, Mode mode, std::vector<uint8_t>& body,
     return result;
 }
 
+
 bool trampoline(uint64_t at, uint64_t to, Mode mode, std::vector<uint8_t>& out) {
     if (mode == Mode::Unknown) return false;
     if (at % 4 != 0) return false;
+    // The short form first: a branch that reaches needs no literal and no scratch register, and it keeps the instruction set, which is what makes it safe for Thumb and ARM alike.
+    const int64_t rel = static_cast<int64_t>(to) - (static_cast<int64_t>(at) + 8);
+    if (mode == Mode::Thumb) {
+        const int64_t off = static_cast<int64_t>(to & ~uint64_t{1}) -
+                            (static_cast<int64_t>(at) + 4);
+        if (off >= -0x1000000 && off < 0x1000000 && (off % 2) == 0) {
+            // B.W, the same split immediate as BL with one bit of the second halfword clear.
+            const uint32_t u = static_cast<uint32_t>(off);
+            const uint32_t s_bit = (u >> 24) & 1;
+            const uint32_t i1 = (u >> 23) & 1, i2 = (u >> 22) & 1;
+            const uint32_t j1 = (~i1 ^ s_bit) & 1, j2 = (~i2 ^ s_bit) & 1;
+            out.assign(4, 0);
+            put16(out, 0, static_cast<uint16_t>(0xF000u | (s_bit << 10) |
+                                                ((u >> 12) & 0x3FF)));
+            put16(out, 2, static_cast<uint16_t>(0x9000u | (j1 << 13) | (j2 << 11) |
+                                                ((u >> 1) & 0x7FF)));
+            return true;
+        }
+    } else if (rel >= -0x2000000 && rel < 0x2000000 && (rel % 4) == 0) {
+        out.assign(4, 0);
+        put32(out, 0, 0xEA000000u | ((static_cast<uint32_t>(rel) >> 2) & 0x00FFFFFFu));
+        return true;
+    }
+
     out.assign(trampoline_size(), 0);
     if (mode == Mode::Thumb) {
         // LDR.W IP, [PC, #4] -- the literal load's PC is Align(at + 4, 4), which is at + 4 because `at` is word-aligned, so the word read is the one at at + 8.
@@ -282,6 +313,12 @@ bool trampoline(uint64_t at, uint64_t to, Mode mode, std::vector<uint8_t>& out) 
         put32(out, 8, static_cast<uint32_t>(to - (at + 12)));
     }
     return true;
+}
+
+std::size_t trampoline_size_for(uint64_t at, uint64_t to, Mode mode) noexcept {
+    std::vector<uint8_t> probe;
+    if (!trampoline(at, to, mode, probe)) return trampoline_size();
+    return probe.size();
 }
 
 bool rebuild_exidx(ElfWriter& w, const ArmExidxIndex& idx,

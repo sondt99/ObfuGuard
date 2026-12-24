@@ -115,8 +115,8 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
             ++rep.rejected_personality;
             continue;
         }
-        // Both bounds, and the second is not redundant: min_size is an option a caller may lower, and a body that cannot hold the trampoline must not be moved whatever it is set to. Letting one through copies the body and describes it at its new address while leaving the original in place with its unwind entry destroyed -- a body that still runs and can no longer be unwound.
-        if (e.size < opts.min_size || e.size < arm32::trampoline_size()) {
+        // The short trampoline is four bytes, so that is the floor here; which form a body actually gets depends on its new address, which is not known yet. The pass below drops anything that turns out not to fit, before the index is rebuilt.
+        if (e.size < opts.min_size || e.size < arm32::short_trampoline_size()) {
             ++rep.rejected_size;
             continue;
         }
@@ -158,6 +158,17 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         moves.push_back({&e, std::move(body), new_va, mode});
     }
     arm32::close_decoders(dec);
+
+    // Now that every body has an address, the trampoline each one needs is known. A body that cannot hold it must be dropped here and not after the index is rebuilt: describing a body at its new address and then failing to put a jump at its old one leaves the original running with its unwind entry replaced by one that says it cannot be unwound.
+    {
+        const std::size_t before = moves.size();
+        moves.erase(std::remove_if(moves.begin(), moves.end(), [](const Move& m) {
+                        return arm32::trampoline_size_for(m.entry->start, m.new_va,
+                                                          m.mode) > m.entry->size;
+                    }),
+                    moves.end());
+        rep.rejected_size += before - moves.size();
+    }
 
     if (moves.empty()) {
         rep.error = "no body was eligible";

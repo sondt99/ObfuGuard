@@ -66,10 +66,18 @@ enum class FixResult : uint8_t {
 [[nodiscard]] bool trampoline(uint64_t at, uint64_t to, Mode mode,
                               std::vector<uint8_t>& out);
 
-// Twelve, not eight. Eight was enough to hold an address and jump to it, and an address written into the image is wrong in every shared library: the loader adds a bias to everything it maps, and a jump naming the address the linker chose lands in whatever is at that address instead. Every Android .so is ET_DYN. The distance between two points in the same image is the one thing the bias does not change, so the trampoline carries a distance and adds the program counter to it.
+// Four bytes where a relative branch reaches, twelve where it does not.
 //
-// A plain relative branch would have been four bytes and needed no literal, and it does not reach: Thumb's B.W spans 16 MB, and the largest 32-bit ARM library in the corpus would need a trampoline at the start of .text to reach 108 MB.
+// Eight was the old answer and it was wrong, not merely small: it held the address the linker chose, and every Android .so is ET_DYN, so the loader adds a bias to everything and a jump naming a link-time address lands in whatever is at that address instead.
+//
+// A relative branch has no such problem and is shorter than what it replaces -- but Thumb's B.W spans 16 MB and the largest 32-bit ARM library in the corpus would need a trampoline at the start of .text to reach 108 MB. So the long form exists for the bodies the short one cannot reach: load a distance, add the program counter, jump. Twelve bytes, through IP, which AAPCS reserves for exactly this.
+//
+// Which one a body gets is not known until its new address is, so trampoline_size() is the worst case and callers that have both addresses ask trampoline_size_for().
 [[nodiscard]] constexpr std::size_t trampoline_size() noexcept { return 12; }
+[[nodiscard]] constexpr std::size_t short_trampoline_size() noexcept { return 4; }
+
+// How many bytes the trampoline from `at` to `to` will actually take.
+[[nodiscard]] std::size_t trampoline_size_for(uint64_t at, uint64_t to, Mode mode) noexcept;
 
 // One body that moved, for the table rebuild below.
 struct MovedBody {

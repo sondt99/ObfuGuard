@@ -663,16 +663,23 @@ def check_functions_survive(orig: Elf, obf: Elf, res: Result) -> None:
             continue
         for sym in sec.iter_symbols():
             if sym["st_info"]["type"] == "STT_FUNC" and sym["st_value"]:
-                syms.append((sym["st_value"], sym.name))
+                syms.append((sym["st_value"], sym.name, sym["st_size"]))
     if not syms:
         res.note("no symbol table: functions inside another's range cannot be checked")
         return
+    # Eight bytes was too many. On i386, __x86.get_pc_thunk.dx is four bytes -- mov (%esp),%edx; ret -- and the next function starts immediately after it; reading eight reads half of a neighbour that is entitled to a trampoline, and libwebp-imageio's x86 build failed on exactly that while the thunk itself was untouched. A symbol is checked over its own length, and never past the start of the next thing the image describes.
     checked = 0
-    for addr, name in syms:
+    bounds = sorted(starts | {a for a, _n, _s in syms})
+    for addr, name, size in syms:
         if addr in starts:
             continue                       # its own trampoline is allowed there
-        a = orig.bytes_at(addr, 8)
-        b = obf.bytes_at(addr, 8)
+        i = bisect.bisect_right(bounds, addr)
+        room = (bounds[i] - addr) if i < len(bounds) else 8
+        n = min(8, size or 8, room)
+        if n <= 0:
+            continue
+        a = orig.bytes_at(addr, n)
+        b = obf.bytes_at(addr, n)
         if a is None or b is None:
             continue
         checked += 1

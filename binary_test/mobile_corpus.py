@@ -59,6 +59,21 @@ MAVEN = "https://repo1.maven.org/maven2"
 # Pinned by digest. A version alone is not a pin: Maven Central is immutable in policy, and the digest is what makes that a fact rather than a promise.
 ARTIFACTS = (
     # group, artifact, version, packaging, sha256, why this one
+    ("com.couchbase.lite", "couchbase-lite-android", "4.1.3", "aar",
+     "57398e5f4d184cd39d2f55e6baac7555f1eb5ed817ff22c3e595b67a6925893d",
+     "a mobile database with a C++ core, four ABIs in one AAR"),
+    ("com.microsoft.onnxruntime", "onnxruntime-android", "1.32.0", "aar",
+     "8e8dbb412ed4939675a157702f0c1e3621b436a645af7f7244536ac20bfad628",
+     "a second machine learning runtime, built by a different vendor than pytorch"),
+    ("com.tencent", "mmkv-static", "2.5.0", "aar",
+     "96b4111a53d8bdd2491461e781af3c12c5ceb50cd50552dd6b742e7144058670",
+     "a small key-value store, and small is its own test: few bodies, each one load-bearing"),
+    ("io.github.webrtc-sdk", "android", "150.7871.10", "aar",
+     "a7fce0bd117e52e7dcf5f89a8a706ff4b7c03fb54f496fb404a03f87b215e343",
+     "real-time media, among the largest C++ codebases anyone ships to a phone"),
+    ("com.github.gotson", "webp-imageio", "0.2.2", "jar",
+     "65b33d440f818e075c5a45aef74bc4d0298e49914371b434944487dddcde486a",
+     "an image codec built for desktop machines, so the same C lands on a different ABI mix"),
     ("org.conscrypt", "conscrypt-android", "2.10.0", "aar",
      "ac0f6c1b6ae6625603b8f68bb1dd5b9120115d97f2428e98679bf97c3e520551",
      "Google's BoringSSL JNI bridge, shipped in all four Android ABIs"),

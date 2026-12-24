@@ -12,7 +12,7 @@ What it checks, for an original and an obfuscated copy of the same library:
   * the rebuilt table is sorted by function address. The unwinder binary-searches it; an unsorted table returns the wrong entry rather than failing, which is the worst way for this to break.
   * every prel31 offset in the rebuilt table resolves to the address it is supposed to, recomputed here from the table's own position rather than copied from the tool.
   * PT_ARM_EXIDX covers the rebuilt table exactly, because the unwinder reaches it through that segment and nothing else.
-  * the entry left behind at each old address is EXIDX_CANTUNWIND, which is what a twelve-byte trampoline that establishes no frame deserves.
+  * the entry left behind at each old address is EXIDX_CANTUNWIND, which is what a trampoline that establishes no frame deserves.
   * each trampoline decodes to a load of the right destination, in the right instruction set, with the Thumb bit set when and only when the body is Thumb.
   * every direct branch in a moved body points where the same branch pointed before the move. This is the check the first version of this file did not have, and the engine shipped a bug straight past it: a BL copied verbatim to a new address kept its PC-relative immediate and so called a function about 790 KB away from the one it meant. Every structural check passed on that image and busybox segfaulted on everything but `echo`.
   * no relocation points into a body that moved.
@@ -37,6 +37,39 @@ EXIDX_CANTUNWIND = 1
 TRAMPOLINE_SIZE = 12
 THUMB_TRAMPOLINE = bytes((0xDF, 0xF8, 0x04, 0xC0, 0xFC, 0x44, 0x60, 0x47))
 ARM_TRAMPOLINE = struct.pack("<II", 0xE59FC000, 0xE08FF00C)
+
+
+def trampoline_bytes(img, at: int):
+    """As much of a trampoline as there is room for.
+
+    The long form is twelve bytes and the short one four, and the last function in a section can have fewer than twelve bytes left before its end. Asking for twelve and giving up when the read is short skips a four-byte trampoline that is perfectly correct -- which is what happened on opencv's ARMv7 build, whose last moved body sits ten bytes from the end of .text.
+    """
+    return img.read(at, TRAMPOLINE_SIZE) or img.read(at, 4)
+
+
+def short_branch(word: bytes, at: int, thumb: bool):
+    """Where a four-byte relative branch goes, or None if these bytes are not one.
+
+    The engine uses this form wherever it reaches, so most trampolines in a library of ordinary size are four bytes and not twelve. It keeps the instruction set it is in, which is what makes one encoding right for Thumb and another for ARM.
+    """
+    if thumb:
+        h1, h2 = struct.unpack("<HH", word)
+        if (h1 & 0xF800) != 0xF000 or (h2 & 0xD000) != 0x9000:
+            return None
+        s = (h1 >> 10) & 1
+        j1, j2 = (h2 >> 13) & 1, (h2 >> 11) & 1
+        i1, i2 = (~j1 ^ s) & 1, (~j2 ^ s) & 1
+        off = (s << 24) | (i1 << 23) | (i2 << 22) | ((h1 & 0x3FF) << 12) | ((h2 & 0x7FF) << 1)
+        if s:
+            off -= 1 << 25
+        return (at + 4 + off) | 1
+    (w,) = struct.unpack("<I", word)
+    if (w & 0xFF000000) != 0xEA000000:
+        return None
+    off = (w & 0x00FFFFFF) << 2
+    if off & 0x02000000:
+        off -= 1 << 26
+    return at + 8 + off
 
 
 def prel31(word: int, at: int) -> int:
@@ -168,17 +201,19 @@ def main() -> int:
 
         vacated = []
         for old_addr in sites:
-            head = obf.read(old_addr, TRAMPOLINE_SIZE)
-            if head is None or len(head) != TRAMPOLINE_SIZE:
+            head = trampoline_bytes(obf, old_addr)
+            if head is None or len(head) < 4:
                 continue
-            if head[:8] == THUMB_TRAMPOLINE:
-                bias = 8
-            elif head[:8] == ARM_TRAMPOLINE:
-                bias = 12
+            if len(head) >= 12 and head[:8] == THUMB_TRAMPOLINE:
+                dest = (old_addr + 8 + struct.unpack_from("<i", head, 8)[0]) & 0xFFFFFFFE
+            elif len(head) >= 12 and head[:8] == ARM_TRAMPOLINE:
+                dest = (old_addr + 12 + struct.unpack_from("<i", head, 8)[0]) & 0xFFFFFFFE
             else:
-                continue
-            (delta,) = struct.unpack_from("<i", head, 8)
-            dest = (old_addr + bias + delta) & 0xFFFFFFFE
+                short = (short_branch(head[:4], old_addr, True) or
+                         short_branch(head[:4], old_addr, False))
+                if short is None:
+                    continue
+                dest = short & 0xFFFFFFFE
             if dest in new_addrs:
                 vacated.append(old_addr)
 
@@ -194,26 +229,35 @@ def main() -> int:
                            "but what is there now is a trampoline with no frame")
 
         pairs = []
+        sizes = {}
         for old_addr in vacated:
-            tramp = obf.read(old_addr, TRAMPOLINE_SIZE)
-            (delta,) = struct.unpack_from("<i", tramp, 8)
-            if tramp[:8] == THUMB_TRAMPOLINE:
-                dest = (old_addr + 8 + delta) & 0xFFFFFFFF
+            tramp = trampoline_bytes(obf, old_addr)
+            if tramp is not None and len(tramp) >= 12 and tramp[:8] == THUMB_TRAMPOLINE:
+                dest = (old_addr + 8 + struct.unpack_from("<i", tramp, 8)[0]) & 0xFFFFFFFF
                 if not dest & 1:
                     bad.append(f"the Thumb trampoline at {old_addr:#x} reaches "
                                f"{dest:#x}, whose low bit is clear: the processor "
                                "would switch to ARM on the way in")
-                target, thumb = dest & ~1, True
-            elif tramp[:8] == ARM_TRAMPOLINE:
-                dest = (old_addr + 12 + delta) & 0xFFFFFFFF
+                target, thumb, n = dest & ~1, True, TRAMPOLINE_SIZE
+            elif tramp is not None and len(tramp) >= 12 and tramp[:8] == ARM_TRAMPOLINE:
+                dest = (old_addr + 12 + struct.unpack_from("<i", tramp, 8)[0]) & 0xFFFFFFFF
                 if dest & 1:
                     bad.append(f"the ARM trampoline at {old_addr:#x} reaches "
                                f"{dest:#x}, whose low bit is set")
-                target, thumb = dest & ~1, False
+                target, thumb, n = dest & ~1, False, TRAMPOLINE_SIZE
             else:
-                bad.append(f"the bytes at {old_addr:#x} are not either trampoline "
-                           f"this engine emits: {tramp[:8].hex()}")
-                continue
+                # The four-byte relative branch. Which instruction set it is in decides how it decodes, and a body's set is already known from the index, so both are tried and the one that lands where an entry was added is the right reading.
+                t = short_branch(tramp[:4], old_addr, True)
+                a = short_branch(tramp[:4], old_addr, False)
+                if t is not None and (t & ~1) in new_addrs:
+                    target, thumb, n = t & ~1, True, 4
+                elif a is not None and (a & ~1) in new_addrs:
+                    target, thumb, n = a & ~1, False, 4
+                else:
+                    bad.append(f"the bytes at {old_addr:#x} are not any trampoline "
+                               f"this engine emits: {tramp[:4].hex()}")
+                    continue
+            sizes[old_addr] = n
             if target not in by_addr:
                 bad.append(f"the trampoline at {old_addr:#x} jumps to {target:#x}, "
                            "which no index entry describes")
@@ -300,10 +344,10 @@ def main() -> int:
             sdata, tdata = s.data(), t.data()
             a, n = s.header.sh_addr, s.header.sh_size
             if (s.header.sh_flags & 0x4) or (entry and a <= entry < a + n):
-                # Executable sections are where the trampolines go, so they are expected to change -- but only there. Skipping them outright would let an engine scribble anywhere in the code and still pass, so every differing byte has to fall inside the twelve bytes of some trampoline.
+                # Executable sections are where the trampolines go, so they are expected to change -- but only there. Skipping them outright would let an engine scribble anywhere in the code and still pass, so every differing byte has to fall inside the four or twelve bytes of some trampoline.
                 allowed = set()
                 for old_addr, _new, _t in pairs:
-                    allowed.update(range(old_addr, old_addr + TRAMPOLINE_SIZE))
+                    allowed.update(range(old_addr, old_addr + sizes.get(old_addr, TRAMPOLINE_SIZE)))
                 stray = [a + i for i, (x, y) in enumerate(zip(sdata, tdata))
                          if x != y and (a + i) not in allowed]
                 if stray:

@@ -254,16 +254,28 @@ def main() -> int:
         # trampoline, an ARM body the ARM one, and a body that got the other
         # kind would be entered in the wrong instruction set.
         data = out.read_bytes()
-        # Eight bytes each, because four would not tell the two apart: both begin with a load and the instruction set is decided by the whole sequence. See verify_arm32.py for what each one does.
+        # Two forms and two instruction sets. The long one is eight recognisable bytes followed by a distance; the short one is a single relative branch, which is what a body gets whenever the appended region is within reach -- here, always. Four bytes would not tell the long forms apart, since both begin with a load, so eight are compared.
         thumb_tr = bytes((0xDF, 0xF8, 0x04, 0xC0, 0xFC, 0x44, 0x60, 0x47))
         arm_tr = struct.pack("<II", 0xE59FC000, 0xE08FF00C)
+
+        def is_thumb_branch(b):
+            h1, h2 = struct.unpack("<HH", b)
+            return (h1 & 0xF800) == 0xF000 and (h2 & 0xD000) == 0x9000
+
+        def is_arm_branch(b):
+            return (struct.unpack("<I", b)[0] & 0xFF000000) == 0xEA000000
+
         moved = set()
         for name, va in addrs.items():
-            want = arm_tr if name in ARM_BODIES else thumb_tr
-            other = thumb_tr if name in ARM_BODIES else arm_tr
-            if data[va:va + 8] == want:
+            arm = name in ARM_BODIES
+            head8, head4 = data[va:va + 8], data[va:va + 4]
+            mine = (head8 == (arm_tr if arm else thumb_tr) or
+                    (is_arm_branch(head4) if arm else is_thumb_branch(head4)))
+            theirs = (head8 == (thumb_tr if arm else arm_tr) or
+                      (is_thumb_branch(head4) if arm else is_arm_branch(head4)))
+            if mine:
                 moved.add(name)
-            elif data[va:va + 8] == other:
+            elif theirs:
                 print(f"{name} was given the trampoline of the other instruction "
                       "set, so it is entered in the wrong one", file=sys.stderr)
                 return 1
