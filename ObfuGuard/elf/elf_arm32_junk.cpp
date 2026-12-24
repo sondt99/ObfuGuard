@@ -47,6 +47,24 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
 
     // Every direct branch target in the program's own code, with where it came from, so a body something enters inside the jump left behind is left alone. A compiler's cold fragment gets an index entry of its own and looks exactly like a small function, but control arrives by a branch at whatever offset that branch names.
     //
+    // Which instruction set each body is, settled before anything reads a branch out of it. The scan below used to read the whole code section twice, once as Thumb and once as ARM, and merge: decoding Thumb bytes as ARM does not fail, it yields instructions, and many of them look like branches to addresses nothing branches to. Over twelve libraries those phantoms refused 26,486 bodies for being entered below the top where 12,977 are really entered there.
+    //
+    // Decided here and reused in the loop, so the work moves rather than doubles.
+    std::vector<arm32::Mode> modes(idx.entries().size(), arm32::Mode::Unknown);
+    {
+        std::size_t at = 0;
+        for (const ExidxEntry& e : idx.entries()) {
+            const std::size_t slot = at++;
+            if (!e.size || !w.in_primary_code(e.start, e.size)) continue;
+            const std::vector<uint8_t> body = w.read(e.start, e.size);
+            if (body.size() != e.size) continue;
+            const arm32::Mode stated = e.mode_known
+                                           ? (e.thumb ? arm32::Mode::Thumb : arm32::Mode::Arm)
+                                           : arm32::Mode::Unknown;
+            modes[slot] = arm32::decide_mode(dec, body, e.start, stated);
+        }
+    }
+
     // Only the bytes of the trampoline are overwritten, so a branch landing past them still runs the original instructions at their original addresses and every relative reference in them still resolves. The unwinding survives too, now that the rebuilt index leaves a vacated range describing what it always described: those surviving instructions run with the frame they always ran with. A branch landing inside the jump does not survive, and that is what this finds.
     //
     // Collected in both instruction sets and merged. Which one a given run of bytes is cannot be known before the bodies are classified, and a target missed because the wrong decoder was used is a body wrongly judged safe.
@@ -56,11 +74,10 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         std::vector<uint8_t> code;
         if (w.primary_code(code_addr, code)) {
             // Restarted after every stop, which is the difference between scanning a section and scanning its first few instructions. A code section holds literal pools, label tables and bytes of the other instruction set, and cs_disasm stops dead at the first of them: run once over conscrypt's .text it returned 25 instructions out of two hundred kilobytes. A branch this scan does not see is a branch the check below cannot know about.
-            for (const auto& [cs, step] : {std::make_pair(dec.thumb, std::size_t{2}),
-                                           std::make_pair(dec.arm, std::size_t{4})}) {
-                for (std::size_t off = 0; off + step <= code.size();) {
+            const auto read_as = [&](csh cs, std::size_t step, std::size_t from, std::size_t to) {
+                for (std::size_t off = from; off + step <= to;) {
                     cs_insn* all = nullptr;
-                    const std::size_t n = cs_disasm(cs, code.data() + off, code.size() - off,
+                    const std::size_t n = cs_disasm(cs, code.data() + off, to - off,
                                                     code_addr + off, 0, &all);
                     for (std::size_t i = 0; i < n; ++i) {
                         if (!cs_insn_group(cs, &all[i], ARM_GRP_JUMP) &&
@@ -83,6 +100,35 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
                     // Past whatever decoded, then one step past the byte that stopped it.
                     off += consumed + step;
                 }
+            };
+
+            // A body whose set was settled is read in that set alone. Whatever no entry covers is still read both ways: a PLT stub or any code the index does not describe can branch into a body, and a target missed there is a body moved out from under a live reference.
+            std::vector<std::pair<std::size_t, std::size_t>> settled;
+            std::size_t at = 0;
+            for (const ExidxEntry& e : idx.entries()) {
+                const arm32::Mode m = modes[at++];
+                if (m == arm32::Mode::Unknown || e.start < code_addr) continue;
+                const std::size_t from = static_cast<std::size_t>(e.start - code_addr);
+                if (from >= code.size()) continue;
+                const std::size_t to = std::min(code.size(),
+                                                from + static_cast<std::size_t>(e.size));
+                if (to <= from) continue;
+                read_as(m == arm32::Mode::Thumb ? dec.thumb : dec.arm,
+                        m == arm32::Mode::Thumb ? 2u : 4u, from, to);
+                settled.emplace_back(from, to);
+            }
+            std::sort(settled.begin(), settled.end());
+            std::size_t gap = 0;
+            for (const auto& [from, to] : settled) {
+                if (from > gap) {
+                    read_as(dec.thumb, 2, gap, from);
+                    read_as(dec.arm, 4, gap, from);
+                }
+                gap = std::max(gap, to);
+            }
+            if (gap < code.size()) {
+                read_as(dec.thumb, 2, gap, code.size());
+                read_as(dec.arm, 4, gap, code.size());
             }
         }
         std::sort(targets.begin(), targets.end());
@@ -111,7 +157,9 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
     std::vector<uint8_t> region;
 
     const uint64_t code_va = w.next_section_vaddr(16);
+    std::size_t slot = 0;
     for (const ExidxEntry& e : idx.entries()) {
+        const arm32::Mode settled_mode = modes[slot++];
         if (opts.max_functions && moves.size() >= opts.max_functions) break;
         // A personality routine is named by a prel31 pointer that travels with the index entry rather than with the body, so moving the body would leave that pointer meaning a different address.
         // An entry the reader could not make sense of, and only that. A body naming a personality routine of its own used to be refused here as well, on the grounds that the pointer reaching the routine is prel31 and would change meaning if the bytes holding it moved. Those bytes are in .ARM.extab and .ARM.extab does not move: what moves is the body, the rebuilt index recomputes the word reaching the extab entry, and the scope table beside the routine holds offsets from the start of the function, which a whole-body move keeps true. Measured over 23 armeabi-v7a libraries that refusal cost 1,316 bodies, and sweep_arm32.py now throws three frames deep through 25 programs' worth of moved bodies described exactly this way.
@@ -144,10 +192,7 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_size; continue; }
 
-        const arm32::Mode stated = e.mode_known
-                                       ? (e.thumb ? arm32::Mode::Thumb : arm32::Mode::Arm)
-                                       : arm32::Mode::Unknown;
-        const arm32::Mode mode = arm32::decide_mode(dec, body, e.start, stated);
+        const arm32::Mode mode = settled_mode;
         if (mode == arm32::Mode::Unknown) { ++rep.rejected_mode; continue; }
         ++rep.eligible;
 

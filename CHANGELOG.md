@@ -14,6 +14,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (each body's branches read in that body's own instruction set)
+
+- **42,054 bodies across 23 `armeabi-v7a` libraries where it moved 36,072**, 22 of 22 verifying. The compiled sweep goes from 25 programs and 40 bodies to **40 and 165**, all throwing through a rewritten body, 0 failing.
+
+- The scan read the whole code section twice, as Thumb and as ARM, and merged. Decoding Thumb bytes as ARM does not fail, it produces instructions, and many look like branches to addresses nothing branches to. Measured over twelve libraries: **26,486 bodies refused for being entered below the top, of which 12,977 really are.**
+
+- Two cheaper ways to settle a body's set were measured and discarded: mapping symbols survive in 1 of 23 libraries, the `.dynsym` interworking bit covers 6.9% of bodies. The decode the engine already does is moved ahead of the scan and reused, so the work moves rather than doubles.
+
+- Mutation-tested: reading a settled body in the wrong set is caught. **Deleting the both-ways fallback for bytes outside the index is not caught by anything**, and `docs/junk-code-injection.md` says so and says what shape would catch it.
+
 ### Fixed (a gate that skips on a machine built to run it is not a gate)
 
 - Both gates added today ran the tool with its own directory as the working directory while passing `--tool` through unchanged, so CI's `./build/ObfuGuard` was looked for inside `build/`. Three older scripts already call `.resolve()`; these two did not.

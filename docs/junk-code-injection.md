@@ -297,7 +297,19 @@ With the two refusals above lifted, the engine moves 16,212 bodies of the 395,37
 
 Sixty-five percent of every body in the corpus is refused for being entered below its first instruction, and most of that is an artefact of how the branches are found. The scan decodes the whole of `.text` twice, once as Thumb and once as ARM, and merges the results, because which instruction set a run of bytes is in cannot be known before the bodies are classified and a branch missed through the wrong decoder is a body wrongly judged safe. Over the first six of those libraries that yields 1,888,658 distinct targets from the Thumb pass and 269,242 from the ARM pass, of which **63,470 appear in both**. These libraries are almost entirely Thumb, so the great majority of what the ARM pass contributes is a branch that is not there.
 
-Scanning each body's range with the decoder that body's own entry names would remove them. It is not done here, for a reason worth stating rather than leaving as an omission: it trades a conservative scan for a sharper one, and the failure it risks is silent. A body wrongly judged safe is moved, and whatever branched into it lands on a jump. The structural verifier cannot see that, and these libraries cannot be run. The evidence that would justify it is a compiled program built to be entered below the top of a function that then throws, which needs the branch written in assembly -- and until that test exists, the measurement above is a reason to build it, not a reason to change the gate.
+**This is now done.** The condition written here was that it needed a compiled program entered below the top of a function that then throws, with the branch written in assembly; `selftest_arm32_cold_entry.py` is that program, so the reason to wait was gone.
+
+Each body's instruction set is settled before anything reads a branch out of it, and its range is then read in that set alone. Two cheaper ways of settling it were measured and are not usable: ARM's `$a`/`$t` mapping symbols survive in **1 of 23** of these libraries, and the interworking bit in `.dynsym` reaches only **6.9%** of bodies, because almost nothing here is exported. What does work is the decode the engine already performs to decide a body's set, moved ahead of the scan and reused rather than repeated.
+
+Measured over twelve libraries before the change was written: **26,486 bodies refused for being entered below the top, of which 12,977 really are** -- just over half of that refusal was the other instruction set being misread. Over the 22-library set the engine moves **42,054 bodies where it moved 36,072**, 22 of 22 verifying, and the compiled sweep goes from 25 programs and 40 bodies to 40 and 165, every one of them throwing through a body it rewrote.
+
+Mutation-tested in the direction that matters. Reading each settled body in the *wrong* set is caught by `selftest_arm32_run.py`: `6 of 6 bodies entered from outside were moved, where 5 should be`.
+
+### The one path in it with no test
+
+Bytes no index entry covers are still read both ways, because a PLT stub or any hand-written code the index does not describe can branch into a body. Deleting that fallback is **not** caught by any gate, and it should be said plainly rather than left for someone to discover by removing it.
+
+The reason it is hard to test is specific. In the synthetic image `_start` sits after every described body, and the engine gives the last entry the rest of the section, so `_start` is inside a settled range and its branches are found either way. A test needs the caller **before** the first index entry, which means laying `_start` at the start of `.text` with the speakers after it. That is the shape to build, and until it exists this fallback is kept on the argument that removing it makes the engine bolder rather than safer.
 
 ## Two refusals that were measured and kept
 
