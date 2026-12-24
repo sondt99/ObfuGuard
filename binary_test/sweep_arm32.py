@@ -78,8 +78,11 @@ def main() -> int:
         print(f"skipped: {missing} not installed")
         return 0
 
-    verifier = Path(__file__).with_name("verify_arm32.py")
-    built = bodies = failing = skipped = thrown = 0
+    # Both engines, because they fail differently. The junk engine moves a body and leaves it otherwise alone, so what breaks is a reference that still names where the body used to be. The flattener rewrites the interior: the blocks come out in a shuffled order joined by a dispatcher, and what breaks is a transition, or a register the body wanted for itself.
+    engines = (("2", "_junk", "Relocated", Path(__file__).with_name("verify_arm32.py")),
+               ("1", "_cff", "Flattened", Path(__file__).with_name("verify_arm32_cff.py")))
+    tally = {suffix: [0, 0, 0] for _, suffix, _, _ in engines}   # built, bodies, failing
+    skipped = thrown = 0
     bad: list[str] = []
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -102,56 +105,68 @@ def main() -> int:
                 skipped += 1
                 continue
 
-            proc = subprocess.run([str(args.tool)], input=f"2\n{prog}\n",
-                                  capture_output=True, text=True, timeout=900,
-                                  cwd=str(args.tool.parent))
-            out = prog.with_name("a_junk")
-            if not out.is_file():
-                continue                      # nothing eligible: an answer, not a failure
-            built += 1
-            thrown += 1 if throws else 0
-            m = re.search(r"Relocated (\d+) of", proc.stdout + proc.stderr)
-            if m:
-                bodies += int(m.group(1))
-            out.chmod(0o755)
+            counted = False
+            for menu, suffix, verb, verifier in engines:
+                proc = subprocess.run([str(args.tool)], input=f"{menu}\n{prog}\n",
+                                      capture_output=True, text=True, timeout=900,
+                                      cwd=str(args.tool.parent))
+                out = prog.with_name("a" + suffix)
+                if not out.is_file():
+                    continue                  # nothing eligible: an answer, not a failure
+                tally[suffix][0] += 1
+                if throws and not counted:
+                    thrown += 1
+                    counted = True
+                m = re.search(verb + r" (\d+) of", proc.stdout + proc.stderr)
+                if m:
+                    tally[suffix][1] += int(m.group(1))
+                out.chmod(0o755)
 
-            why = None
-            got = run([qemu, "-L", args.sysroot, str(out)], args.timeout)
-            if got is None:
-                why = (f"never finished, where the original took well under "
-                       f"{args.timeout}s")
-            elif got.returncode != want.returncode or got.stdout != want.stdout:
-                first = next((i for i, (x, y) in enumerate(
-                    zip(want.stdout.splitlines(), got.stdout.splitlines())) if x != y), None)
-                why = (f"exit {want.returncode} -> {got.returncode}" +
-                       (f", first difference on line {first + 1}" if first is not None
-                        else ", output is the same length and matches"))
-            else:
-                # No -I: it implies -s, which drops the user site directory where a CI runner's pip puts capstone and pyelftools.
-                check = subprocess.run([args.verifier_python, str(verifier),
-                                        str(prog), str(out)], capture_output=True, text=True)
-                if check.returncode != 0:
-                    head = (check.stdout + check.stderr).strip().splitlines()
-                    why = "runs the same but does not verify: " + (head[0] if head else "?")
-            if why:
-                failing += 1
-                bad.append(f"p{s:03d} ({opt} {iset.lstrip('-')}"
-                           f"{', throws' if throws else ''}): {why}")
-                if args.keep:
-                    args.keep.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(d, args.keep / f"p{s:03d}", dirs_exist_ok=True)
+                why = None
+                got = run([qemu, "-L", args.sysroot, str(out)], args.timeout)
+                if got is None:
+                    why = (f"never finished, where the original took well under "
+                           f"{args.timeout}s")
+                elif got.returncode != want.returncode or got.stdout != want.stdout:
+                    first = next((i for i, (x, y) in enumerate(
+                        zip(want.stdout.splitlines(), got.stdout.splitlines()))
+                        if x != y), None)
+                    why = (f"exit {want.returncode} -> {got.returncode}" +
+                           (f", first difference on line {first + 1}" if first is not None
+                            else ", output is the same length and matches"))
+                else:
+                    # No -I: it implies -s, which drops the user site directory where a CI runner's pip puts capstone and pyelftools.
+                    check = subprocess.run([args.verifier_python, str(verifier),
+                                            str(prog), str(out)],
+                                           capture_output=True, text=True)
+                    if check.returncode != 0:
+                        head = (check.stdout + check.stderr).strip().splitlines()
+                        why = ("runs the same but does not verify: " +
+                               (head[0] if head else "?"))
+                if why:
+                    tally[suffix][2] += 1
+                    bad.append(f"p{s:03d}{suffix} ({opt} {iset.lstrip('-')}"
+                               f"{', throws' if throws else ''}): {why}")
+                    if args.keep:
+                        args.keep.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(d, args.keep / f"p{s:03d}", dirs_exist_ok=True)
 
-    print(f"  junk  {built:4d} program(s), {bodies:6d} body/bodies, {failing} failing; "
-          f"{thrown} of them throw through a moved body")
+    failing = sum(t[2] for t in tally.values())
+    for _, suffix, _, _ in engines:
+        built, bodies, fail = tally[suffix]
+        print(f"  {suffix.lstrip('_'):<4}  {built:4d} program(s), {bodies:6d} "
+              f"body/bodies, {fail} failing")
+    print(f"  {thrown} obfuscated program(s) throw through a body an engine rewrote")
     for b in bad[:20]:
         print(f"    X {b}")
     if skipped:
         print(f"  {skipped} program(s) this toolchain would not build or run")
-    if not built:
+    if not any(t[0] for t in tally.values()):
         print("\nnothing was obfuscated at all - this proves nothing")
         return 1
-    if not bodies:
-        print("\nthe engine touched nothing in any program - that proves nothing")
+    idle = [k.lstrip("_") for _, k, _, _ in engines if not tally[k][1]]
+    if idle:
+        print(f"\n{' and '.join(idle)} touched nothing in any program - that proves nothing")
         return 1
     if not thrown:
         print("\nno program that throws was obfuscated - the unwind table is untested")

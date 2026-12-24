@@ -14,6 +14,12 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (the compiled ARM32 sweep runs both engines, not only the junk one)
+
+- **`sweep_arm32.py` puts every generated program through the flattener as well.** Its synthetic gate is six hand-built bodies; this is whatever a compiler emits at four optimisation levels in both instruction sets, half of it throwing three frames deep.
+
+- Each engine's output goes to its own verifier -- `verify_arm32.py` for a moved body, `verify_arm32_cff.py` for a flattened one -- and a program counts as covered only if the engine that touched it also produced something that verifies.
+
 ### Changed (the 32-bit ARM flattener reaches fifteen times as many bodies)
 
 - **6 flattened bodies across 2 libraries became 93 across 9**, over the same 23 `armeabi-v7a` libraries, and all 93 pass `verify_arm32_cff.py`.
