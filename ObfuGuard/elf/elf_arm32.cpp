@@ -213,7 +213,7 @@ bool reencode_literal_load(const Decoders& d, Mode mode, const cs_insn& in, uint
 
     const cs_arm& a = in.detail->arm;
     if (a.op_count < 1 || a.operands[0].type != ARM_OP_REG) return false;
-    const char* rd = cs_reg_name(cs, a.operands[0].reg);
+    const char* rd = cs_reg_name(cs, static_cast<unsigned>(a.operands[0].reg));
     if (!rd) return false;
 
     const uint64_t pc = (at + (mode == Mode::Thumb ? 4u : 8u)) & ~uint64_t{3};

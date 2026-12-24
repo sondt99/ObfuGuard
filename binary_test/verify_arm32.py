@@ -324,15 +324,10 @@ def main() -> int:
                            "addresses")
                 continue
             was = branches(md[thumb], before, old_addr)
-            # A literal the body reads from a pool outside itself cannot travel with
-            # it, so the engine puts a copy of the word on the end of the body and
-            # points the load at the copy. That rewrites the load, and the check that
-            # matters is not that the bytes are allowed to differ but that the value
-            # reaching the register is the same one.
+            # A literal the body reads from a pool outside itself cannot travel with it, so the engine puts a copy of the word on the end of the body and points the load at the copy. That rewrites the load, and the check that matters is not that the bytes are allowed to differ but that the value reaching the register is the same one.
             was_lit = literal_loads(md[thumb], before, old_addr, thumb)
             now_lit = literal_loads(md[thumb], after, new_addr, thumb)
-            # A byte may differ only inside a branch or a literal load this engine was
-            # entitled to rewrite. Everywhere else the body is a copy.
+            # A byte may differ only inside a branch or a literal load this engine was entitled to rewrite. Everywhere else the body is a copy.
             writable = set()
             for off, (isize, _t) in was.items():
                 writable.update(range(off, off + isize))
