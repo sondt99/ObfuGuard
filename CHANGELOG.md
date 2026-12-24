@@ -14,6 +14,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Added (an exception had never been thrown through a body the ARM32 engine moved)
+
+- **`binary_test/sweep_arm32.py`: compiled 32-bit ARM programs, run before and after.** The two ARM32 gates that existed build their images by hand, so those images hold the shapes someone thought to write. A compiler emits shapes nobody chose -- literal pools inside functions, constants completed by adding the pc, tail calls, switch tables, IT blocks -- at four optimisation levels and in both instruction sets.
+
+- **Half of them throw.** The engine rewrites `.ARM.exidx`, and until now nothing anywhere ran an exception through a body it had moved: the table was checked structurally and never exercised. A table that is well formed and wrong unwinds into the wrong frame, and no structural check can tell the difference. The throw is three frames deep and the catch is outside them, because a table wrong only about the outermost frame still works at depth one.
+
+- **CI installs `g++-arm-linux-gnueabihf`.** The comment on the hand-built gate said there was no ARM32 cross-compiler on the runner. Nothing had tried to install one.
+
+- Each program is also handed to `verify_arm32.py`, so a run that happens to produce the same output still has to describe itself correctly.
+
 ### Added (the ARM32 engine follows a constant that completes a pc-relative address)
 
 - **`ldr rX, .LC0` followed by `add rX, pc` is now understood and repaired.** ARM has no `adrp`, so this pair is how a compiler reaches anything outside the function, and it was the single biggest reason the engine left bodies alone: measured across four armeabi-v7a libraries, 358, 517, 2042 and 1213 refusals against 0 for every other pc-relative shape.

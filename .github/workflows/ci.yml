@@ -191,7 +191,7 @@ jobs:
         shell: bash
 
       - name: A 32-bit ARM image must go through the armeabi-v7a engine and verify
-        # The ARM32 engine was built against libraries downloaded from Maven Central, and CI cannot download them: that corpus is how you find out what the world ships, not how you guard a build. There is no arm-linux-gnueabihf-gcc here either, so this builds its own sample the way stress_synthetic_pe.py builds PE files, out of hand-encoded Thumb whose bytes are written out in the script. It is not a smoke test. The four functions in the image are chosen so the engine has to reach a different verdict on each, and the script asserts the verdicts rather than the exit code: the two clean ones must move, the one that branches through a register must be refused, the output must pass verify_arm32.py, and which bodies moved is read back out of the image rather than believed from the log.
+        # The ARM32 engine was built against libraries downloaded from Maven Central, and CI cannot download them: that corpus is how you find out what the world ships, not how you guard a build. So this builds its own sample the way stress_synthetic_pe.py builds PE files, out of hand-encoded Thumb whose bytes are written out in the script. A compiled sweep runs further down; this one is here because it asserts verdicts a compiler would never let you choose. It is not a smoke test. The four functions in the image are chosen so the engine has to reach a different verdict on each, and the script asserts the verdicts rather than the exit code: the two clean ones must move, the one that branches through a register must be refused, the output must pass verify_arm32.py, and which bodies moved is read back out of the image rather than believed from the log.
         run: |
           set -uo pipefail
           # Asked for here rather than relied on from an earlier step. verify_arm32.py needs capstone to read the branches back, and a gate that passes only because some step above it happened to install something is a gate that breaks the day that step moves.
@@ -207,6 +207,16 @@ jobs:
           set -uo pipefail
           sudo apt-get install -y --no-install-recommends qemu-user
           python3 binary_test/selftest_arm32_run.py ./build/ObfuGuard
+        shell: bash
+
+      - name: Many shapes of compiled 32-bit ARM program must survive the junk engine
+        # The two steps above build their images by hand, so those images hold the shapes I thought to write. A compiler emits shapes nobody chose -- literal pools inside functions, constants completed by adding the pc, tail calls, switch tables, IT blocks -- at four optimisation levels and in both instruction sets.
+        #
+        # Half of them throw. The engine rewrites .ARM.exidx, and until this existed nothing anywhere ran an exception through a body it had moved: the table was checked structurally and never exercised. A table that is well formed and wrong unwinds into the wrong frame, and no structural check can tell the difference. The throw is three frames deep and the catch is outside them, because a table wrong only about the outermost frame still works at depth one.
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
+          python3 binary_test/sweep_arm32.py --tool ./build/ObfuGuard --count 40
         shell: bash
 
       - name: A MIPS image must go through the MIPS engine and still run
