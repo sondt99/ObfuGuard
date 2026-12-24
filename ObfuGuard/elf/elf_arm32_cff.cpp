@@ -242,17 +242,32 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
     const char* seed_text = std::getenv("OBFUGUARD_SEED");
     std::mt19937_64 rng(seed_text ? std::strtoull(seed_text, nullptr, 10) : 0x5eed5eed5eedULL);
 
+    // Which instruction set each body is, settled before the scan reads a branch out of it, and reused in the loop below so the work moves rather than doubles. Reading Thumb bytes as ARM does not fail, it produces instructions, and the branches among them point at addresses nothing branches to -- the junk engine refused 26,486 bodies over twelve libraries on those phantoms where 12,977 are really entered inside.
+    std::vector<arm32::Mode> modes(idx.entries().size(), arm32::Mode::Unknown);
+    {
+        std::size_t at = 0;
+        for (const ExidxEntry& e : idx.entries()) {
+            const std::size_t slot = at++;
+            if (!e.size || !w.in_primary_code(e.start, e.size)) continue;
+            const std::vector<uint8_t> body = w.read(e.start, e.size);
+            if (body.size() != e.size) continue;
+            const arm32::Mode stated = e.mode_known
+                                           ? (e.thumb ? arm32::Mode::Thumb : arm32::Mode::Arm)
+                                           : arm32::Mode::Unknown;
+            modes[slot] = arm32::decide_mode(dec, body, e.start, stated);
+        }
+    }
+
     // Every direct branch target in the program's own code, so a body something enters below its first byte is left alone. Same scan and the same reasoning as the junk engine, and it matters more here: flattening rewrites the body's interior, so a branch landing inside it would arrive at bytes that are no longer the instruction it meant.
     std::vector<std::pair<uint64_t, uint64_t>> targets;
     {
         uint64_t code_addr = 0;
         std::vector<uint8_t> code;
         if (w.primary_code(code_addr, code)) {
-            for (const auto& [cs, step] : {std::make_pair(dec.thumb, std::size_t{2}),
-                                           std::make_pair(dec.arm, std::size_t{4})}) {
-                for (std::size_t off = 0; off + step <= code.size();) {
+            const auto read_as = [&](csh cs, std::size_t step, std::size_t from, std::size_t to) {
+                for (std::size_t off = from; off + step <= to;) {
                     cs_insn* all = nullptr;
-                    const std::size_t n = cs_disasm(cs, code.data() + off, code.size() - off,
+                    const std::size_t n = cs_disasm(cs, code.data() + off, to - off,
                                                     code_addr + off, 0, &all);
                     for (std::size_t i = 0; i < n; ++i) {
                         if (!cs_insn_group(cs, &all[i], ARM_GRP_JUMP) &&
@@ -274,6 +289,35 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                     }
                     off += consumed + step;
                 }
+            };
+
+            // A body whose set is settled is read in that set alone; bytes no entry covers are read both ways, because the only region of an image no entry covers is in front of the first one and anything there can still branch into a body.
+            std::vector<std::pair<std::size_t, std::size_t>> settled;
+            std::size_t at = 0;
+            for (const ExidxEntry& e : idx.entries()) {
+                const arm32::Mode m = modes[at++];
+                if (m == arm32::Mode::Unknown || e.start < code_addr) continue;
+                const std::size_t from = static_cast<std::size_t>(e.start - code_addr);
+                if (from >= code.size()) continue;
+                const std::size_t to = std::min(code.size(),
+                                                from + static_cast<std::size_t>(e.size));
+                if (to <= from) continue;
+                read_as(m == arm32::Mode::Thumb ? dec.thumb : dec.arm,
+                        m == arm32::Mode::Thumb ? 2u : 4u, from, to);
+                settled.emplace_back(from, to);
+            }
+            std::sort(settled.begin(), settled.end());
+            std::size_t gap = 0;
+            for (const auto& [from, to] : settled) {
+                if (from > gap) {
+                    read_as(dec.thumb, 2, gap, from);
+                    read_as(dec.arm, 4, gap, from);
+                }
+                gap = std::max(gap, to);
+            }
+            if (gap < code.size()) {
+                read_as(dec.thumb, 2, gap, code.size());
+                read_as(dec.arm, 4, gap, code.size());
             }
         }
         std::sort(targets.begin(), targets.end());
@@ -299,7 +343,9 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
     std::vector<uint8_t> region;
 
     const uint64_t code_va = w.next_section_vaddr(16);
+    std::size_t entry_at = 0;
     for (const ExidxEntry& e : idx.entries()) {
+        const arm32::Mode settled_mode = modes[entry_at++];
         if (opts.max_functions && moves.size() >= opts.max_functions) break;
         if (e.cls == ExidxClass::HasPersonality || e.cls == ExidxClass::Malformed) {
             ++rep.rejected_personality;
@@ -321,10 +367,7 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_small; continue; }
 
-        const arm32::Mode stated = e.mode_known
-                                       ? (e.thumb ? arm32::Mode::Thumb : arm32::Mode::Arm)
-                                       : arm32::Mode::Unknown;
-        const arm32::Mode mode = arm32::decide_mode(dec, body, e.start, stated);
+        const arm32::Mode mode = settled_mode;
         if (mode == arm32::Mode::Unknown) { ++rep.rejected_mode; continue; }
 
         const bool thumb = mode == arm32::Mode::Thumb;

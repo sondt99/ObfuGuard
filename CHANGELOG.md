@@ -14,6 +14,12 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (the flattener reads branches the same way, and takes three more libraries)
+
+- **404 bodies across 12 of 23 `armeabi-v7a` libraries where it flattened 93 across 9**, all 12 passing `verify_arm32_cff.py`. Three libraries it could not touch at all it now flattens.
+
+- The flattener carried its own copy of the two-pass scan and the same phantom targets, and its gate is wider than the junk engine's: any branch into a body anywhere refuses it, which is right for something that reorders blocks. So the same correction is worth more here.
+
 ### Changed (each body's branches read in that body's own instruction set)
 
 - **42,054 bodies across 23 `armeabi-v7a` libraries where it moved 36,072**, 22 of 22 verifying. The compiled sweep goes from 25 programs and 40 bodies to **40 and 165**, all throwing through a rewritten body, 0 failing.
