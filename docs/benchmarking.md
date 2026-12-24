@@ -38,13 +38,27 @@ This CSV holds aarch64, arm32, i386, mips32, mips64, x86-64 rows. Pass --arch to
 
 Function recovery is per machine too. angr's CFG misses functions it never reaches, and finding the leftovers means recognising a frame setup -- which is a different pattern on every machine. `push rbp; mov rbp, rsp` on x86-64, `push ebp; mov ebp, esp` on i386, pre-indexed `stp x29, x30, [sp, #-N]!` on aarch64 matched by mask because the frame size varies, `push {..., lr}` on 32-bit ARM in both its Thumb and ARM encodings, and `addiu`/`daddiu $sp, $sp, -N` on MIPS. Running one machine's scan over another's bytes does not fail; it returns the rate at which four fixed bytes happen to appear in unrelated code, and that number lands in the same column as a real recovery rate.
 
-Eight pairs over the six machines, from the pinned mobile corpus, at one library each -- a demonstration that the split works, not a result, since one library is not a distribution:
+### On 32-bit ARM the machine is not enough
+
+Picking capstone by machine is right for five of the six and wrong for the one that matters most here. A 32-bit ARM image holds two instruction sets, and which one a function is in is recorded nowhere except the low bit of its symbol address. Android's armeabi-v7a libraries are overwhelmingly Thumb: `libsqlcipher.so` is 425 Thumb functions and no ARM ones, `libconscrypt_jni.so` is 3,313 against 1.
+
+Reading Thumb as ARM does not fail either. On that `libsqlcipher.so`:
+
+| | Instructions | Bytes that did not decode |
+|---|---|---|
+| decoded as ARM | 381,935 | 51,229 |
+| decoded per function, from the symbol table | **739,764** | 29,835 |
+
+Half the instructions were missing and the other half were invented, and nothing in the output said so. The sweep now follows the symbol table: each function is decoded in the set its own low bit names, and the gaps between named functions in whichever set the image mostly uses. On an all-ARM image -- the desktop `linux/arm` builds are all ARM -- it returns exactly what the single-mode sweep returned.
+
+Nine pairs over the six machines, from the pinned mobile corpus, at one library each -- a demonstration that the split works, not a result, since one library is not a distribution:
 
 | Machine | Container | Engine | Instructions in the original | Branches |
 |---|---|---|---|---|
 | aarch64 | ELF | CFF | 11,181 | 2,010 |
 | aarch64 | ELF | junk | 11,181 | 2,010 |
-| arm32 | ELF | junk | 7,721 | 1,467 |
+| arm32, ARM | ELF | junk | 7,721 | 1,467 |
+| arm32, Thumb | ELF | junk | 438 | 85 |
 | i386 | ELF | junk | 24,355 | 3,348 |
 | mips32 | ELF | junk | 16,424 | 2,744 |
 | mips64 | ELF | junk | 16,581 | 2,694 |

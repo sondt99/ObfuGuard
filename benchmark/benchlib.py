@@ -36,6 +36,8 @@ __all__ = [
     "require_pairs",
     "text_section",
     "disassembler_for",
+    "decode",
+    "arm_mode_mix",
     "extra_function_addrs",
     "is_code_function",
     "load_results",
@@ -240,6 +242,85 @@ def arch_name(project) -> str:
             f"{arch} big-endian is not read by this suite, and the engine refuses it too."
         )
     return _ARCH_TABLE[arch][2]
+
+
+def _elf32_func_symbols(path: str) -> list[tuple[int, bool]]:
+    """Every 32-bit ELF function symbol as (address, is_thumb), link-time addresses.
+
+    Read here rather than through cle, which masks the low bit off a symbol's address -- and that bit is the whole answer. On 32-bit ARM it is how the linker records which instruction set a function is in; there is nothing else in the file that says.
+    """
+    try:
+        with open(path, "rb") as handle:
+            blob = handle.read()
+    except OSError:
+        return []
+    if len(blob) < 52 or blob[:4] != MAGIC_ELF or blob[4] != 1 or blob[5] != 1:
+        return []
+    e_shoff, = struct.unpack_from("<I", blob, 32)
+    e_shentsize, e_shnum = struct.unpack_from("<HH", blob, 46)
+    out: list[tuple[int, bool]] = []
+    for i in range(e_shnum):
+        at = e_shoff + i * e_shentsize
+        if at + 40 > len(blob):
+            break
+        sh_type, = struct.unpack_from("<I", blob, at + 4)
+        if sh_type not in (2, 11):            # SHT_SYMTAB, SHT_DYNSYM
+            continue
+        sh_offset, sh_size, _link, _info, _align, sh_entsize = \
+            struct.unpack_from("<IIIIII", blob, at + 16)
+        if sh_entsize != 16:
+            continue
+        for off in range(sh_offset, min(sh_offset + sh_size, len(blob)) - 15, 16):
+            st_value, = struct.unpack_from("<I", blob, off + 4)
+            st_info = blob[off + 12]
+            if (st_info & 0xF) == 2 and st_value:      # STT_FUNC
+                out.append((st_value & ~1, bool(st_value & 1)))
+    out.sort()
+    return out
+
+
+def arm_mode_mix(project) -> tuple[int, int]:
+    """How many functions are Thumb and how many are ARM."""
+    syms = _elf32_func_symbols(project.filename)
+    thumb = sum(1 for _a, t in syms if t)
+    return thumb, len(syms) - thumb
+
+
+def decode(project, code: bytes, vaddr: int):
+    """Every instruction in a block of code, in the instruction set it is actually in.
+
+    One linear sweep with one mode is right for every machine here except 32-bit ARM, where it is wrong for the case that matters most. Android's armeabi-v7a libraries are overwhelmingly Thumb -- libsqlcipher.so is 425 Thumb functions and no ARM ones, libconscrypt_jni.so is 3,313 against 1 -- and decoding Thumb as ARM does not fail. It returns half as many instructions, each one invented, and the figures look plausible.
+
+    So on ARM the sweep follows the symbol table: each function is decoded in the set its own low bit names, and whatever falls between named functions is decoded in whichever set the image mostly uses.
+    """
+    md = disassembler_for(project)
+    if project.arch.name not in ("ARMEL", "ARMHF", "ARMCortexM"):
+        yield from md.disasm(code, vaddr)
+        return
+
+    thumb_md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
+    thumb_md.skipdata = True
+    thumb_md.detail = True
+
+    base = project.loader.main_object.mapped_base
+    syms = [(a + base, t) for a, t in _elf32_func_symbols(project.filename)]
+    inside = [(a, t) for a, t in syms if vaddr <= a < vaddr + len(code)]
+    thumb_count, arm_count = arm_mode_mix(project)
+    default_thumb = thumb_count > arm_count
+
+    if not inside:
+        yield from (thumb_md if default_thumb else md).disasm(code, vaddr)
+        return
+
+    # One span per function, plus whatever sits before the first and between two.
+    bounds = sorted({vaddr} | {a for a, _t in inside} | {vaddr + len(code)})
+    mode_at = dict(inside)
+    for start, end in zip(bounds, bounds[1:]):
+        if end <= start:
+            continue
+        use_thumb = mode_at.get(start, default_thumb)
+        chunk = code[start - vaddr:end - vaddr]
+        yield from (thumb_md if use_thumb else md).disasm(chunk, start)
 
 
 def disassembler_for(project) -> capstone.Cs:
@@ -562,6 +643,29 @@ def _self_test() -> int:
         pe_blob += b"PE\0\0" + struct.pack("<H", 0x8664)
         check("sniff_arch on a PE", sniff_arch(put_raw("win.exe", bytes(pe_blob))), "x86-64")
 
+    # The Thumb bit, which decides which instruction set a 32-bit ARM function is read in. Getting it wrong does not fail: libsqlcipher.so for armeabi-v7a is 425 Thumb functions and no ARM ones, and reading it as ARM returns 381,935 instructions where there are 739,764, every one of them invented.
+    with tempfile.TemporaryDirectory() as root:
+        def arm_elf_with_symbols(entries):
+            """A minimal ELF32 ARM image carrying one SHT_SYMTAB of (value, is_func)."""
+            syms = b"\0" * 16
+            for value, is_func in entries:
+                syms += struct.pack("<IIIBBH", 0, value, 4, 2 if is_func else 1, 0, 1)
+            sym_off = 52 + 40
+            head = bytearray(b"\x7fELF\x01\x01\x01" + b"\0" * 9)
+            head += struct.pack("<HHIIIIIHHHHHH", 3, 40, 1, 0, 0, 52, 0, 52, 0, 0, 40, 1, 0)
+            sh = struct.pack("<IIIIIIIIII", 0, 2, 0, 0, sym_off, len(syms), 0, 0, 4, 16)
+            return bytes(head) + sh + syms
+
+        blob = arm_elf_with_symbols([(0x1001, True), (0x2000, True),
+                                     (0x3001, True), (0x4000, False)])
+        path = os.path.join(root, "armsyms.so")
+        with open(path, "wb") as h:
+            h.write(blob)
+        got = _elf32_func_symbols(path)
+        check("function symbols, with the Thumb bit read off the address",
+              got, [(0x1000, True), (0x2000, False), (0x3000, True)])
+        check("a non-function symbol is not one", [a for a, _t in got], [0x1000, 0x2000, 0x3000])
+
     # The 32-bit ARM and MIPS entry scans, against encodings taken from the manuals.
     check("arm32 finds push {r4-r7, lr} and push {r11, lr}",
           sorted(_arm32_entries(struct.pack("<HHI", 0xB5F0, 0xBF00, 0xE92D4800), 0x1000, set())),
@@ -579,7 +683,7 @@ def _self_test() -> int:
         for f in failures:
             print("  -", f)
         return 1
-    print("benchlib self-test: discovery, refusal, the machine tables and every entry scan all hold")
+    print("benchlib self-test: discovery, refusal, the machine tables, the Thumb bit and every entry scan all hold")
     return 0
 
 

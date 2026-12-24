@@ -31,15 +31,13 @@ def parse_args():
 # ---------------- STATIC ANALYSIS ---------------- #
 
 def analyze_code_complexity(project, code, vaddr):
-    # The disassembler used to be hard-wired to x86-64 here. Reading aarch64 with it does not fail: capstone decodes the bytes as x86 and returns instructions, so the figures came out plausible and meant nothing.
-    md = benchlib.disassembler_for(project)
-
+    # The disassembler used to be hard-wired to x86-64 here. Reading aarch64 with it does not fail: capstone decodes the bytes as x86 and returns instructions, so the figures came out plausible and meant nothing. benchlib.decode picks the machine, and on 32-bit ARM it picks the instruction set per function as well -- an Android armeabi-v7a library is almost entirely Thumb, and reading Thumb as ARM is the same silent failure one level down.
     branches = 0
     total_insns = 0
 
     # Counted via capstone's instruction groups rather than an explicit mnemonic list. The old list held JE/JNE/JG/JGE/JL/JLE/JO/JNO/JP/JNP/JS/JNS but none of the UNSIGNED conditionals -- JA/JAE/JB/JBE (0x77/0x73/0x72/0x76) -- which dominate MSVC /O2 output for bounds checks and loop counters, nor JCXZ/JECXZ/ JRCXZ/LOOP. It also counted RET, which is not a branch. Every `branches`, `branch_density` and `cyclomatic_complexity` figure in the CSVs this repository used to ship, and in the three boxplot_tech.py figures drawn from them, was computed that way. Those CSVs are gone for that reason.
     undecodable = 0
-    for insn in md.disasm(code, vaddr):
+    for insn in benchlib.decode(project, code, vaddr):
         # SKIPDATA is on, so capstone emits a pseudo-instruction with id 0 for each byte it cannot decode. Asking such an entry for its groups raises CS_ERR_SKIPDATA, and that exception propagated out of here and out of analyze_binary_full(), where main() caught it and dropped the whole binary from the CSV with one "[!] Error analyzing" line. A .text holding a jump table, a literal pool or injected junk was therefore not measured -- silently, and in exactly the binaries this suite exists to measure. A byte that does not decode is not an instruction either, so it counts as neither.
         if insn.id == 0:
             undecodable += 1

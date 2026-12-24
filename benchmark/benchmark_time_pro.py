@@ -59,10 +59,9 @@ def analyze_timing_ms(path: str) -> dict:
     t_dis0 = time.perf_counter()
     if text:
         code = project.loader.memory.load(text.vaddr, text.memsize)
-        # Hard-wired to x86-64 until the tool grew an aarch64 engine. The sweep did not fail on aarch64, it just measured how long capstone takes to decode aarch64 bytes as x86, which is not a disassembly of anything.
-        md = benchlib.disassembler_for(project)
+        # Hard-wired to x86-64 until the tool grew an aarch64 engine. The sweep did not fail on aarch64, it just measured how long capstone takes to decode aarch64 bytes as x86, which is not a disassembly of anything. The same applies to reading an Android armeabi-v7a library as ARM when it is Thumb, so this goes through benchlib.decode, which follows the symbol table on 32-bit ARM.
         insn_count = 0
-        for _insn in md.disasm(code, text.vaddr):
+        for _insn in benchlib.decode(project, code, text.vaddr):
             insn_count += 1
     t_dis1 = time.perf_counter()
 
