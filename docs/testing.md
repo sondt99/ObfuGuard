@@ -633,9 +633,9 @@ Of those 141 libraries, 79 are built for an Android ABI. **77 of the 79 are obfu
 
 Neither is a limitation: a library whose `.text` is zero bytes has nothing to obfuscate, and the tool saying so is the correct answer. **Every Android native library in this corpus that contains a single executable byte is obfuscated by at least one engine, and 43 of 79 by both.**
 
-Outside the Android ABIs the corpus still holds two MIPS libraries, `libjnidispatch.so` for mips and mips64, which no engine takes. That is a real gap, on an ABI the NDK dropped in r17.
+This table used to have five rows. The other three came out one at a time and what moved each is recorded below, because none of the reasons generalises.
 
-Three libraries that used to sit in this table have come out of it one at a time, and what moved each is recorded below because the reasons do not generalise.
+One correction belongs here rather than in a commit message, because it was written into this file and was wrong: the two MIPS `libjnidispatch.so` were described as a gap with no engine behind them. There has been a MIPS junk engine since `elf_mips_junk.cpp` was written, and the sweep takes both -- mips64 at 150,256 bytes of code and mips at 130,556, each obfuscated and each passing `verify_mips.py`. The row saying otherwise predated the engine and was carried forward without being checked against the sweep that was sitting next to it. Only the flattener refuses them, and it says why: it has no 32-bit engine on any machine, and on mips64 it found no eligible body.
 
 `libimagepipeline.so` is obfuscated now and was not. It is 5,448 bytes of code in eighteen described bodies, and the thing that had refused four of them was the branch scan reading Thumb bytes as ARM: with each body read in its own instruction set, **not one of its eighteen is refused for being entered below the top**, and the junk engine moves one body of seven eligible. What stops the rest is unrelated and real -- 9 with an indirect branch or a label table, 4 whose instruction set cannot be established at all, 3 not four-byte aligned, 1 branching outside its own body.
 
