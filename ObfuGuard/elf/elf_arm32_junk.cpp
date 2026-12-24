@@ -88,6 +88,17 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         std::sort(targets.begin(), targets.end());
         targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
     }
+    // A branch from outside landing on the bytes the trampoline will overwrite is fatal however the body is described: what it jumps to is half a jump. Twelve is the worst case, because which trampoline a body gets is not known until its new address is.
+    const auto entered_into_the_head = [&](uint64_t start, uint64_t size) {
+        const uint64_t head = std::min<uint64_t>(size, arm32::trampoline_size());
+        auto it = std::upper_bound(targets.begin(), targets.end(),
+                                   std::make_pair(start, std::numeric_limits<uint64_t>::max()));
+        for (; it != targets.end() && it->first < start + head; ++it) {
+            const uint64_t from = it->second;
+            if (from < start || from >= start + size) return true;
+        }
+        return false;
+    };
     const auto entered_below_the_top = [&](uint64_t start, uint64_t size) {
         auto it = std::upper_bound(targets.begin(), targets.end(),
                                    std::make_pair(start, std::numeric_limits<uint64_t>::max()));
@@ -127,7 +138,12 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         if (e.start % 4) { ++rep.rejected_alignment; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_inner; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_not_code; continue; }
-        if (entered_below_the_top(e.start, e.size)) { ++rep.rejected_interior_entry; continue; }
+        // Everything past the trampoline is left exactly as it was, so a branch from outside into the middle of a vacated body still runs the code it always ran. What it loses is the unwind table: the rebuilt index says EXIDX_CANTUNWIND over the range the body left, because what sits there now is a jump with no frame. For a body that already said EXIDX_CANTUNWIND that takes nothing away, and it may be entered from anywhere. For a body with real rules it does, and an exception raised in the old copy would reach the unwinder with nothing to read and terminate, so that one is still refused.
+        if (entered_into_the_head(e.start, e.size) ||
+            (e.cls != ExidxClass::CantUnwind && entered_below_the_top(e.start, e.size))) {
+            ++rep.rejected_interior_entry;
+            continue;
+        }
         // A pointer into the middle of this body is a table of labels, and moving the body would leave the table naming the old addresses.
         if (w.relative_pointer_inside(e.start, e.start + e.size)) {
             ++rep.rejected_indirect;

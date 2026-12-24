@@ -14,6 +14,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (a body nothing can unwind through may be entered from anywhere)
+
+- **The ARM32 junk engine moves 14,896 bodies across 23 `armeabi-v7a` libraries where it moved 14,451**, all 22 obfuscatable ones still passing `verify_arm32.py`.
+
+- The gate that refused any body something branches into below its first instruction was refusing it for the unwind table, not the control flow: everything past the jump left behind is the code that was always there, but the rebuilt index says `EXIDX_CANTUNWIND` over the range the body left. **For a body whose entry already said `EXIDX_CANTUNWIND` that takes nothing away**, so those may now be entered from anywhere past the jump.
+
+- A branch landing *inside* the jump is still refused, for every body however described, because what it arrives at is half an instruction. Twelve bytes, the worst-case trampoline, since which one a body gets is not known until its new address is.
+
+- **The synthetic image gained a seventh shape** where nothing is entered at its first instruction: five bodies entered sixteen bytes in, which must move, and one entered two bytes in, which must not. Its work sits in the bytes the jump overwrites -- filling them with nops instead proved nothing, because the caller fell through the wreckage into untouched code and the program printed the right answer with the guard removed.
+
 ### Changed (the compiled ARM32 sweep runs both engines, not only the junk one)
 
 - **`sweep_arm32.py` puts every generated program through the flattener as well.** Its synthetic gate is six hand-built bodies; this is whatever a compiler emits at four optimisation levels in both instruction sets, half of it throwing three frames deep.

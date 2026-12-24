@@ -255,7 +255,15 @@ A body is left alone if it has a personality routine in `.ARM.extab`, if its ins
 
 An interior entry is refused even though the four or twelve bytes of the trampoline are the only ones overwritten, so a branch landing past them would still run the original instructions at their original addresses. The reason is the unwinding, not the control flow: the body's index entry becomes `EXIDX_CANTUNWIND`, and a frame executing those surviving bytes would be unwound by an entry that says it cannot be.
 
-### Two refusals that were measured and kept
+### A body nothing can unwind through may be entered from anywhere
+
+Only the bytes the jump occupies are overwritten when a body moves, so a branch from outside landing past them still runs the instructions that were always there, at the addresses they were always at. What does not survive is the unwind table: the rebuilt index says `EXIDX_CANTUNWIND` over the range the body left, because what sits there now is a jump with no frame, and a frame executing the surviving bytes would be unwound by an entry saying it cannot be.
+
+That is why an interior entry was refused outright -- and it is the wrong reason for a body whose entry already said `EXIDX_CANTUNWIND`. There the rebuilt index says exactly what the original said, and nothing is taken away. Measured over 23 `armeabi-v7a` libraries with a pinned seed: **14,451 bodies to 14,896**, all 22 obfuscatable ones still verifying.
+
+A branch landing inside the jump is still refused for every body, because what it arrives at is half an instruction. The bound is twelve bytes, the longest trampoline, since which one a body gets is not known until its new address is.
+
+## Two refusals that were measured and kept
 
 Two of the gates above were tested by removing them and measuring what came back, over 23 `armeabi-v7a` libraries. Both are kept, and the reason is the same in each case.
 

@@ -56,7 +56,8 @@ def adr(at: int, target: int) -> int:
 
 
 def build(path: Path, lean_index: bool = False, personality: bool = False,
-          pic: bool = False, branchy: bool = False, scratch_clash: bool = False) -> int:
+          pic: bool = False, branchy: bool = False, scratch_clash: bool = False,
+          interior: bool = False) -> int:
     """Write the image. With lean_index, .ARM.exidx names only _start.
 
     That is what a C library built without exceptions looks like: the linker emits one terminating entry near the end of .text and nothing else, so the index describes none of the code. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped that way, libwebp-imageio.so for armv7 reaching 0.6% of its own .text while its symbol table sizes 981 functions.
@@ -73,7 +74,8 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
     text_off = cursor
     # Every speaker is the same size however long its message is, so one pass settles the layout and the second only fills in addresses that were already reserved. In lean_index mode they are padded past the split's four-kilobyte floor; the padding is nops, which decode, because a body that does not decode end to end is refused for that reason instead.
     # A branchy speaker is shaped for the flattener instead: four blocks, no pc-relative reference, and nothing it calls, so r12 is free to carry the dispatcher's state. It ends on its return, because padding after one would put the last block's final instruction somewhere control never reaches and the engine refuses a block with no successor.
-    body_size = 52 if branchy else (1024 if lean_index else (64 if pic else 16))
+    body_size = (32 if interior else
+                 52 if branchy else (1024 if lean_index else (64 if pic else 16)))
     starts = [text_off + i * body_size for i in range(len(MESSAGES))]
     start_at = text_off + len(MESSAGES) * body_size
     # With branchy speakers the caller holds the message: a flattenable body may not read the pc, so it cannot reach its own string. _start loads the address and the length and passes them in r1 and r2.
@@ -157,9 +159,26 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
             text += blob
             text += hw(*([0xBF00] * ((body_size - 20 - len(blob)) // 2)))
             continue
+        if interior and i == 0:
+            # The one that has to be refused, and its work sits in the bytes a trampoline would overwrite. Entered two bytes in, which is where push {lr} is: move this body and those two bytes become the second half of a branch, so what the caller lands on is not an instruction anyone wrote.
+            #
+            # Filling the head with nops instead would prove nothing. The caller would fall through the wreckage into the untouched code further down and the program would print the right answer with the guard removed, which is how the first version of this shape passed while testing nothing.
+            text += hw(0xBF00,                  # nop
+                       0xB500,                  # push {lr}       (entered here, a+2)
+                       0x2001,                  # movs r0, #1
+                       adr(a + 6, msg_at[i]),   # adr  r1, msg
+                       0x2200 | len(m),         # movs r2, #len
+                       0x2704,                  # movs r7, #4
+                       0xDF00,                  # svc  #0
+                       0xBD00)                  # pop  {pc}
+            text += hw(*([0xBF00] * ((body_size - 16) // 2)))
+            continue
+        # Sixteen bytes of nothing in front, so that _start can branch past anything a trampoline could occupy and still land on a real instruction.
+        head = 8 if interior else 0
+        text += hw(*([0xBF00] * head))
         text += hw(0xB500,                      # push {lr}
                    0x2001,                      # movs r0, #1     (stdout)
-                   adr(a + 4, msg_at[i]),       # adr  r1, msg
+                   adr(a + head * 2 + 4, msg_at[i]),   # adr  r1, msg
                    0x2200 | len(m),             # movs r2, #len
                    0x2704,                      # movs r7, #4     (write)
                    0xDF00,                      # svc  #0
@@ -174,6 +193,10 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
             at = start_at + i * 8
             text += hw(adr(at, msg_at[i]), 0x2200 | len(MESSAGES[i]))
             text += thumb_bl(at + 4, a)
+            continue
+        if interior:
+            # Nothing is entered at its first instruction. Five are entered sixteen bytes in, past anything a trampoline could overwrite, and the engine may move those: what it leaves behind past the jump is the code that was always there, and the index entry already said EXIDX_CANTUNWIND, so moving it takes no unwind rule away. The first is entered two bytes in, inside the jump itself, and that one it must refuse however the body is described. It is the first and not the last because the last index entry runs to the end of the code, which puts _start inside it: a call from there would count as the body calling itself.
+            text += thumb_bl(start_at + i * 4, a + (2 if i == 0 else 16))
             continue
         text += thumb_bl(start_at + i * 4, a)
     text += hw(0x2000, 0x2701, 0xDF00)          # movs r0,#0 / movs r7,#1 / svc #0
@@ -358,6 +381,37 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             return 1
         print("32-bit ARM ET_DYN image whose bodies carry a value in ip across a block "
               "boundary: all refused, as they have to be")
+
+    # Nothing here is entered at its first instruction, which is the shape the junk engine used to refuse outright. Five are entered sixteen bytes in: everything past the jump it leaves behind is the code that was always there, and these entries already say EXIDX_CANTUNWIND, so moving the body takes away no unwind rule that existed. The sixth is entered two bytes in, where the jump itself will be, and no description makes that safe.
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "arm32"
+        count = build(exe, interior=True)
+        before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
+        if before.returncode != 0 or before.stdout != want:
+            print(f"the interior-entry image does not work before obfuscation: "
+                  f"rc={before.returncode} out={before.stdout!r}")
+            return 1
+        got = subprocess.run([str(tool)], input=f"2\n{exe}\n", capture_output=True, text=True)
+        out = exe.parent / f"{exe.name}_junk"
+        m = re.search(r"Relocated (\d+) of", got.stdout + got.stderr)
+        moved = int(m.group(1)) if m else 0
+        if moved != count - 1:
+            print(f"{moved} of {count} bodies entered from outside were moved, where "
+                  f"{count - 1} should be: the five entered past the jump, and not the "
+                  f"one entered inside it")
+            return 1
+        if not out.is_file():
+            print("the interior-entry image produced no output at all")
+            return 1
+        out.chmod(0o755)
+        after = subprocess.run([qemu, str(out)], capture_output=True, text=True)
+        if after.returncode != 0 or after.stdout != want:
+            print(f"the interior-entry image stopped working: rc={after.returncode} "
+                  f"out={after.stdout!r}")
+            return 1
+        print(f"32-bit ARM ET_DYN image entered only below the top: {moved} of {count} "
+              f"moved, the one entered inside the jump refused, and it still prints what "
+              f"it printed before")
     return 0
 
 
