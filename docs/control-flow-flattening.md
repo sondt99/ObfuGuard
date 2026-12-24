@@ -138,11 +138,11 @@ Two ways around it, and one of them is already ruled out by measurement:
 | Approach | What it needs | Measured reach |
 |---|---|---|
 | Scavenge free registers | `eax` free for `lahf`/`seto`, plus one more to hold the block id | **9,123 of 397,454 i386 bodies, 2.30%** -- `eax` is in use in 388,269 of them |
-| Widen the function's own frame | `sub esp, N` becomes `sub esp, N+8`, the matching `add` follows, and the FDE's `DW_CFA_def_cfa_offset` is rewritten to match | not yet measured on ELF; the same idea on PE qualifies 28,020 of 56,244 ranges, 49.8% |
+| Widen the function's own frame | a `sub esp, N` in the prologue, a matching `add esp, N` on every way out, and the FDE's `DW_CFA_def_cfa_offset` rewritten to match | **19,902 of 397,454 i386 bodies, 5.01%** -- 306,171 have no `sub esp` in the prologue at all |
 
-The register approach is dead: at 2.3% it would not be worth the engine. The frame approach is the one with a precedent -- `common/frame_slot.*` already does it for PE, widening the allocation so the new bytes sit at the top of the enlarged frame, where nothing was. On i386 the extra work is that arguments live on the stack, so any `esp`-relative access that reaches above the old frame moves with it; an `ebp`-based frame does not have that problem at all, because arguments stay at `[ebp+8]`.
+Both are dead, and the second is the surprise. `common/frame_slot.*` does exactly this for PE and qualifies 28,020 of 56,244 ranges there, 49.8%; on i386 the same shape is 5%. The reason is that x86-64 functions allocate their frame with `sub rsp, N` as a matter of course, while i386 ones mostly do not: 77% of these bodies never touch `esp` with a `sub` in the prologue, because they keep a frame pointer, allocate by pushing callee-saved registers, or are leaves that allocate nothing.
 
-That is an engine, not a patch, and it has to rewrite CFI rules to stay honest. Nothing here has started it.
+So an i386 flattening engine is buildable and would reach something under one body in twenty, against the one in five the x86-64 engine reaches. It would also change no library's verdict: every `x86` and `armeabi-v7a` library in the corpus is already obfuscated by junk injection, so this is a second engine on covered libraries rather than coverage. Measured, written down, not built.
 
 ## Safety and limits
 

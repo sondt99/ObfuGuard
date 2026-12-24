@@ -547,12 +547,14 @@ Of those 141 libraries, 75 are built for an Android ABI. **69 of the 75 are obfu
 |---|---|---|---|---|---|
 | `libshadowhook_nothing.so` | arm64-v8a | **0 B** | 0 | 0 | no code at all; the whole file is 1,112 bytes |
 | `libshadowhook_nothing.so` | armeabi-v7a | **0 B** | 0 | 0 | no code at all; the whole file is 704 bytes |
-| `libimagepipeline.so` | armeabi-v7a | 1,048 B | 18 exidx | 1 | 18 described bodies, each refused for a reason of its own |
+| `libimagepipeline.so` | armeabi-v7a | 1,048 B | 18 exidx | 1 | 18 described bodies, every one refused for a reason of its own |
 | `libsqlitejdbc.so` | Linux-Android/arm | 1,044,684 B | **7 exidx** | 63 | a megabyte of code the format describes almost none of |
 | `libjnidispatch.so` | mips | 65,696 B | 161 FDEs | 262 | no MIPS engine |
 | `libjnidispatch.so` | mips64 | 67,440 B | 149 FDEs | 264 | no MIPS engine |
 
 The first two are not a limitation: a library whose `.text` is zero bytes has nothing to obfuscate, and the tool saying so is the correct answer. The two MIPS libraries are a real engine gap, on an ABI the Android NDK dropped in r17.
+
+`libimagepipeline.so` was the one place the ARM32 word-alignment filter had a real chance of mattering, since 3 of its 18 bodies were refused for it and 3 of 18 is a sixth of the library. Lifting the filter was tried: all three move straight to another refusal -- two to a label table, one to sitting outside the program's own code section -- and the library still has no eligible body. Its eighteen bodies break down as 7 with an indirect branch or a label table, 4 entered below the top, 3 too small, 2 whose instruction set could not be established, 1 branching outside its own body and 1 outside the code section.
 
 `libsqlitejdbc.so` looked like the one worth coming back to. It is compiled without exceptions, so `.ARM.exidx` describes 7 functions out of a megabyte of code, while the symbol table sizes 63. Finding functions through symbols instead of unwind data would be a different engine, so the question is what it would buy, and the answer was measured before anything was built:
 
