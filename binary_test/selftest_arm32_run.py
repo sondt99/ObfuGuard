@@ -301,13 +301,17 @@ def main() -> int:
                       f"  {moved} of {count} body/bodies were relocated")
                 return 1
             # Running it is not enough on its own. The engine leaves the original body in place behind its trampoline, so a reference that wrongly keeps naming the old address still finds what it was looking for and the program prints the right thing. Only the structural check compares what each address resolves to before and after.
-            check = subprocess.run([sys.executable, "-I",
+            # No -I here. It implies -s, which drops the user site directory, and that is where pip puts capstone and pyelftools on a CI runner. The isolation flag is for reading things that were downloaded; this reads an image built three lines up in a temporary directory.
+            check = subprocess.run([sys.executable,
                                     str(Path(__file__).with_name("verify_arm32.py")),
                                     str(exe), str(out)],
                                    capture_output=True, text=True)
             if check.returncode != 0:
                 head = (check.stdout + check.stderr).strip().splitlines()
-                print(f"with {label}, the obfuscated image runs but does not verify:\n"
+                blame = ("verify_arm32.py could not run at all -- it needs capstone and "
+                         "pyelftools" if "ModuleNotFoundError" in check.stderr
+                         else "the obfuscated image runs but does not verify")
+                print(f"with {label}, {blame}:\n"
                       + "\n".join("  " + l for l in head[:6]))
                 return 1
             results.append((label, moved, count, after.returncode))

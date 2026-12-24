@@ -206,6 +206,8 @@ jobs:
         run: |
           set -uo pipefail
           sudo apt-get install -y --no-install-recommends qemu-user
+          # This step hands its output to verify_arm32.py as well as running it, so it needs capstone here and not only in whichever step above happened to install it.
+          python3 -m pip install --quiet capstone pyelftools
           python3 binary_test/selftest_arm32_run.py ./build/ObfuGuard
         shell: bash
 
@@ -216,6 +218,7 @@ jobs:
         run: |
           set -uo pipefail
           sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
+          python3 -m pip install --quiet capstone pyelftools
           python3 binary_test/sweep_arm32.py --tool ./build/ObfuGuard --count 40
         shell: bash
 

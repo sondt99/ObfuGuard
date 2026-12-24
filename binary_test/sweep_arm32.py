@@ -127,7 +127,8 @@ def main() -> int:
                        (f", first difference on line {first + 1}" if first is not None
                         else ", output is the same length and matches"))
             else:
-                check = subprocess.run([args.verifier_python, "-I", str(verifier),
+                # No -I: it implies -s, which drops the user site directory where a CI runner's pip puts capstone and pyelftools.
+                check = subprocess.run([args.verifier_python, str(verifier),
                                         str(prog), str(out)], capture_output=True, text=True)
                 if check.returncode != 0:
                     head = (check.stdout + check.stderr).strip().splitlines()
