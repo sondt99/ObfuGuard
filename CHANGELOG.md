@@ -22,7 +22,7 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 - Two cheaper ways to settle a body's set were measured and discarded: mapping symbols survive in 1 of 23 libraries, the `.dynsym` interworking bit covers 6.9% of bodies. The decode the engine already does is moved ahead of the scan and reused, so the work moves rather than doubles.
 
-- Mutation-tested: reading a settled body in the wrong set is caught. **Deleting the both-ways fallback for bytes outside the index is not caught by anything**, and `docs/junk-code-injection.md` says so and says what shape would catch it.
+- Mutation-tested both ways. Reading a settled body in the wrong set is caught by the synthetic's interior shape. Deleting the both-ways fallback for bytes no entry covers was caught by nothing, so an eighth shape was added for it: four bytes before the first index entry that branch into the first body and are never executed. The only true gap in an image is in front of the first entry, because every entry runs to the next one's start and the last runs to the end.
 
 ### Fixed (a gate that skips on a machine built to run it is not a gate)
 

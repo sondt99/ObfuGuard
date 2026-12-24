@@ -55,7 +55,7 @@ def adr(at: int, target: int) -> int:
     return 0xA100 | (off // 4)
 
 
-def build(path: Path, lean_index: bool = False, personality: bool = False,
+def build(path: Path, gap_caller: bool = False, lean_index: bool = False, personality: bool = False,
           pic: bool = False, branchy: bool = False, scratch_clash: bool = False,
           interior: bool = False) -> int:
     """Write the image. With lean_index, .ARM.exidx names only _start.
@@ -76,8 +76,10 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
     # A branchy speaker is shaped for the flattener instead: four blocks, no pc-relative reference, and nothing it calls, so r12 is free to carry the dispatcher's state. It ends on its return, because padding after one would put the last block's final instruction somewhere control never reaches and the engine refuses a block with no successor.
     body_size = (32 if interior else
                  52 if branchy else (1024 if lean_index else (64 if pic else 16)))
-    starts = [text_off + i * body_size for i in range(len(MESSAGES))]
-    start_at = text_off + len(MESSAGES) * body_size
+    # A block before every index entry, which is the only place a true gap can be: an entry's extent runs to the next entry's start, and the last one runs to the end of the code, so anything after the first entry is inside one. The engine reads bytes no entry covers in both instruction sets, and nothing proved that mattered until this.
+    prologue = 4 if gap_caller else 0
+    starts = [text_off + prologue + i * body_size for i in range(len(MESSAGES))]
+    start_at = text_off + prologue + len(MESSAGES) * body_size
     # With branchy speakers the caller holds the message: a flattenable body may not read the pc, so it cannot reach its own string. _start loads the address and the length and passes them in r1 and r2.
     start_size = len(MESSAGES) * (8 if branchy else 4) + 6
 
@@ -112,6 +114,9 @@ def build(path: Path, lean_index: bool = False, personality: bool = False,
         msgs = b"".join(m.encode().ljust((len(m) + 3) & ~3, b"\0") for m in MESSAGES)
 
     text = bytearray()
+    if gap_caller:
+        # Never reached: _start calls every speaker at its first instruction, so this changes nothing the program does. It is here to be read. The index does not describe it, so the engine sees it only if it reads the bytes between the start of the section and the first entry, and if it does not, it moves a body something branches into four bytes down.
+        text += thumb_bl(text_off, starts[0] + 2)
     for i, m in enumerate(MESSAGES):
         a = starts[i]
         if branchy and scratch_clash:
@@ -412,6 +417,38 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
         print(f"32-bit ARM ET_DYN image entered only below the top: {moved} of {count} "
               f"moved, the one entered inside the jump refused, and it still prints what "
               f"it printed before")
+
+    # The branch that refuses a body can come from code no index entry describes, and only one place in an image can hold such code: before the first entry, since an entry runs to the next one's start and the last runs to the end. _start calls every speaker at its first instruction here, so the four bytes at the front are never executed and the program prints the same thing whatever the engine decides. They are there to be read.
+    #
+    # Without them the engine reads each body in the set that body's own entry settles and nothing else, which is faster and wrong: it would move a body that something branches into two bytes down.
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "arm32"
+        count = build(exe, gap_caller=True)
+        before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
+        if before.returncode != 0 or before.stdout != want:
+            print(f"the gap-caller image does not work before obfuscation: "
+                  f"rc={before.returncode} out={before.stdout!r}")
+            return 1
+        got = subprocess.run([str(tool)], input=f"2\n{exe}\n", capture_output=True, text=True)
+        out = exe.parent / f"{exe.name}_junk"
+        m = re.search(r"Relocated (\d+) of", got.stdout + got.stderr)
+        moved = int(m.group(1)) if m else 0
+        if moved != count - 1:
+            print(f"{moved} of {count} bodies moved, where {count - 1} should be: the one "
+                  f"branched into from before the first index entry has to be refused, and "
+                  f"it is only seen if bytes no entry covers are read at all")
+            return 1
+        if not out.is_file():
+            print("the gap-caller image produced no output at all")
+            return 1
+        out.chmod(0o755)
+        after = subprocess.run([qemu, str(out)], capture_output=True, text=True)
+        if after.returncode != 0 or after.stdout != want:
+            print(f"the gap-caller image stopped working: rc={after.returncode} "
+                  f"out={after.stdout!r}")
+            return 1
+        print(f"32-bit ARM ET_DYN image whose only interior branch sits outside the index: "
+              f"{moved} of {count} moved, that one refused")
     return 0
 
 

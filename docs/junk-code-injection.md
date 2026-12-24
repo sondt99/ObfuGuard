@@ -305,11 +305,13 @@ Measured over twelve libraries before the change was written: **26,486 bodies re
 
 Mutation-tested in the direction that matters. Reading each settled body in the *wrong* set is caught by `selftest_arm32_run.py`: `6 of 6 bodies entered from outside were moved, where 5 should be`.
 
-### The one path in it with no test
+### Bytes no entry covers
 
-Bytes no index entry covers are still read both ways, because a PLT stub or any hand-written code the index does not describe can branch into a body. Deleting that fallback is **not** caught by any gate, and it should be said plainly rather than left for someone to discover by removing it.
+They are still read both ways, because a PLT stub or any hand-written code the index does not describe can branch into a body. Deleting that fallback was caught by nothing when this was written, which is worth recording: the gate for it was added afterwards, not before.
 
-The reason it is hard to test is specific. In the synthetic image `_start` sits after every described body, and the engine gives the last entry the rest of the section, so `_start` is inside a settled range and its branches are found either way. A test needs the caller **before** the first index entry, which means laying `_start` at the start of `.text` with the speakers after it. That is the shape to build, and until it exists this fallback is kept on the argument that removing it makes the engine bolder rather than safer.
+Finding a shape for it took knowing why there was none. An entry's extent runs to the next entry's start and the last runs to the end of the code, so **the only true gap in an image is before the first entry** -- the synthetic's `_start` sits after every described body and is therefore inside the last one, and its branches are found either way. The eighth shape in `selftest_arm32_run.py` puts four bytes in front of the first entry that branch two bytes into the first body. They are never executed: `_start` calls every speaker at its first instruction, so the program prints the same thing whatever the engine decides, and the only thing at stake is whether the engine reads them.
+
+Mutation-tested: skip the bytes between entries and it says `6 of 6 bodies moved, where 5 should be: the one branched into from before the first index entry has to be refused, and it is only seen if bytes no entry covers are read at all`.
 
 ## Two refusals that were measured and kept
 
