@@ -255,21 +255,35 @@ A body is left alone if it has a personality routine in `.ARM.extab`, if its ins
 
 An interior entry is refused even though the four or twelve bytes of the trampoline are the only ones overwritten, so a branch landing past them would still run the original instructions at their original addresses. The reason is the unwinding, not the control flow: the body's index entry becomes `EXIDX_CANTUNWIND`, and a frame executing those surviving bytes would be unwound by an entry that says it cannot be.
 
+### Two refusals that were measured and kept
+
+Two of the gates above were tested by removing them and measuring what came back, over 23 `armeabi-v7a` libraries. Both are kept, and the reason is the same in each case.
+
+| Gate removed | Bodies moved | Structural verification |
+|---|---:|---:|
+| nothing removed | 14,451 | 23 of 23 pass |
+| a personality routine | 15,767 (+9%) | 23 of 23 pass |
+| entered below the top | 42,629 (+194%) | 23 of 23 pass |
+
+The index rebuild already recomputes a `prel31` to the same `.ARM.extab` from the moved entry's own position, so a personality pointer survives the move on paper, and the code demonstrably runs. What neither experiment can show is the unwinding, which is the only thing either gate is about. `verify_arm32.py` reads the table; it cannot run a personality routine, and the machine this was measured on has no ARM32 cross-compiler and no `libgcc_s.so.1` for ARM, so nothing local can. A three-times gain whose only failure mode is the one thing that cannot be observed is not a gain worth taking on reasoning alone.
+
+`sweep_arm32.py` is the gate that would make them answerable, and it now runs on CI: real compiled programs, half of them throwing three frames deep and catching outside the functions being moved. Revisit both numbers against it rather than against this table.
+
 ### What it manages on real libraries
 
-Over the 32-bit ARM half of the downloaded corpus: 30 libraries obfuscated, all 30 passing `verify_arm32.py`, 10,891 bodies relocated out of 33,125 eligible, and 11 libraries refused.
+Over the 32-bit ARM images in the downloaded corpus -- 76 of them -- 36 are obfuscated and all 36 pass `verify_arm32.py`, with 23,286 bodies relocated out of 43,803 eligible and no verification failures.
 
 | Library | Relocated | Eligible |
 |---|---:|---:|
-| `libtensorflowlite_flex_jni.so` | 3,147 | 6,851 |
-| `librealm-jni.so` | 871 | 2,134 |
-| `libopencv_java5.so` (ARMv7) | 805 | 1,065 |
-| `libpytorch_jni_lite.so` | 783 | 5,117 |
-| `libpytorch_jni.so` | 528 | 5,728 |
-| `libsqlcipher.so` | 495 | 1,079 |
-| `libconscrypt_jni.so` | 448 | 1,200 |
+| `libjingle_peerconnection_so.so` | 5,674 | 7,553 |
+| `libtensorflowlite_flex_jni.so` | 4,073 | 7,038 |
+| `librealm-jni.so` | 1,543 | 2,277 |
+| `libpytorch_jni_lite.so` | 1,276 | 5,489 |
+| `libopencv_java490.so` (ARMv7) | 1,228 | 1,399 |
+| `libLiteCoreJNI.so` | 982 | 1,418 |
+| `libonnxruntime.so` | 908 | 2,105 |
 
-All eleven refusals are the same fact about the format rather than eleven separate problems: they are C libraries compiled without exceptions, so they have no `.ARM.exidx` worth reading. `libsqlitejdbc.so` for `arm`, `armv6` and `armv7` has one entry; `libshadowhook_nothing.so` has none.
+The 40 refusals are not 40 separate problems, and they are no longer the problem they used to be. Thirty-nine of them never reach the engine's own gates at all: the image has no `PT_NOTE` to convert and no spare program header, so there is nowhere to put the junk section and the run stops before a single body is examined. Several of those images have thousands of eligible bodies waiting behind that one structural fact -- one reports 23,769 left alone with 11,446 of them merely entered below the top. Only one refusal is about the index itself: `libshadowhook_nothing.so`, which has no `.ARM.exidx` because it has no code.
 
 ### Verifying the result
 

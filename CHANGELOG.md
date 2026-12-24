@@ -14,6 +14,14 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (the documented reason the ARM32 engine refuses a library was wrong)
+
+- **Thirty-nine of the forty ARM refusals are `PT_NOTE`, not a missing index.** The docs said the refusals were C libraries built without exceptions, so they had no `.ARM.exidx` worth reading. Measured over the 76 32-bit ARM images in the corpus, exactly one refusal is that. The other thirty-nine have no `PT_NOTE` to convert and no spare program header, so the run stops before a single body is looked at -- one of them has 23,769 bodies waiting behind that one structural fact.
+
+- **The per-library figures were stale.** 36 images obfuscated and verified, 23,286 bodies out of 43,803 eligible, 0 verification failures.
+
+- **Two gates were removed, measured and put back.** Allowing a personality routine moves 9% more bodies; allowing a body entered below the top moves 194% more. Both pass structural verification on all 23 libraries tested. Neither is taken, because the only thing either gate protects is the unwinding, and that is the one thing no local check can observe.
+
 ### Added (an exception had never been thrown through a body the ARM32 engine moved)
 
 - **`binary_test/sweep_arm32.py`: compiled 32-bit ARM programs, run before and after.** The two ARM32 gates that existed build their images by hand, so those images hold the shapes someone thought to write. A compiler emits shapes nobody chose -- literal pools inside functions, constants completed by adding the pc, tail calls, switch tables, IT blocks -- at four optimisation levels and in both instruction sets.
