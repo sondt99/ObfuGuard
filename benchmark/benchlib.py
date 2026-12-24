@@ -286,6 +286,23 @@ def arm_mode_mix(project) -> tuple[int, int]:
     return thumb, len(syms) - thumb
 
 
+def _arm32_spans(project, vaddr: int, length: int) -> list[tuple[int, int, bool]]:
+    """The code split into spans, each tagged with the instruction set it is in.
+
+    One span per named function, plus whatever lies before the first and between two. A stripped library names very few -- these ship with .dynsym and no .symtab, so 30 KB of code can carry twenty names -- and the rest falls into gaps, which take whichever set the image mostly uses. That is a guess, but it is the right one: a library is overwhelmingly one set or the other, and the names present say which.
+    """
+    base = project.loader.main_object.mapped_base
+    syms = [(a + base, t) for a, t in _elf32_func_symbols(project.filename)]
+    inside = [(a, t) for a, t in syms if vaddr <= a < vaddr + length]
+    thumb_count, arm_count = arm_mode_mix(project)
+    default_thumb = thumb_count > arm_count
+
+    bounds = sorted({vaddr} | {a for a, _t in inside} | {vaddr + length})
+    mode_at = dict(inside)
+    return [(start, end, mode_at.get(start, default_thumb))
+            for start, end in zip(bounds, bounds[1:]) if end > start]
+
+
 def decode(project, code: bytes, vaddr: int):
     """Every instruction in a block of code, in the instruction set it is actually in.
 
@@ -302,23 +319,7 @@ def decode(project, code: bytes, vaddr: int):
     thumb_md.skipdata = True
     thumb_md.detail = True
 
-    base = project.loader.main_object.mapped_base
-    syms = [(a + base, t) for a, t in _elf32_func_symbols(project.filename)]
-    inside = [(a, t) for a, t in syms if vaddr <= a < vaddr + len(code)]
-    thumb_count, arm_count = arm_mode_mix(project)
-    default_thumb = thumb_count > arm_count
-
-    if not inside:
-        yield from (thumb_md if default_thumb else md).disasm(code, vaddr)
-        return
-
-    # One span per function, plus whatever sits before the first and between two.
-    bounds = sorted({vaddr} | {a for a, _t in inside} | {vaddr + len(code)})
-    mode_at = dict(inside)
-    for start, end in zip(bounds, bounds[1:]):
-        if end <= start:
-            continue
-        use_thumb = mode_at.get(start, default_thumb)
+    for start, end, use_thumb in _arm32_spans(project, vaddr, len(code)):
         chunk = code[start - vaddr:end - vaddr]
         yield from (thumb_md if use_thumb else md).disasm(chunk, start)
 
@@ -361,19 +362,36 @@ _T32_PUSH_LR = (0xE92D, 0x4000)     # push.w {..., lr}: mask the second halfword
 _MIPS_SP_ADJUST = {0x27BD, 0x67BD}  # addiu / daddiu, both with rs = rt = $sp
 
 
-def _arm32_entries(code: bytes, vaddr: int, known) -> set:
+def _arm32_entries_in(code: bytes, vaddr: int, thumb: bool, known) -> set:
+    """Frame setups in one span, matched in the instruction set that span is in."""
     found = set()
-    for offset in range(0, len(code) - 3, 2):
-        half = struct.unpack_from("<H", code, offset)[0]
-        hit = half & _T16_PUSH_LR_MASK == _T16_PUSH_LR_VALUE
-        if not hit and half == _T32_PUSH_LR[0]:
-            second = struct.unpack_from("<H", code, offset + 2)[0]
-            hit = bool(second & _T32_PUSH_LR[1])
-        if not hit and offset % 4 == 0:
-            word = struct.unpack_from("<I", code, offset)[0]
-            hit = word & _A32_PUSH_LR_MASK == _A32_PUSH_LR_VALUE
-        if hit and vaddr + offset not in known:
+    if thumb:
+        for offset in range(0, len(code) - 3, 2):
+            half = struct.unpack_from("<H", code, offset)[0]
+            hit = half & _T16_PUSH_LR_MASK == _T16_PUSH_LR_VALUE
+            if not hit and half == _T32_PUSH_LR[0]:
+                hit = bool(struct.unpack_from("<H", code, offset + 2)[0] & _T32_PUSH_LR[1])
+            if hit and vaddr + offset not in known:
+                found.add(vaddr + offset)
+        return found
+    for offset in range(-vaddr % 4, len(code) - 3, 4):
+        word = struct.unpack_from("<I", code, offset)[0]
+        if word & _A32_PUSH_LR_MASK == _A32_PUSH_LR_VALUE and vaddr + offset not in known:
             found.add(vaddr + offset)
+    return found
+
+
+def _arm32_entries(project, code: bytes, vaddr: int, known) -> set:
+    """Frame setups in a 32-bit ARM image, each span scanned in its own instruction set.
+
+    Trying both patterns everywhere is wrong by construction, whatever the hit rate looks like: a Thumb `push {..., lr}` is the halfword 0xB5xx, and that pattern sits inside perfectly ordinary ARM words. Scanning an all-ARM library both ways returned 169 candidates where scanning it as ARM alone returns 105, and the 64 extra cannot be function entries because nothing in that region is decoded as Thumb.
+
+    What the remaining candidates are is not something this can settle. These libraries are stripped -- 20 exported functions for 30 KB of code -- so a candidate that matches no symbol is as likely to be a static function angr missed, which is the whole reason this scan exists, as it is to be a false match. The count is evidence, not ground truth, and it is reported as a recovery rate rather than a function count for that reason.
+    """
+    found = set()
+    for start, end, thumb in _arm32_spans(project, vaddr, len(code)):
+        chunk = code[start - vaddr:end - vaddr]
+        found |= _arm32_entries_in(chunk, start, thumb, known)
     return found
 
 
@@ -405,7 +423,7 @@ def extra_function_addrs(project, code: bytes, vaddr: int, known) -> set:
         return found
 
     if arch in ("ARMEL", "ARMHF", "ARMCortexM"):
-        return _arm32_entries(code, vaddr, known)
+        return _arm32_entries(project, code, vaddr, known)
 
     if arch in ("MIPS32", "MIPS64"):
         return _mips_entries(code, vaddr, known)
@@ -667,11 +685,23 @@ def _self_test() -> int:
         check("a non-function symbol is not one", [a for a, _t in got], [0x1000, 0x2000, 0x3000])
 
     # The 32-bit ARM and MIPS entry scans, against encodings taken from the manuals.
-    check("arm32 finds push {r4-r7, lr} and push {r11, lr}",
-          sorted(_arm32_entries(struct.pack("<HHI", 0xB5F0, 0xBF00, 0xE92D4800), 0x1000, set())),
+    # push.w is two halfwords in order, 0xE92D then the register list; packing it as one little-endian word reverses them, which is how the first version of this check looked right and tested nothing.
+    check("thumb span finds push {r4-r7, lr} and push.w {..., lr}",
+          sorted(_arm32_entries_in(struct.pack("<HHHHH", 0xB5F0, 0xBF00, 0xE92D, 0x4800, 0),
+                                   0x1000, True, set())),
           [0x1000, 0x1004])
-    check("arm32 ignores a nop and a pop",
-          sorted(_arm32_entries(struct.pack("<HH", 0xBF00, 0xBD10), 0x1000, set())), [])
+    check("thumb span ignores a nop and a pop",
+          sorted(_arm32_entries_in(struct.pack("<HH", 0xBF00, 0xBD10), 0x1000, True, set())), [])
+    check("arm span finds push {r11, lr}",
+          sorted(_arm32_entries_in(struct.pack("<II", 0xE92D4800, 0xE1A00000),
+                                   0x1000, False, set())),
+          [0x1000])
+    # The reason the scan is split by span at all: a Thumb push is the halfword 0xB5xx, and that sits inside ordinary ARM words. 0xB5F0E1A0 is not an ARM push and its upper halfword is one in Thumb, so the two spans must disagree about it.
+    hidden = struct.pack("<II", 0xB5F0E1A0, 0)
+    check("arm span does not match a thumb push hiding in an arm word",
+          sorted(_arm32_entries_in(hidden, 0x1000, False, set())), [])
+    check("thumb span does match that same halfword",
+          sorted(_arm32_entries_in(hidden, 0x1000, True, set())), [0x1002])
     check("mips finds addiu $sp and daddiu $sp going down",
           sorted(_mips_entries(struct.pack("<II", 0x27BDFFE0, 0x67BDFF80), 0x2000, set())),
           [0x2000, 0x2004])
