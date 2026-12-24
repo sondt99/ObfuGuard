@@ -14,6 +14,13 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Added (four more artifacts in the downloaded corpus)
+
+- **`com.datadoghq:dd-sdk-android-ndk`** -- a crash reporter's native half, built to run inside a signal handler, a shape nothing else in the corpus has.
+- **`com.google.android.filament`** -- a physically based renderer: C++ with heavy template expansion and vector code in all four ABIs.
+- **`io.antmedia:webrtc-android-framework`** -- a second WebRTC build, the same upstream C++ through a different vendor's toolchain.
+- **`org.jitsi:libjitsi`** -- thirty-one desktop objects across five platforms in one jar, which is where the engines meet shapes no Android ABI produces.
+
 ### Changed (a library with no code in it is not a library the engines failed on)
 
 - **`mobile_corpus.py` separates "no engine took this" from "there was nothing to take".** Two Android libraries in the pinned corpus are taken by no engine, and both are `libshadowhook_nothing.so`: the only executable section is `.text`, its size is zero, and there are no function symbols with a size. The summary used to print them exactly like a library an engine had refused.

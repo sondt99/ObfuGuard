@@ -61,6 +61,18 @@ MAVEN = "https://repo1.maven.org/maven2"
 # Pinned by digest. A version alone is not a pin: Maven Central is immutable in policy, and the digest is what makes that a fact rather than a promise.
 ARTIFACTS = (
     # group, artifact, version, packaging, sha256, why this one
+    ("com.datadoghq", "dd-sdk-android-ndk", "2.23.0", "aar",
+     "cb8ba6efb817a5ddf7a862a44a3928ae85145ada99f78a7edadcb1448db5fe6c",
+     "a crash reporter's native half: small, and built to run inside a signal handler, which is a shape nothing else here has"),
+    ("com.google.android.filament", "filament-android", "1.71.5", "aar",
+     "52d256cd7842891b31164e6af942361f31411849e4eff25fe5a5fac848719801",
+     "a physically based renderer, so C++ with heavy template expansion and vector code in every ABI"),
+    ("io.antmedia", "webrtc-android-framework", "2.11.1", "aar",
+     "26f66e2e84550914f871c56181df9018142036b1c7606ca2bd252f2c2ce2f455",
+     "a second WebRTC build from a different vendor: the same upstream C++ compiled by someone else's toolchain"),
+    ("org.jitsi", "libjitsi", "1.1-34-gb93ce2ee", "jar",
+     "5df3a89fab71c54a770e313e7c1aa42289c2e493e7080781ed64de2376feb7a8",
+     "thirty-one desktop objects across five platforms in one jar, which is where the engines meet shapes no Android ABI produces"),
     ("com.couchbase.lite", "couchbase-lite-android", "4.1.3", "aar",
      "57398e5f4d184cd39d2f55e6baac7555f1eb5ed817ff22c3e595b67a6925893d",
      "a mobile database with a C++ core, four ABIs in one AAR"),
