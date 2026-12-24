@@ -40,6 +40,7 @@ struct ExidxEntry {
     uint64_t extab_vaddr = 0;   // 0 unless word1 is a pointer to .ARM.extab
     bool thumb = false;         // from .dynsym's interworking bit
     bool mode_known = false;    // false when no exported symbol names this body
+    bool from_symbol = false;   // not in the table: derived from a sized .dynsym function inside a span that says it cannot be unwound
     ExidxClass cls = ExidxClass::Malformed;
 };
 
@@ -85,6 +86,13 @@ private:
     bool parse(const std::string& path);
     bool read_dynsym_modes();
 
+    // A C library built without exceptions has an index that exists only to say "do not unwind here": libsqlitejdbc for Android arm has seven entries, every one of them EXIDX_CANTUNWIND, and one of those spans 1044616 of its 1044684 bytes of code. Read literally that is a single body the size of the library, which no engine can move, and the library is refused for having nothing eligible.
+    //
+    // Inside such a span there is no unwind contract to break -- the table already says there are no rules -- so a sized function symbol is a safe place to cut. This splits those spans on .dynsym's sized functions and nowhere else: a span with real unwind rules keeps whatever the table said, because there the table is the authority and a symbol is not. The synthesised entries are EXIDX_CANTUNWIND too, so the rebuilt table means exactly what the original did at every address.
+    //
+    // Measured over the corpus: 11 of the ARM32 images have a span like this, 4 of them hold sized functions, and it finds 806 bodies -- 592 in libtorrent4j, 123 in opencv ARMv7, 52 in libsqlitejdbc, 39 in libc++_shared.
+    void split_cant_unwind_spans();
+
     // Virtual address to file offset, through the allocated sections. The extab entry a table entry points at is read this way.
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
 
@@ -99,6 +107,8 @@ private:
     std::vector<ExidxEntry> entries_;
     // address -> thumb, from .dynsym. Kept sorted for a binary search.
     std::vector<std::pair<uint64_t, bool>> modes_;
+    // address -> size, for .dynsym functions the symbol table gives an extent. Sorted, and only used to split a span that says it cannot be unwound.
+    std::vector<std::pair<uint64_t, uint64_t>> sized_;
 };
 
 } // namespace ObfuGuard

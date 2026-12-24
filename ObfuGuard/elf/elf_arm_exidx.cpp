@@ -161,9 +161,20 @@ bool ArmExidxIndex::parse(const std::string& path) {
         }
     }
 
+    split_cant_unwind_spans();
+
     for (std::size_t i = 0; i < entries_.size(); ++i) {
-        const uint64_t next = (i + 1 < entries_.size()) ? entries_[i + 1].start : code_end_;
-        entries_[i].size = (next > entries_[i].start) ? next - entries_[i].start : 0;
+        // A real entry's extent runs to the next REAL entry, which is what the table said before anything was synthesised. Measuring it to the next entry of any kind would shorten it, and a body the engine then moved would be the front of a function rather than a function: on libopencv_java490 for ARMv7 that moved 208 bodies instead of 123 and left branches pointing into the middle of what was left behind.
+        uint64_t next = code_end_;
+        for (std::size_t j = i + 1; j < entries_.size(); ++j) {
+            if (entries_[i].from_symbol || !entries_[j].from_symbol) {
+                next = entries_[j].start;
+                break;
+            }
+        }
+        const uint64_t to_next = (next > entries_[i].start) ? next - entries_[i].start : 0;
+        // A symbol gives a length and the table does not, so for a synthesised entry the symbol is the authority: otherwise the last one in a span would stretch to the end of the code and claim a megabyte it does not describe.
+        entries_[i].size = entries_[i].from_symbol ? std::min(entries_[i].size, to_next) : to_next;
         const auto it = std::lower_bound(
             modes_.begin(), modes_.end(), entries_[i].start,
             [](const std::pair<uint64_t, bool>& m, uint64_t v) { return m.first < v; });
@@ -201,13 +212,58 @@ bool ArmExidxIndex::read_dynsym_modes() {
             const uint16_t shndx = rd16(p + 14);
             if ((info & 0xF) != STT_FUNC || shndx == 0 || !value) continue;
             modes_.emplace_back(value & ~uint64_t{1}, (value & 1) != 0);
+            // st_size, which the mode pass above has no use for. A symbol without one says nothing about where the function ends, and one too small to hold a trampoline is not worth an entry.
+            const uint32_t st_size = rd32(p + 8);
+            if (st_size >= 8) sized_.emplace_back(value & ~uint64_t{1}, st_size);
         }
     }
     std::sort(modes_.begin(), modes_.end());
     modes_.erase(std::unique(modes_.begin(), modes_.end(),
                              [](const auto& a, const auto& b) { return a.first == b.first; }),
                  modes_.end());
+    std::sort(sized_.begin(), sized_.end());
+    sized_.erase(std::unique(sized_.begin(), sized_.end(),
+                             [](const auto& a, const auto& b) { return a.first == b.first; }),
+                 sized_.end());
     return true;
+}
+
+void ArmExidxIndex::split_cant_unwind_spans() {
+    // Four kilobytes is not a threshold so much as a statement that one entry is not describing one function. The largest single body the corpus holds is far below it, so a CANT_UNWIND span this size is the compiler saying "none of this unwinds" rather than "here is a function".
+    constexpr uint64_t kSpanIsNotOneFunction = 4096;
+    if (sized_.empty()) return;
+
+    std::vector<ExidxEntry> added;
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const ExidxEntry& e = entries_[i];
+        if (e.word1 != kExidxCantUnwind) continue;
+        const uint64_t end = (i + 1 < entries_.size()) ? entries_[i + 1].start : code_end_;
+        if (end <= e.start || end - e.start <= kSpanIsNotOneFunction) continue;
+
+        auto it = std::lower_bound(sized_.begin(), sized_.end(), e.start,
+                                   [](const std::pair<uint64_t, uint64_t>& a, uint64_t v) {
+                                       return a.first < v;
+                                   });
+        for (; it != sized_.end() && it->first < end; ++it) {
+            // The span's own start already has an entry; only what lies strictly inside it is new. A symbol whose extent runs past the span is describing something this split does not understand, and is left alone.
+            if (it->first <= e.start) continue;
+            if (it->second > end - it->first) continue;
+            ExidxEntry n;
+            n.start = it->first;
+            n.size = it->second;
+            n.word0 = 0;
+            n.word1 = kExidxCantUnwind;
+            n.entry_vaddr = 0;
+            n.extab_vaddr = 0;
+            n.cls = e.cls;
+            n.from_symbol = true;
+            added.push_back(n);
+        }
+    }
+    if (added.empty()) return;
+    entries_.insert(entries_.end(), added.begin(), added.end());
+    std::stable_sort(entries_.begin(), entries_.end(),
+                     [](const ExidxEntry& a, const ExidxEntry& b) { return a.start < b.start; });
 }
 
 const ExidxEntry* ArmExidxIndex::find(uint64_t addr) const {

@@ -541,14 +541,14 @@ This is not wired into CI. It needs the network, and a job that fails when Maven
 
 The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **154 obfuscated and structurally verified, 128 refused with a reason, 0 verification failures**.
 
-Of those 141 libraries, 75 are built for an Android ABI. **69 of the 75 are obfuscated by at least one engine; 33 by both.** The six that no engine takes are worth stating individually, because "the engine cannot" and "the file has nothing in it" are different claims and only one of them is a gap:
+Of those 141 libraries, 75 are built for an Android ABI. **70 of the 75 are obfuscated by at least one engine; 33 by both.** The five that no engine takes are worth stating individually, because "the engine cannot" and "the file has nothing in it" are different claims and only one of them is a gap:
 
 | Library | ABI | `.text` | Unwind entries | Sized `STT_FUNC` | Why |
 |---|---|---|---|---|---|
 | `libshadowhook_nothing.so` | arm64-v8a | **0 B** | 0 | 0 | no code at all; the whole file is 1,112 bytes |
 | `libshadowhook_nothing.so` | armeabi-v7a | **0 B** | 0 | 0 | no code at all; the whole file is 704 bytes |
 | `libimagepipeline.so` | armeabi-v7a | 1,048 B | 18 exidx | 1 | 18 described bodies, every one refused for a reason of its own |
-| `libsqlitejdbc.so` | Linux-Android/arm | 1,044,684 B | **7 exidx** | 63 | a megabyte of code the format describes almost none of |
+| `libsqlitejdbc.so` | Linux-Android/arm | 1,044,684 B | **7 exidx** | 63 | **now obfuscated** -- see below |
 | `libjnidispatch.so` | mips | 65,696 B | 161 FDEs | 262 | no MIPS engine |
 | `libjnidispatch.so` | mips64 | 67,440 B | 149 FDEs | 264 | no MIPS engine |
 
@@ -556,12 +556,14 @@ The first two are not a limitation: a library whose `.text` is zero bytes has no
 
 `libimagepipeline.so` was the one place the ARM32 word-alignment filter had a real chance of mattering, since 3 of its 18 bodies were refused for it and 3 of 18 is a sixth of the library. Lifting the filter was tried: all three move straight to another refusal -- two to a label table, one to sitting outside the program's own code section -- and the library still has no eligible body. Its eighteen bodies break down as 7 with an indirect branch or a label table, 4 entered below the top, 3 too small, 2 whose instruction set could not be established, 1 branching outside its own body and 1 outside the code section.
 
-`libsqlitejdbc.so` looked like the one worth coming back to. It is compiled without exceptions, so `.ARM.exidx` describes 7 functions out of a megabyte of code, while the symbol table sizes 63. Finding functions through symbols instead of unwind data would be a different engine, so the question is what it would buy, and the answer was measured before anything was built:
+`libsqlitejdbc.so` was the one worth coming back to, and it has been. All seven of its index entries are `EXIDX_CANTUNWIND`, and one of them spans 1,044,616 of its 1,044,684 bytes of code: the index exists only to say "do not unwind here", which is what a C library built without exceptions looks like. Read literally that is one body the size of the library, which nothing can move. Inside such a span there is no unwind contract to break, so the reader now splits it on `.dynsym`'s sized functions and nowhere else -- a span with real rules keeps whatever the table said, because there the table is the authority and a symbol is not. With a pinned seed that is **libtorrent4j 347 to 399 bodies, libopencv_java490 for ARMv7 805 to 1009, and libsqlitejdbc from refused to obfuscated**, with all 27 obfuscatable ARM32 libraries in the corpus still passing `verify_arm32.py` and none failing.
+
+That is narrower than trusting symbols over unwind data generally, which was measured and rejected: It is compiled without exceptions, so `.ARM.exidx` describes 7 functions out of a megabyte of code, while the symbol table sizes 63. Finding functions through symbols instead of unwind data would be a different engine, so the question is what it would buy, and the answer was measured before anything was built:
 
 - Across the 139 images in the corpus, sized function symbols that **no** unwind entry already covers number **31,184, against 2,190,862 that unwind data describes -- 1.4%**. **114 of the 139 images gain nothing at all**, and the images that gain most are s390x and ppc, which have no engine of any kind.
 - For `libsqlitejdbc.so` itself: 52 symbols of 48 bytes or more, covering **14,216 bytes of its 1,044,684-byte `.text`, or 1.4%**. The rest of that megabyte is SQLite's own static functions, stripped. Symbol discovery would flip the library's verdict from refused to obfuscated while obfuscating one part in seventy of it.
 
-So the engines keep finding functions the way the format describes them. The measurement is recorded here so the next reader does not have to repeat it.
+So symbols do not replace unwind data anywhere the unwind data says anything. They are read only where it says there is nothing to say.
 
 Flattening refuses 50 of the 91 mobile runs, and 61 of the 128 refusals across the whole sweep come from one fact: **there is no 32-bit flattening engine**, so every `armeabi-v7a` and `x86` library is refused by it. Those libraries are not uncovered -- junk injection takes them -- but they get one engine rather than two. What it would take to change that is in [control-flow-flattening.md](control-flow-flattening.md).
 

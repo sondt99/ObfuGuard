@@ -56,6 +56,18 @@ class Image:
         # armeabi-v7a build, with tens of thousands of them, leaving it lazy
         # turned a check into a half-hour.
         self.mapped = [(s.header.sh_addr, s.header.sh_size, s.data()) for s in self.alloc]
+        # Addresses .dynsym gives a sized function for. The engine is allowed to put a trampoline at one of these even when the original index had no entry there, because inside a span the index marks EXIDX_CANTUNWIND there is no unwind rule to contradict -- see elf_arm_exidx.h. Read here from the original image so the set is derived rather than taken on trust.
+        self.sized_funcs = set()
+        for sec in self.elf.iter_sections():
+            if sec.name not in (".dynsym", ".symtab"):
+                continue
+            try:
+                for sy in sec.iter_symbols():
+                    if (sy["st_info"]["type"] == "STT_FUNC" and sy["st_size"] >= 8
+                            and sy["st_value"]):
+                        self.sized_funcs.add(sy["st_value"] & ~1)
+            except Exception:
+                pass
 
     def close(self):
         self.fh.close()
@@ -147,8 +159,11 @@ def main() -> int:
         new_addrs = {a for a, _w, _at in relocated}
 
         # Which bodies moved is read off the image, not inferred from a change of class. Inferring it misses every body that was already EXIDX_CANTUNWIND before the move, because its entry looks the same afterwards: on libc++_shared.so that was 28 of 204, and the count check below reported an engine bug that was not there.
+        # Every place a trampoline may legitimately sit: an address the original index named, or a sized function the symbol table named. The second is what lets a body inside an EXIDX_CANTUNWIND span move; without it a correct output reads as seven unexplained bytes in .text.
+        sites = sorted(set(originals) | {a for a in orig.sized_funcs if a < old_max})
+
         vacated = []
-        for old_addr in sorted(originals):
+        for old_addr in sites:
             head = obf.read(old_addr, 8)
             if head is None or len(head) != 8:
                 continue
