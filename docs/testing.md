@@ -622,9 +622,9 @@ A size in the working range is also no guarantee on its own. Three of the non-Li
 
 ## What the corpus covers, and what it does not
 
-The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **170 obfuscated and structurally verified, 112 refused with a reason, 0 verification failures.**
+The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **178 obfuscated and structurally verified, 104 refused with a reason, 0 verification failures.**
 
-Of those 141 libraries, 79 are built for an Android ABI. **77 of the 79 are obfuscated by at least one engine; 43 by both.** The two that no engine takes hold no executable byte between them:
+Of those 141 libraries, 79 are built for an Android ABI. **77 of the 79 are obfuscated by at least one engine; 46 by both.** The two that no engine takes hold no executable byte between them:
 
 | Library | ABI | `.text` | Unwind entries | Sized `STT_FUNC` | Why |
 |---|---|---|---|---|---|

@@ -14,6 +14,14 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Measured (the whole corpus, on the engines as they now stand)
+
+- 282 runs over 141 libraries: **178 obfuscated and structurally verified, 104 refused with a reason, 0 verification failures.** The same corpus on the engines as they stood this morning: 170 and 112.
+
+- **79 libraries are built for an Android ABI. 77 are obfuscated by at least one engine and 46 by both.** The two that are not are the same file for two ABIs, `libshadowhook_nothing.so`, whose `.text` is zero bytes: every Android library in the corpus holding a single executable byte is obfuscated.
+
+- Both instruction-set-aware scans are in this run, which is what moved 43 libraries to 46 and 170 runs to 178.
+
 ### Changed (the flattener reads branches the same way, and takes three more libraries)
 
 - **404 bodies across 12 of 23 `armeabi-v7a` libraries where it flattened 93 across 9**, all 12 passing `verify_arm32_cff.py`. Three libraries it could not touch at all it now flattens.
