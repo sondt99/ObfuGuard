@@ -28,7 +28,7 @@ Paths may be entered with surrounding quotes (Windows drag-and-drop).
 2. **PDB** — *optional, and only on the PE path.* With one, functions keep their real names and the name blacklist works. Without one, bounds come from the exception directory and names are synthetic `sub_<rva>`, so the blacklist matches nothing; every structural gate still applies, because none of them look at names  
 3. **Architecture**  
    - PE: **x86-64 only**, both modes — a PE32 is rejected early  
-   - ELF: **x86-64 and aarch64**, both modes; **32-bit ARM** (Android `armeabi-v7a`) and **i386**, junk injection only. Flattening has no 32-bit engine on any machine, and a statically linked program is refused for having no `PT_GNU_EH_FRAME`
+   - ELF: **x86-64, aarch64 and 32-bit ARM** (Android `armeabi-v7a`), both modes; **i386** and **MIPS**, junk injection only. Flattening reads no 32-bit machine but ARM, and a statically linked program is refused for having no `PT_GNU_EH_FRAME`
 
 ## Mode 1 — Control Flow Flattening
 

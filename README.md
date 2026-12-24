@@ -12,7 +12,7 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 |---|---|
 | **Version** | 4.2.0 |
 | **License** | MIT |
-| **Target** | Windows PE32+ (x86-64); ELF64 on x86-64 and aarch64; ELF32 on ARM (Android `armeabi-v7a`) and i386, junk injection only. Statically linked ELF images are named and refused. |
+| **Target** | Windows PE32+ (x86-64); ELF64 on x86-64 and aarch64; ELF32 on ARM (Android `armeabi-v7a`), both transforms, and on i386, junk injection only. Statically linked ELF images are named and refused. |
 | **Build** | Windows (MSVC v143 / VS 2022) **and Linux** (g++/clang + CMake). See [Installation](docs/installation.md). |
 | **Linux caveat** | PDB reading needs DbgHelp, so off Windows function bounds come from the exception directory instead and names are synthetic — which makes the name blacklist inert there. The four structural gates do not use names and are unaffected. |
 | **Author** | [sondt99](https://github.com/sondt99) |
@@ -23,10 +23,10 @@ A matching **PDB** is preferred — it supplies function names, which the blackl
 
 | Mode | What it does | Targets |
 |------|----------------|---------|
-| **Control Flow Flattening (CFF)** | Basic blocks → shuffled dispatcher state machine (flags preserved: the red zone on x86-64, `x16`/`x17` on aarch64) | PE x86-64 · ELF x86-64 · ELF aarch64 |
+| **Control Flow Flattening (CFF)** | Basic blocks → shuffled dispatcher state machine (flags preserved: the red zone on x86-64, `x16`/`x17` on aarch64, `r12` on 32-bit ARM and only where the body never touches it) | PE x86-64 · ELF x86-64 · ELF aarch64 · ELF ARM 32-bit |
 | **Junk Code + Trampoline** | Relocate functions to new sections; trampoline + neutral junk at the original address | PE x86-64 · ELF x86-64 · ELF i386 · ELF aarch64 · ELF ARM 32-bit · ELF MIPS 32- and 64-bit |
 
-There are six engines. The PE engines are x86-64 only. The ELF flattening engine reads x86-64 and aarch64; the ELF junk engine reads x86-64 and i386; a fifth reads 32-bit ARM through `.ARM.exidx` and a sixth reads MIPS at both widths, and for those two machines junk injection is the only transform there is. Flattening has no 32-bit engine on any machine.
+There are nine engines. The two PE engines are x86-64 only. On ELF, flattening has four -- x86-64, aarch64, and 32-bit ARM, which reads `.ARM.exidx` rather than `.eh_frame` and is the only 32-bit flattener on any machine -- and junk injection has four: x86-64 with i386, aarch64, 32-bit ARM, and MIPS at both widths. MIPS and i386 are junk only.
 
 Between them the engines cover every ABI Android has ever shipped: `arm64-v8a`, `armeabi-v7a`, `armeabi`, `x86`, `x86_64`, and the `mips` and `mips64` the NDK dropped in r17.
 

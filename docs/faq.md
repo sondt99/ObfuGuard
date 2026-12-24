@@ -4,7 +4,7 @@
 
 ### What is ObfuGuard?
 
-A post-link obfuscator with two modes — **control-flow flattening** and **junk + trampoline** relocation — behind five engines: two for Windows PE (x86-64 only), two for 64-bit ELF (x86-64 and aarch64, executables and `.so`), and one that injects junk into 32-bit ARM ELF (Android `armeabi-v7a`). The ELF junk engine reads i386 as well as x86-64, because `.eh_frame` says the same thing at either width. A statically linked program is refused, having no `PT_GNU_EH_FRAME`, and flattening has no 32-bit engine on any machine.
+A post-link obfuscator with two modes — **control-flow flattening** and **junk + trampoline** relocation — behind nine engines: two for Windows PE (x86-64 only), four for 64-bit ELF (x86-64 and aarch64, executables and `.so`), and three for 32-bit ELF -- both transforms on ARM (Android `armeabi-v7a`) and junk injection on MIPS. The ELF junk engine reads i386 as well as x86-64, because `.eh_frame` says the same thing at either width. A statically linked program is refused, having no `PT_GNU_EH_FRAME`, and flattening reads no 32-bit machine but ARM.
 
 What distinguishes it is that it will not emit a binary whose exception handling it has broken. Moving compiled code invalidates the x64 unwind data in `.pdata`; ObfuGuard classifies each function's `UNWIND_INFO` before touching it, skips what cannot be honoured at a new address, and rebuilds the exception directory for the bodies it does relocate.
 
@@ -57,7 +57,7 @@ A 32-bit **x86 ELF** is still refused by name. Nothing here reads it.
 
 ### Why can't armeabi-v7a be flattened?
 
-Flattening has no 32-bit engine on either machine, ARM or x86. The 32-bit ARM work so far is junk injection only. Flattening emits new instructions rather than moving existing ones, and on a machine whose constants live in literal pools inside the functions being rewritten, that is a larger problem than relocating a body intact.
+Flattening reads 32-bit ARM now and no other 32-bit machine, so `armeabi-v7a` has both transforms and `x86` has junk injection only. Flattening emits new instructions rather than moving existing ones, and on a machine whose constants live in literal pools inside the functions being rewritten, that is a larger problem than relocating a body intact.
 
 ### Why does the tool leave so many armeabi-v7a functions alone?
 

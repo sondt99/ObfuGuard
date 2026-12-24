@@ -208,8 +208,9 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
                      "little-endian images only.\n";
     std::cerr << "  Junk injection reads 32-bit ARM, i386 and MIPS, so armeabi-v7a, "
                  "x86 and mips all go through it.\n"
-                 "  Control flow flattening has no 32-bit engine at all, on any "
-                 "machine.\n";
+                 "  Control flow flattening reads 32-bit ARM and no other 32-bit "
+                 "machine, so armeabi-v7a has both transforms and this image has "
+                 "junk injection only.\n";
     return true;
 }
 
