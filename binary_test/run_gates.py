@@ -36,6 +36,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_mips_synthetic.py": [str(tool)],
         "selftest_pe_reject.py": [str(tool)],
         # The tool behind --tool.
+        "selftest_arm32_cold_entry.py": ["--tool", str(tool),
+                                         "--verifier-python", args.python] + cross,
         "selftest_elf_aarch64.py": ["--tool", str(tool)],
         "selftest_elf_jumptable.py": ["--tool", str(tool)],
         "selftest_elf_shared.py": ["--tool", str(tool)],

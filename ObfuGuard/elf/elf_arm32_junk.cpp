@@ -45,9 +45,9 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         return rep;
     }
 
-    // Every direct branch target in the program's own code, with where it came from, so a body something enters below its first byte is left alone. Same reasoning as the aarch64 engine: a compiler's cold fragment gets an index entry of its own and looks exactly like a small function, but control arrives by a branch at whatever offset that branch names, and a trampoline at the top would be reached by almost none of them.
+    // Every direct branch target in the program's own code, with where it came from, so a body something enters inside the jump left behind is left alone. A compiler's cold fragment gets an index entry of its own and looks exactly like a small function, but control arrives by a branch at whatever offset that branch names.
     //
-    // Only the eight bytes of the trampoline are overwritten, so a branch landing past them still runs the original instructions at their original addresses and every relative reference in them still resolves. What does not survive is the unwinding: this body's index entry becomes EXIDX_CANTUNWIND, and a frame executing those surviving bytes would be unwound by an entry that says it cannot be. That, not the control flow, is why an interior entry is refused outright instead of only when it lands inside the trampoline.
+    // Only the bytes of the trampoline are overwritten, so a branch landing past them still runs the original instructions at their original addresses and every relative reference in them still resolves. The unwinding survives too, now that the rebuilt index leaves a vacated range describing what it always described: those surviving instructions run with the frame they always ran with. A branch landing inside the jump does not survive, and that is what this finds.
     //
     // Collected in both instruction sets and merged. Which one a given run of bytes is cannot be known before the bodies are classified, and a target missed because the wrong decoder was used is a body wrongly judged safe.
     std::vector<std::pair<uint64_t, uint64_t>> targets;
@@ -99,15 +99,6 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         }
         return false;
     };
-    const auto entered_below_the_top = [&](uint64_t start, uint64_t size) {
-        auto it = std::upper_bound(targets.begin(), targets.end(),
-                                   std::make_pair(start, std::numeric_limits<uint64_t>::max()));
-        for (; it != targets.end() && it->first < start + size; ++it) {
-            const uint64_t from = it->second;
-            if (from < start || from >= start + size) return true;
-        }
-        return false;
-    };
 
     struct Move {
         const ExidxEntry* entry = nullptr;
@@ -139,9 +130,8 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         if (e.start % 4) { ++rep.rejected_alignment; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_inner; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_not_code; continue; }
-        // Everything past the trampoline is left exactly as it was, so a branch from outside into the middle of a vacated body still runs the code it always ran. What it loses is the unwind table: the rebuilt index says EXIDX_CANTUNWIND over the range the body left, because what sits there now is a jump with no frame. For a body that already said EXIDX_CANTUNWIND that takes nothing away, and it may be entered from anywhere. For a body with real rules it does, and an exception raised in the old copy would reach the unwinder with nothing to read and terminate, so that one is still refused.
-        if (entered_into_the_head(e.start, e.size) ||
-            (e.cls != ExidxClass::CantUnwind && entered_below_the_top(e.start, e.size))) {
+        // Everything past the jump is left exactly as it was, so a branch from outside into the middle of a vacated body still runs the code it always ran, and the rebuilt index goes on describing that range the way it described it before. A branch landing inside the jump is the one that cannot work, whatever the body is: what it arrives at is half an instruction.
+        if (entered_into_the_head(e.start, e.size)) {
             ++rep.rejected_interior_entry;
             continue;
         }

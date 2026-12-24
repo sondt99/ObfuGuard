@@ -14,6 +14,20 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (a vacated range keeps the rules it always had, and interior entry stops mattering)
+
+- **36,072 bodies across 23 `armeabi-v7a` libraries where it moved 16,212**, all 22 obfuscatable ones still passing `verify_arm32.py`.
+
+- A moved body leaves its own instructions behind, all but the few bytes the jump occupies. The rebuilt index used to write `EXIDX_CANTUNWIND` over that range on the grounds that a jump establishes no frame. **Nothing can unwind out of a jump** -- it calls nothing -- and writing that threw the rules away for every byte past it.
+
+- With the range still describing what it always described, a branch from outside into the middle of a vacated body works: the instructions are the ones that were always there, at the addresses they were always at, and they unwind by the rules they always had. The gate now refuses only a branch landing *inside* the jump.
+
+- **`selftest_arm32_cold_entry.py` is new, and it is the only thing in the suite that produces this shape.** A hot half that pushes and branches into a cold half at an offset, the cold half raising an exception under itself. Entering a function past its prologue is not it -- the epilogue would pop a frame nobody pushed -- so the branch is written in assembly, which is the only way to put a second described range inside one function's control flow.
+
+- Measured, not argued: with `EXIDX_CANTUNWIND` written over the vacated range that program prints `terminate called after throwing an instance of 'int'` and aborts, **while every structural check on the same image passes**.
+
+- `verify_arm32.py` required `EXIDX_CANTUNWIND` at a vacated address. It now requires that the entry says what it said before, which catches both that and any other change to it.
+
 ### Changed (the junk engine moves a body that unwinds through a routine of its own)
 
 - **16,212 bodies across 23 `armeabi-v7a` libraries where it moved 14,451 two changes ago**, all 22 obfuscatable ones still passing `verify_arm32.py`.

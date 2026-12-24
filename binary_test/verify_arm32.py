@@ -224,11 +224,21 @@ def main() -> int:
                        f"{len(relocated)} entry/entries were added: every moved body "
                        "needs exactly one entry at its new address")
 
-        # A body that moved leaves eight bytes that establish no frame, so the entry at the old address has to say so.
+        # A body that moved leaves its own instructions behind, all but the few bytes the jump occupies, and something may still branch into them. So the entry at the old address has to go on saying exactly what it said before: the rules describe the frame those surviving instructions run with, and they ran with it before the body was copied anywhere.
+        #
+        # This used to require EXIDX_CANTUNWIND there, on the grounds that a jump establishes no frame. Nothing can unwind out of a jump -- it calls nothing -- and marking the range that way instead throws the rules away for every byte past it. selftest_arm32_cold_entry.py is the program that says so: a range entered below its top, an exception raised under it, and with CANTUNWIND written over the vacated range it terminates while every structural check still passes.
+        old_by_addr = {a: w1 for a, w1, _ in old_table}
         for old_addr in vacated:
-            if by_addr.get(old_addr, (None,))[0] != EXIDX_CANTUNWIND:
-                bad.append(f"the entry at {old_addr:#x} still carries unwind rules, "
-                           "but what is there now is a trampoline with no frame")
+            was = old_by_addr.get(old_addr)
+            now = by_addr.get(old_addr, (None,))[0]
+            if was is None:
+                continue                  # not an address the original described
+            same = (now == was) if (was & 0x80000000 or was == EXIDX_CANTUNWIND) else \
+                   (now != EXIDX_CANTUNWIND and not (now or 0) & 0x80000000)
+            if not same:
+                bad.append(f"the entry at {old_addr:#x} says {now:#x} where it said "
+                           f"{was:#x} before, and the instructions it describes are "
+                           "still there")
 
         pairs = []
         sizes = {}

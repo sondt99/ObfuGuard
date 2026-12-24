@@ -271,6 +271,18 @@ Measured over 23 `armeabi-v7a` libraries: **14,896 bodies to 16,212**, all 22 ob
 
 The flattener still refuses them, for the reason this one does not hold against: reordering the blocks makes a contiguous try range non-contiguous.
 
+## A vacated range keeps the rules it always had
+
+A moved body leaves its own instructions behind, all but the few bytes the jump occupies. The rebuilt index used to write `EXIDX_CANTUNWIND` over that range, on the grounds that what sits there now is a jump and a jump establishes no frame. Nothing can unwind out of a jump -- it calls nothing -- and writing that threw the rules away for every byte past it.
+
+The range now says what it said before. That makes a branch from outside into the middle of a vacated body work completely: the instructions are the ones that were always there, at the addresses they were always at, and they unwind by the rules they always had. The only branch that cannot work is one landing inside the jump, and that is all the gate refuses now. Measured over 23 `armeabi-v7a` libraries: **16,212 bodies to 36,072**, all 22 obfuscatable ones still verifying.
+
+`selftest_arm32_cold_entry.py` is what justified it, and it is the only thing in the suite that produces the shape. Entering a function past its prologue is not the shape -- the epilogue would pop a frame nobody pushed, and no compiler emits that. A cold fragment is: a function is split, the cold half gets an index entry of its own, and control reaches it by a branch carrying the frame the hot half established. The branch has to be written in assembly, because that is the only way to put a second described range inside one function's control flow.
+
+With `EXIDX_CANTUNWIND` written over the vacated range, that program prints `terminate called after throwing an instance of 'int'` and aborts -- and every structural check on the same image passes. That is the whole reason this change waited for a test instead of an argument.
+
+## What is left
+
 ## The largest refusal left, and what it would take
 
 With the two refusals above lifted, the engine moves 16,212 bodies of the 395,379 that 23 `armeabi-v7a` libraries describe. What stops the rest, in order:

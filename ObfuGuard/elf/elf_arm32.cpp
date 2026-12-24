@@ -523,12 +523,6 @@ bool rebuild_exidx(ElfWriter& w, const ArmExidxIndex& idx,
                    const std::vector<MovedBody>& moved) {
     if (!idx.table_size()) return false;
 
-    // Which original entries were emptied out, so the lookup below is a search rather than a scan for every entry in the table.
-    std::vector<uint64_t> vacated;
-    vacated.reserve(moved.size());
-    for (const MovedBody& m : moved) vacated.push_back(m.entry->start);
-    std::sort(vacated.begin(), vacated.end());
-
     // Appended in address order, which keeps the rebuilt table sorted: every new address is above every address the image already had.
     std::vector<MovedBody> tail = moved;
     std::sort(tail.begin(), tail.end(),
@@ -555,13 +549,8 @@ bool rebuild_exidx(ElfWriter& w, const ArmExidxIndex& idx,
     };
 
     for (const ExidxEntry& e : idx.entries()) {
-        const bool was_moved = std::binary_search(vacated.begin(), vacated.end(), e.start);
-        if (was_moved) {
-            // What sits here now is an eight-byte branch with no frame.
-            emit(e.start, kExidxCantUnwind, 0);
-        } else {
-            emit(e.start, e.word1, e.extab_vaddr);
-        }
+        // Every original entry is emitted unchanged, the ones whose body moved included. A moved body leaves its own instructions behind, all but the few bytes the jump occupies, and something may still branch into them: the rules describe the frame those instructions run with, and they ran with it before any copy was made. Writing EXIDX_CANTUNWIND over a vacated range instead -- on the grounds that a jump establishes no frame -- throws the rules away for every byte past the jump, and nothing can unwind out of a jump anyway, because it calls nothing.
+        emit(e.start, e.word1, e.extab_vaddr);
     }
     for (const MovedBody& m : tail) {
         emit(m.new_start, m.entry->word1, m.entry->extab_vaddr);
