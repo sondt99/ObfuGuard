@@ -129,6 +129,21 @@ Because no gcc on a Linux build host produces the clang shape, ten library build
 
 The rebuilt switch tables sit past the code, each ending in a zero word. Nothing in a table's entries says how many there are -- the count lives in a guard branch the dispatcher moved elsewhere -- so packed back to back the tables would not be self-delimiting, and a reader walking one would run into the next and measure its first entry from the wrong base. A delta of zero points at the table itself, which is never inside the function, so a walk stops where the table does.
 
+## What an i386 engine would need
+
+There is no 32-bit flattening engine, and that single fact is 61 of the 128 refusals in the last corpus sweep. The obstacle is specific: the x86-64 ELF engine keeps the dispatcher's state and the saved flags in the **System V red zone**, and i386 System V has no red zone.
+
+Two ways around it, and one of them is already ruled out by measurement:
+
+| Approach | What it needs | Measured reach |
+|---|---|---|
+| Scavenge free registers | `eax` free for `lahf`/`seto`, plus one more to hold the block id | **9,123 of 397,454 i386 bodies, 2.30%** -- `eax` is in use in 388,269 of them |
+| Widen the function's own frame | `sub esp, N` becomes `sub esp, N+8`, the matching `add` follows, and the FDE's `DW_CFA_def_cfa_offset` is rewritten to match | not yet measured on ELF; the same idea on PE qualifies 28,020 of 56,244 ranges, 49.8% |
+
+The register approach is dead: at 2.3% it would not be worth the engine. The frame approach is the one with a precedent -- `common/frame_slot.*` already does it for PE, widening the allocation so the new bytes sit at the top of the enlarged frame, where nothing was. On i386 the extra work is that arguments live on the stack, so any `esp`-relative access that reaches above the old frame moves with it; an `ebp`-based frame does not have that problem at all, because arguments stay at `[ebp+8]`.
+
+That is an engine, not a patch, and it has to rewrite CFI rules to stay honest. Nothing here has started it.
+
 ## Safety and limits
 
 | Topic | Behavior |

@@ -554,9 +554,14 @@ Of those 141 libraries, 75 are built for an Android ABI. **69 of the 75 are obfu
 
 The first two are not a limitation: a library whose `.text` is zero bytes has nothing to obfuscate, and the tool saying so is the correct answer. The two MIPS libraries are a real engine gap, on an ABI the Android NDK dropped in r17.
 
-`libsqlitejdbc.so` is the one worth coming back to. It is compiled without exceptions, so `.ARM.exidx` describes 7 functions out of a megabyte of code -- but the symbol table still sizes 63. Every engine here finds functions through unwind data, which is what makes them safe; finding them through symbols instead would reach nine times as many bodies in this library and would be a different engine, not a fix to one of these.
+`libsqlitejdbc.so` looked like the one worth coming back to. It is compiled without exceptions, so `.ARM.exidx` describes 7 functions out of a megabyte of code, while the symbol table sizes 63. Finding functions through symbols instead of unwind data would be a different engine, so the question is what it would buy, and the answer was measured before anything was built:
 
-Flattening refuses 50 of the 91 mobile runs, and 61 of the 128 refusals across the whole sweep come from one fact: **there is no 32-bit flattening engine**, so every `armeabi-v7a` and `x86` library is refused by it. Those libraries are not uncovered -- junk injection takes them -- but they get one engine rather than two.
+- Across the 139 images in the corpus, sized function symbols that **no** unwind entry already covers number **31,184, against 2,190,862 that unwind data describes -- 1.4%**. **114 of the 139 images gain nothing at all**, and the images that gain most are s390x and ppc, which have no engine of any kind.
+- For `libsqlitejdbc.so` itself: 52 symbols of 48 bytes or more, covering **14,216 bytes of its 1,044,684-byte `.text`, or 1.4%**. The rest of that megabyte is SQLite's own static functions, stripped. Symbol discovery would flip the library's verdict from refused to obfuscated while obfuscating one part in seventy of it.
+
+So the engines keep finding functions the way the format describes them. The measurement is recorded here so the next reader does not have to repeat it.
+
+Flattening refuses 50 of the 91 mobile runs, and 61 of the 128 refusals across the whole sweep come from one fact: **there is no 32-bit flattening engine**, so every `armeabi-v7a` and `x86` library is refused by it. Those libraries are not uncovered -- junk injection takes them -- but they get one engine rather than two. What it would take to change that is in [control-flow-flattening.md](control-flow-flattening.md).
 
 ## Structural verification (PE)
 
