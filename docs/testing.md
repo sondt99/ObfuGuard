@@ -537,6 +537,27 @@ The gate was checked against the bug it was written for before it was trusted. P
 
 This is not wired into CI. It needs the network, and a job that fails when Maven Central is slow would make a red tick mean two different things. Run it by hand after a change to either ELF engine.
 
+## What the corpus covers, and what it does not
+
+The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **154 obfuscated and structurally verified, 128 refused with a reason, 0 verification failures**.
+
+Of those 141 libraries, 75 are built for an Android ABI. **69 of the 75 are obfuscated by at least one engine; 33 by both.** The six that no engine takes are worth stating individually, because "the engine cannot" and "the file has nothing in it" are different claims and only one of them is a gap:
+
+| Library | ABI | `.text` | Unwind entries | Sized `STT_FUNC` | Why |
+|---|---|---|---|---|---|
+| `libshadowhook_nothing.so` | arm64-v8a | **0 B** | 0 | 0 | no code at all; the whole file is 1,112 bytes |
+| `libshadowhook_nothing.so` | armeabi-v7a | **0 B** | 0 | 0 | no code at all; the whole file is 704 bytes |
+| `libimagepipeline.so` | armeabi-v7a | 1,048 B | 18 exidx | 1 | 18 described bodies, each refused for a reason of its own |
+| `libsqlitejdbc.so` | Linux-Android/arm | 1,044,684 B | **7 exidx** | 63 | a megabyte of code the format describes almost none of |
+| `libjnidispatch.so` | mips | 65,696 B | 161 FDEs | 262 | no MIPS engine |
+| `libjnidispatch.so` | mips64 | 67,440 B | 149 FDEs | 264 | no MIPS engine |
+
+The first two are not a limitation: a library whose `.text` is zero bytes has nothing to obfuscate, and the tool saying so is the correct answer. The two MIPS libraries are a real engine gap, on an ABI the Android NDK dropped in r17.
+
+`libsqlitejdbc.so` is the one worth coming back to. It is compiled without exceptions, so `.ARM.exidx` describes 7 functions out of a megabyte of code -- but the symbol table still sizes 63. Every engine here finds functions through unwind data, which is what makes them safe; finding them through symbols instead would reach nine times as many bodies in this library and would be a different engine, not a fix to one of these.
+
+Flattening refuses 50 of the 91 mobile runs, and 61 of the 128 refusals across the whole sweep come from one fact: **there is no 32-bit flattening engine**, so every `armeabi-v7a` and `x86` library is refused by it. Those libraries are not uncovered -- junk injection takes them -- but they get one engine rather than two.
+
 ## Structural verification (PE)
 
 ```powershell

@@ -28,6 +28,12 @@ Measured over the 32-bit ARM half of the downloaded corpus: **30 libraries obfus
 
 - **Measured yields.** libconscrypt_jni 5975 of 6136, libsqlcipher 2700 of 2819, liblzma.so.5 327 of 347, libjnidispatch 144 of 161, xz 133 of 140.
 
+### Measured (what the corpus covers)
+
+- **The full sweep after the fixes below: 282 runs over 141 libraries, 154 obfuscated and structurally verified, 128 refused with a reason, 0 verification failures.** Exactly two runs changed from the previous sweep, and they are the two that fix repaired: `libopencv_java490.so` and `librealm-jni.so`, both x86-64 flattening, both FAIL to pass. Nothing else moved, so neither fix cost yield anywhere.
+
+- **69 of the 75 Android-ABI libraries are obfuscated by at least one engine, 33 by both.** The six that no engine takes are measured rather than argued in `docs/testing.md`: two are `libshadowhook_nothing.so`, whose `.text` is zero bytes and which has no function symbols at all; two are MIPS, an ABI the NDK dropped in r17; and two are libraries whose format describes almost nothing -- `libimagepipeline.so` has 18 index entries, `libsqlitejdbc.so` has 7 for a megabyte of code.
+
 ### Fixed (the flattening engine moved a call without re-encoding it)
 
 - **The preserved prologue was copied verbatim.** The flattening engine keeps the bytes up to the last CFI rule and reorders everything after, so that the rules keep meaning what they meant. It inserted those bytes unchanged, which is right only if none of them names an address -- and a direct call does. The whole function moves to an appended section, so a `call rel32` carried across points as far from its target as the function moved. In `librealm-jni` one prologue ends `call 0x8d7e30`; at its new address those same five bytes mean `call 0xce2550`, three megabytes past the end of the last `PT_LOAD`. The instruction-by-instruction repair the engine already applied to every other block, which fixes both a RIP-relative operand and a direct transfer, now covers the prologue as well. It changes no instruction's length, so the CFI offsets the prologue is preserved for are untouched.
