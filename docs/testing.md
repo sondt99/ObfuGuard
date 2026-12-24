@@ -168,7 +168,20 @@ python3 binary_test/run_gates.py build/ObfuGuard \
   --arm32-sysroot  .../arm-buildroot-linux-gnueabihf/sysroot
 ```
 
-Seventeen gates, about four and a half minutes, of which `sweep_elf.py` is four.
+`selftest_arm64_sdata8.py` needs an aarch64 sysroot and a clang, because it is testing what clang emits and gcc will not emit it. The same site serves the aarch64 toolchain, and clang need not be installed system-wide:
+
+```
+curl -LO https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--glibc--stable-2025.08-1.tar.xz
+tar -xf aarch64--glibc--stable-2025.08-1.tar.xz
+
+python3 binary_test/run_gates.py build/ObfuGuard \
+  --arm64-sysroot .../aarch64-buildroot-linux-gnu/sysroot \
+  --arm64-linker  .../bin/aarch64-buildroot-linux-gnu-g++
+```
+
+Twenty gates, about four and a half minutes, of which `sweep_elf.py` is four.
+
+A gate that cannot run says so and is counted apart, which is right on a machine missing a toolchain and wrong on CI, where the job installs everything the gate asks for first. So the workflow treats `skipped:` from those gates as a failure. That rule found its first dead gate immediately: `selftest_workflow_yaml.py` had been skipping locally for want of PyYAML, in runs that otherwise read as twenty passes.
 
 ## Scripts
 

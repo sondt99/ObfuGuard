@@ -333,6 +333,31 @@ The 40 refusals are not 40 separate problems, and they are no longer the problem
 
 `binary_test/verify_arm32.py` is the ARM32 counterpart of `verify_elf.py`, restated against the index this format actually has. It checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before, that every moved body has an entry at its new address, the rebuilt table is sorted, every prel31 resolves where it should, `PT_ARM_EXIDX` covers the table exactly, each vacated entry is `EXIDX_CANTUNWIND`, each trampoline decodes -- as a relative branch or as a load-and-add, whichever form the engine chose -- to the right destination with the right interworking bit, and no relocation points into a body that moved.
 
+## aarch64 (Android `arm64-v8a`): handler pointers eight bytes wide
+
+The aarch64 engine always took a body with a personality routine -- the two pointers that travel with it are re-encoded when the CIE is copied -- but only if the personality pointer was written `sdata4`. Measured over eight `arm64-v8a` libraries, that one condition refused **10,807 of 54,348 bodies**, more than every other reason on that machine put together.
+
+The cause is a difference between compilers, not a property of the code. A `zPLR` CIE's augmentation data begins with the encoding of its personality pointer, and the libraries in this corpus carry `0x9c`: `DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata8`. gcc writes `0x9b`, the same thing at four bytes. **clang writes eight, so every library the Android NDK built is the wide kind.** The LSDA pointer in the same CIE goes the same way: `0x1c` rather than `0x1b`.
+
+Nothing was wrong with the refusal while the code that rewrites those pointers wrote four bytes and only four. Both sites now write the width the encoding names, and both gates accept either.
+
+| | bodies moved | of what they describe | verifies |
+|---|---|---|---|
+| before | 33,429 | 61.5% | 8 of 8 |
+| after | 42,485 | **78.2%** | 8 of 8 |
+
+The same gate and the same rewriter serve the x86-64 junk engine, and it was widened with them.
+
+### Getting a test for it
+
+gcc does not emit `sdata8` on aarch64 at any optimisation level, under `-mcmodel=tiny`, as a shared library or statically linked -- all tried, all `0x9b`. So `binary_test/selftest_arm64_sdata8.py` compiles its object with clang and links it with the cross g++, and before using the program it reads the encoding back out of what it built: if that is not `sdata8` the gate skips rather than passing, because a test that quietly starts exercising the four-byte path still goes green, and that is worse than not having one.
+
+Mutation-tested both ways. Write four bytes where eight are needed and the program is a SIGSEGV; narrow the gate back to `sdata4` and it names the body it refused.
+
+### What this machine says about interior entry
+
+Worth recording beside the ARM32 figures, because the same scan behaves completely differently here: over those eight libraries, **two** bodies were refused for being entered below the top, against 258,207 on `armeabi-v7a`. Two reasons. There is one instruction set, so the branch scan does not have to merge a Thumb pass with an ARM pass and does not invent targets; and the FDE describing a vacated range was already left in place rather than replaced, which is the fix `armeabi-v7a` needed and now has.
+
 ## i386
 
 i386 needed no new engine. `.eh_frame` describes a function the same way at either width, the trampoline is the same five bytes of `jmp rel32`, and `.eh_frame_hdr` is built from four-byte entries on ELF32 and ELF64 alike. What it needed was for `ElfIndex` to read an ELF32 header, for `ElfWriter` to know that `R_386_RELATIVE` is 8 where `R_ARM_RELATIVE` is 23, and for one thing that does not exist on x86-64 at all.
