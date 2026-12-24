@@ -164,6 +164,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user
           python3 binary_test/selftest_elf_aarch64.py --tool ./build/ObfuGuard
+
+      - name: An aarch64 body whose handler pointers are eight bytes wide must still unwind
+        # A personality pointer and an LSDA pointer are written at whatever width the CIE's augmentation names. gcc writes sdata4 and clang writes sdata8, which means every library the Android NDK built is the second kind: over eight arm64-v8a libraries that one difference accounted for 10,807 refused bodies, more than every other reason on that machine.
+        #
+        # gcc cannot produce the shape at any optimisation level or code model, so clang compiles the object and the cross g++ links it. The script reads the encoding back out of what it built and skips rather than passing if it is not sdata8, because a test that quietly starts exercising the four-byte path still passes and that is worse than having none.
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y -qq g++-aarch64-linux-gnu qemu-user clang
+          python3 -m pip install --quiet capstone pyelftools
+          python3 binary_test/selftest_arm64_sdata8.py --tool ./build/ObfuGuard
+        shell: bash
         shell: bash
 
       - name: Many shapes of aarch64 program must survive both engines
@@ -222,6 +233,17 @@ jobs:
           sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
           python3 -m pip install --quiet capstone pyelftools
           python3 binary_test/sweep_arm32.py --tool ./build/ObfuGuard --count 40
+        shell: bash
+
+      - name: A 32-bit ARM range entered below its top must still unwind
+        # The one shape nothing else in the suite produces, and the junk engine's interior-entry gate exists for it. Not a function called in the middle -- entering past a prologue leaves the epilogue popping a frame nobody pushed, and no compiler emits that. A cold fragment is: a function split in two, the cold half with an .ARM.exidx entry of its own, reached by a branch carrying the frame the hot half established. So the branch is written in assembly, because nothing else puts a second described range inside one function's control flow.
+        #
+        # What it catches, measured: write EXIDX_CANTUNWIND over the range a moved body left -- which is what the rebuilt index used to do, on the grounds that a jump establishes no frame -- and this prints "terminate called after throwing an instance of 'int'" and aborts, while every structural check on the same image passes.
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
+          python3 -m pip install --quiet capstone pyelftools
+          python3 binary_test/selftest_arm32_cold_entry.py --tool ./build/ObfuGuard
         shell: bash
 
       - name: A MIPS image must go through the MIPS engine and still run
