@@ -13,6 +13,8 @@ namespace ObfuGuard {
 namespace {
 
 constexpr uint8_t DW_EH_PE_pcrel_sdata4 = 0x1B;
+// The low nibble of an encoding is its width. A personality pointer is written sdata4 by gcc and sdata8 by clang, and the CIE's bytes have to be rewritten at whichever width the one being copied used.
+constexpr uint8_t DW_EH_PE_sdata8_width = 0x0C;
 
 // pcrel | sdata8, which is what a 64-bit MIPS linker emits where x86-64 and aarch64 emit sdata4. The difference is only in these two fields; the CIE pointer, the LSDA pointer and the search table are four bytes whatever the machine.
 constexpr uint8_t DW_EH_PE_pcrel_sdata8 = 0x1C;
@@ -105,11 +107,15 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
         if (cie.size() != m.fde->cie_bytes) continue;
         const uint64_t off = eh.size();
         if (m.fde->cie_has_personality && m.fde->personality_at) {
-            // Same address, new bytes: the pointer is relative to where it sits, and it has just moved.
+            // Same address, new bytes: the pointer is relative to where it sits, and it has just moved. Its width is whatever the encoding said -- gcc writes sdata4 and clang writes sdata8, so an Android library built with the NDK is the second kind and most of this corpus is.
             const int64_t rel = static_cast<int64_t>(m.fde->personality_addr) -
                                 static_cast<int64_t>(eh_va + off + m.fde->personality_at);
-            if (!fits_i32(rel)) continue;
-            put32(cie, m.fde->personality_at, static_cast<int32_t>(rel));
+            if ((m.fde->personality_enc & 0x0F) == DW_EH_PE_sdata8_width) {
+                put64(cie, m.fde->personality_at, rel);
+            } else {
+                if (!fits_i32(rel)) continue;
+                put32(cie, m.fde->personality_at, static_cast<int32_t>(rel));
+            }
         }
         cie_at[m.fde->cie_vaddr] = off;
         eh.insert(eh.end(), cie.begin(), cie.end());
@@ -141,11 +147,15 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
             }
         }
         if (m.fde->lsda_at && m.fde->lsda_addr) {
-            // The LSDA stays where it is -- its call-site table is written in offsets from the function's start and does not care that the function moved -- but the pointer to it is pcrel and does.
+            // The LSDA stays where it is -- its call-site table is written in offsets from the function's start and does not care that the function moved -- but the pointer to it is pcrel and does. Four bytes or eight, whichever the encoding named.
             const int64_t lrel = static_cast<int64_t>(m.fde->lsda_addr) -
                                  static_cast<int64_t>(eh_va + off + m.fde->lsda_at);
-            if (!fits_i32(lrel)) continue;
-            put32(fde, m.fde->lsda_at, static_cast<int32_t>(lrel));
+            if ((m.fde->lsda_enc & 0x0F) == DW_EH_PE_sdata8_width) {
+                put64(fde, m.fde->lsda_at, lrel);
+            } else {
+                if (!fits_i32(lrel)) continue;
+                put32(fde, m.fde->lsda_at, static_cast<int32_t>(lrel));
+            }
         }
         eh.insert(eh.end(), fde.begin(), fde.end());
         table.push_back({static_cast<int64_t>(m.new_va), static_cast<int64_t>(eh_va + off)});

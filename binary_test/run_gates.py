@@ -26,6 +26,13 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
     cross: list[str] = []
     if args.arm32_compiler:
         cross = ["--compiler", args.arm32_compiler, "--sysroot", args.arm32_sysroot]
+    a64: list[str] = []
+    if args.arm64_sysroot:
+        a64 = ["--sysroot", args.arm64_sysroot]
+        if args.arm64_linker:
+            a64 += ["--linker", args.arm64_linker]
+        if args.arm64_cxx_include:
+            a64 += ["--cxx-include", args.arm64_cxx_include]
     return {
         # The tool as a positional argument.
         "selftest_arm32_run.py": [str(tool)],
@@ -38,6 +45,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         # The tool behind --tool.
         "selftest_arm32_cold_entry.py": ["--tool", str(tool),
                                          "--verifier-python", args.python] + cross,
+        "selftest_arm64_sdata8.py": ["--tool", str(tool),
+                                     "--verifier-python", args.python] + a64,
         "selftest_elf_aarch64.py": ["--tool", str(tool)],
         "selftest_elf_jumptable.py": ["--tool", str(tool)],
         "selftest_elf_shared.py": ["--tool", str(tool)],
@@ -65,6 +74,12 @@ def main() -> int:
                     help="arm-*-g++, if one is not on PATH under its usual name")
     ap.add_argument("--arm32-sysroot", default=os.environ.get("OBFUGUARD_ARM32_SYSROOT", ""),
                     help="the sysroot that goes with it, for qemu-arm")
+    ap.add_argument("--arm64-sysroot", default=os.environ.get("OBFUGUARD_ARM64_SYSROOT", ""),
+                    help="aarch64 sysroot, for the clang-built unwinding gate")
+    ap.add_argument("--arm64-linker", default=os.environ.get("OBFUGUARD_ARM64_LD", ""),
+                    help="the aarch64 g++ that links what clang compiles")
+    ap.add_argument("--arm64-cxx-include", default=os.environ.get("OBFUGUARD_ARM64_INC", ""),
+                    help="libstdc++ headers for that sysroot, if clang cannot find them")
     ap.add_argument("--elf-corpus", nargs="*", default=None,
                     help="ELF binaries for sweep_elf.py (default: a few from /usr/bin)")
     ap.add_argument("--seed-inputs", nargs="*", default=None,

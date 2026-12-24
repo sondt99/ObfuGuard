@@ -14,6 +14,18 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
   The origin is now the path relative to the corpus root, which is unique by construction and names the artifact the library came from -- something the old string never did.
 
+### Changed (handler pointers eight bytes wide, which is what the Android NDK writes)
+
+- **42,485 bodies across 8 arm64-v8a libraries where it moved 33,429**, 61.5 per cent of what they describe to 78.2, all 8 still passing `verify_elf.py`.
+
+- The pointer reaching a personality routine, and the one reaching an LSDA, are written at whatever width the CIE's augmentation names. The rewriter wrote four bytes and the gate in front of it refused anything else. gcc writes `sdata4`; **clang writes `sdata8`, so every library the NDK built is the second kind** -- 10,807 bodies refused for that and nothing else.
+
+- The same gate is in the x86-64 junk engine and is widened with it.
+
+- **`selftest_arm64_sdata8.py` is new.** gcc cannot produce the shape at any optimisation level or code model, all tried, so the program is compiled by clang and linked by the cross g++. It asserts the encoding before using the program: a test that quietly starts exercising `sdata4` because a compiler changed its mind still passes, and that is worse than no test.
+
+- Mutation-tested both ways: write four bytes where eight are needed and it is a SIGSEGV, narrow the gate back to `sdata4` and it reports the body it refused.
+
 ### Changed (a vacated range keeps the rules it always had, and interior entry stops mattering)
 
 - **36,072 bodies across 23 `armeabi-v7a` libraries where it moved 16,212**, all 22 obfuscatable ones still passing `verify_arm32.py`.

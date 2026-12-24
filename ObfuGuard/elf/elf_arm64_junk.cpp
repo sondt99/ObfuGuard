@@ -98,11 +98,14 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
     for (const FdeEntry& e : idx.entries()) {
         if (opts.max_functions && moves.size() >= opts.max_functions) break;
         if (e.cls == CfiClass::Malformed) { ++rep.rejected_handler; continue; }
+        // The pointer reaching the personality routine is rewritten when the CIE is copied, so its width has to be one the rewriter writes: sdata4, which gcc emits, or sdata8, which clang does and therefore so does every library the Android NDK built.
         if (e.cie_has_personality &&
-            (e.personality_at == 0 || (e.personality_enc & 0x0F) != 0x0B))
+            (e.personality_at == 0 ||
+             ((e.personality_enc & 0x0F) != 0x0B && (e.personality_enc & 0x0F) != 0x0C)))
             { ++rep.rejected_handler; continue; }
         if (e.cls == CfiClass::HasLsda &&
-            (e.lsda_at == 0 || (e.lsda_enc & 0x0F) != 0x0B))
+            (e.lsda_at == 0 ||
+             ((e.lsda_enc & 0x0F) != 0x0B && (e.lsda_enc & 0x0F) != 0x0C)))
             { ++rep.rejected_handler; continue; }
         if (e.fde_enc != DW_EH_PE_pcrel_sdata4) { ++rep.rejected_encoding; continue; }
         if (e.size < opts.min_size || e.size % 4) { ++rep.rejected_size; continue; }

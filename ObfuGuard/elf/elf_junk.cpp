@@ -328,10 +328,12 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
         if (e.cls == CfiClass::Malformed) { ++rep.rejected_handler; continue; }
         // A handler is no longer a refusal. What it costs is two more pcrel pointers to re-encode, and both are refused if they are not in the form this knows how to rewrite.
         if (e.cie_has_personality &&
-            (e.personality_at == 0 || (e.personality_enc & 0x0F) != 0x0B))
+            (e.personality_at == 0 ||
+             ((e.personality_enc & 0x0F) != 0x0B && (e.personality_enc & 0x0F) != 0x0C)))
             { ++rep.rejected_handler; continue; }
         if (e.cls == CfiClass::HasLsda &&
-            (e.lsda_at == 0 || (e.lsda_enc & 0x0F) != 0x0B))
+            (e.lsda_at == 0 ||
+             ((e.lsda_enc & 0x0F) != 0x0B && (e.lsda_enc & 0x0F) != 0x0C)))
             { ++rep.rejected_handler; continue; }
         if (e.fde_enc != DW_EH_PE_pcrel_sdata4) { ++rep.rejected_encoding; continue; }
         if (e.size < opts.min_size || e.size < 5) { ++rep.rejected_size; continue; }
