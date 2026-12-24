@@ -91,13 +91,15 @@ def main() -> int:
         for s in range(args.count):
             d = root / f"p{s:03d}"
             d.mkdir()
-            throws = (s % 2) == 1
-            (d / "a.cpp").write_text(program(s, throws))
-            # Thumb and ARM alternate, because which instruction set a body is in is not written anywhere the engine can read except the low bit of a symbol, and a sweep in one set only would never exercise the other.
-            opt = ["-O2", "-O1", "-Os", "-O3"][s % 4]
+            # Thumb and ARM alternate, because which instruction set a body is in is not written anywhere the engine can read except the low bit of a symbol, and a sweep in one set only would never exercise the other. Whether a program throws is on a different period from the instruction set and the optimisation level, so the three vary independently: they were all on s % 2 or s % 4 before, which made every throwing program -marm and every other one -mthumb, and left half the combinations unbuilt.
             iset = "-mthumb" if (s % 2) == 0 else "-marm"
+            throws = (s // 2) % 2 == 1
+            opt = ["-O2", "-O1", "-Os", "-O3"][(s // 4) % 4]
+            (d / "a.cpp").write_text(program(s, throws))
+            # A program that does not throw is built without exception support, and that is the only way the flattener sees anything here. g++ gives all but the simplest function an .ARM.extab entry naming a personality routine of the image's own, and beside that routine sits a scope table whose try and catch ranges are offsets from the start of the function. Moving a body whole keeps those offsets true, which is why the junk engine may take it; the flattener puts the blocks back in a different order, which does not.
+            flags = [opt, iset] + ([] if throws else ["-fno-exceptions"])
             prog = d / "a"
-            if subprocess.run([cc, opt, iset, "-o", str(prog), str(d / "a.cpp")],
+            if subprocess.run([cc, *flags, "-o", str(prog), str(d / "a.cpp")],
                               capture_output=True).returncode != 0:
                 skipped += 1
                 continue
