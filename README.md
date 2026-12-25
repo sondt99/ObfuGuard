@@ -194,7 +194,7 @@ Junk and trampoline: the entry keeps its address and holds a jump, and the body 
 
 ## Measured results
 
-The pinned mobile corpus is 21 artifacts, 141 libraries, 282 engine runs, from real Android and JNI packages.
+The pinned mobile corpus is 21 artifacts, 141 libraries, 282 engine runs, from real Android and JNI packages. The figures below were measured at `03621b2` and have not been remeasured since the ten fixes above landed, which change what each engine refuses: expect them to move.
 
 | | |
 |---|---|
