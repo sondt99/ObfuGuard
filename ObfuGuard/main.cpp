@@ -262,6 +262,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
           << r.rejected_inner_reference << " naming their own bytes, "
           << r.rejected_literal_pool << " holding data among the instructions, "
           << r.rejected_reach << " with a reference that could not reach, "
+          << r.rejected_emit << " that would not assemble as laid out, "
           << r.rejected_shape << " of a shape this does not emit.\n";
     };
     if (r.flattened == 0) {

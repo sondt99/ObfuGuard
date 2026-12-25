@@ -168,6 +168,29 @@ int bucket(int v) {
     return 12;
 }
 
+/* A tail call through a pointer the loader filled in, which gcc compiles to a br
+   whose address came from memory. Flattening shuffles the blocks, and that br is
+   the one indirect branch whose destination does not depend on where they ended
+   up, so the engine is entitled to it. Until it was fixed it admitted the body
+   and then dropped it at the last moment, booking the loss as a reference that
+   could not reach: over the mobile corpus, 827 bodies in 23 libraries.
+   The arms are static so the compiler has no reason to keep a call, and the
+   tests before the tail call are there to give the body blocks worth shuffling. */
+static long arm_add(long x) { return x + 17; }
+static long arm_mul(long x) { return x * 3 - 1; }
+static long arm_xor(long x) { return x ^ 0x5a5a; }
+static long arm_shr(long x) { return (x >> 2) + 9; }
+static long (*const kArms[4])(long) = { arm_add, arm_mul, arm_xor, arm_shr };
+
+long tailcall(long x, int which) {
+    if (which < 0) return -1;
+    if (x < -40) x = -x;
+    if (x & 1) x += 3; else x -= 5;
+    if (x > 1000) x %= 997;
+    if (which > 3) which &= 3;
+    return kArms[which](x);
+}
+
 int run(int seed, int rounds) {
     int acc = seed;
     for (int i = 0; i < rounds; ++i) acc = opcode(i % 10, acc, i + 1) & 0x7fffffff;
@@ -217,7 +240,8 @@ int main(int argc, char** argv) {
     int (*bucket)(int) = dlsym(h, "bucket");
     int (*run)(int, int) = dlsym(h, "run");
     int (*spread)(int) = dlsym(h, "spread");
-    if (!opcode || !nm || !crc || !bucket || !run || !spread) {
+    long (*tailcall)(long, int) = dlsym(h, "tailcall");
+    if (!opcode || !nm || !crc || !bucket || !run || !spread || !tailcall) {
         puts("dlsym failed");
         return 8;
     }
@@ -234,6 +258,8 @@ int main(int argc, char** argv) {
         for (int r = 0; r <= 40; ++r) printf("run %d %d = %d\n", s, r, run(s, r));
     for (int v = -150; v <= 150; v += 7) printf("bucket %d = %d\n", v, bucket(v));
     for (int v = -60; v <= 60; ++v) printf("spread %d = %d\n", v, spread(v));
+    for (int w = -1; w <= 5; ++w)
+        for (long x = -50; x <= 50; x += 3) printf("tail %ld %d = %ld\n", x, w, tailcall(x, w));
     puts("done");
     return 3;
 }
@@ -243,6 +269,97 @@ int main(int argc, char** argv) {
 # A switch whose table holds offsets from THE TABLE rather than from a byte inside the function. Moving the body leaves the table where it was while every case moves with the code, so the sum names the wrong instruction.
 #
 # Neither gcc nor clang emits this shape on aarch64 -- both pick a base inside the function, which is why moving their switches is safe and why this one has to be written by hand. Without it the engine could trust every indirect branch and no test here would notice: forging exactly that passes the whole suite, because an engine that leaves the original bytes in place makes even a stale table land on code that still works. What it does not leave behind is the FDE, so the landing site is no longer described to any unwinder. That is the damage, and refusing is what prevents it.
+# The indirect branch an engine may keep. Its address is read out of memory, so where the blocks end up changes nothing about where it goes -- unlike the one in DANGEROUS_ASM, whose address is an offset from a label inside the body.
+#
+# Written by hand because this toolchain will not produce it: gcc compiles an indirect tail call to "mov x16, x1; br x16", and x16 is the register the dispatcher needs, so every such body is refused for that instead. The Android NDK's clang emits the shape below, and over the mobile corpus it is 827 bodies in 23 libraries -- every one of which the engine admitted and then dropped at the last moment, because the code that writes a block out met the br and gave up.
+SAFE_INDIRECT_ASM = """
+    .arch armv8-a
+    .text
+    .globl  via_memory
+    .type   via_memory, %function
+via_memory:
+    .cfi_startproc
+    cmp     w0, #0
+    b.lt    .Lvneg
+    cmp     w0, #100
+    b.gt    .Lvbig
+    and     w1, w0, #3
+    tbz     w0, #2, .Lvskip
+    add     w0, w0, #7
+.Lvskip:
+    cmp     w0, #50
+    b.lo    .Lvsmall
+    sub     w0, w0, #11
+.Lvsmall:
+    adrp    x9, .Lvptrs
+    add     x9, x9, :lo12:.Lvptrs
+    ldr     x9, [x9, w1, uxtw #3]
+    br      x9
+.Lvneg:
+    mov     w0, #-1
+    ret
+.Lvbig:
+    mov     w0, #999
+    ret
+    .cfi_endproc
+    .size   via_memory, .-via_memory
+
+    .globl  vt0
+    .type   vt0, %function
+vt0:
+    .cfi_startproc
+    add     w0, w0, #1000
+    ret
+    .cfi_endproc
+    .size   vt0, .-vt0
+
+    .globl  vt1
+    .type   vt1, %function
+vt1:
+    .cfi_startproc
+    lsl     w0, w0, #1
+    ret
+    .cfi_endproc
+    .size   vt1, .-vt1
+
+    .globl  vt2
+    .type   vt2, %function
+vt2:
+    .cfi_startproc
+    eor     w0, w0, #0x3f
+    ret
+    .cfi_endproc
+    .size   vt2, .-vt2
+
+    .globl  vt3
+    .type   vt3, %function
+vt3:
+    .cfi_startproc
+    sub     w0, w0, #3
+    ret
+    .cfi_endproc
+    .size   vt3, .-vt3
+
+    .section .rodata
+    .align  3
+.Lvptrs:
+    .quad   vt0
+    .quad   vt1
+    .quad   vt2
+    .quad   vt3
+"""
+
+SAFE_INDIRECT_DRIVER = """
+#include <stdio.h>
+int via_memory(int);
+int main(void) {
+    long t = 0;
+    for (int i = -3; i <= 110; ++i) { int v = via_memory(i); printf("%d -> %d\\n", i, v); t += v; }
+    printf("t %ld\\n", t);
+    return (int)(t % 5);
+}
+"""
+
 DANGEROUS_ASM = """
     .arch armv8-a
     .text
@@ -562,6 +679,48 @@ def main() -> int:
                       f"and the rest still runs")
         else:
             print("  unsafe br  skip  this toolchain would not assemble it")
+
+        # The indirect branch the flattener is entitled to keep. Refusing it is not an answer here: the body has to be taken and the program has to still agree with itself.
+        (d / "safe.S").write_text(SAFE_INDIRECT_ASM)
+        (d / "safedrv.c").write_text(SAFE_INDIRECT_DRIVER)
+        safe = d / "safe"
+        if subprocess.run([cc, "-O2", "-o", str(safe), str(d / "safedrv.c"), str(d / "safe.S")],
+                          capture_output=True).returncode == 0:
+            before = run([qemu, "-L", args.sysroot, str(safe)])
+            if before is None:
+                print("  safe br    FAIL  the program does not finish before obfuscation")
+                failures += 1
+            else:
+                for menu, suffix, verb in ENGINES:
+                    name = f"safe br {suffix.lstrip('_')[0]}"
+                    out = safe.with_name(safe.name + suffix)
+                    if out.exists():
+                        out.unlink()
+                    proc = subprocess.run([str(args.tool)], input=f"{menu}\n{safe}\n",
+                                          capture_output=True, text=True, timeout=900,
+                                          cwd=str(args.tool.parent))
+                    log = proc.stdout + proc.stderr
+                    took = re.search(verb + r" (\d+)", log)
+                    if not took or int(took.group(1)) < 1 or not out.is_file():
+                        last = log.strip().splitlines()[-1][:120] if log.strip() else "no output"
+                        print(f"  {name:<10} FAIL  the only body here is one this engine "
+                              f"may keep, and it kept none: {last}")
+                        failures += 1
+                        continue
+                    out.chmod(0o755)
+                    after = run([qemu, "-L", args.sysroot, str(out)])
+                    if after is None or after.returncode != before.returncode or \
+                            after.stdout != before.stdout:
+                        print(f"  {name:<10} FAIL  took the body and the program "
+                              f"stopped agreeing with itself")
+                        failures += 1
+                        continue
+                    moved[suffix] += int(took.group(1))
+                    checked += 1
+                    print(f"  {name:<10} ok    took {took.group(1)}, and the program "
+                          f"still answers the same")
+        else:
+            print("  safe br    skip  this toolchain would not assemble it")
 
     if not checked:
         print("nothing could be built - the test did not run")

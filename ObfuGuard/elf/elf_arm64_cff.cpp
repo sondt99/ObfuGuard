@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <random>
 #include <set>
 
@@ -165,6 +166,8 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
 
         // The dispatcher borrows x16 and x17. A function that uses either of them itself cannot lend them, and there is nowhere else to put the state and the flags without moving SP.
         bool scratch = false, indirect = false, inner_ref = false, head_branch = false;
+        // The br instructions this body is allowed to keep. One names no address, so there is nothing in it to re-point, and the emitter has to be told that rather than meeting it and giving up. It used to give up, which made the admission below unreachable along with the End::Tail that goes with it and the sizing for both, and booked the loss as a reference that could not reach.
+        std::set<std::size_t> indirect_ok;
         for (std::size_t i = 0; i < n; ++i) {
             if (arm64::uses_scratch(cs, insn[i])) { scratch = true; break; }
             uint64_t t = 0;
@@ -178,6 +181,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
                     indirect = true;
                     break;
                 }
+                indirect_ok.insert(i);
                 continue;
             }
             // A call naming a byte inside this body, other than its first, would still name it after flattening -- and that byte is no longer the instruction it was. A call to the body's own start is fine: the trampoline is there and leads to the new copy.
@@ -326,7 +330,8 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
 
         std::vector<uint8_t> out;
         out.reserve(static_cast<std::size_t>(total));
-        auto fail = [&] { shape_ok = false; };
+        bool could_not_write = false;
+        auto fail = [&] { shape_ok = false; could_not_write = true; };
 
         // The prologue, verbatim but for the references that have moved.
         for (std::size_t i = 0; i < head; ++i) {
@@ -392,7 +397,8 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
                         fail();
                         break;
                     }
-                } else if (arm64::retarget(insn[i], pc, word) != arm64::FixResult::Ok) {
+                } else if (!indirect_ok.count(i) &&
+                           arm64::retarget(insn[i], pc, word) != arm64::FixResult::Ok) {
                     fail();
                     break;
                 }
@@ -418,7 +424,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
                 break;
             }
         }
-        if (!shape_ok) { give_up(rep.rejected_reach); continue; }
+        if (!shape_ok) { give_up(could_not_write ? rep.rejected_emit : rep.rejected_reach); continue; }
         if (out.size() != total) { give_up(rep.rejected_shape); continue; }
 
         region.insert(region.end(), out.begin(), out.end());

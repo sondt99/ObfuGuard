@@ -27,6 +27,7 @@ struct ElfArm64CffReport {
     std::size_t rejected_inner_reference = 0;  // an adr or adrp naming the body itself
     std::size_t rejected_literal_pool = 0;
     std::size_t rejected_reach = 0;
+    std::size_t rejected_emit = 0;         // admitted, and then could not be written out
     std::size_t rejected_shape = 0;
     std::string error;
     std::vector<std::pair<uint64_t, uint64_t>> moves;
