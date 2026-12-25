@@ -2,12 +2,9 @@
 
 ## What is ObfuGuard?
 
-**ObfuGuard** is a **post-compilation** binary obfuscation tool for **Windows PE** and **64-bit ELF** images. It rewrites machine code in a finished executable so static analysis and decompilation become harder, while the program’s external behavior should stay the same.
+**ObfuGuard** is a **post-compilation** binary obfuscation tool for **Windows PE** and **ELF** images. It rewrites machine code in a finished executable so static analysis and decompilation become harder, while the program’s external behavior should stay the same.
 
-It is **not** a source-level obfuscator. Inputs are:
-
-1. A compiled **`.exe`** (PE)  
-2. A matching **`.pdb`** (for function names, offsets, and sizes)
+It is **not** a source-level obfuscator. The input is a compiled binary: a PE executable, or an ELF executable or `.so`. A PE may come with its **`.pdb`**, which gives functions their real names; without one, bounds come from the exception directory.
 
 Typical use: research, malware analysis education, and legitimate software protection experiments.
 
@@ -26,7 +23,7 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 
 ### 1. Control Flow Flattening (CFF)
 
-- **64-bit only**: PE x86-64, ELF x86-64, ELF aarch64  
+- PE x86-64, ELF x86-64, ELF aarch64, and ELF 32-bit ARM  
 - Builds basic blocks, shuffles them, routes execution through a **dispatcher** driven by a state in `rax`/`eax`  
 - Preserves CPU flags around blocks with `pushfq` / `popfq` (full 64-bit RFLAGS)  
 - Relocates flattened code into a new section **`.0Cff`**  
@@ -35,8 +32,7 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 
 ### 2. Junk code injection (trampoline)
 
-- **64-bit only**: PE x86-64, ELF x86-64, ELF aarch64  
-
+- PE x86-64, and ELF on x86-64, i386, aarch64, 32-bit ARM and MIPS  
 - Moves function bodies into **new PE sections**  
 - At the original RVA: optional junk + **`jmp rel32`** to the new body  
 - Relocates relative `call`/`jmp` and RIP-relative operands  
@@ -57,7 +53,7 @@ PE path
   → output PE
 ```
 
-The two ELF engines have their own, and share none of the above — no PDB, no `pe64`, no `apply_safety_gates`:
+The seven ELF engines have their own, and share none of the above — no PDB, no `pe64`, no `apply_safety_gates`:
 
 ```
 ELF path
@@ -85,14 +81,13 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 
 ## Architecture support
 
-| Feature | PE32 (x86) | PE32+ (x86-64) | ELF64 x86-64 | ELF64 aarch64 | ELF32 |
-|---|---|---|---|---|---|
-| CFF | No | Yes | Yes | Yes | No, named and refused |
-| Junk + trampoline | No (blocked; needs PE32 discovery) | Yes | Yes | Yes | No, named and refused |
-| Shared libraries (`.so`) | — | — | Yes | Yes | No |
-| Statically linked | — | — | No: no `PT_GNU_EH_FRAME` | No: no `PT_GNU_EH_FRAME` | No |
-| Manual PE map (`pe64`) | No | Yes | — | — | — |
-| LIEF PE rewrite | No | Junk path | — | — | — |
+| Feature | PE32 (x86) | PE32+ (x86-64) | ELF x86-64 | ELF aarch64 | ELF 32-bit ARM | ELF i386 | ELF MIPS |
+|---|---|---|---|---|---|---|---|
+| CFF | No | Yes | Yes | Yes | Yes | No, named and refused | No, named and refused |
+| Junk + trampoline | No (blocked; needs PE32 discovery) | Yes | Yes | Yes | Yes | Yes | Yes |
+| Shared libraries (`.so`) | — | — | Yes | Yes | Yes | Yes | Yes |
+| Manual PE map (`pe64`) | No | Yes | — | — | — | — | — |
+| LIEF PE rewrite | No | Junk path | — | — | — | — | — |
 
 ## Dependencies
 

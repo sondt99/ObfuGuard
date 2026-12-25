@@ -6,6 +6,56 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Fixed (five engines stopped looking for branches at the first bytes that would not decode)
+
+- **The x86-64, i386, aarch64 and MIPS engines could produce a library that crashes.** A body is left alone when another function branches in below its top, and the list of branches came from one call that decodes until something will not. Hand-written assembly keeps its tables in `.text`, so the list ended at the first table: 2.3% of the way into `librealm-jni.so`, and between 42% and 77% in eleven more. In five x86-64 libraries built with OpenSSL or something like it, the junk engine took 65 bodies that are entered from outside, and **in 15 of them the branch lands inside the jump written over the top**.
+
+- **The same call needed 26 GB for an 80 MB library.** It keeps every instruction it decodes, at over a kilobyte each. The code is read one instruction at a time now: 26.0 GB became 0.5, 22.4 became 0.4, and every output that should not have changed is the same to the byte.
+
+- The cost is 954 of 1,229,368 bodies for the junk engine and 334 of 67,813 for the flattener. Most of them are in one library, aarch64 `libsqlcipher.so`, where the tables themselves read as branches. Nothing tells a table from code there, so those are left alone.
+
+- **`verify_elf.py` passed all fifteen.** It reads the branches of every original function now, and fails when one lands on bytes that were overwritten. `verify_mips.py` does the same.
+
+- **`mobile_corpus.py` gave mips64 libraries to the wrong verifier.** It sent only 32-bit MIPS to `verify_mips.py`, and `verify_elf.py` read the rest as x86, found nothing to check and passed them. The one mips64 library in the corpus had a function moved that a branch enters without setting `$t9`, which the jump left behind needs. The engine leaves it alone now, the library goes to the right verifier, and `verify_elf.py` refuses a machine it cannot read.
+
+- **`selftest_elf_scan.py` is new.** It runs a library of this shape through both engines on x86-64, checks the same shape on aarch64, and fails if an engine uses more than 300 MB on it. The build before this one answers with `SIGILL` and 1,226 MB.
+
+### Fixed (a jump over a two-byte function took the next one's first instruction with it)
+
+- **Both 32-bit ARM engines could produce a library that crashes.** One `.ARM.exidx` entry covers every neighbour whose unwinding is identical, so an empty function, `bx lr` in two bytes, and the function straight after it are one entry. A four-byte jump over the first overwrote the start of the second. Over 23 `armeabi-v7a` libraries the junk engine did this to **81 exported functions in 11 of them** and the flattener to 3 in one. Both now do it to none.
+
+- The gate looked for branches, and nothing in the image branches there: the caller is another library holding the symbol, a vtable slot, or an address the code computed. `arm32::head_is_shared` asks about all of them, for the jump the body will actually get, and both engines share it along with the branch scan each used to carry its own copy of.
+
+- **Every structural check passed on the broken output.** `verify_arm32.py` now reads the symbols inside each jump, and `verify_arm32_cff.py` accounts for every changed byte of `.text`.
+
+- **`selftest_arm32_neighbours.py` is new.** It calls everything in a library built of these shapes, before and after both engines, and holds them to what they must take as well as what they must refuse.
+
+### Fixed (a statically linked 32-bit ARM program was taken and could not throw afterwards)
+
+- Such a program has a `PT_ARM_EXIDX` and does not use it: its unwinder reads the table between two linker symbols, so the rebuilt one was read by nothing and the first exception ended in `std::terminate`. The README said statically linked images are refused, and on this machine they were not. Both engines refuse them by name now, static PIE included. No shared library is affected.
+
+### Changed (more 32-bit ARM functions, from refusals that protected nothing)
+
+- **62,899 bodies where the junk engine moved 42,054, and 1,005 across 18 libraries where the flattener took 404 across 12**, over the same 23 libraries, all verifying.
+
+- A pointer to a Thumb function has bit 0 set and read as a pointer one byte into it, which is how a label table is recognised, so every such function with its address in a table was refused.
+
+- The flattener refused a body for the alignment `nop` after it, and for a branch from outside into its middle, which still finds the old instructions where they always were.
+
+- **RELR and Android's packed relocations are read.** Neither was, so a label table described by one was invisible. `libtorrent4j` ships RELR for three ABIs.
+
+### Fixed (the corpus sweep called an output verified before verifying it)
+
+- `mobile_corpus.py` counted every output as "obfuscated and structurally verified" and printed the failures separately, further down. The last figures written here said 178 verified and 0 failures. **They were 175 and 3**: three flattened Linux builds of `libsqlitejdbc.so`, whose bodies `verify_arm32_cff.py` could not find because it read the index alone and those functions are named only by symbols. The verifier reads both now, all three pass, and the summary counts what verified and what failed on one line.
+
+- `verify_arm32_cff.py` decoded to the end of the section for every compare it read. On `libtorrent4j` that was over half an hour and is now eight seconds, with the same answers on the 28 outputs both versions were run on.
+
+- The commit that gave the flattener its instruction-set-aware scan (`728d13d`) said the eighth shape in `selftest_arm32_run.py` covered it. That shape ran the junk engine only. It runs both now.
+
+### Changed (a commit that touches only documents does not run CI)
+
+- No step reads a document, and a fifth of the last fifty runs were for commits that changed nothing else.
+
 ### Fixed (two libraries could share one row's name)
 
 - **A library is identified by its path in the corpus, not by its filename.** The sweep called each library `so.name.replace("__", "/")`, which reads back the path only because the extractor flattens an archive member's path into the name. Twenty-eight of the 141 files in the pinned corpus share a filename with another -- `libc++_shared.so` ships in three of the AARs, at four ABIs each -- so 141 libraries were reported as 125, and the verdict kept for each collapsed name was whichever row was written last.
@@ -16,11 +66,11 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 ### Measured (the whole corpus, on the engines as they now stand)
 
-- 282 runs over 141 libraries: **178 obfuscated and structurally verified, 104 refused with a reason, 0 verification failures.** The same corpus on the engines as they stood this morning: 170 and 112.
+- 282 runs over 141 libraries: **186 obfuscated and structurally verified, 96 refused with a reason, 0 verification failures.** The sweep before it: 175 verified, 3 that failed and 104 refused.
 
-- **79 libraries are built for an Android ABI. 77 are obfuscated by at least one engine and 46 by both.** The two that are not are the same file for two ABIs, `libshadowhook_nothing.so`, whose `.text` is zero bytes: every Android library in the corpus holding a single executable byte is obfuscated.
+- **79 libraries are built for an Android ABI. 77 are obfuscated by at least one engine and 52 by both.** The two that are not are the same file for two ABIs, `libshadowhook_nothing.so`, whose `.text` is zero bytes: every Android library in the corpus holding a single executable byte is obfuscated.
 
-- Both instruction-set-aware scans are in this run, which is what moved 43 libraries to 46 and 170 runs to 178.
+- The difference is all 32-bit ARM flattening, from the refusals taken out above.
 
 ### Changed (the flattener reads branches the same way, and takes three more libraries)
 

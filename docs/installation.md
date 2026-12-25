@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-ObfuGuard builds and runs on **Windows and Linux**, and targets two formats: a Windows PE32+ binary, or an ELF64 image that is x86-64 or aarch64. Neither target is tied to the host you build on — they are file formats.
+ObfuGuard builds and runs on **Windows and Linux**, and targets two formats: a Windows PE32+ binary, or an ELF image for x86-64, aarch64, 32-bit ARM, i386 or MIPS. Neither target is tied to the host you build on — they are file formats.
 
 | Requirement | Windows | Linux |
 |-------------|---------|-------|

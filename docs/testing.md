@@ -45,9 +45,11 @@ binary_test/
 ├── verify_elf.py               # structural verifier, ELF (x86-64, aarch64)
 ├── verify_arm32.py             # structural verifier, 32-bit ARM (.ARM.exidx)
 ├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
+├── selftest_arm32_neighbours.py # a second function beginning inside the jump over the first
 ├── selftest_build_parity.py    # CMake and the MSVC project must list the same sources
 ├── selftest_i386_pic.py        # an i386 program that computes its own address, run before and after
 ├── selftest_elf_jumptable.py   # a switch must still reach every one of its cases
+├── selftest_elf_scan.py        # branches past data in .text, and the memory finding them takes
 ├── selftest_elf_shared.py      # a .so must still dlopen and answer the same
 ├── selftest_elf_aarch64.py     # both engines on aarch64, and the refusals
 ├── survey_aarch64.py           # the engines' arithmetic, before any image is read
@@ -572,6 +574,8 @@ This is not wired into CI. It needs the network, and a job that fails when Maven
 
 ## A check with nothing to catch is not a check that passes
 
+`verify_elf.py` has a check named `check_entries_survive`, for a branch from one function into the first bytes of another. The engines are supposed to leave such a body alone, and for a long time they looked for the branches with one pass that ended at the first bytes in `.text` that would not decode. The check reads them another way, body by body from each described start, so it does not share that blind spot: on five libraries it found fifteen branches landing inside a jump, in outputs every other check had passed.
+
 `verify_elf.py` has a check named `check_functions_survive`, for a hazard that is real and invisible: a function with no FDE of its own, sitting inside another function's described range. In a static glibc binary `_dl_tlsdesc_undefweak` is at `0x463800` inside the FDE at `0x4637f9`; on aarch64 the FDE for `_start` covers `__wrap_main` the same way. Both are reached through a pointer, so neither is a branch target anything can follow, and an engine that fills a moved body's whole range erases them. `_dl_tlsdesc_undefweak` only runs for an undefined weak TLS symbol, so running the program proves nothing either.
 
 The check read eight bytes at every function symbol that was not itself an FDE start. On i386 that is too many: `__x86.get_pc_thunk.dx` is four bytes -- `mov (%esp),%edx; ret` -- and the next function begins immediately after it. `libwebp-imageio.so` for x86 failed on exactly that, with the thunk itself untouched and the four bytes past it holding a trampoline the next function was entitled to. A symbol is now compared over its own length, and never past the start of the next thing the image describes.
@@ -622,22 +626,22 @@ A size in the working range is also no guarantee on its own. Three of the non-Li
 
 ## What the corpus covers, and what it does not
 
-The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **178 obfuscated and structurally verified, 104 refused with a reason, 0 verification failures.**
+The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **186 obfuscated and structurally verified, 96 refused with a reason, 0 verification failures.** This line used to read 178, 104 and 0, and the 178 was wrong: the script counted every output as verified and printed the failures further down, and there were three. All three pass now, and the script counts the two apart.
 
-Of those 141 libraries, 79 are built for an Android ABI. **77 of the 79 are obfuscated by at least one engine; 46 by both.** The two that no engine takes hold no executable byte between them:
+Of those 141 libraries, 79 are built for an Android ABI. **77 of the 79 are obfuscated by at least one engine; 52 by both.** The two that no engine takes hold no executable byte between them:
 
 | Library | ABI | `.text` | Unwind entries | Sized `STT_FUNC` | Why |
 |---|---|---|---|---|---|
 | `libshadowhook_nothing.so` | arm64-v8a | **0 B** | 0 | 0 | no code at all; the whole file is 1,112 bytes |
 | `libshadowhook_nothing.so` | armeabi-v7a | **0 B** | 0 | 0 | no code at all; the whole file is 704 bytes |
 
-Neither is a limitation: a library whose `.text` is zero bytes has nothing to obfuscate, and the tool saying so is the correct answer. **Every Android native library in this corpus that contains a single executable byte is obfuscated by at least one engine, and 43 of 79 by both.**
+Neither is a limitation: a library whose `.text` is zero bytes has nothing to obfuscate, and the tool saying so is the correct answer. **Every Android native library in this corpus that contains a single executable byte is obfuscated by at least one engine, and 52 of 79 by both.**
 
 This table used to have five rows. The other three came out one at a time and what moved each is recorded below, because none of the reasons generalises.
 
-One correction belongs here rather than in a commit message, because it was written into this file and was wrong: the two MIPS `libjnidispatch.so` were described as a gap with no engine behind them. There has been a MIPS junk engine since `elf_mips_junk.cpp` was written, and the sweep takes both -- mips64 at 150,256 bytes of code and mips at 130,556, each obfuscated and each passing `verify_mips.py`. The row saying otherwise predated the engine and was carried forward without being checked against the sweep that was sitting next to it. Only the flattener refuses them, and it says why: it has no 32-bit engine on any machine, and on mips64 it found no eligible body.
+One correction belongs here rather than in a commit message, because it was written into this file and was wrong: the two MIPS `libjnidispatch.so` were described as a gap with no engine behind them. There has been a MIPS junk engine since `elf_mips_junk.cpp` was written, and the sweep takes both -- mips64 at 150,256 bytes of code and mips at 130,556, each obfuscated and each passing `verify_mips.py`. (Until the sweep was corrected, mips64 was in fact handed to `verify_elf.py`, which read it as x86 and passed it without checking anything.) The row saying otherwise predated the engine and was carried forward without being checked against the sweep that was sitting next to it. Only the flattener refuses them, because it has no MIPS engine at either width.
 
-`libimagepipeline.so` is obfuscated now and was not. It is 5,448 bytes of code in eighteen described bodies, and the thing that had refused four of them was the branch scan reading Thumb bytes as ARM: with each body read in its own instruction set, **not one of its eighteen is refused for being entered below the top**, and the junk engine moves one body of seven eligible. What stops the rest is unrelated and real -- 9 with an indirect branch or a label table, 4 whose instruction set cannot be established at all, 3 not four-byte aligned, 1 branching outside its own body.
+`libimagepipeline.so` is obfuscated now and was not. It is 5,448 bytes of code in eighteen described bodies, and the thing that had refused four of them was the branch scan reading Thumb bytes as ARM: with each body read in its own instruction set, **not one of its eighteen is refused for being entered below the top**, and the junk engine moves two. What stops the rest is unrelated and real -- 6 with an indirect branch or a label table, 6 whose instruction set cannot be established at all, 3 not four-byte aligned, 1 branching outside its own body.
 
 It had also been the one place the word-alignment filter had a real chance of mattering, 3 of 18 bodies being a sixth of the library. Lifting it was tried and all three moved straight to another refusal, two to a label table and one to sitting outside the program's own code section, so the filter stays.
 

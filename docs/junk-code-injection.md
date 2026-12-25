@@ -275,7 +275,7 @@ The flattener still refuses them, for the reason this one does not hold against:
 
 A moved body leaves its own instructions behind, all but the few bytes the jump occupies. The rebuilt index used to write `EXIDX_CANTUNWIND` over that range, on the grounds that what sits there now is a jump and a jump establishes no frame. Nothing can unwind out of a jump -- it calls nothing -- and writing that threw the rules away for every byte past it.
 
-The range now says what it said before. That makes a branch from outside into the middle of a vacated body work completely: the instructions are the ones that were always there, at the addresses they were always at, and they unwind by the rules they always had. The only branch that cannot work is one landing inside the jump, and that is all the gate refuses now. Measured over 23 `armeabi-v7a` libraries: **16,212 bodies to 36,072**, all 22 obfuscatable ones still verifying.
+The range now says what it said before. That makes a branch from outside into the middle of a vacated body work completely: the instructions are the ones that were always there, at the addresses they were always at, and they unwind by the rules they always had. The only branch that cannot work is one landing inside the jump, and that is the only branch the gate refuses now. (A branch is not the only way in; see [Another function inside the jump](#another-function-inside-the-jump).) Measured over 23 `armeabi-v7a` libraries: **16,212 bodies to 36,072**, all 22 obfuscatable ones still verifying.
 
 `selftest_arm32_cold_entry.py` is what justified it, and it is the only thing in the suite that produces the shape. Entering a function past its prologue is not the shape -- the epilogue would pop a frame nobody pushed, and no compiler emits that. A cold fragment is: a function is split, the cold half gets an index entry of its own, and control reaches it by a branch carrying the frame the hot half established. The branch has to be written in assembly, because that is the only way to put a second described range inside one function's control flow.
 
@@ -312,6 +312,29 @@ They are still read both ways, because a PLT stub or any hand-written code the i
 Finding a shape for it took knowing why there was none. An entry's extent runs to the next entry's start and the last runs to the end of the code, so **the only true gap in an image is before the first entry** -- the synthetic's `_start` sits after every described body and is therefore inside the last one, and its branches are found either way. The eighth shape in `selftest_arm32_run.py` puts four bytes in front of the first entry that branch two bytes into the first body. They are never executed: `_start` calls every speaker at its first instruction, so the program prints the same thing whatever the engine decides, and the only thing at stake is whether the engine reads them.
 
 Mutation-tested: skip the bytes between entries and it says `6 of 6 bodies moved, where 5 should be: the one branched into from before the first index entry has to be refused, and it is only seen if bytes no entry covers are read at all`.
+
+## Another function inside the jump
+
+One `.ARM.exidx` entry is not one function. The linker folds neighbours whose unwinding is identical, and the shape that matters is an empty function, `bx lr` in two bytes, with another straight after it. libc++ is full of it, because a destructor that does nothing sits beside the deleting destructor that does. A four-byte jump over the first takes the opening instruction of the second, and the gate above did not notice, because it looked for branches and there is none: the caller is another library holding the symbol, or a vtable slot, or an address the code computed.
+
+**The junk engine cut 81 exported functions this way across 11 of 23 `armeabi-v7a` libraries, and the flattener 3 in one.** A library built to hold the shape died with `SIGSEGV` after either engine. Every structural check passed on the 23 real ones, `verify_arm32.py` included: the entry had one trampoline, one new body and one description, all correct.
+
+`arm32::head_is_shared` now asks everything that can arrive inside the bytes a jump will occupy: a branch from another function, a function symbol, and a neighbour whose symbol was stripped, which gives itself away because the first function has already left before the jump ends and what follows is neither padding nor somewhere it branches itself. It is asked about the jump that body will actually get, four bytes nearly always, rather than the twelve of the worst case, and both ARM32 engines ask it: the scan each used to carry a copy of is one piece of code now. `verify_arm32.py` and `verify_arm32_cff.py` both check for it independently.
+
+### What was being refused for no reason
+
+Two more things turned up while that was being written, and they go the other way.
+
+- **The Thumb bit made a pointer to a function look like a pointer into it.** A pointer to Thumb code has bit 0 set, so the address of a function reads as one byte past its start, and "a pointer strictly inside the body" is how a label table is recognised. Every Thumb function with its address in a pointer table was refused as holding one.
+- **RELR was not read, and neither was Android's packed stream.** A relocation in either was invisible, so a real label table described that way would have been missed. `libtorrent4j` ships RELR for three ABIs. All four encodings are read now, once per image rather than once per body asked about.
+
+Together, over the same 23 libraries: **62,899 bodies where the engine moved 42,054**, with no function cut.
+
+`selftest_arm32_neighbours.py` is the gate. It builds a library holding each of these shapes, calls everything in it before and after both engines, holds the engines to what they must take as well as what they must refuse, and re-encodes the same image's relocations as RELR and as APS2 to check that the decisions do not change. Thirteen separate breakages of the engine were tried against it and `selftest_arm32_run.py`, and all thirteen are caught.
+
+### Statically linked programs
+
+Refused by name on this machine as on the others, and for the same reason by a different route. A static program for x86-64 has no `PT_GNU_EH_FRAME`, so there is nothing to ask. A static ARM program does have a `PT_ARM_EXIDX` and ignores it: libgcc's unwinder, with no loader to ask, reads the table between `__exidx_start` and `__exidx_end`, which the linker wrote into the code. With bodies moved such a program ran correctly until it threw, and then ended in `std::terminate`. `selftest_arm32_cold_entry.py` holds both engines to refusing it.
 
 ## Two refusals that were measured and kept
 
@@ -371,6 +394,8 @@ Mutation-tested both ways. Write four bytes where eight are needed and the progr
 ### What this machine says about interior entry
 
 Worth recording beside the ARM32 figures, because the same scan behaves completely differently here: over those eight libraries, **two** bodies were refused for being entered below the top, against 258,207 on `armeabi-v7a`. Two reasons. There is one instruction set, so the branch scan does not have to merge a Thumb pass with an ARM pass and does not invent targets; and the FDE describing a vacated range was already left in place rather than replaced, which is the fix `armeabi-v7a` needed and now has.
+
+That scan also ended at the first word that would not decode, so it had not read all of a library with tables in its code. It reads to the end now. Over the 32 aarch64 libraries of the corpus that takes the refusals from 110 to 653, and 525 of them are in one library, `libsqlcipher.so`, where OpenSSL's tables decode as branches. No described function in that library really enters another below its top; the bodies are left alone because the scan cannot tell a table from code.
 
 ## i386
 

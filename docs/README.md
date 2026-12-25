@@ -29,7 +29,7 @@ vcpkg install "capstone[core,x86,arm,arm64]:x64-windows" keystone:x64-windows li
 .\x64\Release\ObfuGuard.exe
 ```
 
-You need a **64-bit PE** or a **64-bit ELF**. A PDB is optional: without one, PE function bounds come from the exception directory and names are synthetic. 32-bit input — PE32 or ELF32 — is named and rejected.
+You need a **64-bit PE**, or an **ELF** for x86-64, aarch64, 32-bit ARM, i386 or MIPS; the last two have junk injection only. A PDB is optional: without one, PE function bounds come from the exception directory and names are synthetic. A PE32 is named and rejected.
 
 ## Related repo files
 

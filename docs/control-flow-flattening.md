@@ -139,7 +139,20 @@ Calling nothing frees `r12` from the ABI, not from the function. A leaf may use 
 
 A literal the body reads from inside itself travels with it: the word is copied into a pool past the last block, and the load is re-encoded in the wide form to reach the copy. Always the wide form, because a narrow Thumb literal load is two bytes and reaches 1020 bytes forward only, and letting keystone choose would decide how long a block is after the block had been placed.
 
-Over 23 `armeabi-v7a` libraries the engine flattens 93 bodies across 9 of them, and all 93 pass `verify_arm32_cff.py`. What still refuses most bodies, in order of how much: a body smaller than 48 bytes or not word-aligned, a body something branches into below its first instruction, a personality routine, and an `adr` or an `add rX, pc` -- the second half of a pc-relative pair, which needs the constant adjusted by the distance that particular block moved.
+Over 23 `armeabi-v7a` libraries the engine flattens **1,005 bodies across 18 of them**, and every one passes `verify_arm32_cff.py`. What still refuses most bodies, in order of how much:
+
+| Refused for | Bodies |
+|---|---:|
+| smaller than 48 bytes, or not word-aligned | 131,454 |
+| a personality routine | 117,868 |
+| an `adr`, or an `add rX, pc` completing an address, which needs the constant adjusted by the distance that particular block moved | 63,157 |
+| an instruction set that could not be established | 31,257 |
+| an `it` block | 19,245 |
+| nowhere to keep the state | 14,246 |
+| an indirect branch | 11,443 |
+| something else beginning inside the jump | 2,882 |
+
+It was 404 bodies across 12 libraries before three refusals that protected nothing were taken out. A branch from outside into the middle of a body used to refuse it, on the grounds that flattening rewrites the interior; it writes a new body elsewhere and leaves the old one where it was, all but the jump, so that branch still runs what it always ran. A Thumb function of an odd number of halfwords is followed by a `nop`, inside the extent its index entry gives it, and that `nop` read as a block that goes nowhere. And a pointer to a Thumb function was taken for a pointer into its middle; [junk-code-injection.md](junk-code-injection.md#another-function-inside-the-jump) has that one, with the check on neighbours that both engines share.
 
 ### What the emitter learned the hard way
 

@@ -24,7 +24,7 @@ Paths may be entered with surrounding quotes (Windows drag-and-drop).
 
 ## Prerequisites for every run
 
-1. **Input binary** — a 64-bit PE, or a 64-bit ELF (x86-64 or aarch64, executable or `.so`), that you are allowed to modify  
+1. **Input binary** — a 64-bit PE, or an ELF executable or `.so` for one of the machines below, that you are allowed to modify  
 2. **PDB** — *optional, and only on the PE path.* With one, functions keep their real names and the name blacklist works. Without one, bounds come from the exception directory and names are synthetic `sub_<rva>`, so the blacklist matches nothing; every structural gate still applies, because none of them look at names  
 3. **Architecture**  
    - PE: **x86-64 only**, both modes — a PE32 is rejected early  

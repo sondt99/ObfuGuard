@@ -53,11 +53,11 @@ A 32-bit **PE** is still refused. Function discovery and `pe64` require PE32+. T
 
 A 32-bit **ARM ELF** -- an Android `armeabi-v7a` library -- is not refused any more. Junk injection reads it, through `.ARM.exidx` rather than `.eh_frame`, because a shipping 32-bit ARM library does not have an `.eh_frame` worth reading: across 39 of them pulled from Maven Central, only two had a `PT_GNU_EH_FRAME` segment at all. See [junk-code-injection.md](junk-code-injection.md) for what the engine does and what it refuses.
 
-A 32-bit **x86 ELF** is still refused by name. Nothing here reads it.
+A 32-bit **x86 ELF** goes through the junk engine that reads x86-64, because `.eh_frame` says the same things on both.
 
-### Why can't armeabi-v7a be flattened?
+### Which 32-bit machines can be flattened?
 
-Flattening reads 32-bit ARM now and no other 32-bit machine, so `armeabi-v7a` has both transforms and `x86` has junk injection only. Flattening emits new instructions rather than moving existing ones, and on a machine whose constants live in literal pools inside the functions being rewritten, that is a larger problem than relocating a body intact.
+ARM and no other: `armeabi-v7a` has both transforms, `x86` and MIPS have junk injection only. Flattening emits new instructions rather than moving existing ones, and on a machine whose constants live in literal pools inside the functions being rewritten, that is a larger problem than relocating a body intact. It takes far fewer functions than junk injection does; [control-flow-flattening.md](control-flow-flattening.md) has the counts and the reasons.
 
 ### Why does the tool leave so many armeabi-v7a functions alone?
 
@@ -133,7 +133,7 @@ Copy Capstone, Keystone, LIEF, AsmJit, Zydis (and fmt/spdlog if needed) next to 
 
 ### “Control Flow Flattening only supports 64-bit”
 
-You passed a 32-bit PE. Rebuild the target as x64. Both modes need a 64-bit input: PE32+, or a 64-bit ELF on x86-64 or aarch64. A 32-bit ELF is refused earlier still, by its own check, so an Android `armeabi-v7a` library is told it is 32-bit rather than told it is not a PE.
+You passed a 32-bit PE. Rebuild the target as x64. On the PE side both modes need PE32+. ELF is not held to that: an Android `armeabi-v7a` library goes through both, and `x86` and MIPS through junk injection.
 
 ### “No eligible functions”
 
