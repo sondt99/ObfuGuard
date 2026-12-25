@@ -421,7 +421,8 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     const std::size_t refused = r.rejected_handler + r.rejected_encoding +
                                 r.rejected_short_branch + r.rejected_displacement +
                                 r.rejected_size + r.rejected_not_code +
-                                r.rejected_indirect + r.rejected_interior_entry;
+                                r.rejected_indirect + r.rejected_interior_entry +
+                                r.rejected_unreachable;
     // Before the error, for the same reason the ARM32 path does it: the run that most needs the breakdown is the one that produced nothing.
     if (refused) {
         std::cout << "Left alone (" << refused << "): "
@@ -431,6 +432,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
                   << r.rejected_encoding << " whose decode or encoding was not understood, "
                   << r.rejected_short_branch << " with a branch that no longer reaches, "
                   << r.rejected_displacement << " that would cross a 256 MB region, "
+                  << r.rejected_unreachable << " at an address the jump left behind cannot carry, "
                   << r.rejected_interior_entry << " entered below the first byte, "
                   << r.rejected_size << " too small or overlapping.\n";
     }

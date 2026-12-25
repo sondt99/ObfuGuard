@@ -22,13 +22,11 @@ constexpr uint8_t DW_EH_PE_pcrel_sdata8 = 0x1C;
 constexpr std::size_t kInsn = 4;              // every MIPS instruction is a word
 // Two trampolines, because there are two right answers and which one applies is a property of the image.
 //
-// In an ET_EXEC the addresses in the file are the addresses at run time, so the jump can name its destination outright: lui, ori, jr, delay slot.
+// In an ET_EXEC the addresses in the file are the addresses at run time, so the jump can name its destination outright: build it in $at, jr, delay slot. How many instructions that takes depends on the address. Two carry 32 bits, and on a 64-bit processor the result is sign-extended, so two are right only below 0x80000000; the GNU linker puts an n64 program at 0x120000000 unless it is told otherwise. load_at below picks the shortest form that is right.
 //
-// In an ET_DYN -- every shared library, which is what this engine is for -- the loader adds a bias to everything, and a jump naming a link-time address lands in whatever happens to be mapped there. It has to compute the destination instead, and the one thing it can compute from is $t9: position-independent MIPS requires the caller to put the callee's address there, which after the move is still the original address, so the new body is exactly a fixed distance away. lui, ori, addu $at $t9, jr, delay slot.
+// In an ET_DYN -- every shared library, which is what this engine is for -- the loader adds a bias to everything, and a jump naming a link-time address lands in whatever happens to be mapped there. It has to compute the destination instead, and the one thing it can compute from is $t9: position-independent MIPS requires the caller to put the callee's address there, which after the move is still the original address, so adding the distance to it gives the right answer wherever the library was loaded.
 //
 // $t9 itself is left alone by both, because the body's first three instructions build $gp out of it.
-constexpr std::size_t kTrampolineFixed = 16;
-constexpr std::size_t kTrampolineRelocatable = 20;
 
 [[nodiscard]] uint32_t rd32le(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
@@ -123,33 +121,36 @@ enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged 
     return out;
 }
 
-// lui $at, hi; ori $at, $at, lo; jr $at; nop. $at is the assembler's scratch and is dead at a function entry; $t9 is deliberately untouched, because the body about to run builds $gp out of it.
-[[nodiscard]] std::vector<uint8_t> trampoline(uint64_t from, uint64_t to, bool relocatable,
-                                             bool wide) {
+// The instructions that leave `value` in $at, or nothing when no form here can. $at is the assembler's scratch and is dead at a function entry.
+//
+// lui sign-extends what it loads and ori does not. A value that is its own low half sign-extended takes the two of them. Any other starts sixteen bits higher and is shifted up, so that the bits lui fills in are the ones above bit 47, which are the same for every address a MIPS64 program can be given.
+[[nodiscard]] std::vector<uint32_t> load_at(uint64_t value, bool wide) {
     constexpr uint32_t kAt = 1;
-    constexpr uint32_t kT9 = 25;
-    // In the relocatable form this is a distance, taken modulo 2^32 so a body placed below the original still comes out right: ori zero-extends and addu wraps, so the two together add the distance whatever its sign.
-    const uint32_t value = relocatable
-                               ? static_cast<uint32_t>((to - from) & 0xFFFFFFFFu)
-                               : static_cast<uint32_t>(to & 0xFFFFFFFFu);
-    const uint32_t hi = (value >> 16) & 0xFFFF;
-    const uint32_t lo = value & 0xFFFF;
-    std::vector<uint8_t> t(relocatable ? kTrampolineRelocatable : kTrampolineFixed, 0);
-    std::size_t at = 0;
-    wr32le(t.data() + at, (0x0Fu << 26) | (0u << 21) | (kAt << 16) | hi);       // lui   $at, hi
-    at += 4;
-    wr32le(t.data() + at, (0x0Du << 26) | (kAt << 21) | (kAt << 16) | lo);      // ori   $at, $at, lo
-    at += 4;
-    if (relocatable) {
-        // addu, or daddu where the registers are 64 bits wide. lui sign-extends and ori sets the low half, so the pair builds a correctly sign-extended 64-bit distance and the add needs no further care about which way the body moved.
-        const uint32_t add_funct = wide ? 0x2Du : 0x21u;
-        wr32le(t.data() + at, (kAt << 21) | (kT9 << 16) | (kAt << 11) | add_funct);
-        at += 4;
-    }
-    wr32le(t.data() + at, (kAt << 21) | 0x08u);                                 // jr    $at
-    at += 4;
-    wr32le(t.data() + at, 0u);                                                  // nop
-    return t;
+    const auto piece = [value](unsigned shift) { return static_cast<uint32_t>((value >> shift) & 0xFFFF); };
+    const auto lui = [&](unsigned shift) { return (0x0Fu << 26) | (kAt << 16) | piece(shift); };
+    const auto ori = [&](unsigned shift) { return (0x0Du << 26) | (kAt << 21) | (kAt << 16) | piece(shift); };
+    const uint32_t shift_up = (kAt << 16) | (kAt << 11) | (16u << 6) | 0x38u;     // dsll $at, $at, 16
+
+    const int64_t number = static_cast<int64_t>(value);
+    if (!wide || (number >= INT32_MIN && number <= INT32_MAX)) return {lui(16), ori(0)};
+    if (number >= -(int64_t{1} << 47) && number < (int64_t{1} << 47)) return {lui(32), ori(16), shift_up, ori(0)};
+    return {};
+}
+
+// The jump left where a body was, or nothing when the destination is out of its reach.
+[[nodiscard]] std::vector<uint8_t> trampoline(uint64_t from, uint64_t to, bool relocatable, bool wide) {
+    constexpr uint32_t kAt = 1, kT9 = 25;
+    // In the relocatable form this is a distance, taken modulo the width of a register so a body placed below the original still comes out right.
+    std::vector<uint32_t> code = load_at(relocatable ? to - from : to, wide);
+    if (code.empty()) return {};
+    // addu, or daddu where the registers are 64 bits wide: addu would add the low 32 bits and sign-extend the result, which is the right answer only while every address fits in 32 bits and silently the wrong one when it does not.
+    if (relocatable) code.push_back((kAt << 21) | (kT9 << 16) | (kAt << 11) | (wide ? 0x2Du : 0x21u));
+    code.push_back((kAt << 21) | 0x08u);                                          // jr   $at
+    code.push_back(0u);                                                           // nop
+
+    std::vector<uint8_t> bytes(code.size() * kInsn);
+    for (std::size_t i = 0; i < code.size(); ++i) wr32le(bytes.data() + i * kInsn, code[i]);
+    return bytes;
 }
 
 } // namespace
@@ -190,10 +191,6 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
         return rep;
     }
     cs_option(cs, CS_OPT_DETAIL, CS_OPT_ON);
-
-    const std::size_t tramp_size = w.relocatable() ? kTrampolineRelocatable : kTrampolineFixed;
-    // n64 adds the load bias to a 64-bit register, so the trampoline's add has to be the doubleword form: addu would add the low 32 bits and sign-extend the result, which is the right answer only while every address fits in 32 bits and silently the wrong one when it does not.
-    const bool wide_add = wide;
 
     // Every direct branch target in the primary code section, so a body something enters below its first byte can be left alone. Same reasoning as the other engines: a trampoline at the top is reached only by what targets the top.
     std::vector<std::pair<uint64_t, uint64_t>> targets;
@@ -243,7 +240,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
         return false;
     };
 
-    struct Move { const FdeEntry* fde; uint64_t new_va = 0; };
+    struct Move { const FdeEntry* fde; uint64_t new_va = 0; std::vector<uint8_t> jump; };
     std::vector<Move> moves;
     std::vector<uint8_t> region;
 
@@ -262,7 +259,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
             ++rep.rejected_encoding;
             continue;
         }
-        if (e.size < opts.min_size || e.size < tramp_size) { ++rep.rejected_size; continue; }
+        if (e.size < opts.min_size) { ++rep.rejected_size; continue; }
         if (e.start % kInsn || e.size % kInsn) { ++rep.rejected_encoding; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_size; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_not_code; continue; }
@@ -276,11 +273,14 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
             ++rep.rejected_indirect;
             continue;
         }
+        const uint64_t new_va = code_va + region.size();
+        std::vector<uint8_t> jump = trampoline(e.start, new_va, w.relocatable(), wide);
+        if (jump.empty()) { ++rep.rejected_unreachable; continue; }
+        if (e.size < jump.size()) { ++rep.rejected_size; continue; }
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_size; continue; }
         ++rep.eligible;
 
-        const uint64_t new_va = code_va + region.size();
         switch (fix_body(cs, body, e.start, new_va)) {
         case FixResult::Ok: break;
         case FixResult::Undecodable:    ++rep.rejected_encoding; continue;
@@ -291,7 +291,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
 
         region.insert(region.end(), body.begin(), body.end());
         region.resize((region.size() + 15) & ~std::size_t{15}, 0x00);
-        moves.push_back({&e, new_va});
+        moves.push_back({&e, new_va, std::move(jump)});
     }
     cs_close(&cs);
 
@@ -311,9 +311,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
 
     // Only now the trampolines, so a failure above leaves the image whole. Exactly as many bytes as the jump needs and no more: an FDE's range is not a promise that it holds exactly one function, and filling the rest would erase code nothing here can see.
     for (const Move& m : moves) {
-        if (m.fde->size < tramp_size) continue;
-        if (w.patch(m.fde->start,
-                    trampoline(m.fde->start, m.new_va, w.relocatable(), wide_add))) {
+        if (w.patch(m.fde->start, m.jump)) {
             ++rep.moved;
             rep.moves.emplace_back(m.fde->start, m.new_va);
         }
