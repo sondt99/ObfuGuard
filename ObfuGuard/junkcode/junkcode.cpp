@@ -6,14 +6,9 @@
 #include "../common/byte_access.h"
 
 #include <iostream>
-#include <fstream>
 #include <vector>
 #include <string>
-#include <iomanip>
-#include <memory>
 #include <algorithm>
-#include <sstream>
-#include <set>
 #include <filesystem>
 #include <system_error>
 
@@ -102,16 +97,6 @@ void TrampolineInjector::compute_section_sizes(size_t content_size, uint32_t& ou
     out_virtual = static_cast<uint32_t>(virt);
 }
 
-// Print byte array for debugging
-void TrampolineInjector::print_bytes(const std::string& prefix, const std::vector<uint8_t>& bytes) {
-    std::cout << prefix;
-    std::cout << std::hex << std::setfill('0');
-    for (uint8_t byte : bytes) {
-        std::cout << std::setw(2) << static_cast<int>(byte) << " ";
-    }
-    std::cout << std::dec << std::endl;
-}
-
 // Load PE file
 bool TrampolineInjector::load_pe(const std::string& pe_path) {
     binary_ptr = LIEF::PE::Parser::parse(pe_path);
@@ -160,30 +145,37 @@ bool TrampolineInjector::check_section_limit_before_injection(uint32_t planned_i
     std::cout << "Junk Code Injection with Trampoline Mode" << std::endl;
 
     if (planned_injections > max_injectable) {
-        // std::cout << "  Status: EXCEEDS LIMIT - Will auto-limit to " << max_injectable << " functions" << std::endl;
         return false;
     }
     else {
-        // std::cout << "  Status: WITHIN LIMIT - Safe to proceed" << std::endl;
         return true;
     }
 }
 
-// Get original function code and relocate to new position. When known_function_size > 0 (from PDB), copy the full span instead of stopping at the first RET.
+// Get original function code and relocate to new position. function_size is the whole span discovery reported, from the PDB or the exception directory. There is no scan for a RET to fall back on: the first one is not the end of a body with an early return, and a body cut short there runs into whatever follows the copy.
 bool TrampolineInjector::get_and_relocate_original_function_code(
     uint64_t original_func_va,
     uint64_t new_func_base_va,
     std::vector<uint8_t>& relocated_code_buffer,
-    size_t& determined_original_function_size,
-    size_t known_function_size)
+    size_t function_size)
 {
     relocated_code_buffer.clear();
-    determined_original_function_size = 0;
+
+    if (function_size == 0) {
+        std::cerr << "Error: no size is known for the function at VA 0x" << std::hex << original_func_va << std::dec
+            << "; refusing to guess where its body ends." << std::endl;
+        return false;
+    }
+    if (function_size > ObfuGuard::MAX_FUNC_SCAN_SIZE) {
+        std::cerr << "Error: Function size " << function_size
+            << " exceeds MAX_FUNC_SCAN_SIZE (" << ObfuGuard::MAX_FUNC_SCAN_SIZE
+            << "); refusing partial inject." << std::endl;
+        return false;
+    }
 
     const LIEF::PE::Section* original_section = nullptr;
 
     // Check if the VA address is valid
-    /*std::cout << "Info: Searching for section containing VA 0x" << std::hex << original_func_va << std::dec << std::endl;*/
     for (const LIEF::PE::Section& sec : binary_ptr->sections()) {
         uint64_t sec_va_start = image_base + sec.virtual_address();
         uint64_t sec_va_end = sec_va_start + sec.virtual_size();
@@ -198,7 +190,6 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
         std::cerr << "Error: Could not find section containing original function VA: 0x" << std::hex << original_func_va << std::endl;
         return false;
     }
-    /*std::cout << "Found section '" << original_section->name() << "' for VA 0x" << std::hex << original_func_va << std::dec << std::endl;*/
 
     uint64_t section_base_va = image_base + original_section->virtual_address(); // Calculate starting VA address of section
     uint64_t offset_in_section = original_func_va - section_base_va; // Calculate function offset within section
@@ -235,30 +226,17 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
     cs_insn* insn;
     size_t count = 0;
     size_t current_copied_offset = 0;
-    bool ret_found = false;
-    const bool use_pdb_size = known_function_size > 0;
     const uint8_t* code_ptr = function_raw_bytes_span.data();
     size_t code_available_size = function_raw_bytes_span.size();
 
-    // Prefer PDB size when available; always cap with MAX_FUNC_SCAN_SIZE for safety
-    size_t scan_limit = code_available_size;
-    if (use_pdb_size) {
-        scan_limit = (std::min)(scan_limit, known_function_size);
-    }
-    scan_limit = (std::min)(scan_limit, static_cast<size_t>(ObfuGuard::MAX_FUNC_SCAN_SIZE));
+    const size_t scan_limit = (std::min)(code_available_size, function_size);
 
     // Pre-size buffer to reduce reallocations during instruction appends
     relocated_code_buffer.reserve(scan_limit + 16);
 
-    // Disassemble within the scan limit (PDB size or first-RET fallback)
-    while (current_copied_offset < scan_limit && relocated_code_buffer.size() < ObfuGuard::MAX_FUNC_SCAN_SIZE) {
+    while (current_copied_offset < scan_limit) {
         count = cs_disasm(cs_handle_, code_ptr + current_copied_offset, scan_limit - current_copied_offset, original_func_va + current_copied_offset, 1, &insn);
         if (count > 0) {
-            // Do not start an instruction that would exceed the PDB-known span
-            if (use_pdb_size && current_copied_offset + insn[0].size > scan_limit) {
-                cs_free(insn, count);
-                break;
-            }
             std::vector<uint8_t> instr_bytes(insn[0].bytes, insn[0].bytes + insn[0].size);
 
             // Any DIRECT RELATIVE branch, of any form: jmp/call rel32, jmp rel8, jcc rel8, jcc rel32, loop/jrcxz rel8. The old test was `id == CALL || id == JMP` followed by `bytes[0] in {0xE8, 0xE9}`, which matched neither conditional jumps (they are never id JMP) nor 0xEB short jumps -- so every one of those was copied verbatim with a displacement still measured from the ORIGINAL site, landing `delta` bytes away from the intended code once the body moved. The inbound gate does not cover this: it rejects functions that are branched *into*, not ones that branch *out* short.
@@ -404,15 +382,6 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
             relocated_code_buffer.insert(relocated_code_buffer.end(), instr_bytes.begin(), instr_bytes.end());
             current_copied_offset += insn[0].size;
 
-            if (insn[0].id == X86_INS_RET) {
-                ret_found = true;
-                // With PDB size, continue past early RETs so the full function body is relocated
-                if (!use_pdb_size) {
-                    cs_free(insn, count);
-                    break;
-                }
-            }
-
             cs_free(insn, count); // Free memory of processed instruction
         }
         else {
@@ -422,41 +391,16 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
         }
     }
 
-    // Check if any code was relocated
-    if (relocated_code_buffer.empty()) {
-        std::cerr << "Error: Could not disassemble any instruction from original function." << std::endl;
+    // All of it or none of it. The old guard allowed a 16-byte shortfall as "trailing alignment pad", then still reported the full size back, so a function lost its epilogue (`add rsp,28h; ret` is 5 bytes) and ran into the section's zero padding. MSVC pads with INT3, which Capstone decodes fine, so an undecodable tail is not alignment padding -- it is unhandled code.
+    if (current_copied_offset != function_size) {
+        std::cerr << "Error: Only relocated " << current_copied_offset
+            << " of " << function_size
+            << " bytes; refusing partial function body." << std::endl;
         return false;
-    }
-
-    // Only append a synthetic RET when size was unknown and no RET was found
-    if (!use_pdb_size && !ret_found) {
-        std::cout << "Warning: No RET instruction found within scan limit. Appending RET (0xC3)." << std::endl;
-        relocated_code_buffer.push_back(0xC3);
-    }
-
-    // Refuse partial copies when PDB size was authoritative
-    if (use_pdb_size) {
-        if (known_function_size > ObfuGuard::MAX_FUNC_SCAN_SIZE) {
-            std::cerr << "Error: Function size " << known_function_size
-                << " exceeds MAX_FUNC_SCAN_SIZE (" << ObfuGuard::MAX_FUNC_SCAN_SIZE
-                << "); refusing partial inject." << std::endl;
-            return false;
-        }
-        if (current_copied_offset != known_function_size) {
-            // The old guard allowed a 16-byte shortfall as "trailing alignment pad", then still reported the FULL PDB size back -- so create_trampoline junk-filled bytes that were never copied, and because use_pdb_size is set the compensating RET is not appended either. A function losing its epilogue (`add rsp,28h; ret` is 5 bytes) runs into the section's zero padding. MSVC pads with INT3, which Capstone decodes fine, so an undecodable tail is not alignment padding -- it is unhandled code.
-            std::cerr << "Error: Only relocated " << current_copied_offset
-                << " of " << known_function_size
-                << " PDB-reported bytes; refusing partial function body." << std::endl;
-            return false;
-        }
-        determined_original_function_size = known_function_size;
-    } else {
-        determined_original_function_size = current_copied_offset;
     }
     return true;
 }
 
-// Create new section with name and initial size
 bool TrampolineInjector::already_a_trampoline(uint32_t rva) const {
     // A body that is nothing but `jmp rel32` out of the primary code section is not a function any more: a previous pass moved it and left this behind, with the rest of the original bytes filled with junk.
     //
@@ -489,16 +433,7 @@ bool TrampolineInjector::in_primary_code_section(uint32_t rva) const {
     return false;
 }
 
-bool TrampolineInjector::has_section(const std::string& section_name) const {
-    if (!binary_ptr)
-        return false;
-    for (const LIEF::PE::Section& sec : binary_ptr->sections()) {
-        if (sec.name() == section_name)
-            return true;
-    }
-    return false;
-}
-
+// Create new section with name and initial size
 bool TrampolineInjector::create_new_section(const std::string& section_name, uint32_t initial_size) {
     LIEF::PE::Section new_section_obj(section_name);
     new_section_obj.add_characteristic(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE);
@@ -808,19 +743,10 @@ bool TrampolineInjector::create_trampoline(uint64_t original_func_va, uint64_t n
         return false;
     }
 
-    // JMP first (no live junk before trampoline) — flag-safe function entry Remaining bytes after the 5-byte JMP are filled with dead junk / NOPs
-    const size_t junk_before_size = 0;
-
-    // JMP instruction will be placed at this VA
-    uint64_t jmp_va = original_func_va + junk_before_size;
-
-    // Calculate relative offset for JMP instruction JMP: E9 [4-byte relative offset] Target = JMP_VA + 5 + relative_offset --> relative_offset = Target - (JMP_VA + 5)
-    int64_t relative_offset_64 = static_cast<int64_t>(new_func_va) - static_cast<int64_t>(jmp_va + 5);
-
-    /*std::cout << "JMP calculation:" << std::endl;
-    std::cout << "  JMP VA: 0x" << std::hex << jmp_va << std::endl;
-    std::cout << "  Target VA: 0x" << new_func_va << std::endl;
-    std::cout << "  Relative offset: 0x" << relative_offset_64 << std::dec << std::endl;*/
+    // The jump is the first thing a caller executes. Nothing may run ahead of it: the entry has to be safe for whatever flags and volatile registers the caller left live, and a jmp touches neither.
+    //
+    // JMP: E9 [4-byte relative offset] Target = entry + 5 + relative_offset --> relative_offset = Target - (entry + 5)
+    int64_t relative_offset_64 = static_cast<int64_t>(new_func_va) - static_cast<int64_t>(original_func_va + 5);
 
     if (relative_offset_64 < INT32_MIN || relative_offset_64 > INT32_MAX) {
         std::cerr << "Error: JMP target too far, cannot use relative JMP (offset: 0x"
@@ -837,12 +763,9 @@ bool TrampolineInjector::create_trampoline(uint64_t original_func_va, uint64_t n
 
     try {
         size_t jmp_size = 5; // E9 + 4 bytes
-        size_t junk_after_size = original_size - junk_before_size - jmp_size;
+        size_t junk_after_size = original_size - jmp_size;
 
         uint64_t current_address = original_func_va;
-
-        // Patch junk code before JMP instruction
-        current_address += patch_junk_region(ks, current_address, junk_before_size, *original_section);
 
         // CHECK BOUNDS FOR JMP
         uint64_t jmp_patch_end = current_address + jmp_size;
@@ -865,14 +788,6 @@ bool TrampolineInjector::create_trampoline(uint64_t original_func_va, uint64_t n
         std::cerr << "LIEF Error patching trampoline: " << e.what() << std::endl;
         return false;
     }
-}
-
-// Inject a function: relocate original code, create new section, insert trampoline
-bool TrampolineInjector::inject_function_trampoline(uint32_t function_rva, uint32_t function_size) {
-    std::vector<uint32_t> rvas = { function_rva };
-    std::vector<std::string> names = { "func" };
-    std::vector<uint32_t> sizes = { function_size };
-    return inject_multiple_function_trampolines(rvas, names, sizes);
 }
 
 // Generate unique section names based on function name and index
@@ -914,7 +829,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         return false;
     }
 
-    if (!function_sizes.empty() && function_sizes.size() != function_rvas.size()) {
+    if (function_sizes.size() != function_rvas.size()) {
         std::cerr << "Error: Mismatch between function RVAs and sizes count." << std::endl;
         return false;
     }
@@ -926,9 +841,8 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     struct PendingInject {
         uint32_t rva = 0;
         std::string name;
-        size_t known_size = 0;
+        size_t size = 0;
         std::string section_name;
-        size_t original_processed_size = 0;
         std::vector<uint8_t> code_bytes;
         // Where this copy sits inside its section. One function per section is the special case where slot_offset is always 0.
         size_t slot_offset = 0;
@@ -943,7 +857,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     std::size_t skipped = 0;
     std::size_t injected = 0;
     // Tallied by reason, because "it failed" is not a diagnosis. When nothing can be injected these are the only thing that tells an operator whether the binary is unsuitable, the budget is spent, or the tool is broken.
-    std::size_t skip_relocate = 0, skip_empty = 0, skip_section = 0,
+    std::size_t skip_relocate = 0, skip_section = 0,
                 skip_final = 0, skip_trampoline = 0, skip_outside = 0;
     std::size_t not_attempted = 0;
     // A ceiling on how much code this will copy, so that an image with thousands of eligible functions cannot be grown without bound. 64 MB of relocated bodies is far past anything the corpus produces and far short of MAX_PE_IMAGE_SIZE.
@@ -966,7 +880,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         PendingInject item;
         item.rva = function_rvas[i];
         item.name = function_names[i];
-        item.known_size = function_sizes.empty() ? 0 : function_sizes[i];
+        item.size = function_sizes[i];
 
         // Only bodies in the image's primary code section may move.
         //
@@ -988,15 +902,10 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
 
         uint64_t original_function_va = image_base + item.rva;
         if (!get_and_relocate_original_function_code(original_function_va, original_function_va,
-                item.code_bytes, item.original_processed_size, item.known_size)) {
+                item.code_bytes, item.size)) {
             // Skip, do not abort. The eligibility gates drop what they can predict statically; anything they cannot (an out-of-range displacement, a decode failure, a keystone error) used to kill a 70-function run over one function. Dropping that function is the whole point of the gates.
             std::cerr << "  skip " << item.name << ": cannot relocate its body" << std::endl;
             ++skipped; ++skip_relocate;
-            continue;
-        }
-        if (item.code_bytes.empty()) {
-            std::cerr << "  skip " << item.name << ": relocated code is empty" << std::endl;
-            ++skipped; ++skip_empty;
             continue;
         }
 
@@ -1127,7 +1036,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
 
             item.code_bytes.clear();
             if (!get_and_relocate_original_function_code(original_function_va, new_function_base_va,
-                    item.code_bytes, item.original_processed_size, item.known_size)) {
+                    item.code_bytes, item.size)) {
                 // No trampoline is installed, so the original body is untouched and the program still behaves correctly. The slot keeps its 0xCC fill rather than the Phase 1 copy, which was relocated against the function's OWN address and would branch one relocation delta away from every target.
                 std::cerr << "  skip " << item.name << ": cannot relocate at its final address"
                     << std::endl;
@@ -1144,17 +1053,12 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             std::copy(item.code_bytes.begin(), item.code_bytes.end(),
                       content.begin() + static_cast<std::ptrdiff_t>(item.slot_offset));
 
-            if (verbose_) {
-                print_bytes("Relocated " + item.name + " (" + std::to_string(item.code_bytes.size()) + " bytes): ",
-                    item.code_bytes);
-            } else {
-                std::cout << "  " << item.name << " -> " << bucket.first
-                    << "+0x" << std::hex << item.slot_offset
-                    << " @ 0x" << new_function_base_va << std::dec
-                    << " (" << item.code_bytes.size() << " bytes)" << std::endl;
-            }
+            std::cout << "  " << item.name << " -> " << bucket.first
+                << "+0x" << std::hex << item.slot_offset
+                << " @ 0x" << new_function_base_va << std::dec
+                << " (" << item.code_bytes.size() << " bytes)" << std::endl;
 
-            if (!create_trampoline(original_function_va, new_function_base_va, item.original_processed_size)) {
+            if (!create_trampoline(original_function_va, new_function_base_va, item.size)) {
                 std::cerr << "  skip " << item.name << ": could not install trampoline" << std::endl;
                 ++skipped; ++skip_trampoline;
                 std::fill(content.begin() + static_cast<std::ptrdiff_t>(item.slot_offset),
@@ -1167,7 +1071,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             ObfuGuard::MovedFunction record;
             record.old_rva = item.rva;
             record.new_rva = static_cast<uint32_t>(sec->virtual_address() + item.slot_offset);
-            record.size = static_cast<uint32_t>(item.original_processed_size);
+            record.size = static_cast<uint32_t>(item.size);
             record.name = item.name;
             moved_.push_back(std::move(record));
         }
@@ -1186,7 +1090,6 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             if (n > 0) std::cerr << "  - " << n << ' ' << why << '\n';
         };
         line(skip_relocate, "could not have their body relocated");
-        line(skip_empty, "disassembled to nothing");
         line(skip_section, "could not be given a section (PE section budget)");
         line(skip_final, "could not be relocated at their final address");
         line(skip_trampoline, "could not have a trampoline installed");
@@ -1219,7 +1122,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines_with_limit(
         return false;
     }
 
-    if (!function_sizes.empty() && function_sizes.size() != function_rvas.size()) {
+    if (function_sizes.size() != function_rvas.size()) {
         std::cerr << "Error: Mismatch between function RVAs and sizes count." << std::endl;
         return false;
     }
@@ -1253,27 +1156,6 @@ bool TrampolineInjector::inject_multiple_function_trampolines_with_limit(
     }
 
     return result;
-}
-
-// Static function: inject multiple functions without limit
-bool TrampolineInjector::inject_trampoline_to_multiple_functions(
-    const std::string& input_pe_path,
-    const std::string& output_pe_path,
-    const std::vector<uint32_t>& function_rvas,
-    const std::vector<std::string>& function_names,
-    const std::vector<uint32_t>& function_sizes)
-{
-    TrampolineInjector injector;
-
-    if (!injector.load_pe(input_pe_path)) {
-        return false;
-    }
-
-    if (!injector.inject_multiple_function_trampolines(function_rvas, function_names, function_sizes)) {
-        return false;
-    }
-
-    return injector.save_pe(output_pe_path);
 }
 
 // ============ IMPLEMENTATION OF JunkCodeManager ============ Filtering/blacklist logic lives in ObfuGuard::function_filter (single source of truth).
@@ -1434,7 +1316,6 @@ bool TrampolineInjector::inject_trampoline_to_multiple_functions_smart(
 }
 
 bool TrampolineInjector::save_pe(const std::string& output_path) {
-    /*std::cout << "Building and writing modified PE..." << std::endl;*/
     // Same LIEF 0.17 config-struct API as the layout build above. Imports are left alone: junk mode relocates function bodies, it does not add or change any import. Same reasoning as the layout build above: reconstruct nothing. In particular debug=false, or LIEF rewrites the CodeView record and can overrun live .rdata with the replacement PDB path.
     LIEF::PE::Builder::config_t build_config;
     build_config.imports = false;
@@ -1449,7 +1330,6 @@ bool TrampolineInjector::save_pe(const std::string& output_path) {
     try {
         builder.build();
         builder.write(output_path);
-        /*std::cout << "Successfully wrote modified PE to: " << output_path << std::endl;*/
     }
     catch (const std::exception& e) {
         std::cerr << "LIEF Error during final build/write: " << e.what() << std::endl;
@@ -1478,24 +1358,4 @@ bool TrampolineInjector::save_pe(const std::string& output_path) {
     }
 
     return true;
-}
-
-// Static function: inject a single function
-bool TrampolineInjector::inject_trampoline_to_function(
-    const std::string& input_pe_path,
-    const std::string& output_pe_path,
-    uint32_t function_rva,
-    uint32_t function_size)
-{
-    TrampolineInjector injector;
-
-    if (!injector.load_pe(input_pe_path)) {
-        return false;
-    }
-
-    if (!injector.inject_function_trampoline(function_rva, function_size)) {
-        return false;
-    }
-
-    return injector.save_pe(output_pe_path);
 }
