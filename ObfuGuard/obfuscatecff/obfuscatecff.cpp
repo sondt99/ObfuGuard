@@ -20,20 +20,7 @@
 #include <vector>
 #define REG_PAIR(zreg, areg) { ZYDIS_REGISTER_##zreg, asmjit::x86::areg }
 
-ZydisFormatter obfuscatecff::formatter;
-ZydisDecoder obfuscatecff::decoder;
 int obfuscatecff::instruction_id = 0;
-
-// `inline`, not `__forceinline`: the latter is an MSVC keyword and this function is ordinary C++ with no reason to be host-specific.
-inline int _strcmp(const char* s1, const char* s2)
-{
-	while (*s1 && (*s1 == *s2))
-	{
-		s1++;
-		s2++;
-	}
-	return *reinterpret_cast<const unsigned char*>(s1) - *reinterpret_cast<const unsigned char*>(s2);
-}
 
 namespace {
 	// Narrowing a branch displacement that does not fit the encoded field would silently redirect control flow to a wrong address. Flattening inserts dispatcher transitions between blocks, so originally-short jumps routinely outgrow rel8 -- these must fail, not truncate.
@@ -48,10 +35,6 @@ obfuscatecff::obfuscatecff(pe64* pe_image)
 	// instruction_id is static (see obfuscatecff.h); reset it so ids restart at 0 for every run rather than accumulating across instances.
 	instruction_id = 0;
 	this->pe = pe_image;
-	if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
-		throw std::runtime_error("failed to init decoder");
-	if (!ZYAN_SUCCESS(ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL)))
-		throw std::runtime_error("failed to init formatter");
 }
 
 void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms) {
@@ -809,23 +792,6 @@ uint32_t obfuscatecff::get_added_size() const {
 	return this->total_size_used;
 }
 
-std::vector<obfuscatecff::instruction_t>obfuscatecff::instructions_from_jit(uint8_t* jit_code, uint32_t jit_size) { // translate assembly instructions from just-in-time (jit) compilation
-
-	std::vector<instruction_t>instr;
-
-	uint32_t offset = 0;
-	ZydisDisassembledInstruction zyinstruction{};
-	while (ZYAN_SUCCESS(ZydisDisassembleIntel(ZYDIS_MACHINE_MODE_LONG_64, reinterpret_cast<ZyanU64>(jit_code + offset), reinterpret_cast<const void*>(jit_code + offset), jit_size - offset, &zyinstruction))) {
-
-		instruction_t new_instruction{};
-		new_instruction.load(-1, zyinstruction, reinterpret_cast<uint64_t>(jit_code + offset));
-		instr.push_back(new_instruction);
-		offset += new_instruction.zyinstr.info.length;
-	}
-
-	return instr;
-}
-
 bool is_jmpcall(const ZydisDecodedInstruction& instr) { // check if instruction is a jump/call instruction
 	static const std::unordered_set<ZydisMnemonic> jmpcall_mnemonics = {
 		ZYDIS_MNEMONIC_JNBE, ZYDIS_MNEMONIC_JB,    ZYDIS_MNEMONIC_JBE,
@@ -918,13 +884,6 @@ void obfuscatecff::instruction_t::load(int funcid, ZydisDisassembledInstruction 
 void obfuscatecff::instruction_t::reload() { // reload instruction from raw_bytes, used when modifying raw_bytes
 	ZydisDisassembleIntel(ZYDIS_MACHINE_MODE_LONG_64, reinterpret_cast<ZyanU64>(this->raw_bytes.data()), reinterpret_cast<const void*>(this->raw_bytes.data()), this->raw_bytes.size(), &this->zyinstr);
 	this->load_relative_info();
-}
-
-void obfuscatecff::instruction_t::print() { // print information of the instruction
-	char buffer[ObfuGuard::INSTRUCTION_FORMAT_BUFFER_SIZE];
-	ZydisFormatterFormatInstruction(&formatter, &this->zyinstr.info, this->zyinstr.operands, this->zyinstr.info.operand_count,
-		buffer, sizeof(buffer), runtime_address, ZYAN_NULL);
-	puts(buffer);
 }
 
 std::unordered_map<ZydisRegister_, asmjit::x86::Gp> obfuscatecff::lookupmap = {

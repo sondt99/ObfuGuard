@@ -14,8 +14,6 @@
 class obfuscatecff {
 private:
     pe64* pe;
-    static ZydisFormatter formatter;
-    static ZydisDecoder decoder;
     struct func_id_instr_id {
         int func_id;
         int inst_index;
@@ -77,7 +75,6 @@ public:
         void load(int funcid, const std::vector<uint8_t>& raw_data); // Load from raw bytes
         void load(int funcid, ZydisDisassembledInstruction zyinstruction, uint64_t address);
         void reload();
-        void print();
     };
 
     struct function_t {
@@ -129,9 +126,6 @@ private:
     bool write_relocated_bytes(const instruction_t& instruction) const;
 
     void compile(PIMAGE_SECTION_HEADER new_section);
-
-    // Reverse translate generated machine code to instruction_t for further processing
-    std::vector<instruction_t> instructions_from_jit(uint8_t* jit_code, uint32_t jit_size);
 
     // Apply control flow flattening technique to a function
     bool apply_control_flow_flattening(std::vector<obfuscatecff::function_t>::iterator& func_iter);
