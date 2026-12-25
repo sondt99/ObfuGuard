@@ -434,8 +434,10 @@ def main() -> int:
                              else "arm32" if arm32
                              else "mips" if header["machine"] == "mips"
                              else "elf")
+                    # The verifier reads every body and every branch in the output, so what it costs grows with the file and not with the run that made it. A 68 MB library takes it a little over twenty minutes, on the build before this one as well, and a flat 900 seconds reported five of the corpus's largest libraries as failures when all five pass given the time. One minute per megabyte of output, never less than --timeout.
+                    budget = max(args.timeout, int(produced.stat().st_size / (1024 * 1024)) * 60)
                     ok, tail = verify(args.verifier_python, verifiers[which], lib,
-                                      produced, args.timeout)
+                                      produced, budget)
                     checked = "pass" if ok else "FAIL"
                     if ok:
                         verified += 1
