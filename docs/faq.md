@@ -41,9 +41,9 @@ The one genuinely Windows-only dependency is DbgHelp, used by `pdbparser` to rea
 
 ## Modes and behavior
 
-### Why is CFF 64-bit only?
+### Why is PE flattening 64-bit only?
 
-The dispatcher and encoding assume x64 conventions (`rax`, RIP-relative patterns). A PE32 port would be a separate engine.
+The dispatcher and encoding assume x64 conventions (`rax`, RIP-relative patterns), and the frame slot it takes is described by an x64 `UNWIND_INFO`. A PE32 port would be a separate engine. On ELF, flattening is not 64-bit only: 32-bit ARM has an engine of its own.
 
 ### Why was 32-bit junk rejected?
 
@@ -67,7 +67,10 @@ The commonest reason, by a distance, is that it could not establish whether a fu
 
 - Blacklisted / CRT-like names  
 - Too small  
-- Detected jump tables  
+- An indirect `jmp`, which is what a jump table looks like from inside the function  
+- Unwind data that cannot be honoured at the new address, and no frame slot to take instead  
+- Something else in the image referring to a byte inside the body rather than to its entry  
+- A branch leaving the body that has no long form to widen into  
 - Filter after discovery (v4.x no longer flattens every PDB symbol)  
 
 ### Why is the `.0Cff` section not always 10 MB?
@@ -78,13 +81,23 @@ Section size is **estimated** from filtered function sizes (with a hard cap at `
 
 A reserved name for entry-point related metadata / research stubs (`CFF_DEV_SECTION_NAME`). Encoding runs when `obfuscate_entry_point` is true.
 
-### Why one PE section per junk function?
+### Which section do the relocated bodies go in?
 
-Simplifies relocation and trampolines. Cost: PE section count (~96). The tool auto-limits inject count.
+One section for all of them, named `.og0` — or the first of `.og1`, `.og2` and so on that the image does not already have, so a second pass over the tool's own output gets a name of its own. One is enough because nothing reaches a body through its section.
 
-### Why does junk prefer PDB size over first `ret`?
+Each body used to get a section named after it: the first four characters of the function and a number. Moving `DecryptPayload` left `.Decr12` in the section table, in the mode whose purpose is to make a body harder to find, and the number only ever kept the new names apart from each other — an input with a `.sub_1` of its own had the bodies written into it, over what it held.
 
-Early `return` paths leave more of the function after the first `ret`. Using PDB size avoids truncating multi-exit functions.
+### What does a move leave behind in the original code?
+
+The five bytes of a `jmp rel32`, and nothing else.
+
+The engine used to fill the rest of the function with instructions that do nothing, taking the length from the `RUNTIME_FUNCTION` entry. An entry's extent is no promise about what is inside it: a second function in the same range, with no entry of its own and reached only through a pointer in `.rdata`, is something no gate can see, because no branch leads to it. The fill erased it and the program crashed on the first call through that pointer. The ELF engines had already abandoned the same shape after finding `_dl_tlsdesc_undefweak` under one.
+
+With the tail left alone, a base relocation landing in it is applied to bytes nothing reaches. One that touches the jump itself is another matter, because it sends every caller elsewhere when the image does not get its preferred base, so the engine asks about the jump's own five bytes whatever the gate policy says, and reports how many bodies it left alone for that.
+
+### Does junk mode need the function's size?
+
+Yes, and a body whose size is not known is not moved. The size used to default to zero, and zero meant copying up to the first `RET`, so a function with an early return lost everything after it.
 
 ### Why is junk injection faster than older versions?
 
@@ -141,7 +154,7 @@ Everything was filtered (size/blacklist) or the PDB had no usable functions. Ins
 
 ### Section limit / few junk injections
 
-Normal for large function counts. Prefer manual selection of critical functions or reduce inject set.
+A run adds one section for the bodies and one for the rebuilt exception directory, so the section count is a yes or no rather than a budget that caps how many functions may move. An image already close to `PE_MAX_SECTIONS` is refused outright; what reduces the count on an ordinary image is the safety gates, and the run prints what each of them refused.
 
 ### Antivirus alerts on output
 
