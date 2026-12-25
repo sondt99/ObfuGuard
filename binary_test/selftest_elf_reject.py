@@ -379,6 +379,9 @@ def cases(m: Machine):
     yield case("shstrtab_offset_wraps", NAMES_OUT, lambda: Image(m).sh(".shstrtab", offset=far, size=16))
     yield case("shstrtab_past_eof", NAMES_OUT, lambda: Image(m).sh(".shstrtab", offset=len(base) + 1))
     yield case("shstrtab_size_huge", NAMES_OUT, lambda: Image(m).sh(".shstrtab", size=top - 1))
+    # Legal, and the last two bytes of the file: shorter than any name it is compared with.
+    yield case("control_name_at_the_end_of_the_file", TAKE,
+               lambda: Image(m).sh(".note", name=good.where[".shstrtab"][1] - 2))
     yield case("shstrtab_unterminated", Refuse("a section name runs past the end of the name table"),
                lambda: Image(m, terminated=False))
     yield case("shstrtab_cut_inside_a_name", Refuse("a section name runs past the end of the name table"),
@@ -399,7 +402,7 @@ def cases(m: Machine):
     # --- sections: where the bytes are said to be ----------------------------
     yield case("text_offset_wraps", Refuse("eligible|flattened"), lambda: Image(m).sh(".text", offset=far))
     yield case("text_size_past_eof", SURVIVE, lambda: Image(m).sh(".note", addr=0).sh(".text", offset=len(base) - 8))
-    yield case("text_address_wraps", Refuse("section runs past the end of the address space|claim the same|eligible"),
+    yield case("text_address_wraps", Refuse("section runs past the end of the address space"),
                lambda: Image(m).sh(".text", addr=top - 64, size=0x1000))
     yield case("two_sections_at_one_address", Refuse("claim the same addresses"),
                lambda: Image(m).sh(".note", addr=good.funcs[0][0], size=64))
@@ -486,8 +489,9 @@ def frame_cases(m: Machine, good: Image, base: bytes):
     yield case("cie_with_nothing_in_it", NOTHING, every_fde_wrong(lambda m: struct.pack("<II", 4, 0)))
     yield case("cie_augmentation_never_ends", NOTHING, every_fde_wrong(lambda m: entry(b"\0\0\0\0\x01" + b"z" * 11)))
     yield case("cie_version_unknown", NOTHING, every_fde_wrong(lambda m: cie(m, version=9)))
-    yield case("cie_augmentation_letter_unknown", NOTHING, every_fde_wrong(lambda m: cie(m, aug=b"zQR", data=b"\x01\x1b")))
+    yield case("cie_augmentation_letter_unknown", NOTHING, every_fde_wrong(lambda m: cie(m, aug=b"zQR", data=bytes((m.fde_enc, 3)))))
     yield case("cie_augmentation_length_huge", NOTHING, every_fde_wrong(lambda m: cie(m, aug_len=uleb(TOP - 1))))
+    yield case("cie_augmentation_length_past_the_entry", NOTHING, every_fde_wrong(lambda m: cie(m, aug_len=uleb(64))))
     # The personality pointer is rewritten when the CIE is copied, so a CIE that ends where its pointer should begin is a write past the end of the copy.
     yield case("cie_ends_before_its_personality", NOTHING, every_fde_wrong(
         lambda m: cut(b"\0\0\0\0\x01zPR\0" + uleb(m.code_align) + sleb(-8) + uleb(16) + b"\x06\x9b")))
@@ -497,6 +501,10 @@ def frame_cases(m: Machine, good: Image, base: bytes):
     # Four bytes wide, like the pointers the engines rewrite, and measured from zero instead of from where it sits. Rewritten as a distance it would be somebody else's address.
     yield case("cie_personality_is_an_address", SURVIVE, every_fde_wrong(
         lambda m: cie(m, aug=b"zPR", data=b"\x0b" + struct.pack("<I", a_function) + bytes((m.fde_enc,)))))
+    # In reach of four bytes where it is, and out of reach from above an image this large. The functions themselves stay in reach, so nothing else refuses it. A 32-bit distance comes round and reaches everything.
+    if m.wide:
+        yield "cie_personality_out_of_reach_once_moved", Refuse("unwind description could not be rebuilt|eligible|flattened"), lambda: Image(m, frames=every_fde_wrong(
+            lambda m: cie(m, aug=b"zPR", data=b"\x1b" + struct.pack("<i", -0x70000000) + bytes((m.fde_enc,))))).ph(0, memsz=0x30000000)
     yield case("fde_lsda_is_an_address", NOTHING, every_fde_wrong(
         lambda m: cie(m, aug=b"zLR", data=bytes((0x0B, m.fde_enc))), tail=b"\x04" + struct.pack("<I", a_function) + b"\0" * 8))
     yield case("cie_data_longer_than_it_says", NOTHING, every_fde_wrong(
@@ -509,6 +517,7 @@ def frame_cases(m: Machine, good: Image, base: bytes):
     yield case("fde_range_zero", TAKE, one_fde(size=0))
     yield case("fde_starts_outside_the_image", TAKE, one_fde(start=0x7000000))
     yield case("fde_augmentation_length_huge", TAKE, one_fde(tail=uleb(TOP - 1) + b"\0" * 6))
+    yield case("fde_augmentation_length_past_the_entry", NOTHING, every_fde_wrong(cie, tail=uleb(64) + b"\0" * 8))
     yield case("fde_names_no_cie", TAKE, raw_frames(entry(struct.pack("<I", 0x7FFFFFF0) + b"\0" * 12)))
     yield case("fde_names_itself", TAKE, raw_frames(entry(struct.pack("<I", 4) + b"\0" * 12)))
 
@@ -692,7 +701,7 @@ def defects(path: Path, described: set | None = None) -> list[str]:
         (count,) = struct.unpack_from("<I", blob, 8)
         if blob[3] != 0x3B or 12 + 8 * count > n:
             return out + ["has a search table that says it is longer than it is"]
-        last = None
+        last, extents = None, set()
         for i in range(count):
             pc, fde = struct.unpack_from("<ii", blob, 12 + 8 * i)
             pc, fde = va + pc, va + fde
@@ -709,6 +718,7 @@ def defects(path: Path, described: set | None = None) -> list[str]:
                 out.append("indexes an unwind entry nothing maps")
                 continue
             at = 16 if head[:4] == b"\xff\xff\xff\xff" else 8
+            extents.add((fde, fde + at - 4 + int.from_bytes(head[4:12] if at == 16 else head[:4], "little")))
             wide_field = struct.unpack_from("<H", d, 18)[0] == 8 and wide
             (loc,) = struct.unpack_from("<q" if wide_field else "<i", head, at)
             if fde + at + loc != pc:
@@ -721,6 +731,9 @@ def defects(path: Path, described: set | None = None) -> list[str]:
             handler = personality(read(fde + at - 4 - back, 4 + struct.unpack_from("<I", parent)[0]) or b"", fde + at - 4 - back)
             if handler is not None and read(handler, 1) is None:
                 out.append("names a personality routine that is not in the program")
+        extents = sorted(extents)
+        if any(end > after for (_, end), (after, _) in zip(extents, extents[1:])):
+            out.append("has an unwind entry that runs into the next one")
     if PT_ARM_EXIDX in seg:
         va, n = seg[PT_ARM_EXIDX]
         blob = read(va, n)
