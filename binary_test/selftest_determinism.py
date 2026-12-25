@@ -3,7 +3,7 @@
 """OBFUGUARD_SEED must actually pin the output.
 
 Both engines are random by design -- flattening shuffles the dispatcher's
-comparison order, junk mode picks its filler at random -- so two runs over the
+comparison order, junk mode draws the place each moved body gets -- so two runs over the
 same input produce different bytes. That is the point of the obfuscation and a
 problem for everything around it: CI cannot diff output, a bug that fires once
 cannot be made to fire again, and a report of "it crashed" cannot be turned
@@ -135,7 +135,7 @@ def main() -> int:
                 print(f"  ok   {source.stem} {mode_name}: pinned by seed, "
                       f"{len(first)} bytes")
 
-        # Random by default. Junk mode over a real PE draws filler for dozens of functions, so two runs matching would mean the default stopped being random, not that a coin came up the same way twice.
+        # Random by default. Junk mode over a real PE draws a place for dozens of functions, so two runs matching would mean the default stopped being random, not that a coin came up the same way twice.
         a, log_a = run(sources[0], "junk", None)
         b, _ = run(sources[0], "junk", None)
         if a is None or b is None:

@@ -12,7 +12,6 @@
 #include <memory>
 #include <cstdint>
 
-#include <keystone/keystone.h>
 #include <capstone/capstone.h>
 
 #include "../common/function_info.h"
@@ -35,12 +34,13 @@ private:
     ObfuGuard::Rng rng_;
     csh cs_handle_ = 0;
     bool cs_ready_ = false;
-    ks_engine* ks_engine_ = nullptr;
+    // RVA of everything the loader rewrites when the image does not get its preferred base, sorted.
+    std::vector<uint32_t> loader_writes_;
     // old -> new RVA for every body this injector relocated; consumed by save_pe() to give the copies their own RUNTIME_FUNCTION entries.
     std::vector<ObfuGuard::MovedFunction> moved_;
 
-    bool ensure_disasm_engines();
-    void close_disasm_engines();
+    bool ensure_disassembler();
+    void close_disassembler();
 
     bool get_and_relocate_original_function_code(
         uint64_t original_func_va,
@@ -52,9 +52,7 @@ private:
     bool create_new_section(const std::string& section_name, uint32_t initial_size = ObfuGuard::DEFAULT_SECTION_SIZE);
     bool create_trampoline(uint64_t original_func_va, uint64_t new_func_va, size_t original_size);
 
-    std::string get_random_junk_instruction();
-    void fill_remaining_space_with_nops(uint64_t address, size_t size);
-    size_t patch_junk_region(ks_engine* ks, uint64_t start_address, size_t region_size, const LIEF::PE::Section& section);
+    [[nodiscard]] bool loader_writes_over_jump(uint32_t rva) const;
     std::string generate_unique_section_name(const std::string& function_name, int index);
     void compute_section_sizes(size_t content_size, uint32_t& out_raw, uint32_t& out_virtual) const;
 

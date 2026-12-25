@@ -28,6 +28,8 @@ Exit code 0 when every check passes, 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import bisect
+import re
 import struct
 import sys
 from pathlib import Path
@@ -1118,6 +1120,179 @@ def check_untouched_sections(orig: PE, obf: PE, res: Result) -> None:
                      f"means data the tool never meant to write was overwritten")
 
 
+JUMP_SIZE = 5                                   # jmp rel32
+
+# The flattener still pads the old body with random bytes to the end of the range it was given, so for a jump into its section all of that range is expected to differ. Whatever else was in there is lost, and only check_named_code_survives() can say so. Take the name out when it stops.
+PADS_THE_OLD_BODY = {".0Cff"}
+
+
+def installed_jumps(orig: PE, obf: PE):
+    """What was written over the original code: ([(rva, end)] for each jump, [(first, last)] for each run of changed bytes that belongs to none).
+
+    `end` is where the change is allowed to stop: right after the jump, or at the end of the range for an engine named above.
+
+    The jumps are read from the bytes that changed and not from the unwind table, because a function the PDB describes and .pdata does not is given one too.
+    """
+    added = [(s["va"], s["va"] + max(s["vsize"], s["rsize"]), s["name"])
+             for s in relocated_sections(orig, obf)]
+    ends = {b: e for b, e, _u in orig.runtime_functions()}
+    begins = sorted(ends)
+
+    def leads_to(rva: int):
+        """The name of the added section a `jmp rel32` at `rva` reaches, or None."""
+        raw = obf.read_rva(rva, JUMP_SIZE)
+        if raw is None or raw[0] != 0xE9:
+            return None
+        target = rva + JUMP_SIZE + struct.unpack_from("<i", raw, 1)[0]
+        return next((name for lo, hi, name in added if lo <= target < hi), None)
+
+    jumps, stray = [], []
+    for s in orig.code_sections():
+        # Past the virtual size there is only file padding, which the PE writer is free to clear.
+        n = min(s["rsize"], s["vsize"] or s["rsize"])
+        before, after = orig.read_rva(s["va"], n), obf.read_rva(s["va"], n)
+        if not n or before == after:
+            continue
+        if before is None or after is None:
+            stray.append((s["va"], s["va"] + n - 1))
+            continue
+        covered = 0
+        for i in (k for block in range(0, n, 256) if before[block:block + 256] != after[block:block + 256]
+                  for k in range(block, min(block + 256, n))):
+            if i < covered or before[i] == after[i]:
+                continue
+            # It begins at the first byte that differs or up to four before it: an entry that was a `jmp` already keeps its opcode. The start of a described function is the likelier of two candidates.
+            starts = [s["va"] + k for k in range(i, max(covered, i - JUMP_SIZE + 1) - 1, -1)]
+            starts.sort(key=lambda rva: rva not in ends)
+            at = next((rva for rva in starts if leads_to(rva)), None)
+            if at is None:
+                if stray and stray[-1][1] == s["va"] + i - 1:
+                    stray[-1] = (stray[-1][0], s["va"] + i)
+                else:
+                    stray.append((s["va"] + i, s["va"] + i))
+                continue
+            end = at + JUMP_SIZE
+            if leads_to(at) in PADS_THE_OLD_BODY:
+                nxt = bisect.bisect_right(begins, at)
+                end = max(end, ends.get(at) or (begins[nxt] if nxt < len(begins) else s["va"] + n))
+            jumps.append((at, end))
+            covered = end - s["va"]
+    return jumps, stray
+
+
+def check_code_outside_jumps(orig: PE, obf: PE, res: Result) -> None:
+    """Moving a body may cost the original code the five bytes of the jump, and nothing else.
+
+    A RUNTIME_FUNCTION's extent is not a promise that it holds one function, any more than an FDE's is. A second one can sit in the same range with no entry of its own, reached only through a pointer, and no scan for branches finds it. The junk engine used to fill the range after its jump with filler and erased whatever was there, with every other check here passing. So the rule is about bytes: any that changed must be part of a jump into a section the engine added.
+
+    And the jump has to stay a jump. The loader applies base relocations to the original addresses whatever has been written over them, so one that touches the five bytes sends every caller somewhere else, but only when the image is not given its preferred base.
+    """
+    jumps, stray = installed_jumps(orig, obf)
+    changed = sum(last - first + 1 for first, last in stray)
+    res.note(f"jumps written over original code: {len(jumps)}, bytes changed that belong to none: {changed}")
+    padded = sum(1 for at, end in jumps if end > at + JUMP_SIZE)
+    if padded:
+        res.note(f"bodies the flattener padded after its jump, so not compared: {padded}")
+    for first, last in stray[:10]:
+        res.fail(f"original code at RVA {first:#x}..{last + 1:#x} was changed and no jump occupies it; the range "
+                 f"an unwind entry describes is no promise that nothing else lives there")
+    if len(stray) > 10:
+        res.fail(f"... and {len(stray) - 10} more runs of changed code outside any jump")
+
+    sites = sorted(rva for _k, rva in base_relocations(obf) or [])
+    hit = []
+    for at, _end in jumps:
+        i = bisect.bisect_left(sites, at - 7)       # DIR64 writes eight bytes
+        if i < len(sites) and sites[i] < at + JUMP_SIZE:
+            hit.append((at, sites[i]))
+    for at, site in hit[:10]:
+        res.fail(f"the jump at RVA {at:#x} is under a base relocation at {site:#x}; the loader will write over it "
+                 f"on any machine that moves the image")
+    if len(hit) > 10:
+        res.fail(f"... and {len(hit) - 10} more jumps under a base relocation")
+
+
+def named_code(orig: PE):
+    """[(rva, how)] for every place in the original code that the image itself names, other than by falling into it: pointers the loader relocates, exports, the entry point, and branches from one described function into the middle of another."""
+    code = [(s["va"], s["va"] + (s["vsize"] or s["rsize"])) for s in orig.code_sections()]
+
+    def in_code(rva: int) -> bool:
+        return any(lo <= rva < hi for lo, hi in code)
+
+    out = []
+    for _kind, site in base_relocations(orig) or []:
+        raw = orig.read_rva(site, 8)
+        if raw is not None:
+            out.append((struct.unpack("<Q", raw)[0] - orig.image_base, f"the pointer at {site:#x}"))
+    va, size = orig.dirs.get("EXPORT", (0, 0))
+    head = orig.read_rva(va, 40) if size >= 40 else None
+    if head is not None:
+        (count,), (table,) = struct.unpack_from("<I", head, 20), struct.unpack_from("<I", head, 28)
+        for i in range(min(count, 0x10000)):
+            raw = orig.read_rva(table + 4 * i, 4)
+            if raw is None:
+                break
+            out.append((struct.unpack("<I", raw)[0], f"export {i}"))
+    out.append((struct.unpack_from("<I", orig.data, orig.nt + 24 + 16)[0], "the entry point"))
+
+    if capstone is not None:
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        bodies = sorted({(b, e) for b, e, _u in orig.runtime_functions() if e > b})
+        starts = [b for b, _e in bodies]
+        branches, tables = [], set()
+        for begin, end in bodies:
+            blob = orig.read_rva(begin, end - begin)
+            if blob is None:
+                continue
+            for at, _n, mnemonic, operand in md.disasm_lite(blob, begin):
+                table = re.search(r"\*4 \+ (0x[0-9a-f]+)\]", operand)
+                if table:
+                    tables.add(int(table[1], 16))
+                if mnemonic[0] != "j" and mnemonic != "call" and not mnemonic.startswith("loop"):
+                    continue
+                try:
+                    target = int(operand, 0)
+                except ValueError:
+                    continue                        # through a register or memory
+                i = bisect.bisect_right(starts, target) - 1
+                if begin <= target < end or i < 0 or not bodies[i][0] < target < bodies[i][1]:
+                    continue
+                branches.append((begin, at, target))
+        # MSVC puts a switch's tables in .text, at the end of the function that uses them or of a part of it that has an entry of its own, and names them by RVA: `mov ecx, [rdx + rax*4 + 0x87404]`. Read as code they give branches to anywhere, so a body is code only up to the first table in it.
+        tables = sorted(tables)
+        for begin, at, target in branches:
+            i = bisect.bisect_left(tables, begin)
+            if i == len(tables) or at < tables[i]:
+                out.append((target, f"the branch at {at:#x}"))
+    return [(rva, how) for rva, how in out if in_code(rva)]
+
+
+def check_named_code_survives(orig: PE, obf: PE, res: Result) -> None:
+    """Whatever the image points at must still be there: the byte it had, or the first byte of a jump.
+
+    This is the question check_code_outside_jumps() cannot ask of an engine that is allowed to pad, and it asks one more of every engine: an address inside the five bytes of a jump is a change that check allows, and a place nothing may enter.
+    """
+    jumps, _stray = installed_jumps(orig, obf)
+    starts = sorted(at for at, _end in jumps)
+    taken = set(starts)
+    begins = sorted(set(starts) | {b for b, _e, _u in orig.runtime_functions()})
+    lost, seen = [], set()
+    for rva, how in named_code(orig):
+        if rva in seen or rva in taken:
+            continue
+        seen.add(rva)
+        i = bisect.bisect_right(begins, rva)
+        n = min(8, begins[i] - rva) if i < len(begins) else 1
+        before = orig.read_rva(rva, n)
+        if before is not None and before != obf.read_rva(rva, n):
+            lost.append((rva, how))
+    res.note(f"places in the original code the image names, checked for being overwritten: {len(seen)}")
+    for rva, how in lost[:10]:
+        res.fail(f"{how} leads to RVA {rva:#x}, and what was there has been overwritten")
+    if len(lost) > 10:
+        res.fail(f"... and {len(lost) - 10} more named places that were overwritten")
+
+
 def verify_pair(original: Path, obfuscated: Path) -> Result:
     res = Result()
     try:
@@ -1138,6 +1313,8 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_data_directories(obf, res)
     check_frame_allocation(obf, res)
     check_untouched_sections(orig, obf, res)
+    check_code_outside_jumps(orig, obf, res)
+    check_named_code_survives(orig, obf, res)
     return res
 
 

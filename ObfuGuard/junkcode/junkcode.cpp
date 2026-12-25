@@ -13,7 +13,6 @@
 #include <system_error>
 
 #include <LIEF/LIEF.hpp>
-#include <keystone/keystone.h>
 
 #include <cstdint>
 #include <cstring>
@@ -25,10 +24,10 @@ TrampolineInjector::TrampolineInjector() : image_base(0), is_64_bit(false), rng_
 }
 
 TrampolineInjector::~TrampolineInjector() {
-    close_disasm_engines();
+    close_disassembler();
 }
 
-bool TrampolineInjector::ensure_disasm_engines() {
+bool TrampolineInjector::ensure_disassembler() {
     if (!cs_ready_) {
         cs_mode mode = is_64_bit ? CS_MODE_64 : CS_MODE_32;
         const char* mode_name = is_64_bit ? "CS_MODE_64" : "CS_MODE_32";
@@ -57,30 +56,14 @@ bool TrampolineInjector::ensure_disasm_engines() {
         }
         cs_ready_ = true;
     }
-    if (!ks_engine_) {
-        ks_mode mode = is_64_bit ? KS_MODE_64 : KS_MODE_32;
-        const ks_err ks_status = ks_open(KS_ARCH_X86, mode, &ks_engine_);
-        if (ks_status != KS_ERR_OK) {
-            std::cerr << "Error: Failed to initialize Keystone: "
-                      << ks_strerror(ks_status) << " (code " << static_cast<int>(ks_status)
-                      << ", arch KS_ARCH_X86, mode "
-                      << (is_64_bit ? "KS_MODE_64" : "KS_MODE_32") << ")." << std::endl;
-            ks_engine_ = nullptr;
-            return false;
-        }
-    }
     return true;
 }
 
-void TrampolineInjector::close_disasm_engines() {
+void TrampolineInjector::close_disassembler() {
     if (cs_ready_) {
         cs_close(&cs_handle_);
         cs_handle_ = 0;
         cs_ready_ = false;
-    }
-    if (ks_engine_) {
-        ks_close(ks_engine_);
-        ks_engine_ = nullptr;
     }
 }
 
@@ -109,7 +92,26 @@ bool TrampolineInjector::load_pe(const std::string& pe_path) {
 
     is_64_bit = (binary_ptr->header().machine() == LIEF::PE::Header::MACHINE_TYPES::AMD64);
 
+    loader_writes_.clear();
+    for (const LIEF::PE::Relocation& block : binary_ptr->relocations()) {
+        for (const LIEF::PE::RelocationEntry& entry : block.entries()) {
+            if (entry.type() != LIEF::PE::RelocationEntry::BASE_TYPES::ABS)   // padding, relocates nothing
+                loader_writes_.push_back(block.virtual_address() + entry.position());
+        }
+    }
+    std::sort(loader_writes_.begin(), loader_writes_.end());
+
     return true;
+}
+
+bool TrampolineInjector::loader_writes_over_jump(uint32_t rva) const {
+    // A base relocation is applied to the original bytes whatever has been written over them. One that lands after the jump changes code nothing reaches any more; one that touches the jump sends every caller somewhere else, and only when the image is not given its preferred base.
+    //
+    // The safety gates refuse a body with a relocation inside it, but they can be switched off, and they look from the entry onward: an address that starts up to seven bytes ahead of the entry runs into it all the same. Eight bytes is what DIR64 writes, the only form a linker emits for x86-64 and the widest there is.
+    constexpr uint32_t kWidest = 8;
+    const uint32_t from = rva >= kWidest ? rva - kWidest + 1 : 0;
+    const auto it = std::lower_bound(loader_writes_.begin(), loader_writes_.end(), from);
+    return it != loader_writes_.end() && *it < rva + ObfuGuard::MIN_TRAMPOLINE_PATCH_SIZE;
 }
 
 // Get current number of sections in PE
@@ -219,7 +221,7 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
         return false;
     }
 
-    if (!ensure_disasm_engines()) {
+    if (!ensure_disassembler()) {
         return false;
     }
 
@@ -251,7 +253,7 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
                 const uint64_t old_target_va =
                     static_cast<uint64_t>(insn[0].detail->x86.operands[0].imm);
 
-                // Intra-function branch: the whole body is copied with instruction lengths preserved, so source and target move by the same delta and the displacement stays valid. Rewriting it to the old absolute target would point back into the original site, which create_trampoline fills with junk -- a guaranteed crash on any long local jump.
+                // Intra-function branch: the whole body is copied with instruction lengths preserved, so source and target move by the same delta and the displacement stays valid. Rewriting it to the old absolute target would point back into the original site, where the jump now covers the first five bytes and the rest is a second copy nothing maintains.
                 if (old_target_va >= original_func_va &&
                     old_target_va < original_func_va + scan_limit) {
                     relocated_code_buffer.insert(relocated_code_buffer.end(),
@@ -402,9 +404,9 @@ bool TrampolineInjector::get_and_relocate_original_function_code(
 }
 
 bool TrampolineInjector::already_a_trampoline(uint32_t rva) const {
-    // A body that is nothing but `jmp rel32` out of the primary code section is not a function any more: a previous pass moved it and left this behind, with the rest of the original bytes filled with junk.
+    // A body that begins with `jmp rel32` out of the primary code section is not a function any more: a previous pass moved it and left this behind. What follows the jump is no code to copy. After a junk pass it is the old body from its sixth byte, which is seldom where an instruction starts; after control-flow flattening it is random filler.
     //
-    // Relocating one copies that junk, and junk decodes as branches to wherever the random bytes say -- "branch at RVA 0xa9017 targets RVA 0x422f1ff5, which is not backed by any section's raw data", fourteen times over, the moment control-flow flattening started leaving 250 trampolines behind instead of 4.
+    // Relocating one copies that, and it decodes as branches to wherever the bytes happen to say -- "branch at RVA 0xa9017 targets RVA 0x422f1ff5, which is not backed by any section's raw data", fourteen times over, the moment control-flow flattening started leaving 250 trampolines behind instead of 4.
     if (!binary_ptr)
         return false;
     LIEF::span<const uint8_t> head =
@@ -447,347 +449,42 @@ bool TrampolineInjector::create_new_section(const std::string& section_name, uin
     return (new_section_ptr != nullptr);
 }
 
-// Create ASM instruction sequence that doesn't affect logic (junk) to insert into code
-std::string TrampolineInjector::get_random_junk_instruction() {
-    // Prefer flag-neutral / volatile-only idioms for live trampoline entry
-    static const std::vector<std::string> junk_64bit = {
-        "mov rax, rax",
-        "mov rcx, rcx",
-        "mov rdx, rdx",
-        "mov r8, r8",
-        "mov r9, r9",
-        "mov r10, r10",
-        "mov r11, r11",
-        "lea rax, [rax]",
-        "lea rcx, [rcx]",
-        "lea rdx, [rdx]",
-        "nop",
-        "xchg rax, rax",
-
-        // Self-canceling pairs on volatile regs only (r8–r11)
-        "add r8, 0x10; sub r8, 0x10",
-        "add r9, 0x20; sub r9, 0x20",
-        "add r10, 0x30; sub r10, 0x30",
-        "add r11, 0x40; sub r11, 0x40",
-
-        // Reversed
-        "sub r8, 0x15; add r8, 0x15",
-        "sub r9, 0x25; add r9, 0x25",
-        "sub r10, 0x35; add r10, 0x35",
-        "sub r11, 0x45; add r11, 0x45",
-
-        // More complex math sequences
-        "add r8, 0x100; sub r8, 0x80; sub r8, 0x80",
-        "sub r9, 0x200; add r9, 0x100; add r9, 0x100",
-        "add r10, 0x50; add r10, 0x50; sub r10, 0xA0",
-
-        // Simple XOR patterns
-        "xor r8, 0x1234; xor r8, 0x1234",
-        "xor r9, 0x5678; xor r9, 0x5678",
-        "xor r10, 0x9ABC; xor r10, 0x9ABC",
-        "xor r11, 0xDEF0; xor r11, 0xDEF0",
-
-        // Bit rotation pairs (safe -- rotate is fully reversible)
-        "rol r8, 3; ror r8, 3",
-        "ror r9, 5; rol r9, 5",
-        "rol r10, 7; ror r10, 7",
-        "ror r11, 4; rol r11, 4",
-
-        // Cross-register stack
-        "push r8; push r9; pop r9; pop r8",
-
-        // Bitwise operations that don't change value
-        "or r8, 0",
-        "and r8, -1",
-        "or r9, 0",
-        "and r9, -1",
-        "or r10, 0",
-        "and r10, -1",
-
-        // rol/ror operations that don't change value
-        "rol r8, 1; ror r8, 1",
-        "rol r9, 2; ror r9, 2",
-        "ror r10, 3; rol r10, 3",
-        "ror r11, 6; rol r11, 6",
-
-        // INC/DEC pairs
-        "inc r8; dec r8",
-        "inc r9; dec r9",
-        "dec r10; inc r10",
-        "dec r11; inc r11",
-
-        // Multiple operations that don't change value
-        "push r8; pop r8; push r9; pop r9",
-        "add r8, 1; add r8, 1; sub r8, 2",
-        "sub r9, 5; add r9, 3; add r9, 2",
-    };
-
-    static const std::vector<std::string> junk_32bit = {
-        "mov eax, eax",
-        "mov ebx, ebx",
-        "mov ecx, ecx",
-        "mov edx, edx",
-        "mov esi, esi",
-        "mov edi, edi",
-
-        "add esi, 0x10; sub esi, 0x10",
-        "add edi, 0x20; sub edi, 0x20",
-        "sub esi, 0x15; add esi, 0x15",
-        "sub edi, 0x25; add edi, 0x25",
-
-        "xor esi, 0x1234; xor esi, 0x1234",
-        "xor edi, 0x5678; xor edi, 0x5678",
-
-        "push esi; pop esi",
-        "push edi; pop edi",
-        "push eax; push ebx; pop ebx; pop eax",
-
-        "test esi, esi",
-        "test edi, edi",
-        "cmp esi, esi",
-        "cmp edi, edi",
-        "lea esi, [esi]",
-        "lea edi, [edi]",
-        "inc esi; dec esi",
-        "inc edi; dec edi",
-        "rol esi, 1; ror esi, 1",
-        "rol edi, 2; ror edi, 2"
-    };
-
-    const auto& pool = is_64_bit ? junk_64bit : junk_32bit;
-    return pool[rng_.bounded(static_cast<uint32_t>(pool.size()))];
-}
-
-// Fill remaining memory space with NOPs (no-operation)
-void TrampolineInjector::fill_remaining_space_with_nops(uint64_t address, size_t size) {
-    while (size > 0) {
-        if (size >= 9) {
-            // 9-byte NOP: 66 0F 1F 84 00 00 00 00 00
-            std::vector<uint8_t> nop_9 = { 0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 };
-            binary_ptr->patch_address(address, nop_9);
-            address += 9;
-            size -= 9;
-        }
-        else if (size >= 8) {
-            // 8-byte NOP: 0F 1F 84 00 00 00 00 00
-            std::vector<uint8_t> nop_8 = { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 };
-            binary_ptr->patch_address(address, nop_8);
-            address += 8;
-            size -= 8;
-        }
-        else if (size >= 7) {
-            // 7-byte NOP: 0F 1F 80 00 00 00 00
-            std::vector<uint8_t> nop_7 = { 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00 };
-            binary_ptr->patch_address(address, nop_7);
-            address += 7;
-            size -= 7;
-        }
-        else if (size >= 6) {
-            // 6-byte NOP: 66 0F 1F 44 00 00
-            std::vector<uint8_t> nop_6 = { 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00 };
-            binary_ptr->patch_address(address, nop_6);
-            address += 6;
-            size -= 6;
-        }
-        else if (size >= 5) {
-            // 5-byte NOP: 0F 1F 44 00 00
-            std::vector<uint8_t> nop_5 = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
-            binary_ptr->patch_address(address, nop_5);
-            address += 5;
-            size -= 5;
-        }
-        else if (size >= 4) {
-            // 4-byte NOP: 0F 1F 40 00
-            std::vector<uint8_t> nop_4 = { 0x0F, 0x1F, 0x40, 0x00 };
-            binary_ptr->patch_address(address, nop_4);
-            address += 4;
-            size -= 4;
-        }
-        else if (size >= 3) {
-            // 3-byte NOP: 0F 1F 00
-            std::vector<uint8_t> nop_3 = { 0x0F, 0x1F, 0x00 };
-            binary_ptr->patch_address(address, nop_3);
-            address += 3;
-            size -= 3;
-        }
-        else if (size >= 2) {
-            // 2-byte NOP: 66 90
-            std::vector<uint8_t> nop_2 = { 0x66, 0x90 };
-            binary_ptr->patch_address(address, nop_2);
-            address += 2;
-            size -= 2;
-        }
-        else {
-            // 1-byte NOP: 90
-            std::vector<uint8_t> nop_1 = { 0x90 };
-            binary_ptr->patch_address(address, nop_1);
-            address += 1;
-            size -= 1;
-        }
-    }
-}
-
-// Patch a region with random junk instructions, returns bytes written
-size_t TrampolineInjector::patch_junk_region(ks_engine* ks, uint64_t start_address, size_t region_size, const LIEF::PE::Section& section) {
-    uint64_t current_address = start_address;
-    size_t remaining = region_size;
-    size_t iteration_count = 0;
-
-    uint64_t section_start_va = image_base + section.virtual_address();
-    uint64_t section_end_va = section_start_va + section.virtual_size();
-
-    while (remaining > 0 && iteration_count < ObfuGuard::MAX_JUNK_ITERATIONS) {
-        iteration_count++;
-
-        std::string junk_asm = get_random_junk_instruction();
-        unsigned char* junk_encode = nullptr;
-        size_t junk_asm_size = 0;
-        size_t junk_count = 0;
-
-        if (ks_asm(ks, junk_asm.c_str(), current_address, &junk_encode, &junk_asm_size, &junk_count) == KS_ERR_OK && junk_count > 0) {
-            if (junk_asm_size <= remaining) {
-                // Check bounds before patching
-                uint64_t patch_end = current_address + junk_asm_size;
-
-                if (patch_end > section_end_va) {
-                    std::cerr << "Error: Junk patch would exceed section bounds. Stopping." << std::endl;
-                    ks_free(junk_encode);
-                    break;
-                }
-
-                std::vector<uint8_t> junk_bytes(junk_encode, junk_encode + junk_asm_size);
-                binary_ptr->patch_address(current_address, junk_bytes);
-
-                current_address += junk_asm_size;
-                remaining -= junk_asm_size;
-                ks_free(junk_encode);
-            }
-            else {
-                ks_free(junk_encode);
-                fill_remaining_space_with_nops(current_address, remaining);
-                current_address += remaining;
-                remaining = 0;
-            }
-        }
-        else {
-            fill_remaining_space_with_nops(current_address, remaining);
-            current_address += remaining;
-            remaining = 0;
-        }
-    }
-
-    if (iteration_count >= ObfuGuard::MAX_JUNK_ITERATIONS && remaining > 0) {
-        std::cerr << "Warning: Maximum junk iterations reached. Filling remaining space with NOPs." << std::endl;
-        fill_remaining_space_with_nops(current_address, remaining);
-        current_address += remaining;
-    }
-
-    return current_address - start_address;
-}
-
-// Create a JMP from original address to relocated code, insert junk to hide
+// Write the jump from a function's original entry to its relocated body.
+//
+// Only the five bytes the jump occupies are overwritten. This used to fill the rest of the body with instructions that do nothing, and that was wrong: a RUNTIME_FUNCTION's extent is no promise about what lies inside it. A second function in the same range, with no entry of its own and reached only through a pointer, is something no gate can see, because no branch leads to it, and the fill erased it. The ELF engines state the same rule about an FDE, and why, in elf_junk.cpp.
+//
+// Leaving the tail alone costs nothing that matters. Those bytes are unreachable when the range did hold one function, and still correct when it did not.
 bool TrampolineInjector::create_trampoline(uint64_t original_func_va, uint64_t new_func_va, size_t original_size) {
-    if (!ensure_disasm_engines() || !ks_engine_) {
-        return false;
-    }
-    ks_engine* ks = ks_engine_;
-
-    // CHECK BOUNDS BEFORE STARTING
-    const LIEF::PE::Section* original_section = nullptr;
-
-    try {
-        // 1. Find section containing original function by looping through sections
-        for (const LIEF::PE::Section& sec : binary_ptr->sections()) {
-            uint64_t sec_va_start = image_base + sec.virtual_address();
-            uint64_t sec_va_end = sec_va_start + sec.virtual_size();
-            if (original_func_va >= sec_va_start && original_func_va < sec_va_end) {
-                original_section = &sec;
-                break;
-            }
-        }
-
-        if (!original_section) {
-            std::cerr << "Error: Can't find section containing VA: 0x" << std::hex << original_func_va << std::dec << std::endl;
-            return false;
-        }
-
-        // 2. Check section bounds
-        uint64_t section_start_va = image_base + original_section->virtual_address();
-        uint64_t section_end_va = section_start_va + original_section->virtual_size();
-
-        if (original_func_va + original_size > section_end_va) {
-            std::cerr << "Error: The patch value (" << original_size << " bytes @0x" << std::hex
-                << original_func_va << ") is out of bounds of the section (limit: 0x"
-                << section_end_va << ")" << std::dec << std::endl;
-            return false;
-        }
-
-        // 3. Check minimum required size
-        if (original_size < ObfuGuard::MIN_TRAMPOLINE_PATCH_SIZE) {
-            std::cerr << "Error: Original function size (" << original_size
-                << " bytes) is too small for trampoline injection (minimum: "
-                << ObfuGuard::MIN_TRAMPOLINE_PATCH_SIZE << " bytes)" << std::endl;
-            return false;
-        }
-
-        // 4. Check reasonable size (avoid overly large patches)
-        if (original_size > ObfuGuard::MAX_TRAMPOLINE_PATCH_SIZE) {
-            std::cerr << "Warning: Original function size (" << original_size
-                << " bytes) is very large. Limiting to " << ObfuGuard::MAX_TRAMPOLINE_PATCH_SIZE << " bytes." << std::endl;
-            original_size = ObfuGuard::MAX_TRAMPOLINE_PATCH_SIZE;
-        }
-
-    }
-    catch (const std::exception& e) {
-        std::cerr << "Error during bounds checking: " << e.what() << std::endl;
+    if (original_size < ObfuGuard::MIN_TRAMPOLINE_PATCH_SIZE) {
+        std::cerr << "Error: Original function size (" << original_size
+            << " bytes) is too small for trampoline injection (minimum: "
+            << ObfuGuard::MIN_TRAMPOLINE_PATCH_SIZE << " bytes)" << std::endl;
         return false;
     }
 
     // The jump is the first thing a caller executes. Nothing may run ahead of it: the entry has to be safe for whatever flags and volatile registers the caller left live, and a jmp touches neither.
     //
     // JMP: E9 [4-byte relative offset] Target = entry + 5 + relative_offset --> relative_offset = Target - (entry + 5)
-    int64_t relative_offset_64 = static_cast<int64_t>(new_func_va) - static_cast<int64_t>(original_func_va + 5);
-
+    const int64_t relative_offset_64 = static_cast<int64_t>(new_func_va) - static_cast<int64_t>(original_func_va + 5);
     if (relative_offset_64 < INT32_MIN || relative_offset_64 > INT32_MAX) {
         std::cerr << "Error: JMP target too far, cannot use relative JMP (offset: 0x"
             << std::hex << relative_offset_64 << ")" << std::dec << std::endl;
         return false;
     }
+    const int32_t relative_offset = static_cast<int32_t>(relative_offset_64);
 
-    int32_t relative_offset = static_cast<int32_t>(relative_offset_64);
-
-    // Create JMP instruction manually
-    std::vector<uint8_t> jmp_bytes(5);
+    std::vector<uint8_t> jmp_bytes(ObfuGuard::MIN_TRAMPOLINE_PATCH_SIZE);
     jmp_bytes[0] = 0xE9; // JMP rel32 opcode
     memcpy(jmp_bytes.data() + 1, &relative_offset, sizeof(int32_t));
 
     try {
-        size_t jmp_size = 5; // E9 + 4 bytes
-        size_t junk_after_size = original_size - jmp_size;
-
-        uint64_t current_address = original_func_va;
-
-        // CHECK BOUNDS FOR JMP
-        uint64_t jmp_patch_end = current_address + jmp_size;
-        uint64_t section_start_va = image_base + original_section->virtual_address();
-        uint64_t section_end_va = section_start_va + original_section->virtual_size();
-
-        if (jmp_patch_end > section_end_va) {
-            std::cerr << "Error: JMP patch would exceed section bounds." << std::endl;
-            return false;
-        }
-
-        binary_ptr->patch_address(current_address, jmp_bytes);
-        current_address += jmp_size;
-
-        // Patch junk code after JMP instruction (dead code, never executed)
-        patch_junk_region(ks, current_address, junk_after_size, *original_section);
-        return true;
+        binary_ptr->patch_address(original_func_va, jmp_bytes);
     }
     catch (const std::exception& e) {
         std::cerr << "LIEF Error patching trampoline: " << e.what() << std::endl;
         return false;
     }
+    return true;
 }
 
 // Generate unique section names based on function name and index
@@ -834,7 +531,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         return false;
     }
 
-    if (!ensure_disasm_engines()) {
+    if (!ensure_disassembler()) {
         return false;
     }
 
@@ -858,7 +555,7 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
     std::size_t injected = 0;
     // Tallied by reason, because "it failed" is not a diagnosis. When nothing can be injected these are the only thing that tells an operator whether the binary is unsuitable, the budget is spent, or the tool is broken.
     std::size_t skip_relocate = 0, skip_section = 0,
-                skip_final = 0, skip_trampoline = 0, skip_outside = 0;
+                skip_final = 0, skip_trampoline = 0, skip_outside = 0, skip_loader = 0;
     std::size_t not_attempted = 0;
     // A ceiling on how much code this will copy, so that an image with thousands of eligible functions cannot be grown without bound. 64 MB of relocated bodies is far past anything the corpus produces and far short of MAX_PE_IMAGE_SIZE.
     constexpr std::size_t kMaxRelocatedBytes = 64u * 1024u * 1024u;
@@ -900,10 +597,17 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
             continue;
         }
 
+        if (loader_writes_over_jump(item.rva)) {
+            std::cerr << "  skip " << item.name
+                << ": the loader applies a base relocation to the bytes the jump would occupy" << std::endl;
+            ++skipped; ++skip_loader;
+            continue;
+        }
+
         uint64_t original_function_va = image_base + item.rva;
         if (!get_and_relocate_original_function_code(original_function_va, original_function_va,
                 item.code_bytes, item.size)) {
-            // Skip, do not abort. The eligibility gates drop what they can predict statically; anything they cannot (an out-of-range displacement, a decode failure, a keystone error) used to kill a 70-function run over one function. Dropping that function is the whole point of the gates.
+            // Skip, do not abort. The eligibility gates drop what they can predict statically; anything they cannot (an out-of-range displacement, a decode failure) used to kill a 70-function run over one function. Dropping that function is the whole point of the gates.
             std::cerr << "  skip " << item.name << ": cannot relocate its body" << std::endl;
             ++skipped; ++skip_relocate;
             continue;
@@ -912,6 +616,9 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         relocated_bytes += item.code_bytes.size();
         pending.push_back(std::move(item));
     }
+
+    // Which copy goes where is drawn at random. The candidates arrive largest first, and in that order every run over an input would lay them out the same way, telling a reader which body is which by its size. It is the one thing in this mode that differs from run to run, and what OBFUGUARD_SEED pins.
+    rng_.shuffle(pending.begin(), pending.end());
 
     // Phase 1b: decide how many sections there will be, and where each copy sits inside one.
     //
@@ -1079,22 +786,27 @@ bool TrampolineInjector::inject_multiple_function_trampolines(const std::vector<
         sec->content(content);
     }
 
-    if (skipped > 0) {
-        std::cout << "Skipped " << skipped << " function(s) that could not be relocated."
-                  << std::endl;
-    }
-    if (injected == 0) {
-        std::cerr << "Error: no function could be injected. Of "
-                  << function_rvas.size() << " candidate(s):\n";
-        auto line = [](std::size_t n, const char* why) {
-            if (n > 0) std::cerr << "  - " << n << ' ' << why << '\n';
+    // The reasons go with the count whether or not anything else was moved: a number on its own cannot be told apart from a broken tool.
+    auto why_skipped = [&](std::ostream& out) {
+        auto line = [&out](std::size_t n, const char* why) {
+            if (n > 0) out << "  - " << n << ' ' << why << '\n';
         };
         line(skip_relocate, "could not have their body relocated");
         line(skip_section, "could not be given a section (PE section budget)");
         line(skip_final, "could not be relocated at their final address");
         line(skip_trampoline, "could not have a trampoline installed");
         line(skip_outside, "are not in the primary code section (already relocated once?)");
-        line(not_attempted, "were never attempted: the section budget ran out first");
+        line(skip_loader, "have a base relocation in the bytes the jump would occupy");
+        line(not_attempted, "were never attempted: the limit on relocated code was reached first");
+    };
+    if (skipped > 0 && injected > 0) {
+        std::cout << "Skipped " << skipped << " function(s) that could not be relocated:\n";
+        why_skipped(std::cout);
+    }
+    if (injected == 0) {
+        std::cerr << "Error: no function could be injected. Of "
+                  << function_rvas.size() << " candidate(s):\n";
+        why_skipped(std::cerr);
         std::cerr << "  The input is unsuitable for this engine; the original "
                      "is unchanged and no output was written.\n";
         return false;
