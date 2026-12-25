@@ -5,6 +5,7 @@
 #include "elf_index.h"
 #include "elf_jumptable.h"
 #include "elf_unwind.h"
+#include "elf_scan.h"
 #include "elf_writer.h"
 
 #include <algorithm>
@@ -110,16 +111,18 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         uint64_t code_addr = 0;
         std::vector<uint8_t> code;
         if (w.primary_code(code_addr, code)) {
-            cs_insn* all = nullptr;
-            const std::size_t count = cs_disasm(cs, code.data(), code.size(), code_addr, 0, &all);
-            for (std::size_t i = 0; i < count; ++i) {
-                const cs_x86& x = all[i].detail->x86;
-                const bool br = cs_insn_group(cs, &all[i], X86_GRP_JUMP) ||
-                                cs_insn_group(cs, &all[i], X86_GRP_CALL);
+            const bool searched = for_each_instruction(cs, code, code_addr, 1, [&](const cs_insn& in) {
+                const cs_x86& x = in.detail->x86;
+                const bool br = cs_insn_group(cs, &in, X86_GRP_JUMP) ||
+                                cs_insn_group(cs, &in, X86_GRP_CALL);
                 if (br && x.op_count == 1 && x.operands[0].type == X86_OP_IMM)
-                    targets.emplace_back(static_cast<uint64_t>(x.operands[0].imm), all[i].address);
+                    targets.emplace_back(static_cast<uint64_t>(x.operands[0].imm), in.address);
+            });
+            if (!searched) {
+                cs_close(&cs);
+                rep.error = kScanOutOfMemory;
+                return rep;
             }
-            if (count) cs_free(all, count);
         }
         std::sort(targets.begin(), targets.end());
     }

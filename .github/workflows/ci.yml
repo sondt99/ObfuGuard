@@ -182,6 +182,18 @@ jobs:
           case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
         shell: bash
 
+      - name: The search for branches must reach the end of the code, and must not hold it all
+        # The engines leave a body alone when another function branches in below its top, and the list of branches used to end at the first bytes that would not decode, which in hand-written assembly is the first table. The same call kept every instruction it decoded: 26 GB for an 80 MB library.
+        #
+        # It builds that shape, runs it through both engines, and measures the peak memory of each.
+        run: |
+          set -uo pipefail
+          python3 -m pip install --quiet capstone pyelftools
+          out=$(python3 binary_test/selftest_elf_scan.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
+          echo "$out"
+          case "$out" in skipped:*|*"not checked"*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
+        shell: bash
+
       - name: Many shapes of aarch64 program must survive both engines
         # The flattener emits instructions rather than only moving them, and a mis-encoded immediate decodes as a different address instead of failing to decode. One program at four optimisation levels does not reach enough shapes to find that; sixty generated ones do.
         run: python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60

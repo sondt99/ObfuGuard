@@ -15,6 +15,7 @@ Usage:
 """
 from __future__ import annotations
 
+import bisect
 import struct
 import sys
 from pathlib import Path
@@ -266,6 +267,26 @@ def main() -> int:
                     break
         checked += 1
 
+    # A branch from another function has to find what it always found. Past the top, that means the instructions are still there. At the top of a relocatable image it means there is no trampoline at all: one gets its address from $t9, and a branch does not set $t9.
+    bodies = sorted((a, n) for a, n in old_fdes.items() if n)
+    starts = [a for a, _n in bodies]
+    entered = 0
+    for start, size in bodies:
+        body = orig.read(start, size)
+        if body is None:
+            continue
+        for off, (_ident, target) in targets_of(md, body, start)[0].items():
+            i = bisect.bisect_right(starts, target) - 1
+            if i < 0 or start <= target < start + size:
+                continue
+            into, length = bodies[i]
+            if target >= into + length or (target == into and not relocatable):
+                continue
+            entered += 1
+            n = min(8, into + length - target)
+            if orig.read(target, n) != obf.read(target, n):
+                bad.append(f"the branch at {start + off:#x} enters {target:#x}, {target - into} byte(s) into the function at {into:#x}, and what was there has been overwritten")
+
     # The header is what the unwinder binary-searches, so an FDE it does not index describes nothing at run time. The engine appends its new FDEs in .0ehfrm and leaves the original .eh_frame alone, which only works because the rebuilt header indexes both.
     indexed = obf.eh_frame_hdr_entries()
     if indexed is None:
@@ -309,7 +330,7 @@ def main() -> int:
           f"{'$t9-relative' if relocatable else 'fixed'} trampoline, {checked} checked, "
           f"{len(new_fdes)} FDEs, {len(old_fdes)} before; "
           f"{kinds['in']} branch(es) inside a moved body, {kinds['out']} leaving one, "
-          f"{kinds['abs']} j/jal")
+          f"{kinds['abs']} j/jal; {entered} place(s) entered from another function")
     if bad:
         for b in bad[:10]:
             print(f"  X {b}")

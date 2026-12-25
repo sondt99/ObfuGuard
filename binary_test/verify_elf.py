@@ -689,6 +689,56 @@ def check_functions_survive(orig: Elf, obf: Elf, res: Result) -> None:
     res.note(f"functions without an FDE, checked for being overwritten: {checked}")
 
 
+def check_entries_survive(orig: Elf, obf: Elf, res: Result) -> None:
+    """Whatever a branch from another function lands on must still be there.
+
+    A body is moved by writing a jump over its first bytes, and hand-written assembly has functions that branch a few bytes into a neighbour. Taking such a body leaves the branch landing inside the jump. The engines refuse it, from a list of every branch in the section, and for a long time that list ended at the first byte that would not decode: 2.3% of the way into one x86-64 library. Five libraries came out with fifteen of these between them and every other check here passed.
+
+    So the branches are read here another way, body by body, each from its own described start. Data between functions cannot end that early or put it out of step.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - entry check skipped")
+        return
+    bodies = sorted({(a, n) for a, n in orig.fdes() if n})
+    starts = [a for a, _ in bodies]
+    arch, mode = (capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM) if orig.is_arm64 \
+        else (capstone.CS_ARCH_X86, orig.x86_mode)
+    md = capstone.Cs(arch, mode)
+    seen, checked, bad = set(), 0, 0
+    for start, size in bodies:
+        blob = orig.bytes_at(start, size)
+        if blob is None:
+            continue
+        for at, _n, mnemonic, operands in md.disasm_lite(blob, start):
+            if orig.is_arm64:
+                if mnemonic not in ("b", "bl", "cbz", "cbnz", "tbz", "tbnz") and not mnemonic.startswith("b."):
+                    continue
+                operands = operands.rsplit("#", 1)[-1]
+            elif mnemonic[0] != "j" and mnemonic != "call" and not mnemonic.startswith("loop"):
+                continue
+            try:
+                target = int(operands, 0)
+            except ValueError:
+                continue                   # through a register or memory
+            i = bisect.bisect_right(starts, target) - 1
+            if i < 0 or target in seen:
+                continue
+            body, length = bodies[i]
+            if not body < target < body + length or body <= at < body + length:
+                continue
+            seen.add(target)
+            checked += 1
+            n = min(8, body + length - target)
+            if orig.bytes_at(target, n) != obf.bytes_at(target, n):
+                bad += 1
+                if bad <= 10:
+                    res.fail(f"the branch at {at:#x} enters {target:#x}, {target - body} byte(s) into the "
+                             f"function at {body:#x}, and what was there has been overwritten")
+    if bad > 10:
+        res.fail(f"... and {bad - 10} more entered where they were overwritten")
+    res.note(f"places entered from another function, checked for being overwritten: {checked}")
+
+
 def verify_pair(original: Path, obfuscated: Path) -> Result:
     res = Result()
     if ELFFile is None:
@@ -699,9 +749,14 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     except Exception as e:
         res.fail(f"could not parse: {e}")
         return res
+    # Anything else would be decoded as x86, which does not fail: it finds no trampoline, checks nothing and passes. A mips64 library was called verified that way for as long as this accepted one.
+    if not (orig.is_arm64 or orig.is_i386 or orig.machine in ("EM_X86_64", 62)):
+        res.fail(f"this reads x86-64, i386 and aarch64, and the image is {orig.machine}; verify_arm32.py and verify_mips.py read the others")
+        return res
     check_addresses_stable(orig, obf, res)
     check_untouched(orig, obf, res)
     check_functions_survive(orig, obf, res)
+    check_entries_survive(orig, obf, res)
     check_unwind_coverage(orig, obf, res)
     check_eh_frame_hdr(obf, res)
     check_relocations(orig, obf, res)

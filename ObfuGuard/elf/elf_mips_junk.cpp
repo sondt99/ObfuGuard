@@ -4,6 +4,7 @@
 
 #include "elf_index.h"
 #include "elf_unwind.h"
+#include "elf_scan.h"
 #include "elf_writer.h"
 
 #include <capstone/capstone.h>
@@ -200,19 +201,21 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
         uint64_t code_addr = 0;
         std::vector<uint8_t> code;
         if (w.primary_code(code_addr, code)) {
-            cs_insn* all = nullptr;
-            const std::size_t count = cs_disasm(cs, code.data(), code.size(), code_addr, 0, &all);
-            for (std::size_t i = 0; i < count; ++i) {
-                if (!cs_insn_group(cs, &all[i], MIPS_GRP_JUMP) &&
-                    !cs_insn_group(cs, &all[i], MIPS_GRP_CALL))
-                    continue;
-                const cs_mips& m = all[i].detail->mips;
-                if (m.op_count < 1) continue;
+            const bool searched = for_each_instruction(cs, code, code_addr, 4, [&](const cs_insn& in) {
+                if (!cs_insn_group(cs, &in, MIPS_GRP_JUMP) &&
+                    !cs_insn_group(cs, &in, MIPS_GRP_CALL))
+                    return;
+                const cs_mips& m = in.detail->mips;
+                if (m.op_count < 1) return;
                 const cs_mips_op& last = m.operands[m.op_count - 1];
                 if (last.type == MIPS_OP_IMM)
-                    targets.emplace_back(static_cast<uint64_t>(last.imm), all[i].address);
+                    targets.emplace_back(static_cast<uint64_t>(last.imm), in.address);
+            });
+            if (!searched) {
+                cs_close(&cs);
+                rep.error = kScanOutOfMemory;
+                return rep;
             }
-            if (count) cs_free(all, count);
         }
         std::sort(targets.begin(), targets.end());
         targets.erase(std::unique(targets.begin(), targets.end()), targets.end());

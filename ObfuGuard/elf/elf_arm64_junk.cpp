@@ -5,6 +5,7 @@
 #include "elf_arm64.h"
 #include "elf_index.h"
 #include "elf_unwind.h"
+#include "elf_scan.h"
 #include "elf_writer.h"
 
 #include <algorithm>
@@ -54,22 +55,24 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
         uint64_t code_addr = 0;
         std::vector<uint8_t> code;
         if (w.primary_code(code_addr, code)) {
-            cs_insn* all = nullptr;
-            const std::size_t count = cs_disasm(cs, code.data(), code.size(), code_addr, 0, &all);
-            for (std::size_t i = 0; i < count; ++i) {
-                if (!cs_insn_group(cs, &all[i], ARM64_GRP_JUMP) &&
-                    !cs_insn_group(cs, &all[i], ARM64_GRP_CALL))
-                    continue;
-                const cs_arm64& a = all[i].detail->arm64;
+            const bool searched = for_each_instruction(cs, code, code_addr, 4, [&](const cs_insn& in) {
+                if (!cs_insn_group(cs, &in, ARM64_GRP_JUMP) &&
+                    !cs_insn_group(cs, &in, ARM64_GRP_CALL))
+                    return;
+                const cs_arm64& a = in.detail->arm64;
                 // The last immediate, never the first: tbz and tbnz carry the bit number ahead of the label.
                 for (int k = a.op_count - 1; k >= 0; --k) {
                     if (a.operands[k].type != ARM64_OP_IMM) continue;
                     targets.emplace_back(static_cast<uint64_t>(a.operands[k].imm),
-                                         all[i].address);
+                                         in.address);
                     break;
                 }
+            });
+            if (!searched) {
+                cs_close(&cs);
+                rep.error = kScanOutOfMemory;
+                return rep;
             }
-            if (count) cs_free(all, count);
         }
         std::sort(targets.begin(), targets.end());
         targets.erase(std::unique(targets.begin(), targets.end()), targets.end());

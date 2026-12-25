@@ -432,7 +432,7 @@ def main() -> int:
                     arm32 = header["bits"] == 32 and header["machine"] == "arm"
                     which = ("arm32_cff" if arm32 and kind == "cff"
                              else "arm32" if arm32
-                             else "mips" if header["bits"] == 32 and header["machine"] == "mips"
+                             else "mips" if header["machine"] == "mips"
                              else "elf")
                     ok, tail = verify(args.verifier_python, verifiers[which], lib,
                                       produced, args.timeout)

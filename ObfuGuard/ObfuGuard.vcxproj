@@ -204,6 +204,7 @@
     <ClInclude Include="elf\elf_index.h" />
     <ClInclude Include="elf\elf_writer.h" />
     <ClInclude Include="elf\elf_jumptable.h" />
+    <ClInclude Include="elf\elf_scan.h" />
     <ClInclude Include="elf\elf_unwind.h" />
     <ClInclude Include="elf\elf_arm_exidx.h" />
     <ClInclude Include="elf\elf_arm32.h" />
