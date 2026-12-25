@@ -696,26 +696,26 @@ bool rebuild_exidx(ElfWriter& w, const ArmExidxIndex& idx,
     std::vector<uint8_t> table;
     table.reserve(count * 8);
 
+    // prel31 from the word about to be written, or false when the distance does not fit in thirty-one bits. Masked down to them without asking, an address a gigabyte away becomes one two gigabytes from where it was, and the unwinder looks for the function there.
+    const auto prel31 = [&](uint64_t to) {
+        const int64_t off = static_cast<int64_t>(to) - static_cast<int64_t>(table_va + table.size());
+        if (off < -(int64_t{1} << 30) || off >= (int64_t{1} << 30)) return false;
+        append32(table, static_cast<uint32_t>(off) & 0x7FFFFFFFu);
+        return true;
+    };
     const auto emit = [&](uint64_t func, uint32_t word1, uint64_t extab) {
-        const uint64_t here = table_va + table.size();
-        // prel31 from this word to the function. The subtraction is done in signed 64-bit and narrowed once, so a function below the table encodes as the negative offset it is.
-        const int64_t off0 = static_cast<int64_t>(func) - static_cast<int64_t>(here);
-        append32(table, static_cast<uint32_t>(off0) & 0x7FFFFFFFu);
-        if (extab) {
-            const int64_t off1 = static_cast<int64_t>(extab) -
-                                 static_cast<int64_t>(here + 4);
-            append32(table, static_cast<uint32_t>(off1) & 0x7FFFFFFFu);
-        } else {
-            append32(table, word1);
-        }
+        if (!prel31(func)) return false;
+        if (extab) return prel31(extab);
+        append32(table, word1);
+        return true;
     };
 
     for (const ExidxEntry& e : idx.entries()) {
         // Every original entry is emitted unchanged, the ones whose body moved included. A moved body leaves its own instructions behind, all but the few bytes the jump occupies, and something may still branch into them: the rules describe the frame those instructions run with, and they ran with it before any copy was made. Writing EXIDX_CANTUNWIND over a vacated range instead -- on the grounds that a jump establishes no frame -- throws the rules away for every byte past the jump, and nothing can unwind out of a jump anyway, because it calls nothing.
-        emit(e.start, e.word1, e.extab_vaddr);
+        if (!emit(e.start, e.word1, e.extab_vaddr)) return false;
     }
     for (const MovedBody& m : tail) {
-        emit(m.new_start, m.entry->word1, m.entry->extab_vaddr);
+        if (!emit(m.new_start, m.entry->word1, m.entry->extab_vaddr)) return false;
     }
 
     const uint64_t placed = w.add_section(".ARM.exidx.0", table, /*executable=*/false);

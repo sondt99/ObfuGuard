@@ -142,12 +142,12 @@ def plain_frames(f: Frames, funcs: list) -> None:
 class Image:
     """A shared object whose every header field can be found again and overwritten.
 
-    Addresses are file offsets, so one number is both. The name table is the last thing in the file: a reader that runs off its end runs off the buffer.
+    Addresses are file offsets plus one base, which is zero unless the case is about where an image is mapped. The name table is the last thing in the file: a reader that runs off its end runs off the buffer.
     """
 
     def __init__(self, m: Machine, frames=plain_frames, order: str = "<", extra: list | None = None, count: int = 3,
-                 terminated: bool = True, note: bool = True, exidx=None, spare_sections: int = 0):
-        self.m, self.o = m, order
+                 terminated: bool = True, note: bool = True, exidx=None, spare_sections: int = 0, base: int = 0):
+        self.m, self.o, self.base = m, order, base
         w = m.wide
         self.ehsize, self.phsize, self.shsize = (64, 56, 64) if w else (52, 32, 40)
         names = [".note", ".text"] + ([".ARM.exidx", ".dynsym"] if m.arm else [".eh_frame", ".eh_frame_hdr"])
@@ -167,19 +167,19 @@ class Image:
             return cursor - len(blob)
 
         put(".note", struct.pack("<III", 4, 4, 3) + b"GNU\0" + b"\x11\x22\x33\x44", 4)
-        text = put(".text", m.body * count)
+        text = base + put(".text", m.body * count)
         self.funcs = [(text + i * len(m.body), len(m.body)) for i in range(count)]
         if m.arm:
-            at = cursor + (-cursor % 4)
+            at = base + cursor + (-cursor % 4)
             rows = exidx(self, at) if exidx else [(a, CANTUNWIND) for a, _ in self.funcs]
             put(".ARM.exidx", b"".join(struct.pack("<II", (a - (at + 8 * i)) & 0x7FFFFFFF, v & 0xFFFFFFFF)
                                        for i, (a, v) in enumerate(rows)), 4)
             put(".dynsym", b"\0" * 16 + b"".join(struct.pack("<IIIBBH", 0, a, n, 0x12, 0, 2) for a, n in self.funcs), 4)
         else:
-            f = Frames(m, cursor + (-cursor % 8))
+            f = Frames(m, base + cursor + (-cursor % 8))
             frames(f, self.funcs)
             put(".eh_frame", bytes(f.data), 8)
-            at = cursor + (-cursor % 4)
+            at = base + cursor + (-cursor % 4)
             rows = sorted(f.table)
             put(".eh_frame_hdr", struct.pack("<BBBBiI", 1, 0x1B, 3, 0x3B, f.at - (at + 4), len(rows))
                 + b"".join(struct.pack("<ii", a - at, b - at) for a, b in rows), 4)
@@ -196,13 +196,13 @@ class Image:
             table += n.encode() + b"\0"
         if not terminated:
             table.pop()
-        mapped = cursor
+        self.mapped = mapped = cursor
         self.where[".shstrtab"] = (self.shoff + len(self.names) * self.shsize, len(table))
         heads = b""
         for n in self.names:
             kind, flags, entsize = kinds.get(n, (SHT_PROGBITS, ALLOC, 0)) if n else (0, 0, 0)
             off, size = self.where.get(n, (0, 0))
-            addr = off if flags & ALLOC else 0
+            addr = base + off if flags & ALLOC else 0
             row = (name_at[n], kind, flags, addr, off, size, 0, 0, 1, entsize)
             heads += struct.pack(order + ("IIQQQQIIQQ" if w else "10I"), *row)
         segs = b""
@@ -210,8 +210,9 @@ class Image:
             name = {1: ".note", 2: ".ARM.exidx" if m.arm else ".eh_frame_hdr"}.get(i)
             off, size = self.where[name] if name else ((0, mapped) if i == 0 else (0, 0))
             align = 0x1000 if i == 0 else 4
-            segs += (struct.pack(order + "IIQQQQQQ", kind, 5 if i == 0 else 4, off, off, off, size, size, align) if w
-                     else struct.pack(order + "8I", kind, off, off, off, size, size, 5 if i == 0 else 4, align))
+            at = base + off
+            segs += (struct.pack(order + "IIQQQQQQ", kind, 5 if i == 0 else 4, off, at, at, size, size, align) if w
+                     else struct.pack(order + "8I", kind, off, at, at, size, size, 5 if i == 0 else 4, align))
         ident = b"\x7fELF" + bytes((2 if w else 1, 1 if order == "<" else 2, 1)) + b"\0" * 9
         head = ident + struct.pack(order + ("HHIQQQIHHHHHH" if w else "HHIIIIIHHHHHH"), 3, m.number, 1, text, self.phoff,
                                    self.shoff, 0x5000200 if m.arm else 0, self.ehsize, self.phsize, len(phdrs),
@@ -322,7 +323,7 @@ def android_group(count: int):
 
 
 def cases(m: Machine):
-    """(name, answer, image) for one machine. `image` is bytes, or a function returning an Image or bytes."""
+    """(name, answer, how to make the image) for one machine. An answer that depends on the mode is a dict of the two."""
     good = Image(m)
     base = bytes(good.data)
     wide = m.wide
@@ -335,6 +336,13 @@ def cases(m: Machine):
     # --- what a well-formed image must still get ----------------------------
     yield case("control", TAKE, lambda: Image(m))
     yield case("control_many_sections", TAKE, lambda: Image(m, spare_sections=300))
+
+    # A gigabyte and a half of .bss is a legal thing to ask for, and what is appended goes above it. Whatever a machine's pointers cannot carry that far has to be refused, and what is written has to be right.
+    yield case("appended_far_from_the_code", {X64: TAKE, MIPS64: TAKE, A64: {1: SURVIVE, 2: NOTHING}, ARM: Refuse("unwind (index|description) could not be rebuilt|flattened")}.get(m, SURVIVE),
+               lambda: Image(m).ph(0, memsz=0x60000000))
+    if wide:
+        yield case("appended_past_four_gigabytes", Refuse("no body was eligible|flattened|could not be rebuilt"),
+                   lambda: Image(m).ph(0, memsz=5 << 30))
 
     # --- the file as a whole -------------------------------------------------
     yield case("magic_only", Refuse("shorter than an ELF|Missing MZ|not a PE|neither|32-bit"), lambda: base[:5])
@@ -391,12 +399,21 @@ def cases(m: Machine):
                lambda: Image(m).sh(".text", addr=top - 64, size=0x1000))
     yield case("two_sections_at_one_address", Refuse("claim the same addresses"),
                lambda: Image(m).sh(".note", addr=good.funcs[0][0], size=64))
+    # One short of the numbers the format keeps for itself. The input can be read; what comes out has two or three sections more.
+    yield case("as_many_sections_as_there_can_be", Refuse("as many sections as a section table can count|eligible|flattened"),
+               lambda: Image(m, spare_sections=0xFEFF - len(good.names)))
     yield case("text_is_nobits", NOTHING, lambda: Image(m).sh(".text", type=SHT_NOBITS))
 
     # --- segments: what the loader maps, and what save() writes through ------
     yield case("load_wraps", Refuse("segment runs past the end of the address space"),
                lambda: Image(m).ph(0, vaddr=top - 0x1000, memsz=0x2000))
     yield case("load_at_the_top", Refuse("address space"), lambda: Image(m).ph(0, vaddr=top - 0x2000, memsz=0x1FFF))
+    # Room for the page the new code starts on and not for all of it. Nobody can say how much that is until it has been written.
+    crowded = Image(m, count=600)
+    end = ((1 << 62) if wide else top - 1) - 0x3000
+    yield case("no_room_for_what_is_appended", Refuse("mapped up to the end of its address space|flattened"),
+               lambda: Image(m, count=600, base=(end - crowded.mapped) & ~0xFFF))
+    yield case("control_at_a_high_address", TAKE, lambda: Image(m, base=0x40000000))
     yield case("load_size_huge", Refuse("address space"), lambda: Image(m).ph(0, memsz=top - 1))
     yield case("load_alignment_not_a_power_of_two", SURVIVE, lambda: Image(m).ph(0, align=0x1234))
     yield case("dynamic_segment_wraps", SURVIVE, lambda: Image(m).ph(3, offset=far, filesz=64))
@@ -474,6 +491,8 @@ def frame_cases(m: Machine, good: Image, base: bytes):
         lambda m: cie(m, aug=b"zPR", data=b"\x0b" + struct.pack("<I", a_function) + bytes((m.fde_enc,)))))
     yield case("fde_lsda_is_an_address", NOTHING, every_fde_wrong(
         lambda m: cie(m, aug=b"zLR", data=bytes((0x0B, m.fde_enc))), tail=b"\x04" + struct.pack("<I", a_function) + b"\0" * 8))
+    yield case("cie_data_longer_than_it_says", NOTHING, every_fde_wrong(
+        lambda m: cie(m, aug=b"zPR", data=b"\x1b" + b"\0" * 4 + bytes((m.fde_enc,)), aug_len=b"\x01")))
     yield case("cie_code_alignment_huge", SURVIVE, every_fde_wrong(lambda m: cie(m, code_align=uleb(TOP - 1))))
 
     # --- the FDE ---------------------------------------------------------------
@@ -496,11 +515,17 @@ def frame_cases(m: Machine, good: Image, base: bytes):
     yield case("fde_with_no_address_in_it", NOTHING, too_short(0))
     yield case("fde_cut_inside_its_range", NOTHING, too_short(6))
 
-    # The unwind rules are walked by the flatteners alone. An expression's length is another number added to a position.
-    back = uleb(TOP - 12)
-    yield case("expression_length_steps_back", SURVIVE, one_fde(tail=b"\0" + b"\x0f" + back + b"\0" * 4))
-    yield case("expression_length_past_the_entry", SURVIVE, one_fde(tail=b"\0" + b"\x0f" + uleb(1 << 40) + b"\0" * 4))
-    yield case("rule_number_never_ends", SURVIVE, one_fde(tail=b"\0" + b"\x0e" + b"\x80" * 14))
+    yield case("fde_lsda_longer_than_it_says", NOTHING, every_fde_wrong(
+        lambda m: cie(m, aug=b"zLR", data=bytes((0x1B, m.fde_enc))), tail=b"\x02" + b"\x10\0\0\0" + b"\0" * 8))
+
+    # The unwind rules are walked by the flatteners alone, to find how far into a body the last of them applies. Rules that cannot be read to the end leave the body where it is. Moving one whole keeps every rule at the offset it had, so the other mode may take it.
+    def rules(tail: bytes, code_align: bytes | None = None):
+        return every_fde_wrong(lambda m: cie(m, code_align=code_align), tail=b"\0" + tail)
+    unreadable = {1: NOTHING, 2: SURVIVE}
+    yield case("expression_length_steps_back", unreadable, rules(b"\x0f" + uleb(TOP - 12) + b"\0" * 4))
+    yield case("expression_length_past_the_entry", unreadable, rules(b"\x0f" + uleb(1 << 40) + b"\0" * 4))
+    yield case("rule_number_never_ends", unreadable, rules(b"\x0e" + b"\x80" * 14))
+    yield case("rule_offset_wraps", unreadable, rules(b"\x42\x0e\x10", code_align=uleb(TOP // 2)))
 
     # A function whose bytes are e_phoff and e_shoff. The tool writes a jump over the first bytes of what it moves, and save() then finds the program headers through what is there.
     if m is X64:
@@ -696,6 +721,8 @@ def defects(path: Path) -> list[str]:
             starts.append((va + i + off) & 0xFFFFFFFF)
         if starts != sorted(starts):
             out.append("has an unwind index that is not sorted")
+        if any(read(a, 1) is None for a in starts):
+            out.append("has an unwind index that names an address nothing maps")
     return sorted(set(out))
 
 
@@ -766,6 +793,7 @@ def judge(tool: Path, m: Machine, name: str, answer, make, mode: int, root: Path
     if mode not in m.modes:                # no engine: the image must be turned away whatever it is
         return ([f"wrote {wrote[0].name}, and there is no engine for that"] if wrote else []), False
     bad = []
+    answer = answer[mode] if isinstance(answer, dict) else answer
     if isinstance(answer, Refuse):
         if wrote:
             bad.append("was not refused")
