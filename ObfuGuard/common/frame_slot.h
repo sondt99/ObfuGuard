@@ -19,25 +19,37 @@ namespace ObfuGuard {
 // What that costs: only displacements that reach ABOVE the old frame -- stack arguments and the return address -- move with it, and they need +16.
 //
 // Measured over the corpus, with every constraint below applied: 28020 of 56244 ranges qualify (49.8%), and 16926 of those need no displacement adjustment at all.
+//
+// The plan holds every change there is to make, down to the byte, and making them is all the flattener does. It used to hold where the changes went and leave the flattener to find them again, and the two did not look for the same thing: this read the instruction and that read the bytes, so a `sub rsp` in its long encoding was accepted here and skipped there, while the `add rsp` that undoes it was not. The function came back with the wrong return address.
+
+// The slot the dispatcher gets, and the amount the frame grows by. 16 keeps the 16-byte stack alignment the ABI requires at every call.
+inline constexpr uint32_t FRAME_SLOT_BYTES = 16;
+
+// A new value for one immediate or displacement. It does not change the length of the instruction.
+struct FrameEdit {
+    uint32_t offset = 0;  // of the instruction, from the start of the function
+    uint8_t at = 0;       // of the field, from the start of the instruction
+    uint8_t bytes = 0;    // 1 or 4
+    int32_t value = 0;
+};
+
 struct FrameSlotPlan {
     bool usable = false;
     std::string reason;          // why not, when !usable
 
-    uint32_t prolog_size = 0;    // SizeOfProlog: kept byte-identical
+    uint32_t prolog_size = 0;    // SizeOfProlog, in the original
     uint32_t alloc_size = 0;     // N, from UWOP_ALLOC_SMALL
 
-    uint32_t sub_offset = 0;              // `sub rsp, N`, inside the prologue
-    std::vector<uint32_t> dealloc_offsets;  // every `add rsp, N`
-    std::vector<uint32_t> fixup_offsets;    // [rsp+disp], disp >= N: needs +16
+    std::vector<FrameEdit> edits;       // in address order
+    std::vector<uint32_t> lengthened;   // offsets of the short branches in the prologue, which get their long form
+    std::vector<uint32_t> frameless;    // offsets of the instructions that leave no frame behind them, in address order: the dispatcher cannot run there
+    std::size_t displacements = 0;      // how many of them are [rsp+disp] operands, and not the frame itself
+    std::vector<uint8_t> unwind_info;   // the UNWIND_INFO that describes the function once they are made
 };
 
 // Fails closed: any instruction it cannot account for leaves usable == false with a reason naming it.
 [[nodiscard]] FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
                                             uint32_t func_rva, uint32_t func_size);
-
-// The same UNWIND_INFO block for a frame that was `frame` bytes and is `extra` bytes more: the allocation widened, and the registers saved at or above the old frame moved with it. It is ready to be written beside the relocated copy. Empty on any problem, and the caller must then refuse to ship the copy: an engine that widened the allocation without widening the code has described every frame in that function `extra` bytes from where it is.
-[[nodiscard]] std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva,
-                                                      uint32_t frame, uint32_t extra);
 
 // OBFUGUARD_CFF_FRAME: on unless set to 0, false, no or off.
 //

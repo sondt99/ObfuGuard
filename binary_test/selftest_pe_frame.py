@@ -100,6 +100,72 @@ def cases():
         after=(b"\x0F\x28\x74\x24\x10",              # movaps xmm6, [rsp+0x10]
                b"\x48\x8B\x5C\x24\x20", ADD8)), True, "")
 
+    # The unwind code says how big the frame is and not how it was made, so the long form of either instruction goes with the same record. Widening one of the pair and not the other sends the function back to an address sixteen bytes away.
+    yield ("a long sub rsp and a short add rsp", framed(
+        "odd", unwind_info(7, [code(7, ALLOC_SMALL, 4)]), before=(b"\x48\x81\xEC\x28\x00\x00\x00",)),
+        False, "with a one-byte immediate")
+    yield ("a short sub rsp and a long add rsp", framed(
+        "odd", unwind_info(4, FRAME), after=(b"\x48\x81\xC4\x28\x00\x00\x00",)),
+        False, "with a one-byte immediate")
+
+    # Its argument, put in the home space before the frame is there and read back three ways: past the frame with one byte of displacement, past it with four, and once more when the frame is gone and rsp is back where it was. The first two grow by sixteen and the last does not.
+    yield ("the home space read from both sides of the frame", framed(
+        "odd", unwind_info(8, [code(8, ALLOC_SMALL, 0)]),
+        before=(b"\x89\x4C\x24\x08\x48\x83\xEC\x08",       # mov  [rsp+8], ecx ; sub rsp, 8
+                b"\x48\xC7\x04\x24\x00\x00\x00\x00"),      # mov  qword [rsp], 0
+        after=(b"\x03\x44\x24\x10",                       # add  eax, [rsp+0x10]
+               b"\x03\x84\x24\x10\x00\x00\x00",           # add  eax, [rsp+0x10], the long way
+               b"\x48\x83\xC4\x08",                       # add  rsp, 8
+               b"\x03\x44\x24\x08")), True, "")           # add  eax, [rsp+8]
+
+    # With the frame given back, or not yet taken, the dispatcher's place in it belongs to the caller, so it has to stay out of whatever branches there are.
+    yield ("a branch after the frame is gone", framed("odd", unwind_info(4, FRAME), after=(
+        ADD8, b"\x85\xC9", ("jle", "odd.out"), b"\x83\xC0\x07", "odd.out:")), True, "")
+    yield ("a branch to after the frame is gone", Function("odd", [
+        SUB8, b"\x31\xC0\x85\xC9", ("jle", "odd.none"), b"\x83\xC0\x03", ADD8, "odd.out:", b"\xC3",
+        "odd.none:", b"\x83\xC0\x07", ("jmp", "odd.last"), "odd.last:", ADD8, ("jmp", "odd.out")],
+        unwind=unwind_info(4, FRAME)), True, "")
+
+    # What MSVC makes of `if (!p) return 0;`: the test comes before the first push, inside what the unwind data calls the prologue. In the copy that branch is longer, and the push and the allocation are both over four bytes later.
+    early = unwind_info(11, [code(11, ALLOC_SMALL, 3), code(7, PUSH_NONVOL, RBX)])
+    guard = b"\x31\xC0\x85\xC9"                               # xor eax, eax ; test ecx, ecx
+    enter = b"\x53\x48\x83\xEC\x20"                           # push rbx ; sub rsp, 0x20
+    leave = b"\x48\x83\xC4\x20\x5B"                           # add rsp, 0x20 ; pop rbx
+    inner = [b"\x8D\x59\x03\x83\xF9\x09", ("jg", "odd.big"),  # lea ebx, [rcx+3] ; cmp ecx, 9
+             b"\x6B\xDB\x05", "odd.big:", b"\x8B\xC3"]         # imul ebx, ebx, 5 ; mov eax, ebx
+    yield ("a way out in front of the frame", Function("odd", [
+        guard, ("jle", "odd.out"), b"\x90", enter, *inner, leave, "odd.out:", b"\xC3"],
+        unwind=unwind_info(12, [code(12, ALLOC_SMALL, 3), code(8, PUSH_NONVOL, RBX)])), True, "")
+
+    # So little in it that in the copy the short branch would still reach. It gets the long form all the same, because the unwind codes were told it would.
+    yield ("a way out in front of the frame, close by", Function("odd", [
+        guard, ("jle", "odd.out"), enter, b"\x8D\x59\x03\x8B\xC3", leave, "odd.out:", b"\xC3"],
+        unwind=early), True, "")
+
+    # The same, with a way out of its own that has a choice to make. Nothing on it may touch the caller's frame.
+    yield ("a way out in front of the frame, with a branch on it", Function("odd", [
+        guard, ("jle", "odd.out"), enter, *inner, leave, b"\xC3",
+        "odd.out:", b"\xF6\xC1\x02", ("je", "odd.zero"), b"\x83\xC0\x07", "odd.zero:", b"\x83\xC0\x01\xC3"],
+        unwind=early), True, "")
+
+    # Reached with the frame and without it, so there is no one answer to where its operands are.
+    yield ("an instruction on both sides of the frame", Function("odd", [
+        guard, ("jo", "odd.shared"), enter, *inner, "odd.shared:", b"\x83\xC0\x01", leave, b"\xC3"],
+        unwind=early), False, "an instruction that runs with the frame there and with it gone")
+
+    # A push in the body moves rsp, and with it the dispatcher's place and every operand, eight bytes down onto the function's own variables.
+    yield ("a push in the body", framed("odd", unwind_info(4, FRAME),
+           before=(SUB8, b"\x48\x89\x4C\x24\x20\x51"),        # mov  [rsp+0x20], rcx ; push rcx
+           after=(b"\x5A\x03\x44\x24\x20", ADD8)),             # pop  rdx ; add eax, [rsp+0x20]
+           False, "rsp moves inside the body")
+
+    # AVX-512 stores a one-byte displacement divided by the size of what it reads, so sixteen more is one more. It is on a path that is never taken, because this machine may not have the instruction.
+    yield ("a displacement stored divided", framed("odd", unwind_info(4, FRAME), after=(
+        b"\x39\xC0", ("je", "odd.out"),                      # cmp  eax, eax
+        b"\x62\xF1\x7C\x08\x10\x4C\x24\x04",                # vmovups xmm1, [rsp+0x40]
+        "odd.out:", ADD8)),
+        False, "a displacement stored divided by the operand size")
+
 
 def main() -> int:
     tool = tool_path(sys.argv)

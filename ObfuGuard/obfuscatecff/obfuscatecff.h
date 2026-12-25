@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <cstddef>
 #include <asmjit/asmjit.h>
+#include "../common/frame_slot.h"
 #include "../common/pdata_builder.h"
 class obfuscatecff {
 private:
@@ -98,9 +99,9 @@ public:
         bool staying = false;         // refused, and about to be taken out of the list
         bool was_flattened = false;   // actually achieved, set by apply_control_flow_flattening
 
-        // Non-zero when this function was admitted because it can carry the dispatcher's state inside its own frame. The flattener then keeps the prologue byte-identical, widens the allocation by 16, and uses [rsp+frame_slot_alloc] instead of push/pushfq -- so RSP is never disturbed and the prolog unwind codes keep describing the frame.
-        uint32_t frame_slot_alloc = 0;
-        uint32_t frame_slot_prolog = 0;
+        // Set by the gate for a function admitted because it can carry the dispatcher's state inside its own frame. The flattener then keeps the prologue's shape, makes the edits in `frame`, and uses [rsp+alloc_size] instead of push/pushfq -- so RSP is never disturbed and the prolog unwind codes keep describing the frame.
+        bool needs_frame_slot = false;
+        std::optional<ObfuGuard::FrameSlotPlan> frame;
     };
 
 private:

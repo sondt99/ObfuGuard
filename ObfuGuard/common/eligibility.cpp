@@ -106,35 +106,28 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                     ? cff_unwind_allows(unwind, fn.rva, fn.size, policy, reason)
                     : junk_unwind_allows(unwind, fn.rva, fn.size, policy, reason);
 
-            uint32_t frame_alloc = 0;
-            uint32_t frame_prolog = 0;
+            bool widen_frame = false;
             if (!unwind_ok) {
-                ++report.rejected_unwind;
                 // Count what a frame slot would buy, for the functions this is about to drop. Measuring it on every run is how the claim stays honest as the corpus changes, instead of being a number somebody wrote down once.
                 if (mode == EngineMode::ControlFlowFlattening) {
                     const FrameSlotPlan plan =
                         plan_frame_slot(analysis_pe, unwind, fn.rva, fn.size);
                     if (plan.usable) {
                         ++report.frame_slot_usable;
-                        if (plan.fixup_offsets.empty())
+                        if (plan.displacements == 0)
                             ++report.frame_slot_no_fixups;
-
-                        // Admitted on the strength of the frame slot. Displacements reaching above the old frame -- stack arguments and the return address -- move with it, and the flattener rewrites each one.
-                        if (frame_slot) {
-                            // Admitted -- but NOT short-circuited. Everything below (base relocations, indirect jumps, inbound branches) applies to this function exactly as it applies to any other, and jumping straight to `eligible` skipped all of it. That is how a function whose body a chained RUNTIME_FUNCTION still describes came to be flattened: 64 of 75 programs, on Windows only, because PDB discovery reports a function and its continuations as one range while .pdata keeps them apart.
-                            --report.rejected_unwind;
-                            frame_alloc = plan.alloc_size;
-                            frame_prolog = plan.prolog_size;
-                        } else {
+                        if (!frame_slot)
                             ++report.unwind_reasons["OBFUGUARD_CFF_FRAME=0"];
-                        }
+                        // Admitted -- but NOT short-circuited. Everything below (base relocations, indirect jumps, inbound branches) applies to this function exactly as it applies to any other, and jumping straight to `eligible` skipped all of it. That is how a function whose body a chained RUNTIME_FUNCTION still describes came to be flattened: 64 of 75 programs, on Windows only, because PDB discovery reports a function and its continuations as one range while .pdata keeps them apart.
+                        widen_frame = frame_slot;
                     } else {
                         ++report.unwind_reasons[plan.reason];
                         if (unwind.classify(fn.rva) == UnwindClass::PrologOnly)
                             reason += ", and there is no room in its own frame: " + plan.reason;
                     }
                 }
-                if (frame_alloc == 0) {
+                if (!widen_frame) {
+                    ++report.rejected_unwind;
                     add_sample(report, fn.name, reason);
                     continue;
                 }
@@ -185,8 +178,7 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
             }
 
             FunctionInfo admitted = fn;
-            admitted.frame_slot_alloc = frame_alloc;
-            admitted.frame_slot_prolog = frame_prolog;
+            admitted.frame_slot = widen_frame;
             report.eligible.push_back(std::move(admitted));
         }
     }

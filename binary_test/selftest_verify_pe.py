@@ -628,6 +628,61 @@ def main() -> int:
         assert any("saved by a relocated prologue" in n and n.endswith(": 1") for n in res.notes), res.notes
     run("saved register described where it is accepted", save_moved, failures)
 
+    # 24. A copy with a frame sixteen bytes bigger, two ways out of it, and one of the two not told. Its unwind data is right: that describes the way in.
+    def two_ways_out(second_release: int):
+        def body(frame: int, second: int) -> bytes:
+            return (b"\x48\x83\xEC" + bytes([frame]) + b"\x85\xC9\x74\x05"    # sub rsp ; test ; je +5
+                    b"\x48\x83\xC4" + bytes([frame]) + b"\xC3"
+                    b"\x48\x83\xC4" + bytes([second]) + b"\xC3")
+
+        old, copy = 0x1000, 0x5000
+        xd, rvas = xdata_section([bytes([1, 4, 1, 0, 4, 0x02 | (f // 8 - 1) << 4, 0, 0]) for f in (0x28, 0x38)])
+        small, big = body(0x28, 0x28), body(0x38, second_release)
+        entry = b"\xE9" + struct.pack("<i", copy - (old + 5)) + b"\xCC" * (len(small) - 5)
+        return pair([(".text", old, small, CODE), xd],
+                    [(".text", old, entry, CODE), (".0Cff", copy, big, CODE), xd],
+                    [(old, old + len(small), rvas[0])],
+                    [(old, old + len(small), rvas[0]), (copy, copy + len(big), rvas[1])])
+
+    def one_way_out_not_widened():
+        res = two_ways_out(0x28)
+        assert any("return to the wrong address" in f for f in res.failures), res.failures
+    run("way out that gives back the old frame rejected", one_way_out_not_widened, failures)
+
+    def every_way_out_widened():
+        res = two_ways_out(0x38)
+        assert not any("wrong address" in f for f in res.failures), res.failures
+        assert any("checked against the way in: 2" in n for n in res.notes), res.notes
+    run("ways out that all give back the new frame accepted", every_way_out_widened, failures)
+
+    # 25. A function that can return before it has a frame. The branch in front of the push had to be made four bytes longer in the copy, and everything after it ends four bytes later.
+    def prologue_grew(offsets: bytes):
+        def describe(size: int, allocated: int, pushed: int) -> bytes:
+            return bytes([1, size, 2, 0, allocated, 0x32, pushed, 0x30])
+
+        rest = b"\x53\x48\x83\xEC\x20\x31\xC0\x48\x83\xC4\x20\x5B\xC3"   # push rbx ; sub ; ... ; pop ; ret
+        small = b"\x85\xC9\x74\x0C" + rest                              # test ecx, ecx ; je ret
+        big = b"\x85\xC9\x0F\x84\x0C\x00\x00\x00" + rest
+        old, copy = 0x1000, 0x5000
+        xd, rvas = xdata_section([describe(9, 9, 5), describe(*offsets)])
+        entry = b"\xE9" + struct.pack("<i", copy - (old + 5)) + b"\xCC" * (len(small) - 5)
+        return pair([(".text", old, small, CODE), xd],
+                    [(".text", old, entry, CODE), (".0Cff", copy, big, CODE), xd],
+                    [(old, old + len(small), rvas[0])],
+                    [(old, old + len(small), rvas[0]), (copy, copy + len(big), rvas[1])])
+
+    def offsets_not_moved():
+        # SizeOfProlog was told and the codes were not.
+        res = prologue_grew(bytes([13, 9, 5]))
+        assert any("unwind codes that say" in f for f in res.failures), res.failures
+    run("unwind codes that count from the old prologue rejected", offsets_not_moved, failures)
+
+    def offsets_moved():
+        res = prologue_grew(bytes([13, 13, 9]))
+        assert not any("unwind codes that say" in f for f in res.failures), res.failures
+        assert any("unwind offsets were checked: 1" in n for n in res.notes), res.notes
+    run("unwind codes that count from the new prologue accepted", offsets_moved, failures)
+
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
     try:

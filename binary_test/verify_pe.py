@@ -1083,6 +1083,119 @@ def check_frame_allocation(obf: PE, res: Result) -> None:
                  f"code disagree")
 
 
+def frame_steps(pe: PE, begin: int, end: int, prolog: int):
+    """(what the prologue takes from rsp, [what each `add rsp, imm` gives back]), or None if the prologue takes nothing."""
+    body = pe.read_rva(begin, max(end - begin, 0))
+    if not body:
+        return None
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    taken, given = None, []
+    for insn in md.disasm(body, begin):
+        if insn.mnemonic not in ("sub", "add") or len(insn.operands) != 2 or \
+                insn.operands[0].type != capstone.x86.X86_OP_REG or \
+                insn.operands[0].reg != capstone.x86.X86_REG_RSP or \
+                insn.operands[1].type != capstone.x86.X86_OP_IMM:
+            continue
+        amount = insn.operands[1].imm * (1 if insn.mnemonic == "sub" else -1)
+        if insn.address < begin + prolog and amount > 0:
+            taken = (taken or 0) + amount
+        elif amount < 0:
+            given.append(-amount)
+    return None if taken is None else (taken, given)
+
+
+def check_frame_release(orig: PE, obf: PE, res: Result) -> None:
+    """Every way out of a relocated function must give back the frame its prologue took.
+
+    check_frame_allocation compares the prologue with its description. It says nothing about the other end, and a copy whose `add rsp` grew while its `sub rsp` did not has a perfect description of a frame that is released sixteen bytes too far: the function returns to whatever is there. What each `add rsp` leaves over is compared with what it left over in the original, so a function that does something unusual with its stack is held to its own habits and not to a rule.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - frame-release check skipped")
+        return
+    moves = entry_trampoline_moves(orig, obf)
+    before = {b: (e, u) for b, e, u in orig.runtime_functions()}
+    after = {b: (e, u) for b, e, u in obf.runtime_functions()}
+    checked = 0
+    bad = []
+    for old, new in sorted(moves.items()):
+        if new not in after:
+            continue
+        steps = []
+        for pe, begin, (end, unwind) in ((orig, old, before[old]), (obf, new, after[new])):
+            hdr = pe.read_rva(unwind, 4)
+            steps.append(frame_steps(pe, begin, end, hdr[1]) if hdr else None)
+        if steps[0] is None:
+            continue
+        if steps[1] is None:
+            bad.append((new, f"takes no frame, and the original took {steps[0][0]:#x} bytes"))
+            continue
+        checked += len(steps[1][1])
+        (took, gave), (takes, gives) = steps
+        left = sorted(took - g for g in gave)
+        leaves = sorted(takes - g for g in gives)
+        if left != leaves:
+            bad.append((new, f"takes {takes:#x} bytes and gives back "
+                             f"{', '.join(hex(g) for g in gives) or 'nothing'}, and the original took "
+                             f"{took:#x} and gave back {', '.join(hex(g) for g in gave) or 'nothing'}"))
+
+    if checked:
+        res.note(f"ways out of a relocated frame checked against the way in: {checked}")
+    for begin, what in bad[:10]:
+        res.fail(f"function at RVA {begin:#x} {what}; it would return to the wrong address")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more functions that do not give back the frame they took")
+
+
+def prologue_offsets(pe: PE, begin: int, unwind: int):
+    """(where the prologue's pushes and `sub rsp` end, where its unwind codes say they do), as offsets into it, or None."""
+    hdr = pe.read_rva(unwind, 4)
+    if not hdr or hdr[0] >> 3 or not hdr[2]:
+        return None
+    codes = pe.read_rva(unwind + 4, hdr[2] * 2)
+    prologue = pe.read_rva(begin, hdr[1])
+    if not codes or not prologue or unwind_operations(codes, hdr[2], hdr[0] & 0x07) is None:
+        return None
+    said, at = [], 0
+    for op, _info, payload in unwind_operations(codes, hdr[2], hdr[0] & 0x07):
+        if op in (0, 1, 2):                        # a push, or an allocation of either size
+            said.append(codes[at * 2])
+        at += 1 + len(payload) // 2
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    done = [insn.address + insn.size - begin for insn in md.disasm(prologue, begin)
+            if insn.mnemonic == "push" or (insn.mnemonic == "sub" and insn.op_str.startswith("rsp,"))]
+    return sorted(done), sorted(said)
+
+
+def check_prologue_offsets(orig: PE, obf: PE, res: Result) -> None:
+    """Every push and allocation must be over by the byte its unwind code names, and not before.
+
+    That offset is how the unwinder knows, for a thread stopped inside a prologue, which of its instructions have run. It is a count of bytes, so an engine that makes any instruction of the prologue longer has to move every code after it. MSVC puts a branch in front of the first push when a function can return before it needs a frame, and a branch is the instruction that gets longer.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - prologue-offset check skipped")
+        return
+    described = {b: u for b, _e, u in orig.runtime_functions()}
+    new_unwind = {b: u for b, _e, u in obf.runtime_functions()}
+    checked = 0
+    bad = []
+    for old, new in sorted(entry_trampoline_moves(orig, obf).items()):
+        before = prologue_offsets(orig, old, described[old])
+        if before is None or before[0] != before[1] or new not in new_unwind:
+            continue
+        checked += 1
+        after = prologue_offsets(obf, new, new_unwind[new])
+        if after is None or after[0] != after[1]:
+            bad.append((new, after))
+    if checked:
+        res.note(f"relocated prologues whose unwind offsets were checked: {checked}")
+    for begin, after in bad[:10]:
+        res.fail(f"function at RVA {begin:#x} has a prologue whose pushes and allocation end at "
+                 f"{after[0] if after else '?'} and unwind codes that say {after[1] if after else '?'}")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more prologues that do not match their unwind codes")
+
+
 _NONVOLATILE = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
                 "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 
@@ -1237,7 +1350,9 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_base_relocations(orig, obf, res)
     check_data_directories(obf, res)
     check_frame_allocation(obf, res)
+    check_frame_release(orig, obf, res)
     check_saved_registers(orig, obf, res)
+    check_prologue_offsets(orig, obf, res)
     check_untouched_sections(orig, obf, res)
     return res
 

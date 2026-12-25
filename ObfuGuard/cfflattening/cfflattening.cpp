@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <unordered_set>
 #include <vector>
 
 namespace x86_opcodes {
@@ -31,11 +32,6 @@ namespace x86_opcodes {
     const std::vector<uint8_t> ADD_AL_7F = { 0x04, 0x7F };
 }
 
-namespace {
-// How many bytes the dispatcher borrows from the frame, and where in it.
-constexpr uint32_t kFrameSlotBytes = 16;
-}
-
 //detect conditional jump instructions
 bool is_jmp_conditional(const ZydisDecodedInstruction& instr) {
 	return instr.meta.category == ZYDIS_CATEGORY_COND_BR;
@@ -52,86 +48,56 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		return false;
 
 	// A function with a frame keeps its prologue, and the dispatcher keeps its state inside the frame that prologue allocates rather than on the stack top. See common/frame_slot.h for why: `push rax; pushfq` moves RSP, and a stack walk arriving between two blocks would then rebuild a frame 16 bytes off while the prolog unwind codes insist nothing moved.
-	const bool frame_slot = func->frame_slot_alloc != 0;
-	const uint32_t slot = func->frame_slot_alloc;          // [rsp+slot], [rsp+slot+8]
+	const bool frame_slot = func->frame.has_value();
+	const uint32_t slot = frame_slot ? func->frame->alloc_size : 0;          // [rsp+slot], [rsp+slot+8]
 	std::vector<instruction_t> kept_prologue;
+	std::unordered_set<int> frameless;   // instructions that leave no frame behind them, by id
 
 	if (frame_slot) {
-		// Split the prologue off. The algorithm below rewrites everything it is given, and the prologue is the one part that must survive byte for byte -- every unwind code is an offset into it.
-		uint32_t bytes = 0;
-		std::size_t count = 0;
-		for (const auto& inst : func->instructions) {
-			if (bytes >= func->frame_slot_prolog)
-				break;
-			bytes += static_cast<uint32_t>(inst.raw_bytes.size());
-			++count;
-		}
-		if (bytes != func->frame_slot_prolog || count == 0 || count >= func->instructions.size())
-			return false;
-
-		// Widen the allocation by 16 so the dispatcher has somewhere to live. `sub rsp, imm8` is 48 83 EC NN and `add rsp, imm8` is 48 83 C4 NN; plan_frame_slot() has already established that NN+16 still fits in imm8, so neither instruction changes length and no unwind-code offset moves.
-		bool widened_sub = false;
-		std::size_t sub_index = 0;
+		// Find every instruction the plan names, and the end of the prologue, before touching any of them. A body with half of its edits made is neither the function it was nor the one it should be.
+		std::vector<std::size_t> edited;
+		std::vector<std::size_t> lengthened;
+		std::size_t prologue_count = 0;
+		uint32_t offset = 0;
 		for (std::size_t ix = 0; ix < func->instructions.size(); ++ix) {
-			auto& inst = func->instructions[ix];
-			auto& b = inst.raw_bytes;
-			if (b.size() != 4 || b[0] != 0x48 || b[1] != 0x83 || b[3] != slot)
-				continue;
-			if (b[2] == 0xEC) {
-				b[3] = static_cast<uint8_t>(slot + kFrameSlotBytes); inst.reload();
-				widened_sub = true; sub_index = ix;
+			const std::size_t length = func->instructions[ix].raw_bytes.size();
+			while (edited.size() < func->frame->edits.size() && func->frame->edits[edited.size()].offset == offset) {
+				const ObfuGuard::FrameEdit& edit = func->frame->edits[edited.size()];
+				if (static_cast<std::size_t>(edit.at) + edit.bytes > length)
+					return false;
+				edited.push_back(ix);
 			}
-			else if (b[2] == 0xC4) { b[3] = static_cast<uint8_t>(slot + kFrameSlotBytes); inst.reload(); }
+			if (lengthened.size() < func->frame->lengthened.size() && func->frame->lengthened[lengthened.size()] == offset)
+				lengthened.push_back(ix);
+			if (frameless.size() < func->frame->frameless.size() && func->frame->frameless[frameless.size()] == offset)
+				frameless.insert(func->instructions[ix].inst_id);
+			offset += static_cast<uint32_t>(length);
+			if (offset == func->frame->prolog_size)
+				prologue_count = ix + 1;
 		}
-		if (!widened_sub)
+		if (edited.size() != func->frame->edits.size() || lengthened.size() != func->frame->lengthened.size() ||
+			frameless.size() != func->frame->frameless.size() ||
+			prologue_count == 0 || prologue_count >= func->instructions.size())
 			return false;
 
-		// Displacements that reach ABOVE the old frame move with it.
-		//
-		// Everything the function addresses inside its own frame keeps the displacement it had: the 16 new bytes went on at the TOP, at [rsp+N], which was below RSP before and belonged to nobody. What is above the frame -- stack arguments past the fourth, the return address -- is now 16 bytes further away, and each of those operands has to say so.
-		//
-		// plan_frame_slot() has already established that every one of them still fits its current encoding, so no instruction changes length and no unwind-code offset moves. Only AFTER the `sub rsp`. Before it, rsp still points where the caller left it, and MSVC spills its register parameters into the caller's home space there -- `mov [rsp+8], rcx` and friends, whose displacements are 8, 16, 24, 32 and therefore above a small frame's N. Those addresses do not move, because the entry rsp does not move; adding 16 to them sends every spilled parameter 16 bytes wide, and rewrites bytes inside the prologue, which must stay identical.
-		//
-		// append_text hung for exactly this reason, on a Windows run where every structural check passed: 76 of 77 matched and one looped forever on a parameter it had written to the wrong slot.
-		for (std::size_t ix = sub_index + 1; ix < func->instructions.size(); ++ix) {
-			auto& inst = func->instructions[ix];
-			const ZydisDecodedInstruction& info = inst.zyinstr.info;
-			for (uint8_t oi = 0; oi < info.operand_count_visible; ++oi) {
-				const ZydisDecodedOperand& op = inst.zyinstr.operands[oi];
-				if (op.type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
-				if (op.mem.base != ZYDIS_REGISTER_RSP) continue;
-				if (!op.mem.disp.has_displacement) continue;
-				if (op.mem.disp.value < static_cast<int64_t>(slot)) continue;
-
-				const uint8_t at = info.raw.disp.offset;
-				const uint8_t bits = info.raw.disp.size;
-				if (bits == 0 || at == 0) return false;
-				if (bits == 8) {
-					if (static_cast<std::size_t>(at) >= inst.raw_bytes.size()) return false;
-					const int32_t v = static_cast<int8_t>(inst.raw_bytes[at]) +
-					                  static_cast<int32_t>(kFrameSlotBytes);
-					if (v < -128 || v > 127) return false;
-					inst.raw_bytes[at] = static_cast<uint8_t>(static_cast<int8_t>(v));
-				}
-				else if (bits == 32) {
-					if (static_cast<std::size_t>(at) + 4 > inst.raw_bytes.size()) return false;
-					int32_t v = 0;
-					std::memcpy(&v, inst.raw_bytes.data() + at, sizeof(v));
-					v += static_cast<int32_t>(kFrameSlotBytes);
-					std::memcpy(inst.raw_bytes.data() + at, &v, sizeof(v));
-				}
-				else {
-					return false;   // 16-bit displacement: not a shape we emit
-				}
-				inst.reload();
-				break;              // one rsp-relative memory operand per instruction
-			}
+		for (std::size_t i = 0; i < edited.size(); ++i) {
+			const ObfuGuard::FrameEdit& edit = func->frame->edits[i];
+			instruction_t& inst = func->instructions[edited[i]];
+			if (edit.bytes == 1)
+				inst.raw_bytes[edit.at] = static_cast<uint8_t>(edit.value);
+			else
+				ObfuGuard::store_le<int32_t>(inst.raw_bytes.data() + edit.at, edit.value);
+			inst.reload();
+		}
+		for (const std::size_t ix : lengthened) {
+			if (!func->instructions[ix].widen())
+				return false;
 		}
 
-		kept_prologue.assign(func->instructions.begin(),
-		                     func->instructions.begin() + static_cast<std::ptrdiff_t>(count));
-		func->instructions.erase(func->instructions.begin(),
-		                         func->instructions.begin() + static_cast<std::ptrdiff_t>(count));
+		// Split the prologue off. The algorithm below rewrites everything it is given, and the prologue is the one part that must keep its shape -- every unwind code is an offset into it.
+		const auto body = func->instructions.begin() + static_cast<std::ptrdiff_t>(prologue_count);
+		kept_prologue.assign(func->instructions.begin(), body);
+		func->instructions.erase(func->instructions.begin(), body);
 	}
 
 	struct basic_block {
@@ -394,6 +360,10 @@ bool obfuscatecff::apply_control_flow_flattening(std::vector<obfuscatecff::funct
 		// RET terminal: leave as-is
 		const auto& last_orig = block_iter->instructions.back();
 		if (last_orig.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_RET)
+			continue;
+
+		// With the frame given back, or not yet taken, the slot is in the caller's. The dispatcher stays out of it: what follows such a block still follows it, and what it branches to it branches to directly.
+		if (frameless.contains(last_orig.inst_id))
 			continue;
 
 		// No successors → nothing to rewrite

@@ -2,7 +2,6 @@
 // Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "obfuscatecff.h"
-#include "../common/frame_slot.h"
 #include "../common/rng.h"
 #include "../common/byte_access.h"
 #include "../constants.h"
@@ -87,8 +86,7 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms
 		function_t new_function(current_func_id, function.name, function.offset, function.size);
 
 		new_function.cff_flattening = function.cff_flattening;
-		new_function.frame_slot_alloc = function.frame_slot_alloc;
-		new_function.frame_slot_prolog = function.frame_slot_prolog;
+		new_function.needs_frame_slot = function.frame_slot;
 
 		std::vector <uint64_t> runtime_addresses;
 
@@ -418,9 +416,6 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 
 	static ObfuGuard::Rng pad_rng(ObfuGuard::RNG_SITE_CFF_PAD);
 
-	// Built once: the exception directory still describes the ORIGINAL bodies at this point, which is exactly what a replacement block is derived from.
-	ObfuGuard::UnwindIndex unwind_for_pdata(*this->pe);
-
 	for (auto func = functions.begin(); func != functions.end(); ++func) {
 
 		auto first_instruction = func->instructions.begin();
@@ -454,15 +449,8 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 		record.name = func->name;
 
 		// A widened frame needs a widened description. Without this the copy points at the ORIGINAL UNWIND_INFO, which still says the prologue allocated 16 bytes less than it now does -- and the unwinder rebuilds every frame in the function 16 bytes off. Verified clean by every structural check there was; found by one program out of 74 hanging on Windows.
-		if (func->frame_slot_alloc != 0 && func->was_flattened) {
-			const ObfuGuard::UnwindIndex::Entry* e = unwind_for_pdata.find(src);
-			record.unwind_override = e
-				? ObfuGuard::widen_unwind_alloc(*this->pe, e->unwind_rva, func->frame_slot_alloc, 16u)
-				: std::vector<uint8_t>{};
-			if (record.unwind_override.empty())
-				throw std::runtime_error("compile: could not widen the unwind info for "
-					+ func->name + "; refusing to emit a frame the unwinder cannot describe");
-		}
+		if (func->frame)
+			record.unwind_override = func->frame->unwind_info;
 
 		moved_.push_back(std::move(record));
 	}
@@ -494,19 +482,31 @@ void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_p
 	code.init(rt.environment());
 	code.attach(&this->assm);
 
+	const ObfuGuard::UnwindIndex unwind(*this->pe);
 	for (auto func = functions.begin(); func != functions.end(); func++) {
-		if (func->cff_flattening) {
-			// The return value used to be discarded. apply_control_flow_flattening returns false for an empty instruction list and for an empty block list, so a function could silently fall through to verbatim relocation while still being counted as flattened.
-			func->was_flattened = this->apply_control_flow_flattening(func);
-			if (!func->was_flattened && func->frame_slot_alloc == 0) {
-				// Not warned for frame-slot functions: declining those is the current design, not a failure, and 161 identical warnings would bury the ones that mean something.
-				std::cerr << "Warning: could not flatten '" << func->name
-					<< "'; it was relocated unchanged.\n";
+		if (!func->cff_flattening)
+			continue;
+		// The gate drew up a plan to decide whether to admit this function. This is the same plan, drawn up from the image that is about to be written, and it is the one that is carried out.
+		if (func->needs_frame_slot) {
+			const uint32_t rva = static_cast<uint32_t>(
+				func->instructions.front().runtime_address - reinterpret_cast<uint64_t>(this->pe->get_buffer()->data()));
+			ObfuGuard::FrameSlotPlan plan = ObfuGuard::plan_frame_slot(*this->pe, unwind, rva, func->size);
+			if (!plan.usable) {
+				this->leave_out(*func, "no room can be made in its frame: " + plan.reason);
+				continue;
 			}
-			// Inserts shift instruction indices — rebuild map before jump fixups
-			rebuild_inst_id_index(*func);
+			func->frame = std::move(plan);
 		}
+		func->was_flattened = this->apply_control_flow_flattening(func);
+		if (!func->was_flattened) {
+			// Nothing that did not come through whole is moved. Relocating it "unchanged" was a promise nobody could keep: by then some of its instructions may have been rewritten, and it is still where it was.
+			this->leave_out(*func, "it could not be flattened");
+			continue;
+		}
+		// Inserts shift instruction indices — rebuild map before jump fixups
+		rebuild_inst_id_index(*func);
 	}
+	this->drop_left_out();
 
 	this->settle_layout(new_section);
 	this->write_bodies();
