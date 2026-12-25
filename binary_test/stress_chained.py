@@ -14,6 +14,13 @@ may do either as long as what they produce is sound. The refusals are the
 interesting half:
 
   cff -> cff    `.0Cff` already exists; the image is already flattened
+  cff -> junk   either: flattening moves the bodies it rewrote into a section of
+                its own, and junk mode moves bodies out of the primary code
+                section and not into it, so what is left for it is whatever
+                flattening did not take. On this seed that is one body or none,
+                depending on what the junk engine's own choices make of it, and
+                none is a refusal with the count and the reason printed rather
+                than a silent empty output
   junk -> junk  either: the second pass has .text full of functions the first
                 one did not move, which are real work, and the only thing it
                 may not touch is what is already relocated
@@ -44,13 +51,17 @@ sys.path.insert(0, str(HERE))
 
 MODE = {"cff": (1, ".cff.exe"), "junk": (2, ".junk.exe")}
 
+# Engines that may find nothing to do partway through a chain and refuse, rather than this meaning the chain broke. Junk mode moves bodies out of the primary code section and not into it, so once flattening has taken what it wanted there may be nothing left.
+SOMETIMES_EMPTY = {"junk"}
+
 # (chain, expectation for the LAST stage, why)
 CHAINS = [
     (("cff", "cff"), "refused",
      "the second pass finds a .0Cff section and refuses rather than flatten "
      "already-flattened code"),
-    (("cff", "junk"), "output",
-     "junk mode relocating bodies that control-flow flattening rewrote"),
+    (("cff", "junk"), "either",
+     "junk mode relocating what flattening left in the primary code section, which on "
+     "this seed is one body or none"),
     (("junk", "cff"), "output",
      "flattening bodies that junk mode moved into sections of their own"),
     # These two used to be "refused", for a reason that no longer holds: the first pass spent the section budget, so a second had nowhere to put anything. Packing relocated bodies several to a section freed that budget, and a second junk pass now has room.
@@ -118,6 +129,7 @@ def run_stage(tool: Path, mode_name: str, source: Path):
 
 
 def check_chain(tool: Path, source: Path, chain, expect, why, workroot: Path):
+    """The chain's problems, and what stopped it early if anything did."""
     import verify_pe
     label = " -> ".join(chain)
     d = workroot / f"{source.stem}_{'_'.join(chain)}"
@@ -125,21 +137,26 @@ def check_chain(tool: Path, source: Path, chain, expect, why, workroot: Path):
     current = d / "t.exe"
     current.write_bytes(source.read_bytes())
 
-    problems = []
+    problems, stopped = [], None
     for i, mode_name in enumerate(chain):
         last = i == len(chain) - 1
         produced, problem = run_stage(tool, mode_name, current)
         if problem:
             problems.append(f"{source.stem} [{label}] stage {i + 1} ({mode_name}): "
                             f"{problem}")
-            return problems
+            return problems, stopped
 
         if produced is None:
             if last and expect in ("refused", "either"):
-                return problems                      # the expected refusal
+                return problems, stopped             # the expected refusal
+            # A stage that is not the last one may still have nothing to do, and saying so is not a failure: what flattening leaves in the primary code section for a junk pass is one body on this seed, or none, so cff -> junk -> cff stops at its second stage about half the time. The engine prints the count and the reason and writes nothing, which is the right answer to an input it cannot work on.
+            #
+            # It is reported rather than passed over, because a chain that quietly stops early is a chain that has stopped testing what it was written for, and that should be visible in the output and not only in a count of stages.
+            if mode_name in SOMETIMES_EMPTY:
+                return problems, f"stage {i + 1} ({mode_name}) had nothing to move"
             problems.append(f"{source.stem} [{label}] stage {i + 1} ({mode_name}): "
                             f"produced nothing, but this stage has to work -- {why}")
-            return problems
+            return problems, stopped
 
         res = verify_pe.verify_pair(current, produced)
         for f in res.failures[:3]:
@@ -147,13 +164,13 @@ def check_chain(tool: Path, source: Path, chain, expect, why, workroot: Path):
                             f"output fails the structural gate against its own "
                             f"input: {f}")
         if problems:
-            return problems
+            return problems, stopped
 
         if last and expect == "refused":
             problems.append(f"{source.stem} [{label}]: wrote {produced.name}, but "
                             f"this chain must be refused -- {why}")
         current = produced
-    return problems
+    return problems, stopped
 
 
 def main() -> int:
@@ -169,11 +186,14 @@ def main() -> int:
         for source in sources:
             for chain, expect, why in CHAINS:
                 stages += len(chain)
-                problems = check_chain(tool, source, chain, expect, why, workroot)
+                problems, stopped = check_chain(tool, source, chain, expect, why,
+                                                workroot)
                 label = " -> ".join(chain)
                 if problems:
                     failures.extend(problems)
                     print(f"  FAIL {source.stem}: {label}")
+                elif stopped:
+                    print(f"  ok   {source.stem}: {label}  ({stopped})")
                 else:
                     print(f"  ok   {source.stem}: {label}  ({expect})")
     finally:
