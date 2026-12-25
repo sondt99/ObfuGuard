@@ -22,6 +22,7 @@ struct EligibilityReport {
     std::size_t input_count = 0;
     std::size_t rejected_unwind = 0;    // unwind data cannot be honored at the new RVA
     std::size_t rejected_outside = 0;   // not wholly inside a section that holds code
+    std::size_t rejected_duplicate = 0; // described more than once by the exception directory
     std::size_t rejected_unreadable = 0; // part of the body is not instructions
     std::size_t rejected_inbound = 0;   // branched into at a non-entry address
     std::size_t rejected_operand = 0;   // read, or pointed at, at a non-entry address

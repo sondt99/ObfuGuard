@@ -237,6 +237,42 @@ UNWIND_FLAG_UHANDLER = 0x2
 UNWIND_FLAG_CHAININFO = 0x4
 
 
+def look_up(table: list, rva: int):
+    """The entry the unwinder finds for `rva`, by the search RtlLookupFunctionEntry makes."""
+    low, high = 0, len(table) - 1
+    while low <= high:
+        middle = (low + high) // 2
+        begin, end, _unwind = table[middle]
+        if rva < begin:
+            high = middle - 1
+        elif rva >= end:
+            low = middle + 1
+        else:
+            return table[middle]
+    return None
+
+
+def check_unwind_lookups(orig: PE, obf: PE, res: Result) -> None:
+    """Every address the old exception table had an answer for must have the same answer in the new one.
+
+    The code at the old addresses is still there, and still unwound: the functions that were not moved, and the jump at the top of the ones that were. Where entries overlap the search returns whichever it meets first, and which that is depends on how many entries there are. A table that keeps every old entry and only adds to them can still change what is found.
+    """
+    before, after = orig.runtime_functions(), obf.runtime_functions()
+    edges = sorted({rva for begin, end, _u in before for rva in (begin, end)})
+    bad = []
+    for rva in edges:
+        was = look_up(before, rva)
+        now = look_up(after, rva)
+        if was is not None and now != was:
+            bad.append((rva, was, now))
+    res.note(f"addresses looked up in the old exception table and the new: {len(edges)}")
+    for rva, was, now in bad[:10]:
+        res.fail(f"the unwinder used to find the entry {was[0]:#x}-{was[1]:#x} (unwind info {was[2]:#x}) for RVA "
+                 f"{rva:#x} and now finds " + (f"{now[0]:#x}-{now[1]:#x} (unwind info {now[2]:#x})" if now else "none"))
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more addresses the unwinder finds another entry for")
+
+
 def classify_unwind(pe: PE, unwind_rva: int) -> str:
     """Class of an UNWIND_INFO block; mirrors ObfuGuard/common/unwind_index.cpp.
 
@@ -1392,6 +1428,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_structure(obf, res)
     entries = check_pdata(obf, res)
     check_unwind_coverage(orig, obf, entries, res)
+    check_unwind_lookups(orig, obf, res)
     check_branch_targets(orig, obf, entries, res)
     check_rip_targets(orig, obf, entries, res)
     check_relocated_equivalence(orig, obf, res)

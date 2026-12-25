@@ -709,6 +709,26 @@ def main() -> int:
             assert any("references checked against the bodies" in n for n in res.notes), res.notes
         run(f"{title} left behind that goes to the top of a moved body accepted", to_the_top, failures)
 
+    # 27. A pair of entries with one begin. The table grows by what was moved, and the search arrives at the other of the two.
+    def pair_with(added: int, entries: list, kept: list):
+        xd, rvas = xdata_section([bytes([1, 0, 0, 0]), bytes([1, 0, 0, 0, 0, 0, 0, 0])])
+        secs = [(".text", 0x1000, b"\x90" * 0x80, CODE), (".0Cff", 0x5000, b"\x90" * 0x80, CODE), xd]
+        rows = [(b, e, rvas[u]) for b, e, u in entries]
+        more = [(0x5000 + i * 16, 0x5010 + i * 16, rvas[0]) for i in range(added)]
+        return pair(secs, secs, rows, [(b, e, rvas[u]) for b, e, u in kept] + more)
+
+    double = [(0x1000, 0x1020, 0), (0x1000, 0x1020, 1), (0x1020, 0x1030, 0)]
+
+    def other_answer():
+        res = pair_with(3, double, double)          # the middle of three is the second, the middle of six the third
+        assert any("the unwinder used to find" in f for f in res.failures), res.failures
+    run("exception table that answers differently for an old address rejected", other_answer, failures)
+
+    def same_answer():
+        res = pair_with(3, double, double[1:])      # without the one that was never found
+        assert not any("the unwinder used to find" in f for f in res.failures), res.failures
+    run("exception table that answers the same for every old address accepted", same_answer, failures)
+
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
     try:

@@ -111,6 +111,13 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
+            // The unwind gate below would turn it down too, for having an entry that starts inside it, and that is true and no help to anyone looking for the reason.
+            if (unwind.has_duplicate_entry(fn.rva)) {
+                ++report.rejected_duplicate;
+                add_sample(report, fn.name, "the exception directory describes it more than once, and not the same way");
+                continue;
+            }
+
             const bool unwind_ok =
                 (mode == EngineMode::ControlFlowFlattening)
                     ? cff_unwind_allows(unwind, fn.rva, fn.size, policy, reason)
@@ -255,6 +262,10 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "  - " << report.rejected_outside
                   << " skipped: not wholly inside a section that holds code\n";
     }
+    if (report.rejected_duplicate > 0) {
+        std::cout << "  - " << report.rejected_duplicate
+                  << " skipped: described more than once by the exception directory\n";
+    }
     if (report.rejected_unreadable > 0) {
         std::cout << "  - " << report.rejected_unreadable
                   << " skipped: part of the body is not instructions\n";
@@ -296,7 +307,7 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "      " << sample << "\n";
 
     const std::size_t rejected_total =
-        report.rejected_outside + report.rejected_unwind + report.rejected_oversize +
+        report.rejected_outside + report.rejected_duplicate + report.rejected_unwind + report.rejected_oversize +
         report.rejected_reloc + report.rejected_unreadable + report.rejected_indirect +
         report.rejected_inbound + report.rejected_operand + report.rejected_possible;
     if (rejected_total > report.samples.size()) {

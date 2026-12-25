@@ -8,6 +8,7 @@
 #include "pe_format.h"
 
 #include <algorithm>
+#include <compare>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -29,7 +30,63 @@ struct RuntimeFunction {
     uint32_t begin;
     uint32_t end;
     uint32_t unwind;
+
+    // By begin first, which is what the format asks for, and then by the rest so that the order is a total one. See the note in unwind_index.h.
+    friend auto operator<=>(const RuntimeFunction&, const RuntimeFunction&) = default;
 };
+
+// The entry the unwinder finds for `rva`, by the search RtlLookupFunctionEntry makes. Where entries do not overlap any search finds the same one. Where they do, the answer depends on which it comes to first, and so on how many entries there are.
+[[nodiscard]] const RuntimeFunction* look_up(const std::vector<RuntimeFunction>& table, uint32_t rva) {
+    std::size_t low = 0;
+    std::size_t high = table.size();   // one past the last candidate
+    while (low < high) {
+        const std::size_t middle = (low + high - 1) / 2;
+        if (rva < table[middle].begin)
+            high = middle;
+        else if (rva >= table[middle].end)
+            low = middle + 1;
+        else
+            return &table[middle];
+    }
+    return nullptr;
+}
+
+// The addresses at which an answer of look_up() can change.
+[[nodiscard]] std::vector<uint32_t> edges(const std::vector<RuntimeFunction>& table) {
+    std::vector<uint32_t> out;
+    out.reserve(table.size() * 2);
+    for (const RuntimeFunction& rf : table) {
+        out.push_back(rf.begin);
+        out.push_back(rf.end);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Of several entries with one begin, those the unwinder never arrives at in the table as it stands. The new table is longer, and it might arrive at them there.
+[[nodiscard]] std::vector<RuntimeFunction> without_shadowed(const std::vector<RuntimeFunction>& table,
+                                                            const std::vector<uint32_t>& probes) {
+    std::vector<RuntimeFunction> found;
+    for (const uint32_t rva : probes) {
+        if (const RuntimeFunction* rf = look_up(table, rva))
+            found.push_back(*rf);
+    }
+    std::sort(found.begin(), found.end());
+
+    std::vector<RuntimeFunction> kept = table;
+    std::sort(kept.begin(), kept.end());
+    kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
+    std::vector<RuntimeFunction> out;
+    out.reserve(kept.size());
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        const bool shares = (i > 0 && kept[i - 1].begin == kept[i].begin) ||
+                            (i + 1 < kept.size() && kept[i + 1].begin == kept[i].begin);
+        if (!shares || std::binary_search(found.begin(), found.end(), kept[i]))
+            out.push_back(kept[i]);
+    }
+    return out;
+}
 
 // A file-layout view: unlike pe64 this works on raw file bytes, because the junk pipeline hands us a finished LIEF-built image.
 struct FileImage {
@@ -319,9 +376,13 @@ bool rebuild_exception_directory(const std::string& pe_path,
         highest_raw_end = (std::max)(highest_raw_end, static_cast<uint32_t>(raw_end));
     }
 
+    // `added` is above everything the input has, so what overlaps in this is what overlapped before.
+    const std::vector<uint32_t> probes = edges(entries);
+    std::vector<RuntimeFunction> combined = without_shadowed(entries, probes);
+
     // Layout: the table first, then any replacement UNWIND_INFO blocks, each 4-byte aligned because that is what a RUNTIME_FUNCTION's UnwindInfoAddress requires.
     const uint32_t table_size =
-        static_cast<uint32_t>((entries.size() + added.size()) * RUNTIME_FUNCTION_SIZE);
+        static_cast<uint32_t>((combined.size() + added.size()) * RUNTIME_FUNCTION_SIZE);
     std::vector<uint32_t> override_offset(overrides.size(), 0);
     uint32_t blob_cursor = align_up(table_size, 4u);
     for (std::size_t i = 0; i < overrides.size(); ++i) {
@@ -335,19 +396,36 @@ bool rebuild_exception_directory(const std::string& pe_path,
     for (std::size_t i = 0; i < overrides.size(); ++i)
         added[override_index[i]].unwind = new_rva + override_offset[i];
 
-    // ---- combine, sort, and enforce the invariants the unwinder relies on ---
-    std::vector<RuntimeFunction> combined = entries;
+    // ---- combine, sort, and ask the new table what the unwinder will ask it ---
     combined.insert(combined.end(), added.begin(), added.end());
-    std::sort(combined.begin(), combined.end(),
-              [](const RuntimeFunction& a, const RuntimeFunction& b) { return a.begin < b.begin; });
+    std::sort(combined.begin(), combined.end());
 
-    // RtlLookupFunctionEntry binary-searches this table. Two entries sharing a Begin RVA make the search result depend on probe order, so refuse rather than ship an ambiguous table.
-    for (std::size_t i = 1; i < combined.size(); ++i) {
-        if (combined[i].begin == combined[i - 1].begin) {
-            error = "duplicate RUNTIME_FUNCTION Begin RVA in the rebuilt table";
+    // Two answers for one address used to be looked for as two equal begins next to each other, and to cost the whole output when the input came with them. Both missed the point. An input may hold what it likes, as long as Windows finds there what it found before, and finds the new entries as well.
+    const auto finds = [&combined](uint32_t rva, const RuntimeFunction& wanted) {
+        const RuntimeFunction* rf = look_up(combined, rva);
+        return rf && *rf == wanted;
+    };
+    for (const uint32_t rva : probes) {
+        const RuntimeFunction* before = look_up(entries, rva);
+        if (before && !finds(rva, *before)) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf),
+                          "the exception directory has overlapping entries at RVA 0x%X, and a longer "
+                          "table would answer for it differently", rva);
+            error = buf;
             return false;
         }
     }
+    for (const RuntimeFunction& rf : added) {
+        if (!finds(rf.begin, rf) || !finds(rf.end - 1, rf)) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf),
+                          "an entry of the exception directory covers the relocated code at RVA 0x%X", rf.begin);
+            error = buf;
+            return false;
+        }
+    }
+
     const uint32_t new_raw = align_up((std::max)(highest_raw_end,
                                                  static_cast<uint32_t>(img.bytes.size())),
                                       file_alignment);
