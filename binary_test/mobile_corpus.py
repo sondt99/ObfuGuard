@@ -394,7 +394,7 @@ def main() -> int:
     rows = []
     where: dict[str, pathlib.Path] = {}
     failures: list[str] = []
-    obfuscated = 0
+    verified = 0
     for origin, lib in libraries:
         header = elf_header(lib)
         if header is None:
@@ -424,7 +424,6 @@ def main() -> int:
                     failures.append(
                         f"{origin} [{kind}]: exited 0 and wrote nothing")
                 else:
-                    obfuscated += 1
                     # 32-bit ARM is verified against .ARM.exidx and everything else against .eh_frame, because those are the indexes the two have. Handing an armeabi-v7a library to verify_elf.py would find no unwind information and report success.
                     #
                     # MIPS does use .eh_frame, but every instruction verify_elf.py decodes is an x86 one, so it would read a MIPS body as undecodable rather than as wrong.
@@ -438,7 +437,9 @@ def main() -> int:
                     ok, tail = verify(args.verifier_python, verifiers[which], lib,
                                       produced, args.timeout)
                     checked = "pass" if ok else "FAIL"
-                    if not ok:
+                    if ok:
+                        verified += 1
+                    else:
                         failures.append(f"{origin} [{kind}]: {verifiers[which].stem} said {tail}")
             else:
                 verdict = "refused"
@@ -465,7 +466,8 @@ def main() -> int:
         print(f"\nper-run table -> {args.csv}")
 
     print(f"\n{len(rows)} run(s) over {len(libraries)} librar(ies): "
-          f"{obfuscated} obfuscated and structurally verified, "
+          f"{verified} obfuscated and structurally verified, "
+          f"{sum(1 for r in rows if r['verify'] == 'FAIL')} obfuscated and failed verification, "
           f"{sum(1 for r in rows if r['verdict'] == 'refused')} refused with a reason")
 
     report_android_coverage(rows, where)
@@ -475,8 +477,8 @@ def main() -> int:
     elif not args.offline:
         print(f"corpus kept at {root}")
 
-    if obfuscated < args.min_obfuscated:
-        failures.append(f"only {obfuscated} run(s) produced a verified output, "
+    if verified < args.min_obfuscated:
+        failures.append(f"only {verified} run(s) produced a verified output, "
                         f"and the floor is {args.min_obfuscated}")
     if failures:
         print(f"\nFAILED ({len(failures)}):", file=sys.stderr)
