@@ -21,10 +21,10 @@ acceptable and the third is not:
 
 Crashing, hanging, exceeding the section cap, or -- worst -- emitting a file
 that does not pass the gate, are failures. The last one is the reason this
-file exists: `one_function_no_slack` is a PE where junk mode gets all the way
-to the end and then cannot fit the rebuilt exception directory, and the
-correct answer there is to throw the output away rather than ship relocated
-code with no unwind data.
+file exists: `one_function_no_slack` is a PE where junk mode used to get all
+the way to the end and then could not fit the rebuilt exception directory. The
+right answer was to throw the output away rather than ship relocated code with
+no unwind data; now it makes the room first.
 
 Run:  python3 stress_synthetic_pe.py [path/to/ObfuGuard]
 """
@@ -148,19 +148,20 @@ SLACK = {"header_slack": 4096}
 #
 # "either" is reserved for an outcome that depends on a tunable size estimate rather than a structural limit: raising the flattened-code budget would flip it, and that is a policy change, not a regression. Everything else is an invariant and is stated exactly.
 CASES = [
-    ("one_function_no_slack", [16], {}, {1: "output", 2: "refused"},
-     "the header has no room for the rebuilt exception directory, so junk mode "
-     "reaches the end and must throw the output away rather than ship relocated "
-     "code with no unwind data"),
+    ("one_function_no_slack", [16], {}, {1: "output", 2: "output"},
+     "the header has room for one more section, and junk mode adds two: the "
+     "relocated code and the rebuilt exception directory"),
+    ("twenty_functions_no_slack", [16] * 20, {}, {1: "output", 2: "output"},
+     "the same header; room for the second section used to be a side effect of "
+     "adding one for every function"),
     ("one_function", [16], SLACK, {1: "output", 2: "output"},
      "the smallest input either engine can actually do something with"),
     ("no_functions", [], SLACK, {1: "refused", 2: "refused"},
      "an empty .pdata is not an error in the image; there is simply nothing to do"),
     ("two_thousand_functions", [16] * 2000, SLACK, {1: "output", 2: "output"},
-     "junk mode must stop at the section cap instead of emitting one section per "
-     "function"),
+     "junk mode must put them all in one section: one each would be past the cap"),
     ("twenty_thousand_functions", [16] * 20000, SLACK, {1: "either", 2: "output"},
-     "ten times past the cap; CFF declines on its flattened-size estimate"),
+     "ten times as many; CFF declines on its flattened-size estimate"),
     ("one_byte_functions", [1] * 200, SLACK, {1: "refused", 2: "refused"},
      "a one-byte body cannot hold a five-byte jmp rel32"),
     ("four_byte_functions", [4] * 200, SLACK, {1: "refused", 2: "refused"},
@@ -172,8 +173,8 @@ CASES = [
      "its flattened-size estimate"),
     ("ninety_three_sections", [16] * 20, {"filler_sections": 90, **SLACK},
      {1: "output", 2: "refused"},
-     "three below PE_MAX_SECTIONS: CFF needs one more section and fits, junk "
-     "mode needs one per function and cannot"),
+     "three below PE_MAX_SECTIONS: CFF fits; junk mode leaves sixteen sections "
+     "free below the cap and declines"),
     ("at_max_sections", [16] * 20, {"filler_sections": 93, **SLACK},
      {1: "refused", 2: "refused"},
      "exactly PE_MAX_SECTIONS; neither engine may add anything"),

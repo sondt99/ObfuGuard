@@ -48,7 +48,9 @@ def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None,
 
     secs = list(sections)
     table = b"".join(struct.pack("<III", *e) for e in pdata_entries)
-    pdata_rva = align(max(r + max(len(b), 1) for _n, r, b, _c in secs), SECTION_ALIGNMENT)
+    # At one address in every image, above anything a case lays out: the tool does not move `.pdata` when it adds a section, and an address that followed the last one did.
+    pdata_rva = PDATA_RVA
+    assert max(r + len(b) for _n, r, b, _c in secs) <= pdata_rva
     secs.append((".pdata", pdata_rva, table, IMAGE_SCN_MEM_READ))
 
     directory_rva, directory_len = pdata_rva, len(table)
@@ -107,6 +109,7 @@ def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None,
 CODE = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
 
 XDATA_RVA = 0x8000
+PDATA_RVA = 0x10000
 
 
 def unwind_info(code_count: int = 0, flags: int = 0) -> bytes:
@@ -207,6 +210,13 @@ def main() -> int:
     # overwritten in place, with no replacement entry. Its UNWIND_INFO now describes instructions that are gone -- this is what CFF must never do.
     changed = bytes([0xCC]) * 0x40 + bytes([0xC3])
 
+    def moved(body: bytes, fn: int, copy: int) -> bytes:
+        """What a move leaves at the old address: the jump, and the body from its sixth byte on."""
+        return b"\xE9" + struct.pack("<i", copy - (fn + 5)) + body[5:]
+
+    jumped = moved(text, 0x1000, 0x5000)
+    padded = jumped[:5] + changed[5:]       # and what the flattener leaves, which still fills the rest
+
     def prolog_body_overwritten():
         xd, (rva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, text, CODE), xd]
@@ -221,7 +231,7 @@ def main() -> int:
     def trivial_body_overwritten():
         xd, (rva,) = xdata_section([unwind_info(code_count=0)])
         orig = [(".text", 0x1000, text, CODE), xd]
-        obf = [(".text", 0x1000, changed, CODE), (".0Cff", 0x5000, text, CODE), xd]
+        obf = [(".text", 0x1000, padded, CODE), (".0Cff", 0x5000, text, CODE), xd]
         res = pair(orig, obf, [(0x1000, 0x1041, rva)], [(0x1000, 0x1041, rva)])
         assert res.ok, f"leaf function relocation reported failures: {res.failures}"
     run("overwritten body with trivial unwind accepted", trivial_body_overwritten, failures)
@@ -231,7 +241,7 @@ def main() -> int:
     def prolog_body_relocated_with_entry():
         xd, (rva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, text, CODE), xd]
-        obf = [(".text", 0x1000, changed, CODE), (".main1", 0x5000, text, CODE), xd]
+        obf = [(".text", 0x1000, jumped, CODE), (".og0", 0x5000, text, CODE), xd]
         res = pair(orig, obf, [(0x1000, 0x1041, rva)],
                    [(0x1000, 0x1041, rva), (0x5000, 0x5041, rva)])
         assert res.ok, f"relocated-with-entry reported failures: {res.failures}"
@@ -243,10 +253,11 @@ def main() -> int:
     def prolog_relocated_wrong_length():
         xd, (rva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, text, CODE), xd]
-        obf = [(".text", 0x1000, changed, CODE), (".main1", 0x5000, text, CODE), xd]
+        obf = [(".text", 0x1000, jumped, CODE), (".og0", 0x5000, text, CODE), xd]
         res = pair(orig, obf, [(0x1000, 0x1041, rva)],
                    [(0x1000, 0x1041, rva), (0x5000, 0x5020, rva)])
         assert not res.ok, "a replacement entry of the wrong length was accepted"
+        assert any("covers only" in f for f in res.failures), res.failures
     run("replacement entry of wrong length rejected",
         prolog_relocated_wrong_length, failures)
 
@@ -259,12 +270,11 @@ def main() -> int:
         ro_obf = (bytearray(rodata))
         if touch_rdata:
             ro_obf[0x40:0x50] = b"RSDS" + b"D:\\a\\path" + b"\x00\x00"
-        obf_text = bytearray(text)
-        obf_text[0] = 0xCC           # .text is always allowed to differ
         orig = [(".text", 0x1000, text, CODE),
                 (".rdata", 0x3000, ro_orig, IMAGE_SCN_MEM_READ)]
-        obf = [(".text", 0x1000, bytes(obf_text), CODE),
-               (".rdata", 0x3000, bytes(ro_obf), IMAGE_SCN_MEM_READ)]
+        obf = [(".text", 0x1000, jumped, CODE),           # a jump is always allowed there
+               (".rdata", 0x3000, bytes(ro_obf), IMAGE_SCN_MEM_READ),
+               (".og0", 0x5000, text, CODE)]
         return pair(orig, obf, [(0x1000, 0x1041, 0)], [(0x1000, 0x1041, 0)])
 
     def rdata_damaged():
@@ -294,7 +304,7 @@ def main() -> int:
         xd, (urva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, bytes(body), CODE), xd]
         obf = [(".text", 0x1000, bytes(obf_body), CODE),
-               (".cp1", copy_rva, bytes(body[:0x20]), CODE), xd]
+               (".og0", copy_rva, bytes(body[:0x20]), CODE), xd]
         # Only the SHORT function has a .pdata entry. The relocated neighbour has none -- a leaf the PDB knows and .pdata does not -- so it never claims the trampoline itself, and an over-wide scan leaves the short function as the sole claimant instead of producing a harmless tie.
         pd = [(short_rva, short_rva + short_len, urva)]
         res = pair(orig, obf, pd, pd)
@@ -311,9 +321,9 @@ def main() -> int:
         orig_disp = data - (fn + 7)
         copy_disp = data - (copy + 7) if adjust else orig_disp
         body = lambda d: b"\x48\x8b\x05" + _s.pack("<i", d) + b"\xC3"
-        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 3
+        tramp = moved(body(orig_disp), fn, copy)
         orig = [(".text", fn, body(orig_disp), CODE)]
-        obf = [(".text", fn, tramp, CODE), (".cp1", copy, body(copy_disp), CODE)]
+        obf = [(".text", fn, tramp, CODE), (".og0", copy, body(copy_disp), CODE)]
         return pair(orig, obf, [(fn, fn + 8, 0)], [(fn, fn + 8, 0)])
 
     def rip_unadjusted():
@@ -339,7 +349,7 @@ def main() -> int:
         obf_text[stub_rva - 0x1000: stub_rva - 0x1000 + 5] = b"\xE9" + _s.pack("<i", rel)
         caller = b"\xE8" + _s.pack("<i", stub_rva - (reloc_rva + 5)) + b"\xC3"
         orig = [(".text", 0x1000, bytes(orig_text), CODE)]
-        obf = [(".text", 0x1000, bytes(obf_text), CODE), (".stub1", reloc_rva, caller, CODE)]
+        obf = [(".text", 0x1000, bytes(obf_text), CODE), (".og0", reloc_rva, caller, CODE)]
         res = pair(orig, obf, [(0x1000, 0x1041, 0)], [(0x1000, 0x1041, 0)])
         assert res.ok, f"valid trampoline reported as destroyed: {res.failures}"
     run("branch to a relocated stub's trampoline accepted", branch_to_trampoline, failures)
@@ -352,6 +362,7 @@ def main() -> int:
         obf = [(".text", 0x1000, changed, CODE), xd]
         res = pair(orig, obf, [(0x1000, 0x1041, rva)], [(0x1000, 0x1041, rva)])
         assert not res.ok, "overwritten body with an exception handler was accepted"
+        assert any("no longer there" in f for f in res.failures), res.failures
     run("overwritten body with handler rejected", handler_body_overwritten, failures)
 
     # 15. A verbatim-relocated body must be the SAME program, not merely a body
@@ -359,13 +370,12 @@ def main() -> int:
     def internal_branch(adjust: bool):
         import struct as _s
         fn, copy = 0x1000, 0x5000
-        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
         # `jmp +2` over an int3, then ret. A SHORT jmp would be the natural encoding and is useless here: its displacement is relative, so a verbatim byte copy is already correct and there is no way to express the defect. rel32 is the form that carries a wrong displacement.
         want = 2 if adjust else 2 - (copy - fn)
         body = b"\xE9" + _s.pack("<i", 2) + b"\xCC\xC3" + b"\x90" * 9
         cbody = b"\xE9" + _s.pack("<i", want) + b"\xCC\xC3" + b"\x90" * 9
         orig = [(".text", fn, body, CODE)]
-        obf = [(".text", fn, tramp, CODE), (".cp1", copy, cbody, CODE)]
+        obf = [(".text", fn, moved(body, fn, copy), CODE), (".og0", copy, cbody, CODE)]
         return pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
 
     def internal_branch_unadjusted():
@@ -390,10 +400,10 @@ def main() -> int:
         rel_new = rel_old if adjust_wrongly else callee - (copy + 5)
         body = b"\xE8" + _s.pack("<i", rel_old) + b"\xC3" + b"\x90" * 10
         cbody = b"\xE8" + _s.pack("<i", rel_new) + b"\xC3" + b"\x90" * 10
-        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
+        tramp = moved(body, fn, copy)
         orig = [(".text", fn, body, CODE), (".more", callee, b"\xC3" * 16, CODE)]
         obf = [(".text", fn, tramp, CODE), (".more", callee, b"\xC3" * 16, CODE),
-               (".cp1", copy, cbody, CODE)]
+               (".og0", copy, cbody, CODE)]
         return pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
 
     def external_call_unadjusted():
@@ -416,9 +426,9 @@ def main() -> int:
         fn, copy = 0x1000, 0x5000
         body = b"\x48\x31\xC0\xC3" + b"\x90" * 12          # xor rax,rax; ret
         cbody = b"\x48\xFF\xC0\xC3" + b"\x90" * 12         # inc rax;     ret
-        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
+        tramp = moved(body, fn, copy)
         orig = [(".text", fn, body, CODE)]
-        obf = [(".text", fn, tramp, CODE), (".cp1", copy, cbody, CODE)]
+        obf = [(".text", fn, tramp, CODE), (".og0", copy, cbody, CODE)]
         res = pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
         assert not res.ok, "a copy running different instructions was accepted"
         assert any("became" in f for f in res.failures), res.failures
@@ -437,22 +447,22 @@ def main() -> int:
     IMAGE_REL_BASED_DIR64 = 10
     BASERELOC_DIR = 5
 
-    def base_reloc(clone: bool):
+    def base_reloc(clone: bool, ahead: int = 5):
         import struct as _s
-        fn, copy = 0x1000, 0x5000
-        # mov rax, <absolute address>; ret -- the imm64 at offset 2 needs a fixup.
-        body = b"\x48\xB8" + _s.pack("<Q", 0x140003000) + b"\xC3" + b"\x90" * 5
-        tramp = b"\xE9" + _s.pack("<i", copy - (fn + 5)) + b"\x90" * 11
-        orig_blocks = reloc_block(0x1000, [(0x002, IMAGE_REL_BASED_DIR64)])
+        fn, copy, site = 0x1000, 0x5000, ahead + 2
+        # mov rax, <absolute address>; ret -- the imm64 two bytes in needs a fixup, and the instruction starts clear of the jump unless a case says otherwise.
+        body = b"\x90" * ahead + b"\x48\xB8" + _s.pack("<Q", 0x140003000) + b"\xC3" + b"\x90" * (5 - ahead)
+        tramp = moved(body, fn, copy)
+        orig_blocks = reloc_block(0x1000, [(site, IMAGE_REL_BASED_DIR64)])
         orig = [(".text", fn, body, CODE),
                 (".reloc", 0x9000, orig_blocks, IMAGE_SCN_MEM_READ)]
-        obf = [(".text", fn, tramp, CODE), (".cp1", copy, body, CODE),
+        obf = [(".text", fn, tramp, CODE), (".og0", copy, body, CODE),
                (".reloc", 0x9000, orig_blocks, IMAGE_SCN_MEM_READ)]
         dirs_a = {BASERELOC_DIR: (0x9000, len(orig_blocks))}
         dirs_b = dict(dirs_a)
         if clone:
             # The tool never edits a section it did not create, so a cloned table has to live in a new section with the directory repointed -- the same shape pdata_builder uses for .0Pdata.
-            both = orig_blocks + reloc_block(0x5000, [(0x002, IMAGE_REL_BASED_DIR64)])
+            both = orig_blocks + reloc_block(0x5000, [(site, IMAGE_REL_BASED_DIR64)])
             obf.append((".0Reloc", 0xA000, both, IMAGE_SCN_MEM_READ))
             dirs_b = {BASERELOC_DIR: (0xA000, len(both))}
         pd = [(fn, fn + 0x10, 0)]
@@ -470,6 +480,13 @@ def main() -> int:
         res = base_reloc(clone=True)
         assert res.ok, f"a correctly cloned base relocation was rejected: {res.failures}"
     run("cloned base relocation accepted", reloc_cloned, failures)
+
+    def reloc_under_jump():
+        # Cloned correctly and still broken: the original entry is applied to the original address, which is now the middle of the jump.
+        res = base_reloc(clone=True, ahead=0)
+        assert not res.ok, "a jump the loader will write over was accepted"
+        assert any("under a base relocation" in f for f in res.failures), res.failures
+    run("base relocation inside the jump rejected", reloc_under_jump, failures)
 
     def reloc_dropped():
         import struct as _s
@@ -559,7 +576,7 @@ def main() -> int:
             touched = bytearray(body)
             touched[0:5] = b"\xE9" + _s.pack("<i", copy - (primary + 5))
             obf = [(".text", primary, bytes(touched), CODE),
-                   (".cp1", copy, body[:0x20], CODE), xd]
+                   (".og0", copy, body[:0x20], CODE), xd]
         else:
             obf = [(".text", primary, body, CODE), xd]
 
@@ -728,6 +745,108 @@ def main() -> int:
         res = pair_with(3, double, double[1:])      # without the one that was never found
         assert not any("the unwinder used to find" in f for f in res.failures), res.failures
     run("exception table that answers the same for every old address accepted", same_answer, failures)
+    # 28. A move costs the original code the five bytes of its jump. The rest of the
+    # range has to survive, because the entry that describes it does not promise there is one function in there. The second function in these sits 0x20 bytes into the range of the first, with no entry of its own, and .rdata holds a pointer to it.
+    def two_in_one_range(after, section=".og0", pointer_to=0x1020, body=text):
+        pointer = struct.pack("<Q", 0x140000000 + pointer_to)
+        blocks = reloc_block(0x3000, [(0, IMAGE_REL_BASED_DIR64)])
+        rest = [(".rdata", 0x3000, pointer, IMAGE_SCN_MEM_READ), (".reloc", 0x9000, blocks, IMAGE_SCN_MEM_READ)]
+        pd, dirs = [(0x1000, 0x1041, 0)], {BASERELOC_DIR: (0x9000, len(blocks))}
+        a = build_pe([(".text", 0x1000, body, CODE)] + rest, pd, tmp, extra_dirs=dirs)
+        b = build_pe([(".text", 0x1000, after, CODE), (section, 0x5000, body, CODE)] + rest, pd, tmp, extra_dirs=dirs)
+        return verify_pe.verify_pair(a, b)
+
+    def tail_kept():
+        res = two_in_one_range(jumped)
+        assert res.ok, f"a jump and nothing else was rejected: {res.failures}"
+        assert any("written over original code: 1, bytes changed that belong to none: 0" in n for n in res.notes), res.notes
+    run("jump over the first five bytes accepted", tail_kept, failures)
+
+    def tail_filled():
+        res = two_in_one_range(jumped[:5] + b"\xCC" * 0x3C)
+        assert any("no jump occupies" in f for f in res.failures), res.failures
+        assert any("the pointer at 0x3000 leads to RVA 0x1020" in f for f in res.failures), res.failures
+    run("body filled past its jump rejected", tail_filled, failures)
+
+    def one_byte_elsewhere():
+        after = bytearray(jumped)
+        after[0x30] ^= 0xFF
+        res = two_in_one_range(bytes(after))
+        assert any("0x1030..0x1031 was changed" in f for f in res.failures), res.failures
+    run("one changed byte outside the jump rejected", one_byte_elsewhere, failures)
+
+    def flattener_padding():
+        # Padding is what the flattener does and is let through, but not over something the image points at.
+        res = two_in_one_range(padded, section=".0Cff", pointer_to=0x1000)
+        assert res.ok, f"the flattener's own padding was rejected: {res.failures}"
+        res = two_in_one_range(padded, section=".0Cff")
+        assert any("the pointer at 0x3000 leads to RVA 0x1020" in f for f in res.failures), res.failures
+    run("flattener padding accepted, unless a pointer leads into it", flattener_padding, failures)
+
+    def pointer_into_jump():
+        res = two_in_one_range(jumped, pointer_to=0x1002)
+        assert any("leads to RVA 0x1002" in f for f in res.failures), res.failures
+    run("pointer into the middle of a jump rejected", pointer_into_jump, failures)
+
+    def entry_already_a_jump():
+        # The opcode does not change when the body began with a `jmp rel32` of its own, so the first byte that differs is the second one.
+        body = b"\xE9" + struct.pack("<i", 0x10) + text[5:]
+        after = moved(body, 0x1000, 0x5000)
+        copy = b"\xE9" + struct.pack("<i", 0x10) + text[5:]
+        res = two_in_one_range(after, body=copy)
+        assert res.ok, f"a jump over a jump was rejected: {res.failures}"
+    run("jump written over an entry that was one already accepted", entry_already_a_jump, failures)
+
+    # 29. A branch from one function into the middle of another is a place that has
+    # to survive too, and a jump may not be written over it. The table of a switch is no branch: MSVC keeps it in .text, at the end of the function and inside its range, and its entries decode as anything.
+    def neighbour(tail: bytes, table: bool, apart: bool = False):
+        # 0x1000: the body that moves. 0x1010: a neighbour whose last bytes read as `jmp 0x1002`.
+        body = b"\x31\xC0\xFF\xC0\xFF\xC0\xFF\xC0\xC3" + b"\xCC" * 7
+        load = b"\x8B\x8C\x82" + struct.pack("<I", 0x101A) if table else b"\x0F\x1F\x80\x00\x00\x00\x00"
+        other = load + b"\x31\xC0\xC3" + tail
+        code = body + other
+        pd = [(0x1000, 0x1009, 0), (0x1010, 0x1010 + len(other), 0)]
+        if apart:                       # the table is in a part of the function with an entry of its own
+            pd[1:] = [(0x1010, 0x101A, 0), (0x101A, 0x1010 + len(other), 0)]
+        orig = [(".text", 0x1000, code, CODE)]
+        obf = [(".text", 0x1000, moved(code, 0x1000, 0x5000), CODE), (".og0", 0x5000, body[:9], CODE)]
+        return pair(orig, obf, pd, pd)
+
+    into_the_jump = b"\xE9" + struct.pack("<i", 0x1002 - (0x101A + 5))
+
+    def branch_into_jump():
+        res = neighbour(into_the_jump, table=False)
+        assert any("the branch at 0x101a leads to RVA 0x1002" in f for f in res.failures), res.failures
+    run("branch into the middle of another body's jump rejected", branch_into_jump, failures)
+
+    def table_is_not_a_branch():
+        for apart in (False, True):
+            res = neighbour(into_the_jump, table=True, apart=apart)
+            assert res.ok, f"the entries of a switch table were read as code (apart={apart}): {res.failures}"
+        assert not neighbour(into_the_jump, table=False, apart=True).ok
+    run("switch table that reads as such a branch accepted", table_is_not_a_branch, failures)
+
+    # 30. The section table names no function, and no two sections alike.
+    def names(added: str, there: str = ".rdata"):
+        ro = (there, 0x3000, b"\x01" * 16, IMAGE_SCN_MEM_READ)
+        pd = [(0x1000, 0x1041, 0)]
+        orig = [(".text", 0x1000, text, CODE), ro]
+        obf = [(".text", 0x1000, jumped, CODE), ro, (added, 0x5000, text, CODE)]
+        return pair(orig, obf, pd, pd)
+
+    def fixed_names():
+        for good, there in ((".og0", ".rdata"), (".og1", ".og0"), (".og12", ".rdata")):
+            res = names(good, there)
+            assert res.ok, f"{good}: {res.failures}"
+        for bad in (".Decr12", ".sub_1", ".jk80", ".og", "og0", ".og0x", ".text"):
+            res = names(bad)
+            assert any("not one of the tool's fixed ones" in f for f in res.failures), (bad, res.failures)
+    run("section named after a function rejected", fixed_names, failures)
+
+    def same_name():
+        res = names(".og0", there=".og0")
+        assert any("and so is another one" in f for f in res.failures), res.failures
+    run("added section with a name already taken rejected", same_name, failures)
 
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()

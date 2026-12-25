@@ -3,9 +3,9 @@
 """Obfuscate output the tool itself produced.
 
 Every other suite hands the tool a PE a compiler made. This one hands it a PE
-*it* made -- an image with seventy-odd one-function sections, a rebuilt
+*it* made -- an image with a section of relocated bodies, a rebuilt
 exception directory living in `.0Pdata` rather than `.pdata`, trampolines
-where function entries used to be, and a section budget already mostly spent.
+where function entries used to be.
 Nothing in the corpus looks like that, and it is the one input shape the tool
 is guaranteed to meet in the field, because people chain passes.
 
