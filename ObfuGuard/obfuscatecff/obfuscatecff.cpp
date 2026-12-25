@@ -414,8 +414,6 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 	auto* base = this->pe->get_buffer()->data();
 	const size_t image_size = this->pe->get_buffer()->size();
 
-	static ObfuGuard::Rng pad_rng(ObfuGuard::RNG_SITE_CFF_PAD);
-
 	for (auto func = functions.begin(); func != functions.end(); ++func) {
 
 		auto first_instruction = func->instructions.begin();
@@ -426,15 +424,16 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 		uint32_t dst = static_cast<uint32_t>(
 			first_instruction->relocated_address - reinterpret_cast<uint64_t>(base));
 
-		if (static_cast<size_t>(src) + func->size > image_size)
-			throw std::runtime_error("compile: trampoline pad out of image bounds");
+		if (static_cast<size_t>(src) + sizeof(jmp_shell) > image_size)
+			throw std::runtime_error("compile: trampoline out of image bounds");
 
 		ObfuGuard::store_le<int32_t>(&jmp_shell[1], static_cast<int32_t>(static_cast<int64_t>(dst) - static_cast<int64_t>(src) - sizeof(jmp_shell)));
 
-		for (uint32_t i = 5; i < func->size; ++i) {
-			base[src + i] = static_cast<uint8_t>(pad_rng.uniform(1, 255));
-		}
-
+		// Only the jump. What follows it in the old body is left exactly as it was.
+		//
+		// This used to fill the rest of the range with random bytes, which is the same defect as #56 in the junk engine and was fixed there and not here. A RUNTIME_FUNCTION's extent is no promise that it holds one function and nothing else: MSVC puts switch tables inside .text, a chained entry can cover a neighbour, and an image names addresses in its own code through base relocations and its data directories. Filling the range destroys all of it, and nothing about the output looks wrong afterwards.
+		//
+		// check_named_code_survives found four such addresses in append_text.exe alone, and that check only sees the places an image names outright. The bytes under the jump are worth nothing to an obfuscator anyway: they are unreachable, because the only way in is the jump that now sits on top of them.
 		memcpy(base + src, jmp_shell, sizeof(jmp_shell));
 
 		// Record the move. The relocated body's LENGTH is the sum of what was emitted, not func->size: flattening grows a function, and an entry sized from the original would describe a range that stops in the middle of the copy.

@@ -95,7 +95,7 @@ After inserts, **`rebuild_inst_id_index`** runs so later fixups stay correct.
 3. `loop`, `loope`, `loopne` and `jrcxz` have no long form. A function holding one that leaves it is put back where it was, counted by reason, and the run goes on  
 4. Find every edit a frame-slot function needs before making the first, so a function that cannot be flattened whole is left where it was rather than moved half-rewritten  
 5. Patch all relative immediates and write bytes into the PE buffer  
-6. In original `.text`, write a **5-byte `jmp`** to the flattened body and pad the rest of the function span  
+6. In original `.text`, write a **5-byte `jmp`** to the flattened body and leave the rest of the function span exactly as it was  
 
 ### 7. Entry-point metadata (optional)
 

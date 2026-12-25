@@ -215,7 +215,7 @@ def main() -> int:
         return b"\xE9" + struct.pack("<i", copy - (fn + 5)) + body[5:]
 
     jumped = moved(text, 0x1000, 0x5000)
-    padded = jumped[:5] + changed[5:]       # and what the flattener leaves, which still fills the rest
+    padded = jumped[:5] + changed[5:]       # a jump with the rest of the old body written over, which no engine here may do any more
 
     def prolog_body_overwritten():
         xd, (rva,) = xdata_section([unwind_info(code_count=1)])
@@ -231,7 +231,7 @@ def main() -> int:
     def trivial_body_overwritten():
         xd, (rva,) = xdata_section([unwind_info(code_count=0)])
         orig = [(".text", 0x1000, text, CODE), xd]
-        obf = [(".text", 0x1000, padded, CODE), (".0Cff", 0x5000, text, CODE), xd]
+        obf = [(".text", 0x1000, jumped, CODE), (".0Cff", 0x5000, text, CODE), xd]
         res = pair(orig, obf, [(0x1000, 0x1041, rva)], [(0x1000, 0x1041, rva)])
         assert res.ok, f"leaf function relocation reported failures: {res.failures}"
     run("overwritten body with trivial unwind accepted", trivial_body_overwritten, failures)
@@ -776,12 +776,12 @@ def main() -> int:
     run("one changed byte outside the jump rejected", one_byte_elsewhere, failures)
 
     def flattener_padding():
-        # Padding is what the flattener does and is let through, but not over something the image points at.
+        # The flattener used to fill the rest of the range it was given, and this used to let it. It does not any more, for the reason #56 gave the junk engine: a RUNTIME_FUNCTION's extent is no promise that it holds one function, so the fill destroyed switch tables, neighbours with no entry of their own, and addresses the image names outright.
         res = two_in_one_range(padded, section=".0Cff", pointer_to=0x1000)
-        assert res.ok, f"the flattener's own padding was rejected: {res.failures}"
+        assert any("0x1005..0x1040 was changed" in f for f in res.failures), res.failures
         res = two_in_one_range(padded, section=".0Cff")
         assert any("the pointer at 0x3000 leads to RVA 0x1020" in f for f in res.failures), res.failures
-    run("flattener padding accepted, unless a pointer leads into it", flattener_padding, failures)
+    run("the flattener may no longer write past its jump", flattener_padding, failures)
 
     def pointer_into_jump():
         res = two_in_one_range(jumped, pointer_to=0x1002)

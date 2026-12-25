@@ -93,7 +93,7 @@ Where the gates let a function through and the engine then finds it cannot move 
 |------|-------------|
 | `*.cff.exe` | Flattened PE |
 | Section `.0Cff` | Relocated flattened code |
-| `.text` stubs | `jmp` into `.0Cff` (+ pad bytes) |
+| `.text` stubs | `jmp` into `.0Cff`, the bytes under it untouched |
 
 ## Mode 2 — Junk code + trampoline
 

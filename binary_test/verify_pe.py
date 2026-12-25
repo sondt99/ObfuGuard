@@ -1448,8 +1448,6 @@ def check_untouched_sections(orig: PE, obf: PE, res: Result) -> None:
 
 JUMP_SIZE = 5                                   # jmp rel32
 
-# The flattener still pads the old body with random bytes to the end of the range it was given, so for a jump into its section all of that range is expected to differ. Whatever else was in there is lost, and only check_named_code_survives() can say so. Take the name out when it stops.
-PADS_THE_OLD_BODY = {".0Cff"}
 
 
 def installed_jumps(orig: PE, obf: PE):
@@ -1498,9 +1496,6 @@ def installed_jumps(orig: PE, obf: PE):
                     stray.append((s["va"] + i, s["va"] + i))
                 continue
             end = at + JUMP_SIZE
-            if leads_to(at) in PADS_THE_OLD_BODY:
-                nxt = bisect.bisect_right(begins, at)
-                end = max(end, ends.get(at) or (begins[nxt] if nxt < len(begins) else s["va"] + n))
             jumps.append((at, end))
             covered = end - s["va"]
     return jumps, stray
@@ -1516,9 +1511,6 @@ def check_code_outside_jumps(orig: PE, obf: PE, res: Result) -> None:
     jumps, stray = installed_jumps(orig, obf)
     changed = sum(last - first + 1 for first, last in stray)
     res.note(f"jumps written over original code: {len(jumps)}, bytes changed that belong to none: {changed}")
-    padded = sum(1 for at, end in jumps if end > at + JUMP_SIZE)
-    if padded:
-        res.note(f"bodies the flattener padded after its jump, so not compared: {padded}")
     for first, last in stray[:10]:
         res.fail(f"original code at RVA {first:#x}..{last + 1:#x} was changed and no jump occupies it; the range "
                  f"an unwind entry describes is no promise that nothing else lives there")

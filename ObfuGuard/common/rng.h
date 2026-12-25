@@ -71,9 +71,10 @@ private:
 uint64_t base_seed();
 
 // Distinct streams for distinct decisions: seeding every generator with the same value would have the dispatcher shuffle and the junk filler walking one sequence together, so a change to one would move the other.
+//
+// 0x2 was the flattener's filler and is left out rather than reused: the engine no longer writes over the old body past its jump, and giving the number to something else would silently change what every other site draws for a seed somebody recorded.
 enum : uint64_t {
     RNG_SITE_CFF_SHUFFLE = 0x1,
-    RNG_SITE_CFF_PAD     = 0x2,
     RNG_SITE_JUNK        = 0x3,
 };
 
