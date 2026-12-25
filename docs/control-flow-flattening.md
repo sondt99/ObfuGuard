@@ -6,7 +6,22 @@ Control Flow Flattening rewrites a function so natural edges between basic block
 
 **Support:** this page documents the **PE (x86-64)** engine — `obfuscatecff/` + `cfflattening/`, section **`.0Cff`**.
 
-Two further flattening engines exist, and they are not ports of this one: `elf/elf_cff.cpp` keeps the dispatcher state and flags in the System V red zone, and `elf/elf_arm64_cff.cpp` keeps the state in `x16` and the saved NZCV in `x17` — AAPCS64 has no red zone, but it reserves those two registers, so a function using neither lends both and SP never moves.
+Three further flattening engines exist, and none of them is a port of this one: `elf/elf_cff.cpp` for ELF x86-64, `elf/elf_arm64_cff.cpp` for aarch64 and `elf/elf_arm32_cff.cpp` for 32-bit ARM. What separates them is the question below.
+
+## Where the dispatcher keeps its state
+
+The dispatcher needs sixteen bytes for a state value and the flags between blocks, and it has to take them without disturbing what the unwind data promises about the frame. Each machine answers differently, and the answer is the engine:
+
+| Machine | The sixteen bytes | What it costs |
+|---|---|---|
+| PE x86-64 | the top of the function's own stack allocation, widened by 16 | `sub rsp, N` becomes `sub rsp, N+16`, every `add rsp, N` that undoes it follows, `UWOP_ALLOC_SMALL` is rewritten to match, and so is every saved-register offset at or above the old frame. A prologue that makes no allocation, a large one, or more than one has no slot to take and is refused; a function with no prolog codes at all needs no slot, and is the 1.6% this engine could take before frame slots existed |
+| ELF x86-64 | a slot below `rsp` that the body is shown not to use | `[rsp-24, rsp-8)` where the body leaves it alone, else each slot down to the end of the red zone. `RSP` never moves, so every CFI rule stays true. A body whose use of those bytes cannot be pinned down is refused |
+| ELF aarch64 | `x16` and `x17` | AAPCS64 has no red zone — the bytes below SP belong to nobody and a signal handler may land on them — but it reserves these two for a linker's veneers. A body that uses either is refused |
+| ELF 32-bit ARM | `r12`, or a callee-saved register the prologue already pushes | AAPCS32 reserves nothing and has no red zone, and ARM EHABI gives a function one unwind recipe with no PC dependence, so the frame cannot grow part-way through a body. A body with nowhere to keep the state is refused |
+
+The ELF x86-64 engine used to write `[rsp-24, rsp-8)` unconditionally. Those are red-zone bytes, which System V keeps signal delivery out of — and that is exactly why a frameless leaf puts its own locals there, and why the engine prefers such leaves. Nothing about the output looked wrong: every address was mapped, every branch landed, the verifier passed, and the program returned a different number.
+
+Whatever the machine, the bytes up to and including the last unwind rule stay at their original offsets at the front of the body, so those rules keep meaning what they meant.
 
 ## Before / after (concept)
 
@@ -52,13 +67,13 @@ auto* section = pe.create_section(".0Cff", estimated_bytes,
 
 ### 4. Analyze (`analyze_functions`)
 
-- Detect **jump tables** (relative mem refs to image base heuristics) → mark `has_jumptables`, skip later  
+- `why_it_must_stay` names the shapes the engine itself declines, each counted: an indirect `jmp`, a relative operand in a form the relocation does not know (`xbegin`, an address-size override that makes the operand EIP-relative), taking the address of the image, which is how a jump table is reached, and a branch into the middle of one of the body's own instructions  
 - Resolve relative jump/call targets to `target_inst_id` / `target_func_id`  
-- Record RIP-relative data locations  
+- Record where each relative operand pointed in the image as it came in (`original_destination`), for every instruction read and not only the ones whose target turns out to be moving, so there is somewhere to go back to when it is not  
 
 ### 5. Flatten (`apply_control_flow_flattening`)
 
-Per function (when `cff_flattening` is true and not jump-table):
+Per function (when `cff_flattening` is true and `why_it_must_stay` named nothing):
 
 1. Collect basic-block starts from conditional jumps and short jmps  
 2. Split the instruction stream into blocks  
@@ -76,9 +91,11 @@ After inserts, **`rebuild_inst_id_index`** runs so later fixups stay correct.
 ### 6. Relocate and fix branches
 
 1. Assign `relocated_address` inside `.0Cff`  
-2. Expand short jumps that no longer fit (`rel8` → `rel32` / 16-bit Jcc) with recursion depth limit  
-3. Patch all relative immediates and write bytes into the PE buffer  
-4. In original `.text`, write a **5-byte `jmp`** to the flattened body and pad the rest of the function span  
+2. Settle where every branch goes, against the address it had in the original, and give the ones that no longer reach their long form (`rel8` → `rel32`). The layout is then laid out again, and again, until everything reaches: widening one branch moves the next. A branch whose target is not among the functions being moved is the one that needs this most, because it goes to an address that stays while the body moves megabytes away — skipping those is what used to end a whole run with nothing written  
+3. `loop`, `loope`, `loopne` and `jrcxz` have no long form. A function holding one that leaves it is put back where it was, counted by reason, and the run goes on  
+4. Find every edit a frame-slot function needs before making the first, so a function that cannot be flattened whole is left where it was rather than moved half-rewritten  
+5. Patch all relative immediates and write bytes into the PE buffer  
+6. In original `.text`, write a **5-byte `jmp`** to the flattened body and pad the rest of the function span  
 
 ### 7. Entry-point metadata (optional)
 
@@ -108,9 +125,11 @@ struct instruction_t {
     bool has_relative;
     bool isjmpcall;
     // relative { target_inst_id, target_func_id, offset, size }
-    uint64_t location_of_data;
+    uint64_t original_destination;   // where the operand pointed in the image as it came in
 };
 ```
+
+`original_destination` is set for every instruction read from the image, whether or not its destination turns out to be moving too. That is the point of it: a branch whose target stays where it was still has to be written, and writing it needs the address it had.
 
 ## What the ELF engine preserves, and what it has to repair
 
@@ -131,7 +150,7 @@ The rebuilt switch tables sit past the code, each ending in a zero word. Nothing
 
 ## The 32-bit ARM engine
 
-Where a dispatcher keeps its state is the whole of the difference between the engines. x86-64 has no free register and uses the System V red zone. AAPCS64 has no red zone but reserves `x16` and `x17`, and a function using neither lends both. AAPCS32 gives neither: `r12` is call-clobbered, so a body that calls anything cannot keep state there, and there is no red zone to spill into. Growing the frame is not a way out either, because ARM EHABI gives a function one unwind recipe with no PC dependence -- there is no way to say "SP is four lower from here on", so a frame that moves part-way through a body cannot be described at all.
+Where a dispatcher keeps its state is the whole of the difference between the engines, as the table at the top of this page sets out. x86-64 has no free register and takes a slot below `rsp`, out of the bytes System V keeps signal delivery away from. AAPCS64 has no red zone but reserves `x16` and `x17`, and a function using neither lends both. AAPCS32 gives neither: `r12` is call-clobbered, so a body that calls anything cannot keep state there, and there is no red zone to spill into. Growing the frame is not a way out either, because ARM EHABI gives a function one unwind recipe with no PC dependence -- there is no way to say "SP is four lower from here on", so a frame that moves part-way through a body cannot be described at all.
 
 So the ARM32 engine takes the state from one of two places and refuses the body when it can have neither. A body that calls nothing uses `r12` for its whole length. A body that calls something uses a callee-saved register its own prologue already pushes and its code never touches: the push is already there, the recipe already accounts for it, and nothing about the frame changes.
 
@@ -173,7 +192,7 @@ Two ways around it, and one of them is already ruled out by measurement:
 | Scavenge free registers | `eax` free for `lahf`/`seto`, plus one more to hold the block id | **9,123 of 397,454 i386 bodies, 2.30%** -- `eax` is in use in 388,269 of them |
 | Widen the function's own frame | a `sub esp, N` in the prologue, a matching `add esp, N` on every way out, and the FDE's `DW_CFA_def_cfa_offset` rewritten to match | **19,902 of 397,454 i386 bodies, 5.01%** -- 306,171 have no `sub esp` in the prologue at all |
 
-Both are dead, and the second is the surprise. `common/frame_slot.*` does exactly this for PE and qualifies 28,020 of 56,244 ranges there, 49.8%; on i386 the same shape is 5%. The reason is that x86-64 functions allocate their frame with `sub rsp, N` as a matter of course, while i386 ones mostly do not: 77% of these bodies never touch `esp` with a `sub` in the prologue, because they keep a frame pointer, allocate by pushing callee-saved registers, or are leaves that allocate nothing.
+Both are dead, and the second is the surprise. `common/frame_slot.*` does exactly this for PE and qualified 28,020 of 56,244 `.pdata` ranges there, 49.8%, when the Python prototype behind it was measured at commit `9d5280b`; on i386 the same shape is 5%. That PE figure has not been remeasured since, and the planner it describes was rewritten in `ca23631` to read a body along its paths rather than from top to bottom and to accept only the one `sub rsp` encoding there is a rewrite for, so take it as the order of magnitude it was measured for and not as today's count. The reason is that x86-64 functions allocate their frame with `sub rsp, N` as a matter of course, while i386 ones mostly do not: 77% of these bodies never touch `esp` with a `sub` in the prologue, because they keep a frame pointer, allocate by pushing callee-saved registers, or are leaves that allocate nothing.
 
 So an i386 flattening engine is buildable and would reach something under one body in twenty, against the one in five the x86-64 engine reaches. It would also change no library's verdict: every `x86` library in the corpus is already obfuscated by junk injection, so this is a second engine on covered libraries rather than coverage. Measured, written down, not built.
 
@@ -185,7 +204,10 @@ So an i386 flattening engine is buildable and would reach something under one bo
 | Unwind class | A function whose `UNWIND_INFO` cannot be honoured at a new address is refused, unless the dispatcher's state fits inside the frame it already allocates (`common/frame_slot.*`) |
 | Base relocations | A body containing a relocation site is refused: nothing clones its `.reloc` entries |
 | Indirect `jmp` | Refused — the destination cannot be rewritten |
-| Inbound non-entry branch | Refused — only the entry keeps a trampoline |
+| Inbound non-entry branch | Refused — only the entry keeps a trampoline. The search reads every executable section, and where it meets bytes that are not instructions it asks what each of them would say if an instruction began there |
+| Dispatcher state | Refused when the body already uses the register or the stack bytes that machine's dispatcher needs — see the table at the top of this page |
+| A branch with no long form | `loop`, `loope`, `loopne`, `jrcxz`. The function holding one that leaves it stays where it was, counted by reason; the rest of the file is still flattened |
+| Duplicate `Begin` | A function the exception directory describes twice is left alone, because which of the two entries describes it is not decided by the file |
 | `OBFUGUARD_UNWIND_POLICY=permissive` | Disables every gate above and warns. For measurement, not for shipping |
 | Stack / exceptions | Flattening changes layout; SEH-heavy code may misbehave |
 | Self-modifying / integrity checks | May fail after rewrite |
@@ -202,8 +224,9 @@ So an i386 flattening engine is buildable and would reach something under one bo
 | `ObfuGuard/constants.h` | `CFF_SECTION_*`, `CFF_EXPANSION_FACTOR`, alignments |
 | `ObfuGuard/common/frame_slot.*` | Can the dispatcher borrow 16 bytes of the function's own frame? |
 | `ObfuGuard/common/eligibility.*` | The four structural gates, and the report saying what each refused |
-| `ObfuGuard/elf/elf_cff.*` | ELF x86-64 flattening — state in the System V red zone |
+| `ObfuGuard/elf/elf_cff.*` | ELF x86-64 flattening — state in a slot below `rsp` the body is shown not to use, `RSP` never moves |
 | `ObfuGuard/elf/elf_arm64_cff.*` | aarch64 flattening — state in `x16`, saved NZCV in `x17`, SP never moves |
+| `ObfuGuard/elf/elf_arm32_cff.*` | 32-bit ARM flattening — state in `r12`, or in a callee-saved register the prologue already pushes |
 
 ## See also
 
