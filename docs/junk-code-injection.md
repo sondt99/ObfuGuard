@@ -109,25 +109,25 @@ Capstone and Keystone engines are **reused** for the whole injector lifetime.
 
 ### 5. Relocation details
 
-`get_and_relocate_original_function_code(..., known_function_size)`:
+`get_and_relocate_original_function_code(original_func_va, new_func_base_va, buffer, function_size)`:
 
-- Prefer **PDB size** as the copy bound (continues past early `ret`)  
-- If size unknown: scan until first `ret` (legacy fallback)  
-- Cap with `MAX_FUNC_SCAN_SIZE` (8192)  
-- Fix:
-  - `E8`/`E9` rel32 call/jmp  
-  - RIP-relative memory operands (64-bit)  
+- The size is **required**. It comes from the PDB where there is one, and from the exception directory where there is not, and either way it is the copy bound: a body may `ret` in the middle and go on.
+- There used to be a fallback that disassembled until the first `ret` when the size was zero, and appended a synthetic `0xC3` when it found none. It had been unreachable from the CLI since [#23](https://github.com/sondt99/ObfuGuard/issues/23), but the public signature still defaulted the size to zero, which re-opened the truncation that issue closed for anyone calling the header. Both are gone ([#57](https://github.com/sondt99/ObfuGuard/issues/57)).
+- Capped by `MAX_FUNC_SCAN_SIZE` (8192).
+- Re-encoded for the new address: `E8`/`E9` rel32 `call` and `jmp`, every conditional branch, and RIP-relative memory operands.
 
 ### 6. Trampoline layout
 
-At original VA (length = processed original size, capped by `MAX_TRAMPOLINE_PATCH_SIZE`):
+At the original entry, exactly five bytes:
 
-1. **`E9` + rel32** to the new body, at the function entry itself  
-2. Remaining bytes of the original body: junk / multi-byte NOPs  
+1. **`E9` + rel32** to the copy, at the function's first byte.
+2. Nothing else. Everything below those five bytes is the original body, byte for byte.
 
-No junk is emitted *before* the jump: the entry has to stay flag-safe, so the trampoline is the first thing a caller executes (`junk_before_size = 0`).
+No junk is written before the jump: the entry has to stay flag-safe, so the jump is the first thing a caller executes, and there is no room in front of it.
 
-Junk patterns are self-canceling (e.g. `add r8, imm; sub r8, imm`, `rol`/`ror` pairs, `push`/`pop` pairs). Pool differs for 32-bit vs 64-bit.
+No junk is written after it either, and there is no junk pool in this engine any more. The engine used to fill the rest of the range the `RUNTIME_FUNCTION` described with self-cancelling patterns. That range is no promise that one function lives in it: in the test corpus a function reached only through a pointer in `.rdata` sat inside another's range, and the fill erased it. The program went on loading and crashed when that pointer was called, and every structural check passed ([#56](https://github.com/sondt99/ObfuGuard/issues/56)).
+
+What this leaves at the old address is the point of [#55](https://github.com/sondt99/ObfuGuard/issues/55): the body is still readable where the symbol names it, and the copy is one direct jump away.
 
 ### 7. Save
 

@@ -14,12 +14,11 @@ may do either as long as what they produce is sound. The refusals are the
 interesting half:
 
   cff -> cff    `.0Cff` already exists; the image is already flattened
-  junk -> junk  the section budget is spent, and on a small image the rebuilt
-                exception directory would hold duplicate Begin RVAs -- which
-                breaks RtlLookupFunctionEntry's binary search, so the output
-                is discarded rather than written
+  junk -> junk  either: the second pass has .text full of functions the first
+                one did not move, which are real work, and the only thing it
+                may not touch is what is already relocated
 
-A third pass is always refused, by one guard or the other.
+A third pass is refused where a guard applies, and the CHAINS table below is what each one is actually held to.
 
 Every stage that does produce a file is judged against the file it was given,
 not against the original: the question at each step is whether that step was
