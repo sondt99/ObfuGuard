@@ -265,6 +265,10 @@ def main() -> int:
                        "nothing was relocated and there is nothing to describe")
 
         originals = {a: (w1, at) for a, w1, at in old_table}
+        # Nothing is ever taken out of the image, so whatever the index described it still has to describe.
+        lost = sorted(set(originals) - set(by_addr))
+        if lost:
+            bad.append(f"{len(lost)} entry/entries of the index are gone from the rebuilt one, the first for {lost[0]:#x}; an exception thrown through it finds no rules")
         new_addrs = {a for a, _w, _at in relocated}
 
         # Which bodies moved is read off the image, not inferred from a change of class. Inferring it misses every body that was already EXIDX_CANTUNWIND before the move, because its entry looks the same afterwards: on libc++_shared.so that was 28 of 204, and the count check below reported an engine bug that was not there.
@@ -636,16 +640,15 @@ def main() -> int:
                                f"and now goes to {got:#x}, {abs(got - want)} byte(s) "
                                "from where it should")
 
-        # Sections the tool did not add and did not mean to touch.
-        added = {".0junk", ".ARM.exidx.0"}
+        # Every section the original had, including the ones an earlier pass added to it. Paired by position, because the engine appends and never reorders and two sections may share a name.
+        after_by_index = list(obf.elf.iter_sections())
         entry = orig.elf.header.e_entry
-        for name, s in orig.sections.items():
-            if name in added or not (s.header.sh_flags & 0x2):
+        for i, s in enumerate(orig.elf.iter_sections()):
+            name = s.name
+            if not (s.header.sh_flags & 0x2) or s.header.sh_type == "SHT_NOBITS":
                 continue
-            if s.header.sh_type == "SHT_NOBITS":
-                continue
-            t = obf.sections.get(name)
-            if t is None:
+            t = after_by_index[i] if i < len(after_by_index) else None
+            if t is None or t.name != name or t.header.sh_addr != s.header.sh_addr:
                 bad.append(f"section {name} is gone")
                 continue
             sdata, tdata = s.data(), t.data()

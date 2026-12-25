@@ -11,6 +11,7 @@
 #include <array>
 #include <cstring>
 #include <fstream>
+#include <string>
 
 namespace ObfuGuard {
 namespace {
@@ -302,7 +303,10 @@ bool ElfWriter::parse() {
     for (uint16_t i = 0; i < eh.phnum; ++i) {
         const Phdr ph = read_phdr(
             data_.data() + eh.phoff + static_cast<uint64_t>(i) * eh.phentsize, elf64_);
-        if (ph.type == PT_GNU_EH_FRAME) has_eh_frame_hdr_ = true;
+        if (ph.type == PT_GNU_EH_FRAME) {
+            has_eh_frame_hdr_ = true;
+            eh_frame_hdr_vaddr_ = ph.vaddr;
+        }
         if (ph.type == PT_INTERP) interpreter = true;
         if (ph.type == PT_DYNAMIC) {
             dynamic = true;
@@ -396,6 +400,17 @@ bool ElfWriter::file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) con
     return mapped_.offset_of(vaddr, size, out);
 }
 
+std::string ElfWriter::free_name(const std::string& name) const {
+    const auto taken = [this](const std::string& want) {
+        return std::any_of(sections_.begin(), sections_.end(), [&](const SectionRec& s) { return s.name == want; });
+    };
+    const std::size_t digit = name.find('0');
+    std::string candidate = name;
+    for (unsigned n = 1; digit != std::string::npos && taken(candidate); ++n)
+        candidate = name.substr(0, digit) + std::to_string(n) + name.substr(digit + 1);
+    return candidate;
+}
+
 uint64_t ElfWriter::add_section(const std::string& name,
                                const std::vector<uint8_t>& content, bool executable) {
     if (!ok_ || content.empty()) return 0;
@@ -409,7 +424,7 @@ uint64_t ElfWriter::add_section(const std::string& name,
     appended_.insert(appended_.end(), content.begin(), content.end());
 
     SectionRec r;
-    r.name = name;
+    r.name = free_name(name);
     r.type = SHT_PROGBITS;
     r.flags = executable ? (SHF_ALLOC | SHF_EXEC) : SHF_ALLOC;
     r.addr = append_vaddr_ + off_in_region;

@@ -22,6 +22,7 @@ The two about states are the point. A dispatcher that tests a state nothing assi
 from __future__ import annotations
 
 import bisect
+import re
 import sys
 from pathlib import Path
 
@@ -323,7 +324,8 @@ def main() -> int:
         return 2
     before_path, after_path = Path(sys.argv[1]), Path(sys.argv[2])
     before, after = sections(before_path), sections(after_path)
-    flat = next((n for n in after if n.startswith(".0flat")), None)
+    # The one this pass added. An image that was flattened before has that pass's as well, under a lower number.
+    flat = next((n for n in after if n not in before and re.fullmatch(r"\.\d+flat", n)), None)
     if flat is None:
         print("the obfuscated image has no flattened section")
         return 1

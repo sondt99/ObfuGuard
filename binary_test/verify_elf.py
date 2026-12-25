@@ -23,7 +23,8 @@ What it checks, for an original and an obfuscated copy of the same program:
   * no relocation points into a body that moved, and the relocation count is
     unchanged. A R_X86_64_RELATIVE entry pointing at an address whose contents
     were overwritten is a pointer into junk once the loader applies it.
-  * every direct branch in relocated code lands on a mapped address.
+  * every function the search table named before is still in it.
+  * every direct branch in relocated code lands on code the loader maps.
 
 Usage:
     python3 verify_elf.py original obfuscated
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import re
 import struct
 import sys
 from pathlib import Path
@@ -71,9 +73,11 @@ class Elf:
         self.path = path
         self.data = path.read_bytes()
         self.file = ELFFile(open(path, "rb"))
-        self.sections = {}
+        # In the order of the section table, because a name does not say which section is meant: nothing in the format keeps two from sharing one, and an image that came through an older build of this tool twice has two called .0junk. Kept in a dict by name, one of the two was compared against the other, and code in the one that lost was reported as not mapped.
+        self.sections = []
         for s in self.file.iter_sections():
-            self.sections[s.name] = {
+            self.sections.append({
+                "name": s.name,
                 "addr": s["sh_addr"],
                 "size": s["sh_size"],
                 "offset": s["sh_offset"],
@@ -81,15 +85,22 @@ class Elf:
                 # pyelftools hands back the symbolic name for a known type, so comparing it to the numeric 8 silently never matched and .bss was read as if it held file bytes. It holds none: the offset points at whatever follows it in the file.
                 "type": s["sh_type"],
                 "nobits": s["sh_type"] in ("SHT_NOBITS", 8),
-            }
+            })
+        # What the loader maps, which is the only thing that decides whether an address is there at run time.
+        self.loads = [(g["p_vaddr"], g["p_memsz"], g["p_offset"], g["p_filesz"], g["p_flags"])
+                      for g in self.file.iter_segments() if g["p_type"] == "PT_LOAD"]
         self.entry = self.file.header["e_entry"]
         self.machine = self.file.header["e_machine"]
         self._fdes = None
         self._ranges = None
         # Sections sorted by address, so looking one up is a bisection and not a walk over every section in the image.
-        self._spans = sorted((s["addr"], s["addr"] + s["size"], n)
-                             for n, s in self.sections.items() if s["addr"])
-        self._starts = [lo for lo, _hi, _n in self._spans]
+        self._spans = sorted((s["addr"], s["addr"] + s["size"], i)
+                             for i, s in enumerate(self.sections) if s["addr"])
+        self._starts = [lo for lo, _hi, _i in self._spans]
+
+    def named(self, name: str):
+        """The first section with this name, for the few a linker writes one of."""
+        return next((s for s in self.sections if s["name"] == name), None)
 
     @property
     def is_arm64(self) -> bool:
@@ -107,29 +118,39 @@ class Elf:
         return capstone.CS_MODE_32 if self.is_i386 else capstone.CS_MODE_64
 
     def section_of(self, addr: int):
-        """The section holding this address, or (None, None).
+        """The section holding this address, or None.
 
         Bisection finds the last section that starts at or before the address; the walk back from there is what handles sections that overlap, and it stops at the first one that actually contains it. Sections do not usually overlap, so it almost always stops immediately.
         """
         i = bisect.bisect_right(self._starts, addr) - 1
         while i >= 0:
-            lo, hi, name = self._spans[i]
+            lo, hi, index = self._spans[i]
             if lo <= addr < hi:
-                return name, self.sections[name]
+                return self.sections[index]
             i -= 1
-        return None, None
+        return None
 
     def bytes_at(self, addr: int, n: int):
-        name, s = self.section_of(addr)
-        if s is None or s["nobits"]:          # SHT_NOBITS
-            return None
-        off = s["offset"] + (addr - s["addr"])
-        if off + n > len(self.data):
-            return None
-        return self.data[off:off + n]
+        """What is at this address once the image is loaded, or None when the file does not say."""
+        for va, _memsz, off, filesz, _flags in self.loads:
+            if va <= addr and addr + n <= va + filesz:
+                at = off + (addr - va)
+                return self.data[at:at + n] if at + n <= len(self.data) else None
+        return None
+
+    def lands(self, addr: int) -> str:
+        """Why a branch to this address would not work, or "" when it would."""
+        flags = [f for va, memsz, _off, _filesz, f in self.loads if va <= addr < va + memsz]
+        if not flags:
+            return "which is not mapped"
+        if not any(f & 1 for f in flags):
+            return "which is mapped and not executable"
+        if self.section_of(addr) is None:
+            return "which is mapped and belongs to no section"
+        return ""
 
     def executable_sections(self):
-        return {n: s for n, s in self.sections.items() if s["flags"] & 0x4 and s["addr"]}
+        return [s for s in self.sections if s["flags"] & 0x4 and s["addr"]]
 
     def hdr_table(self):
         """The addresses .eh_frame_hdr's search table actually offers.
@@ -148,7 +169,7 @@ class Elf:
                 s = {"offset": seg["p_offset"], "size": seg["p_filesz"], "addr": hdr_va}
                 break
         if s is None:
-            s = self.sections.get(".eh_frame_hdr")
+            s = self.named(".eh_frame_hdr")
             hdr_va = s["addr"] if s else 0
         if not s:
             return []
@@ -188,6 +209,10 @@ class Elf:
                 out.append((start, size))
         return out
 
+    def bodies(self):
+        """(start, size) for every function anything describes: what .eh_frame says, and what the search table names besides."""
+        return sorted({(a, n) for a, n in self.fdes() + self.fde_ranges() if n})
+
     def described(self):
         """Every address the image claims to have unwind rules for."""
         return {pc for pc, _ in self.hdr_table()} | {a for a, _ in self.fdes()}
@@ -210,15 +235,23 @@ class Elf:
         return self._fdes
 
 
-def primary_code_section(elf: Elf) -> str:
-    name, _ = elf.section_of(elf.entry)
-    return name or ".text"
+def primary_code_section(elf: Elf):
+    return elf.section_of(elf.entry) or elf.named(".text")
+
+
+def paired_sections(orig: Elf, obf: Elf):
+    """Each section of the original with the one that stands for it in the output, or None.
+
+    By position in the table. The engines append and never reorder, and position is what is left to go by when two sections share a name. The name is compared as well, so a table that was reordered after all is a section missing and not a section changed.
+    """
+    for i, s in enumerate(orig.sections):
+        t = obf.sections[i] if i < len(obf.sections) else None
+        yield s, t if t is not None and t["name"] == s["name"] else None
 
 
 def new_executable_sections(orig: Elf, obf: Elf):
-    before = {(s["addr"], s["size"]) for s in orig.executable_sections().values()}
-    return {n: s for n, s in obf.executable_sections().items()
-            if (s["addr"], s["size"]) not in before}
+    before = {(s["addr"], s["size"]) for s in orig.executable_sections()}
+    return [s for s in obf.executable_sections() if (s["addr"], s["size"]) not in before]
 
 
 def check_addresses_stable(orig: Elf, obf: Elf, res: Result) -> None:
@@ -236,12 +269,9 @@ def check_addresses_stable(orig: Elf, obf: Elf, res: Result) -> None:
     the ones already there.
     """
     moved = []
-    for name, s in orig.sections.items():
-        if not s["addr"] or name == "":
-            continue
-        t = obf.sections.get(name)
-        if t and t["addr"] and t["addr"] != s["addr"]:
-            moved.append((name, s["addr"], t["addr"]))
+    for s, t in paired_sections(orig, obf):
+        if s["addr"] and s["name"] and t and t["addr"] != s["addr"]:
+            moved.append((s["name"], s["addr"], t["addr"]))
     if moved:
         for name, a, b in moved[:6]:
             res.fail(f"section {name} changed address {a:#x} -> {b:#x}; the engine "
@@ -255,10 +285,10 @@ def check_addresses_stable(orig: Elf, obf: Elf, res: Result) -> None:
 def check_untouched(orig: Elf, obf: Elf, res: Result) -> None:
     primary = primary_code_section(orig)
     compared = 0
-    for name, s in orig.sections.items():
-        if name in ("", primary) or s["nobits"] or not s["size"]:
+    for s, t in paired_sections(orig, obf):
+        name = s["name"]
+        if not name or s is primary or s["nobits"] or not s["size"]:
             continue
-        t = obf.sections.get(name)
         if t is None:
             res.fail(f"section {name} is gone from the output")
             continue
@@ -271,7 +301,7 @@ def check_untouched(orig: Elf, obf: Elf, res: Result) -> None:
         if a != b:
             diff = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), 0)
             res.fail(f"section {name} changed, first at offset {diff:#x}; only "
-                     f"{primary} and the tables the engine rebuilds may change")
+                     f"{primary['name'] if primary else 'the code'} and the tables the engine rebuilds may change")
     res.note(f"original sections compared byte for byte: {compared}")
 
 
@@ -279,7 +309,7 @@ def recover_moves(orig: Elf, obf: Elf, new_code) -> dict:
     """old function address -> new address, read back from the trampoline."""
     if not new_code:
         return {}
-    ranges = [(s["addr"], s["addr"] + s["size"]) for s in new_code.values()]
+    ranges = [(s["addr"], s["addr"] + s["size"]) for s in new_code]
     inside = lambda a: any(lo <= a < hi for lo, hi in ranges)
     moves = {}
     for start, size in orig.fdes():
@@ -352,6 +382,21 @@ def check_unwind_coverage(orig: Elf, obf: Elf, res: Result) -> None:
         res.fail(f"... and {len(missing) - 10} more relocated bodies with no FDE")
 
 
+def check_unwind_kept(orig: Elf, obf: Elf, res: Result) -> None:
+    """Every function the unwinder could find before, it can still find.
+
+    Nothing is ever taken out of the image: a body that moved leaves its own bytes behind, and those of an earlier pass stay where that pass put them. So a description that is gone from the search table is one the engine dropped, and an exception thrown through that function ends the program where it used to be caught. An image that came through twice had every body of the first pass in that state, and ran correctly until something threw.
+    """
+    now = {pc for pc, _ in obf.hdr_table()}
+    # A linker leaves a description behind when it discards the function, naming an address with nothing at it. Nothing can be unwound there.
+    lost = sorted({pc for pc, _ in orig.hdr_table()} - now)
+    lost = [pc for pc in lost if orig.bytes_at(pc, 1) is not None]
+    for pc in lost[:10]:
+        res.fail(f"the function at {pc:#x} was in the search table and is not any more; an exception thrown through it finds no rules")
+    if len(lost) > 10:
+        res.fail(f"... and {len(lost) - 10} more the search table no longer names")
+
+
 def check_eh_frame_hdr(obf: Elf, res: Result) -> None:
     table = obf.hdr_table()
     if not table:
@@ -362,7 +407,7 @@ def check_eh_frame_hdr(obf: Elf, res: Result) -> None:
             res.fail(f".eh_frame_hdr table is not sorted at entry {i}; the unwinder "
                      f"binary-searches it and would return the wrong entry")
             return
-    unmapped = [pc for pc, fde in table if not obf.section_of(fde)[0]]
+    unmapped = [pc for pc, fde in table if obf.bytes_at(fde, 8) is None]
     if unmapped:
         res.fail(f"{len(unmapped)} table entries point at an FDE address outside "
                  f"anything the image maps")
@@ -373,7 +418,7 @@ def check_relocations(orig: Elf, obf: Elf, res: Result) -> None:
     def relocs(e: Elf):
         out = []
         for name in (".rela.dyn", ".rela.plt"):
-            s = e.sections.get(name)
+            s = e.named(name)
             if not s or not s["size"]:
                 continue
             blob = e.data[s["offset"]:s["offset"] + s["size"]]
@@ -418,7 +463,7 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
     new_code = new_executable_sections(orig, obf)
     if not new_code:
         return
-    spans = [(s["addr"], s["addr"] + s["size"]) for s in new_code.values()]
+    spans = [(s["addr"], s["addr"] + s["size"]) for s in new_code]
     bodies = [(a, n) for a, n in obf.fde_ranges()
               if any(lo <= a < hi for lo, hi in spans)]
     if not bodies:
@@ -432,8 +477,6 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
         grp_jump, grp_call = capstone.x86.X86_GRP_JUMP, capstone.x86.X86_GRP_CALL
         op_imm = capstone.x86.X86_OP_IMM
     md.detail = True
-    mapped = [(s["addr"], s["addr"] + s["size"]) for s in obf.sections.values() if s["addr"]]
-    is_mapped = lambda a: any(lo <= a < hi for lo, hi in mapped)
 
     checked = bad = 0
     for new_addr, size in sorted(bodies):
@@ -448,11 +491,12 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
             for op in operands:
                 if op.type == op_imm:
                     checked += 1
-                    if not is_mapped(op.imm):
+                    wrong = obf.lands(op.imm)
+                    if wrong:
                         bad += 1
                         if bad <= 10:
                             res.fail(f"branch at {ins.address:#x} targets "
-                                     f"{op.imm:#x}, which is not mapped")
+                                     f"{op.imm:#x}, {wrong}")
     res.note(f"direct branches in relocated code: {checked}")
 
 
@@ -554,7 +598,7 @@ def check_jump_tables(orig: Elf, obf: Elf, res: Result) -> None:
     new_code = new_executable_sections(orig, obf)
     if not new_code:
         return
-    spans = [(s["addr"], s["addr"] + s["size"]) for s in new_code.values()]
+    spans = [(s["addr"], s["addr"] + s["size"]) for s in new_code]
     bodies = [(a, n) for a, n in obf.fde_ranges()
               if any(lo <= a < hi for lo, hi in spans)]
     if not bodies:
@@ -689,6 +733,22 @@ def check_functions_survive(orig: Elf, obf: Elf, res: Result) -> None:
     res.note(f"functions without an FDE, checked for being overwritten: {checked}")
 
 
+def left_by_an_earlier_pass(orig: Elf, md, blob: bytes, start: int) -> bool:
+    """Whether a body of the image that went in opens with this tool's own jump into a section this tool added.
+
+    What is behind that jump is what the jump did not cover, and it begins inside an instruction as often as not. Read from there, the bytes of a movzx become a loop to somewhere else.
+    """
+    first = next(iter(md.disasm_lite(blob, start)), None)
+    if first is None or first[2] not in ("jmp", "b"):
+        return False
+    try:
+        target = int(first[3].lstrip("#"), 0)
+    except ValueError:
+        return False
+    s = orig.section_of(target)
+    return s is not None and re.fullmatch(r"\.\d+(junk|cff)", s["name"]) is not None
+
+
 def check_entries_survive(orig: Elf, obf: Elf, res: Result) -> None:
     """Whatever a branch from another function lands on must still be there.
 
@@ -699,7 +759,7 @@ def check_entries_survive(orig: Elf, obf: Elf, res: Result) -> None:
     if capstone is None:
         res.warn("capstone not installed - entry check skipped")
         return
-    bodies = sorted({(a, n) for a, n in orig.fdes() if n})
+    bodies = orig.bodies()
     starts = [a for a, _ in bodies]
     arch, mode = (capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM) if orig.is_arm64 \
         else (capstone.CS_ARCH_X86, orig.x86_mode)
@@ -707,7 +767,7 @@ def check_entries_survive(orig: Elf, obf: Elf, res: Result) -> None:
     seen, checked, bad = set(), 0, 0
     for start, size in bodies:
         blob = orig.bytes_at(start, size)
-        if blob is None:
+        if blob is None or left_by_an_earlier_pass(orig, md, blob, start):
             continue
         for at, _n, mnemonic, operands in md.disasm_lite(blob, start):
             if orig.is_arm64:
@@ -758,6 +818,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_functions_survive(orig, obf, res)
     check_entries_survive(orig, obf, res)
     check_unwind_coverage(orig, obf, res)
+    check_unwind_kept(orig, obf, res)
     check_eh_frame_hdr(obf, res)
     check_relocations(orig, obf, res)
     check_branches(orig, obf, res)

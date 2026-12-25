@@ -146,13 +146,15 @@ class Image:
     """
 
     def __init__(self, m: Machine, frames=plain_frames, order: str = "<", extra: list | None = None, count: int = 3,
-                 terminated: bool = True, note: bool = True, exidx=None, spare_sections: int = 0, base: int = 0):
+                 terminated: bool = True, note: bool = True, exidx=None, spare_sections: int = 0, base: int = 0,
+                 notes: int = 1):
         self.m, self.o, self.base = m, order, base
         w = m.wide
         self.ehsize, self.phsize, self.shsize = (64, 56, 64) if w else (52, 32, 40)
         names = [".note", ".text"] + ([".ARM.exidx", ".dynsym"] if m.arm else [".eh_frame", ".eh_frame_hdr"])
         names += [n for n, *_ in extra or []] + [f".spare{i}" for i in range(spare_sections)] + [".shstrtab"]
         phdrs = [PT_LOAD, PT_NOTE if note else 0, PT_ARM_EXIDX if m.arm else PT_GNU_EH_FRAME, PT_DYNAMIC]
+        phdrs += [PT_NOTE] * (notes - 1)
         self.phoff = self.ehsize
         cursor = self.phoff + len(phdrs) * self.phsize
         body = bytearray()
@@ -207,7 +209,7 @@ class Image:
             heads += struct.pack(order + ("IIQQQQIIQQ" if w else "10I"), *row)
         segs = b""
         for i, kind in enumerate(phdrs):
-            name = {1: ".note", 2: ".ARM.exidx" if m.arm else ".eh_frame_hdr"}.get(i)
+            name = {0: None, 2: ".ARM.exidx" if m.arm else ".eh_frame_hdr", 3: None}.get(i, ".note")
             off, size = self.where[name] if name else ((0, mapped) if i == 0 else (0, 0))
             align = 0x1000 if i == 0 else 4
             at = base + off
@@ -274,6 +276,8 @@ NAMES_OUT = Refuse("section names outside the file")
 FRAME_OUT = Refuse(r"\.eh_frame runs past the end of the file")
 ENTRY_OUT = Refuse(r"\.eh_frame has an entry whose length runs past the end of the section")
 NOTHING = Refuse("no body was eligible|No function could be flattened")
+# Taken, and what comes out is given to the tool again, in every mode there is for it.
+TWICE = "taken, and the result taken as an input"
 
 
 def one_fde(tail: bytes = b"\0" + b"\0" * 8, size: int | None = None, start: int | None = None, first: bytes = b"",
@@ -413,6 +417,10 @@ def cases(m: Machine):
     end = ((1 << 62) if wide else top - 1) - 0x3000
     yield case("no_room_for_what_is_appended", Refuse("mapped up to the end of its address space|flattened"),
                lambda: Image(m, count=600, base=(end - crowded.mapped) & ~0xFFF))
+    yield case("control_twice", TWICE, lambda: Image(m, notes=2))
+    if not m.arm:                           # nothing says the entries come in the order of the functions, and ld does not sort them
+        yield case("control_twice_last_function_first", TWICE,
+                   lambda: Image(m, notes=2, frames=lambda f, funcs: plain_frames(f, funcs[::-1])))
     yield case("control_at_a_high_address", TAKE, lambda: Image(m, base=0x40000000))
     yield case("load_size_huge", Refuse("address space"), lambda: Image(m).ph(0, memsz=top - 1))
     yield case("load_alignment_not_a_power_of_two", SURVIVE, lambda: Image(m).ph(0, align=0x1234))
@@ -622,8 +630,8 @@ def personality(cie_bytes: bytes, at: int) -> int | None:
     return None
 
 
-def defects(path: Path) -> list[str]:
-    """Everything a loader or an unwinder would trip over, read through the program headers the way they do.
+def defects(path: Path, described: set | None = None) -> list[str]:
+    """Everything a loader or an unwinder would trip over, read through the program headers the way they do. The addresses the unwinder can find rules for go into `described`.
 
     Written here rather than borrowed from verify_elf.py, which compares a pair of images and starts from the belief that the first one is sound.
     """
@@ -690,7 +698,11 @@ def defects(path: Path) -> list[str]:
             pc, fde = va + pc, va + fde
             if last is not None and pc < last:
                 out.append("has a search table that is not sorted")
+            if pc == last:
+                out.append("has a search table that names one function twice")
             last = pc
+            if described is not None:
+                described.add(pc)
             head = read(fde, 28)
             head = head if head is not None else (read(fde, 20) or b"")
             if len(head) < 20:
@@ -719,6 +731,8 @@ def defects(path: Path) -> list[str]:
             (w,) = struct.unpack_from("<I", blob, i)
             off = (w & 0x7FFFFFFF) - (0x80000000 if w & 0x40000000 else 0)
             starts.append((va + i + off) & 0xFFFFFFFF)
+        if described is not None:
+            described.update(starts)
         if starts != sorted(starts):
             out.append("has an unwind index that is not sorted")
         if any(read(a, 1) is None for a in starts):
@@ -799,12 +813,36 @@ def judge(tool: Path, m: Machine, name: str, answer, make, mode: int, root: Path
             bad.append("was not refused")
         elif not answer.why.search(text):
             bad.append(f"was refused for another reason: {' / '.join(text.strip().splitlines()[-2:])[:230]}")
-    elif answer == TAKE and not wrote:
+    elif answer in (TAKE, TWICE) and not wrote:
         bad.append(f"was refused: {' / '.join(text.strip().splitlines()[-2:])[:230]}")
     for p in wrote:
         before = defects(target)
         bad += [f"wrote an image that {w}" for w in defects(p) if w not in before]
+        if answer == TWICE:
+            bad += [w for again in m.modes for w in second_pass(tool, p, again, limits)]
     return bad, bool(wrote)
+
+
+def second_pass(tool: Path, first: Path, mode: int, limits: Limits) -> list[str]:
+    """What is wrong with an output of the tool that has been through it again. There may be nothing left to take, and that has to be what the tool says."""
+    d = first.parent / f"again{mode}"
+    d.mkdir()
+    target = d / "t.so"
+    target.write_bytes(first.read_bytes())
+    verdict, text = run(tool, mode, target, limits)
+    wrote = [p for p in d.iterdir() if p.name not in ("t.so", "t.log")]
+    if isinstance(verdict, str) or verdict < 0 or "Sanitizer" in text or "runtime error:" in text:
+        return [f"a second pass in mode {mode} ended badly: {verdict}, {' / '.join(text.strip().splitlines()[-2:])[:200]}"]
+    if not wrote:
+        return [] if NOTHING.why.search(text) else [
+            f"a second pass in mode {mode} was refused: {' / '.join(text.strip().splitlines()[-2:])[:230]}"]
+    was, now = set(), set()
+    before, bad = defects(target, was), []
+    bad += [f"a second pass in mode {mode} wrote an image that {w}" for w in defects(wrote[0], now) if w not in before]
+    if was - now:
+        bad.append(f"a second pass in mode {mode} lost the rules of {len(was - now)} of {len(was)} address(es), "
+                   f"the first {min(was - now):#x}")
+    return bad
 
 
 def main() -> int:

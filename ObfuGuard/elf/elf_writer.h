@@ -68,6 +68,9 @@ public:
     // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any work is done rather than after.
     [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }
 
+    // Where that segment points in the image as it was read: the table the unwinder uses now, whichever section it is in.
+    [[nodiscard]] uint64_t eh_frame_hdr_vaddr() const noexcept { return eh_frame_hdr_vaddr_; }
+
     // Big-endian ELF exists and ships -- MIPS and PowerPC both -- and an engine that reads words one way only has to be able to ask.
     [[nodiscard]] bool little_endian() const noexcept { return little_endian_; }
 
@@ -115,6 +118,9 @@ private:
 
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
 
+    // The name a new section gets: the one asked for, or when the image has a section called that already, the same with a higher number where the 0 is. An image that comes through twice has .0junk and .1junk. Nothing in the format requires names to differ, and everything that looks a section up by name expects them to.
+    [[nodiscard]] std::string free_name(const std::string& name) const;
+
     // Nothing in a program lies above this. In a 32-bit image it is the last address there is; in a 64-bit one it is 2^62, far past the 2^56 any processor gives a program, and low enough that the distance between two addresses, and that distance added to a third, are numbers a signed 64-bit integer holds.
     [[nodiscard]] uint64_t top_address() const noexcept { return elf64_ ? uint64_t{1} << 62 : 0xFFFFFFFFu; }
 
@@ -139,6 +145,7 @@ private:
     // What the loader will be asked to map on, taken from the image rather than assumed: Android builds every segment to 16 KB and a device with 16 KB pages cannot map a segment that is only 4 KB congruent.
     uint64_t load_align_ = 0;
     bool has_eh_frame_hdr_ = false;
+    uint64_t eh_frame_hdr_vaddr_ = 0;
     bool static_ = false;
     bool little_endian_ = true;
     uint16_t type_ = 0;

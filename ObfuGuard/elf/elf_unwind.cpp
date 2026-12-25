@@ -14,6 +14,9 @@ namespace ObfuGuard {
 namespace {
 
 constexpr uint8_t DW_EH_PE_pcrel_sdata4 = 0x1B;
+// The search table's own two: how many entries it has, and each entry measured from the start of the table.
+constexpr uint8_t DW_EH_PE_udata4 = 0x03;
+constexpr uint8_t DW_EH_PE_datarel_sdata4 = 0x3B;
 // The low nibble of an encoding is its width. A personality pointer is written sdata4 by gcc and sdata8 by clang, and the CIE's bytes have to be rewritten at whichever width the one being copied used.
 constexpr uint8_t DW_EH_PE_sdata8_width = 0x0C;
 
@@ -36,6 +39,32 @@ constexpr uint8_t DW_EH_PE_pcrel_sdata8 = 0x1C;
 
 // Subtracted as the addresses they are and only then given a sign, because one of the two came out of the file and the signed difference of two arbitrary 64-bit numbers is not always a number.
 int64_t distance(uint64_t to, uint64_t from) { return static_cast<int64_t>(to - from); }
+
+struct TableEntry { uint64_t pc; uint64_t fde; };
+
+// What the image's own search table names and the index of .eh_frame does not hold, each with the address of its FDE. Empty for a table in any form but the one every linker writes, which is what the unwinder does with one too: it falls back to reading .eh_frame.
+std::vector<TableEntry> entries_outside(const ElfWriter& w, const ElfIndex& idx) {
+    const uint64_t hdr_va = w.eh_frame_hdr_vaddr();
+    const std::vector<uint8_t> head = w.read(hdr_va, 12);
+    if (head.size() != 12 || head[0] != 1 || head[2] != DW_EH_PE_udata4 || head[3] != DW_EH_PE_datarel_sdata4) return {};
+    uint32_t count = 0;
+    std::memcpy(&count, head.data() + 8, 4);
+    const std::vector<uint8_t> rows = w.read(hdr_va + 12, uint64_t{8} * count);
+
+    std::vector<uint64_t> known;
+    known.reserve(idx.entries().size());
+    for (const FdeEntry& e : idx.entries()) known.push_back(e.fde_vaddr);
+    std::sort(known.begin(), known.end());                                       // the index is in the order of the functions
+    std::vector<TableEntry> out;
+    for (std::size_t at = 0; at + 8 <= rows.size(); at += 8) {
+        int32_t pc = 0, fde = 0;
+        std::memcpy(&pc, rows.data() + at, 4);
+        std::memcpy(&fde, rows.data() + at + 4, 4);
+        const TableEntry e{hdr_va + static_cast<uint64_t>(int64_t{pc}), hdr_va + static_cast<uint64_t>(int64_t{fde})};
+        if (!std::binary_search(known.begin(), known.end(), e.fde)) out.push_back(e);
+    }
+    return out;
+}
 
 } // namespace
 
@@ -127,7 +156,6 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
         eh.insert(eh.end(), cie.begin(), cie.end());
     }
 
-    struct TableEntry { uint64_t pc; uint64_t fde; };
     std::vector<TableEntry> table;
     for (const MovedBody& m : moves) {
         std::vector<uint8_t> fde = w.read(m.fde->fde_vaddr, m.fde->fde_bytes);
@@ -170,14 +198,19 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
         else if (w.is_mapped(e.start))
             return false;
     }
+    // And every body something else described. The search table is the only list the unwinder consults, and .eh_frame is not all of what it names: in an image that has been through this tool before, the bodies the first pass moved are described in a section of their own and named by the table alone. Left out of the new one, an exception thrown through any of them would find no rules and end the program.
+    for (const auto& [start, fde_vaddr] : entries_outside(w, idx)) {
+        if (!reaches(start) || !reaches(fde_vaddr)) return false;
+        table.push_back({start, fde_vaddr});
+    }
     std::sort(table.begin(), table.end(),
               [](const TableEntry& a, const TableEntry& b) { return a.pc < b.pc; });
 
     std::vector<uint8_t> hdr;
     hdr.push_back(1);                       // version
     hdr.push_back(DW_EH_PE_pcrel_sdata4);   // eh_frame_ptr encoding
-    hdr.push_back(0x03);                    // fde_count: udata4
-    hdr.push_back(0x3B);                    // table: datarel | sdata4
+    hdr.push_back(DW_EH_PE_udata4);         // fde_count
+    hdr.push_back(DW_EH_PE_datarel_sdata4); // table
     hdr.resize(12 + 8 * table.size());
     if (!put32(hdr, 4, distance(eh_va, hdr_va + 4))) return false;
     const uint32_t count = static_cast<uint32_t>(table.size());
