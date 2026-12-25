@@ -2,6 +2,8 @@
 
 #include "elf_index.h"
 
+#include "elf_bounds.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -71,16 +73,22 @@ constexpr uint8_t DW_EH_PE_sdata4  = 0x0B;
 constexpr uint8_t DW_EH_PE_sdata8  = 0x0C;
 constexpr uint8_t DW_EH_PE_pcrel   = 0x10;
 
+// Reads forward through [at, end) of a section and never past `end`. An entry of .eh_frame gets a reader that stops where the entry does, so a length in one cannot make it read, or describe, the bytes of the next.
 class Reader {
 public:
-    Reader(const uint8_t* p, std::size_t n) : p_(p), n_(n) {}
-    [[nodiscard]] bool left(std::size_t k) const { return at_ + k <= n_; }
+    Reader(const uint8_t* p, std::size_t at, std::size_t end) : p_(p), n_(end), at_(at) {}
+    [[nodiscard]] std::size_t left() const { return n_ - at_; }
     [[nodiscard]] std::size_t at() const { return at_; }
-    void seek(std::size_t a) { at_ = a; }
+    // Forward only, and only as far as there is: the length being skipped is a number out of the file.
+    [[nodiscard]] bool skip(uint64_t k) {
+        if (k > left()) return false;
+        at_ += static_cast<std::size_t>(k);
+        return true;
+    }
 
     template <typename T>
     bool read(T& out) {
-        if (!left(sizeof(T))) return false;
+        if (sizeof(T) > left()) return false;
         std::memcpy(&out, p_ + at_, sizeof(T));
         at_ += sizeof(T);
         return true;
@@ -138,7 +146,10 @@ public:
         default: return false;
         }
         const uint64_t value = is_signed ? static_cast<uint64_t>(sraw) : raw;
-        out = ((enc & 0x70) == DW_EH_PE_pcrel) ? (base + here + value) : value;
+        // Zero is no pointer at all, whatever it would be relative to: an FDE whose CIE promises an LSDA says it has none this way, and every unwinder tests for it before adding anything.
+        out = (value && (enc & 0x70) == DW_EH_PE_pcrel) ? (base + here + value) : value;
+        // An address in a 32-bit image is 32 bits, so a distance that wraps there has to wrap here.
+        if (ptr_bytes_ == 4) out &= 0xFFFFFFFFu;
         return true;
     }
 
@@ -147,7 +158,7 @@ public:
 private:
     const uint8_t* p_;
     std::size_t n_;
-    std::size_t at_ = 0;
+    std::size_t at_;
     unsigned ptr_bytes_ = 8;
 };
 
@@ -190,6 +201,9 @@ Elf64Section read_shdr(const uint8_t* p, bool is64) {
     }
     return s;
 }
+
+// Bits 4 to 6 of a pointer encoding say what the number is measured from, and 1 is its own address.
+bool relative_to_itself(uint8_t enc) { return (enc & 0x70) == 0x10; }
 
 } // namespace
 
@@ -240,9 +254,8 @@ ElfIndex::ElfIndex(const std::string& path) {
     entry_ = eh.entry;
 
     if (eh.shoff == 0 || eh.shnum == 0) { error_ = "no section headers"; return; }
-    const std::size_t sh_end = static_cast<std::size_t>(eh.shoff) +
-                               static_cast<std::size_t>(eh.shnum) * eh.shentsize;
-    if (sh_end > buf.size() || eh.shentsize < (elf64_ ? kShdr64 : kShdr32)) {
+    if (!table_fits(eh.shoff, eh.shnum, eh.shentsize, buf.size()) ||
+        eh.shentsize < (elf64_ ? kShdr64 : kShdr32)) {
         error_ = "section table runs past the end of the file";
         return;
     }
@@ -253,106 +266,119 @@ ElfIndex::ElfIndex(const std::string& path) {
     };
     if (eh.shstrndx >= eh.shnum) { error_ = "bad section-name index"; return; }
     const Elf64Section shstr = section(eh.shstrndx);
-    if (shstr.offset + shstr.size > buf.size()) { error_ = "section names outside the file"; return; }
-    const char* names = reinterpret_cast<const char*>(buf.data() + shstr.offset);
+    if (!span_fits(shstr.offset, shstr.size, buf.size())) { error_ = "section names outside the file"; return; }
+    const uint8_t* const names = buf.data() + shstr.offset;
 
     Elf64Section ehframe{};
     bool found = false;
     for (uint16_t i = 0; i < eh.shnum; ++i) {
         const Elf64Section s = section(i);
-        if (s.name >= shstr.size) continue;
-        if (std::strcmp(names + s.name, ".eh_frame") == 0) { ehframe = s; found = true; break; }
+        if (name_is(names, shstr.size, s.name, ".eh_frame")) { ehframe = s; found = true; break; }
     }
     if (!found) {
         // Not a failure: an image with no .eh_frame has nothing to invalidate, exactly as a PE with no exception directory has nothing.
         ok_ = true;
         return;
     }
-    if (ehframe.offset + ehframe.size > buf.size()) {
+    if (!span_fits(ehframe.offset, ehframe.size, buf.size())) {
         error_ = ".eh_frame runs past the end of the file";
         return;
     }
 
-    Reader r(buf.data() + ehframe.offset, static_cast<std::size_t>(ehframe.size));
-    r.set_pointer_width(elf64_ ? 8u : 4u);
+    const uint8_t* const frames = buf.data() + ehframe.offset;
+    const std::size_t frames_size = static_cast<std::size_t>(ehframe.size);
     // Per CIE: the FDE pointer encoding, and whether an LSDA travels with it.
-    struct CieInfo { uint8_t fde_enc = 0x00; uint8_t lsda_enc = 0x00;
-                     bool has_lsda = false; bool ok = false;
+    struct CieInfo { std::size_t at = 0; bool ok = false; bool has_data = false;
+                     uint8_t fde_enc = 0x00; uint8_t lsda_enc = 0x00;
+                     bool has_lsda = false;
                      bool has_personality = false; uint64_t bytes = 0;
                      uint64_t code_align = 1;
                      uint32_t personality_at = 0; uint8_t personality_enc = 0;
                      uint64_t personality_addr = 0; };
-    std::vector<std::pair<std::size_t, CieInfo>> cies;
+    std::vector<CieInfo> cies;                       // in the order they appear, so sorted by `at`
 
-    while (r.left(4)) {
-        const std::size_t entry_at = r.at();
-        uint32_t len32 = 0;
-        if (!r.read(len32)) break;
-        if (len32 == 0) break;                       // terminator
-        uint64_t len = len32;
-        if (len32 == 0xFFFFFFFFu) {                  // 64-bit DWARF
-            uint64_t l64 = 0;
-            if (!r.read(l64)) break;
-            len = l64;
+    // Everything a CIE says, or false when it does not say it inside its own bytes. The FDEs that name it are malformed then, and left alone.
+    const auto read_cie = [&](Reader& r, std::size_t entry_at, CieInfo& info) {
+        uint8_t version = 0;
+        // 1 is what every toolchain writes into .eh_frame and 3 differs only in how the return address column is spelled, which is read below. A version this does not know has fields this does not know.
+        if (!r.byte(version) || (version != 1 && version != 3)) return false;
+        std::string aug;
+        for (;;) {
+            uint8_t c = 0;
+            if (!r.byte(c)) return false;
+            if (c == 0) break;
+            aug.push_back(static_cast<char>(c));
         }
-        const std::size_t body_at = r.at();
+        uint64_t code_align = 0, ra = 0;
+        int64_t data_align = 0;
+        uint8_t ra_byte = 0;
+        if (!r.uleb(code_align) || !r.sleb(data_align)) return false;
+        if (!(version == 1 ? r.byte(ra_byte) : r.uleb(ra))) return false;
+        if (code_align) info.code_align = code_align;
+        if (aug.empty()) return true;
+        // Without the z there is no length to say how much the letters after it carry.
+        if (aug[0] != 'z') return false;
+        info.has_data = true;
+        uint64_t aug_len = 0;
+        if (!r.uleb(aug_len) || aug_len > r.left()) return false;
+        const std::size_t aug_end = r.at() + static_cast<std::size_t>(aug_len);
+        for (std::size_t k = 1; k < aug.size(); ++k) {
+            if (aug[k] == 'R') {
+                if (!r.byte(info.fde_enc)) return false;
+            } else if (aug[k] == 'L') {
+                if (!r.byte(info.lsda_enc)) return false;
+                info.has_lsda = true;
+            } else if (aug[k] == 'P') {
+                if (!r.byte(info.personality_enc)) return false;
+                // Remember where it is and what it means: a personality pointer is pcrel, so copying the CIE elsewhere changes what it points at unless these bytes are rewritten. One measured from anywhere else would be wrong once rewritten, so where it sits is not recorded and the engines leave its functions alone.
+                if (relative_to_itself(info.personality_enc))
+                    info.personality_at = static_cast<uint32_t>(r.at() - entry_at);
+                // The reader adds its own position, so the base is where .eh_frame itself is mapped.
+                if (!r.encoded(info.personality_enc, ehframe.addr, info.personality_addr)) return false;
+                info.has_personality = true;
+            } else if (aug[k] != 'S' && aug[k] != 'B' && aug[k] != 'G') {
+                // A signal frame, a pointer-authentication key and memory tagging are flags and carry nothing. A letter this does not know may carry anything, and every field after it would be read from the wrong place.
+                return false;
+            }
+        }
+        return r.at() <= aug_end;
+    };
+
+    for (std::size_t entry_at = 0; frames_size - entry_at >= 4;) {
+        Reader head(frames, entry_at, frames_size);
+        uint32_t len32 = 0;
+        if (!head.read(len32) || len32 == 0) break;  // the terminator
+        uint64_t len = len32;
+        // The escape to a 64-bit length. The CIE pointer behind it stays four bytes wide: in .eh_frame, unlike .debug_frame, only the length grows.
+        if (len32 == 0xFFFFFFFFu && !head.read(len)) len = ~uint64_t{0};
+        // Compared against what is left, so an entry can only ever end further on than it began. A 64-bit length added to a position and tested against the end of the section can come round to a position already read, and the walk then never finishes. Stopping quietly here is not an answer either: whatever follows would be bodies nothing knows about, and a body that holds the start of another cannot be recognised without it.
+        if (len > head.left()) {
+            error_ = ".eh_frame has an entry whose length runs past the end of the section";
+            return;
+        }
+        const std::size_t body_at = head.at();
         const std::size_t next = body_at + static_cast<std::size_t>(len);
-        if (next > static_cast<std::size_t>(ehframe.size)) break;
+        Reader r(frames, body_at, next);
+        r.set_pointer_width(elf64_ ? 8u : 4u);
 
         uint32_t id = 0;
-        if (!r.read(id)) break;
+        if (!r.read(id)) {
+            error_ = ".eh_frame has an entry too short to say whether it is a CIE or an FDE";
+            return;
+        }
 
         if (id == 0) {                                // CIE
             CieInfo info;
-            uint8_t version = 0;
-            if (r.byte(version)) {
-                std::string aug;
-                uint8_t c = 0;
-                while (r.byte(c) && c != 0) aug.push_back(static_cast<char>(c));
-                uint64_t code_align = 0; int64_t data_align = 0; uint64_t ra = 0;
-                bool good = r.uleb(code_align) && r.sleb(data_align);
-                if (good && code_align) info.code_align = code_align;
-                good = good && (version == 1 ? r.byte(reinterpret_cast<uint8_t&>(ra)) : r.uleb(ra));
-                if (good && !aug.empty() && aug[0] == 'z') {
-                    uint64_t aug_len = 0;
-                    if (r.uleb(aug_len)) {
-                        const std::size_t aug_end = r.at() + static_cast<std::size_t>(aug_len);
-                        for (std::size_t k = 1; k < aug.size(); ++k) {
-                            uint8_t enc = 0;
-                            if (aug[k] == 'R') { if (!r.byte(enc)) break; info.fde_enc = enc; }
-                            else if (aug[k] == 'L') {
-                                if (!r.byte(enc)) break;
-                                info.has_lsda = true;
-                                info.lsda_enc = enc;
-                            }
-                            else if (aug[k] == 'P') {
-                                uint8_t penc = 0; uint64_t resolved = 0;
-                                if (!r.byte(penc)) break;
-                                // Remember where it is and what it means: a personality pointer is pcrel, so copying the CIE elsewhere changes what it points at unless these bytes are rewritten.
-                                info.personality_at = static_cast<uint32_t>(r.at() - entry_at);
-                                info.personality_enc = penc;
-                                // The reader adds its own position, so the base is where .eh_frame itself is mapped.
-                                r.encoded(penc, ehframe.addr, resolved);
-                                info.personality_addr = resolved;
-                                info.has_personality = true;
-                            }
-                        }
-                        r.seek(aug_end);
-                        info.ok = true;
-                    }
-                } else if (good) {
-                    info.ok = true;
-                }
-            }
+            info.ok = read_cie(r, entry_at, info);
+            info.at = entry_at;
             info.bytes = next - entry_at;
-            cies.emplace_back(entry_at, info);
+            cies.push_back(info);
         } else {
             // FDE: `id` is how far back the CIE sits from the id field itself.
             const std::size_t cie_at = body_at - id;
-            CieInfo info;
-            for (auto it = cies.rbegin(); it != cies.rend(); ++it) {
-                if (it->first == cie_at) { info = it->second; break; }
-            }
+            const auto named = std::lower_bound(cies.begin(), cies.end(), cie_at,
+                                                [](const CieInfo& c, std::size_t at) { return c.at < at; });
+            const CieInfo info = (named != cies.end() && named->at == cie_at) ? *named : CieInfo{};
             FdeEntry e;
             e.fde_offset = ehframe.offset + entry_at;
             e.fde_vaddr = ehframe.addr + entry_at;
@@ -360,6 +386,7 @@ ElfIndex::ElfIndex(const std::string& path) {
             e.cie_offset = ehframe.offset + cie_at;
             e.cie_vaddr = ehframe.addr + cie_at;
             e.cie_bytes = info.bytes;
+            e.cie_pointer_at = static_cast<uint32_t>(body_at - entry_at);
             e.cie_has_personality = info.has_personality;
             e.cie_code_align = info.code_align;
             e.fde_enc = info.fde_enc;
@@ -367,44 +394,33 @@ ElfIndex::ElfIndex(const std::string& path) {
             e.personality_enc = info.personality_enc;
             e.personality_addr = info.personality_addr;
             e.initial_loc_at = static_cast<uint32_t>(r.at() - entry_at);
-            // The virtual address of the byte we are about to read, which the pcrel encodings are relative to.
-            const uint64_t vbase = ehframe.addr - ehframe.offset;
-            uint64_t start = 0, range = 0;
-            const uint8_t enc = info.fde_enc;
-            const bool got = r.encoded(enc, vbase + ehframe.offset, start) &&
-                             r.encoded(static_cast<uint8_t>(enc & 0x0F), 0, range);
-            if (info.ok && got && !info.has_lsda) {
-                // No LSDA: the augmentation data is a single zero length.
-                uint64_t aug_len = 0;
-                if (r.uleb(aug_len)) {
-                    r.seek(r.at() + static_cast<std::size_t>(aug_len));
-                    e.cfi_at = static_cast<uint32_t>(r.at() - entry_at);
-                }
-            }
-            if (info.ok && got && info.has_lsda) {
-                // The FDE's own augmentation data follows address_range, and the LSDA pointer is the first thing in it.
-                uint64_t aug_len = 0;
-                if (r.uleb(aug_len) && aug_len > 0) {
-                    e.lsda_at = static_cast<uint32_t>(r.at() - entry_at);
+            uint64_t start = 0, range = 0, aug_len = 0;
+            bool good = info.ok && r.encoded(info.fde_enc, ehframe.addr, start) &&
+                        r.encoded(static_cast<uint8_t>(info.fde_enc & 0x0F), 0, range);
+            if (good && info.has_data) {
+                good = r.uleb(aug_len) && aug_len <= r.left();
+                const std::size_t rules_at = r.at() + static_cast<std::size_t>(good ? aug_len : 0);
+                // The LSDA pointer is the first thing in the FDE's own augmentation data.
+                if (good && info.has_lsda && aug_len > 0) {
+                    if (relative_to_itself(info.lsda_enc)) e.lsda_at = static_cast<uint32_t>(r.at() - entry_at);
                     e.lsda_enc = info.lsda_enc;
-                    uint64_t resolved = 0;
-                    if (r.encoded(info.lsda_enc, vbase + ehframe.offset, resolved))
-                        e.lsda_addr = resolved;
-                    else
-                        e.lsda_at = 0;
-                    e.cfi_at = static_cast<uint32_t>(r.at() - entry_at);
+                    good = r.encoded(info.lsda_enc, ehframe.addr, e.lsda_addr) && r.at() <= rules_at;
                 }
+                if (good) e.cfi_at = static_cast<uint32_t>(rules_at - entry_at);
+            } else if (good) {
+                e.cfi_at = static_cast<uint32_t>(r.at() - entry_at);
             }
-            if (!info.ok || !got) {
-                e.cls = CfiClass::Malformed;
-            } else {
+            if (good) {
                 e.start = start;
                 e.size = range;
                 e.cls = info.has_lsda ? CfiClass::HasLsda : CfiClass::PlainCfi;
+            } else {
+                e.lsda_at = 0;
+                e.cfi_at = 0;
             }
             fdes_.push_back(e);
         }
-        r.seek(next);
+        entry_at = next;
     }
 
     std::sort(fdes_.begin(), fdes_.end(),
@@ -420,10 +436,10 @@ const FdeEntry* ElfIndex::find(uint64_t addr) const {
 }
 
 bool ElfIndex::has_inner_entry(uint64_t addr, uint64_t size) const {
-    for (const FdeEntry& e : fdes_) {
-        if (e.start > addr && e.start < addr + size) return true;
-    }
-    return false;
+    // The first one that starts after addr is the only one that can answer, because the list is sorted. Walking all of it for every body asked about is the square of a number the file chooses.
+    const auto it = std::upper_bound(fdes_.begin(), fdes_.end(), addr,
+                                     [](uint64_t a, const FdeEntry& e) { return a < e.start; });
+    return it != fdes_.end() && it->start - addr < size;
 }
 
 std::size_t ElfIndex::count(CfiClass c) const {

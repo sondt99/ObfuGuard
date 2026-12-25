@@ -2,6 +2,8 @@
 
 #include "elf_arm_exidx.h"
 
+#include "elf_bounds.h"
+
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -11,6 +13,7 @@ namespace {
 
 constexpr uint32_t SHT_SYMTAB = 2, SHT_DYNSYM = 11, SHT_NOBITS = 8;
 constexpr uint32_t SHT_ARM_EXIDX = 0x70000001;
+constexpr uint32_t PT_ARM_EXIDX = 0x70000001;
 constexpr uint64_t SHF_ALLOC = 0x2, SHF_EXECINSTR = 0x4;
 constexpr uint8_t STT_FUNC = 2;
 
@@ -18,11 +21,13 @@ uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 
 // prel31: a 31-bit signed offset from the address of the word holding it. The top bit is not part of the number -- in the first word of a table entry it is reserved and zero, and in the second it is the flag that says the word holds opcodes rather than a pointer -- so it is masked off before the sign of bit 30 is extended.
+//
+// The sum is taken modulo 2^32, which is what an address on this machine is. Left in 64 bits, an offset that reaches below zero becomes an address just under 2^64, and adding a length to that comes round to a small number every bounds check likes.
 uint64_t prel31_target(uint32_t word, uint64_t word_vaddr) {
     const uint32_t raw = word & 0x7FFFFFFFu;
     const int32_t offset = (raw & 0x40000000u) ? static_cast<int32_t>(raw | 0x80000000u)
                                                : static_cast<int32_t>(raw);
-    return static_cast<uint64_t>(static_cast<int64_t>(word_vaddr) + offset);
+    return static_cast<uint64_t>(static_cast<int64_t>(word_vaddr) + offset) & 0xFFFFFFFFu;
 }
 
 } // namespace
@@ -60,7 +65,7 @@ bool ArmExidxIndex::parse(const std::string& path) {
     const uint16_t shstrndx = rd16(data_.data() + 50);
     if (machine_ != EM_ARM) { error_ = "not an ARM image"; return false; }
     if (!shoff || !shnum || shentsize < 40) { error_ = "no section headers"; return false; }
-    if (shoff + static_cast<uint64_t>(shnum) * shentsize > data_.size()) {
+    if (!table_fits(shoff, shnum, shentsize, data_.size())) {
         error_ = "section headers run past the end of the file";
         return false;
     }
@@ -80,17 +85,21 @@ bool ArmExidxIndex::parse(const std::string& path) {
     };
 
     const Section shstr = read_sec(shstrndx).second;
-    if (shstr.offset + shstr.size > data_.size()) { error_ = "section names outside the file"; return false; }
+    if (!span_fits(shstr.offset, shstr.size, data_.size())) { error_ = "section names outside the file"; return false; }
 
     std::vector<Section> sections;
     sections.reserve(shnum);
     for (uint16_t i = 0; i < shnum; ++i) {
         auto [name_off, s] = read_sec(i);
-        if (name_off < shstr.size)
-            s.name = reinterpret_cast<const char*>(data_.data() + shstr.offset + name_off);
-        sections.push_back(std::move(s));
+        s.is_exidx = s.type == SHT_ARM_EXIDX ||
+                     name_is(data_.data() + shstr.offset, shstr.size, name_off, ".ARM.exidx");
+        sections.push_back(s);
     }
     sections_ = std::move(sections);
+
+    for (const Section& s : sections_)
+        if ((s.flags & SHF_ALLOC) && s.type != SHT_NOBITS && s.addr) mapped_.add(s.addr, s.size, s.offset);
+    if (!mapped_.settle(data_.size())) { error_ = kSectionsOverlap; return false; }
 
     // The last entry's extent runs to the end of the code it describes, and the only honest bound on that is the end of the executable bytes. The first byte is wanted for the same reason at the other end: what lies before the first entry is code no entry describes.
     for (const Section& s : sections_) {
@@ -102,27 +111,52 @@ bool ArmExidxIndex::parse(const std::string& path) {
 
     const Section* exidx = nullptr;
     for (const Section& s : sections_) {
-        if (s.type == SHT_ARM_EXIDX || s.name == ".ARM.exidx") { exidx = &s; break; }
+        if (s.is_exidx) { exidx = &s; break; }
     }
     if (!exidx || exidx->size < 8) {
         error_ = "no .ARM.exidx: this image records no function boundaries that "
                  "any engine here can read";
         return false;
     }
-    if (exidx->offset > data_.size() || exidx->size > data_.size() - exidx->offset) {
+    if (!span_fits(exidx->offset, exidx->size, data_.size())) {
         error_ = ".ARM.exidx runs past the end of the file";
         return false;
     }
     table_vaddr_ = exidx->addr;
     table_size_ = exidx->size;
+    uint64_t table_offset = exidx->offset;
 
-    read_dynsym_modes();
+    // The section says where the linker put the table and the segment says where the unwinder looks, and it is the unwinder's answer that has to be kept. They part company in an image that has been through this tool once already: the section still holds the table the linker wrote, and the segment names the one that also describes the bodies the first pass moved.
+    const uint64_t phoff = rd32(data_.data() + 28);
+    const uint16_t phentsize = rd16(data_.data() + 42);
+    const uint16_t phnum = rd16(data_.data() + 44);
+    if (phentsize >= 32 && table_fits(phoff, phnum, phentsize, data_.size())) {
+        for (uint16_t i = 0; i < phnum; ++i) {
+            const uint8_t* p = data_.data() + phoff + static_cast<uint64_t>(i) * phentsize;
+            if (rd32(p) != PT_ARM_EXIDX) continue;
+            const uint64_t vaddr = rd32(p + 8), size = rd32(p + 16);
+            if (size < 8 || !file_offset_of(vaddr, size, table_offset)) {
+                error_ = "PT_ARM_EXIDX names a table no section holds, so what the unwinder "
+                         "reads cannot be read here";
+                return false;
+            }
+            table_vaddr_ = vaddr;
+            table_size_ = size;
+            break;
+        }
+    }
 
-    const std::size_t count = static_cast<std::size_t>(exidx->size / 8);
+    if (!read_dynsym_modes()) {
+        error_ = "the symbol tables together are longer than the file, so they overlap and "
+                 "cannot both be what they say";
+        return false;
+    }
+
+    const std::size_t count = static_cast<std::size_t>(table_size_ / 8);
     entries_.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        const std::size_t at = static_cast<std::size_t>(exidx->offset) + i * 8;
-        const uint64_t ventry = exidx->addr + i * 8;
+        const std::size_t at = static_cast<std::size_t>(table_offset) + i * 8;
+        const uint64_t ventry = table_vaddr_ + i * 8;
         ExidxEntry e;
         e.entry_vaddr = ventry;
         e.word0 = rd32(data_.data() + at);
@@ -189,23 +223,19 @@ bool ArmExidxIndex::parse(const std::string& path) {
 }
 
 bool ArmExidxIndex::file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const {
-    for (const Section& s : sections_) {
-        if (!(s.flags & SHF_ALLOC) || s.type == SHT_NOBITS || !s.addr) continue;
-        if (vaddr < s.addr || vaddr + size > s.addr + s.size) continue;
-        const uint64_t off = s.offset + (vaddr - s.addr);
-        if (off + size > data_.size()) return false;
-        out = off;
-        return true;
-    }
-    return false;
+    return mapped_.offset_of(vaddr, size, out);
 }
 
 bool ArmExidxIndex::read_dynsym_modes() {
     // .dynsym survives stripping; .symtab usually does not, and with it go the $a/$t mapping symbols that would say this directly. The low bit of a function symbol's value is the interworking bit, and it says the same thing for every function the image exports.
+    uint64_t unread = data_.size();
     for (const Section& s : sections_) {
         if (s.type != SHT_DYNSYM && s.type != SHT_SYMTAB) continue;
-        if (s.entsize != 16 || s.type == SHT_NOBITS) continue;
-        if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
+        if (s.entsize != 16) continue;
+        if (!span_fits(s.offset, s.size, data_.size())) continue;
+        // Any number of headers can name the same bytes, and reading them once for each is work and memory the size of the file says nothing about.
+        if (s.size > unread) return false;
+        unread -= s.size;
         const std::size_t n = static_cast<std::size_t>(s.size / 16);
         for (std::size_t i = 0; i < n; ++i) {
             const uint8_t* p = data_.data() + static_cast<std::size_t>(s.offset) + i * 16;

@@ -201,6 +201,7 @@
     <ClInclude Include="common\pdata_builder.h" />
     <ClInclude Include="common\rng.h" />
     <ClInclude Include="common\frame_slot.h" />
+    <ClInclude Include="elf\elf_bounds.h" />
     <ClInclude Include="elf\elf_index.h" />
     <ClInclude Include="elf\elf_writer.h" />
     <ClInclude Include="elf\elf_jumptable.h" />
