@@ -245,9 +245,7 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
         fn_data.id = ctx->id_counter++;
         fn_data.name = sym_info->Name;
         fn_data.size = static_cast<uint32_t>(sym_info->Size);
-        // Cap absurd sizes from malicious/corrupt PDBs
-        if (fn_data.size > ObfuGuard::MAX_FUNC_SCAN_SIZE * 4)
-            fn_data.size = ObfuGuard::MAX_FUNC_SCAN_SIZE * 4;
+        // As the PDB has it, however absurd. A size cut down to something reasonable is the one kind nobody downstream can tell is wrong: a 40 KB function was offered as 32 KB, which hid every branch in the rest of it from the search and let the flattener move the first part alone. The gates turn down a function that does not fit in a section or runs over its neighbours.
         ctx->function_list->push_back(fn_data);
 
         return TRUE;

@@ -683,6 +683,32 @@ def main() -> int:
         assert any("unwind offsets were checked: 1" in n for n in res.notes), res.notes
     run("unwind codes that count from the new prologue accepted", offsets_moved, failures)
 
+    # 26. One function moved, and one that stayed and goes into the middle of it. `what` is the instruction it does that with, whose last four bytes are the distance.
+    def goes_into_moved(what: bytes, offset: int):
+        old, stayed, copy = 0x1000, 0x1040, 0x5000
+        body = b"\x31\xC0\x83\xC0\x03\x83\xC0\x05\xC3"            # xor eax, eax ; add eax, 3 ; add eax, 5 ; ret
+        source = what + struct.pack("<i", old + offset - (stayed + len(what) + 4)) + b"\xC3"
+        xd, rvas = xdata_section([bytes([1, 0, 0, 0])])
+        entry = b"\xE9" + struct.pack("<i", copy - (old + 5)) + b"\xCC" * (len(body) - 5)
+        gap = b"\xCC" * (stayed - old - len(body))
+        table = [(old, old + len(body), rvas[0]), (stayed, stayed + len(source), rvas[0])]
+        return pair([(".text", old, body + gap + source, CODE), xd],
+                    [(".text", old, entry + gap + source, CODE), (".0Cff", copy, body, CODE), xd],
+                    table, table + [(copy, copy + len(body), rvas[0])])
+
+    for title, what in (("branch", b"\xE9"), ("operand", b"\x48\x8D\x05")):
+        def into_the_middle(what=what, title=title):
+            res = goes_into_moved(what, 5)
+            assert any(f"the {title} at" in f and "in the middle of the function" in f
+                       for f in res.failures), res.failures
+        run(f"{title} left behind that goes into a moved body rejected", into_the_middle, failures)
+
+        def to_the_top(what=what):
+            res = goes_into_moved(what, 0)
+            assert not any("in the middle of the function" in f for f in res.failures), res.failures
+            assert any("references checked against the bodies" in n for n in res.notes), res.notes
+        run(f"{title} left behind that goes to the top of a moved body accepted", to_the_top, failures)
+
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
     try:

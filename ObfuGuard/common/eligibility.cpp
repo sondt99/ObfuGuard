@@ -53,6 +53,7 @@ UnwindPolicy unwind_policy_from_env() {
 }
 
 EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates,
+                                     const std::vector<FunctionInfo>& discovered,
                                      const std::string& binary_path,
                                      EngineMode mode,
                                      UnwindPolicy policy) {
@@ -72,12 +73,14 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
         pe64 analysis_pe(binary_path);
 
         UnwindIndex unwind(analysis_pe);
-        BranchTargetIndex branches(analysis_pe, candidates);
+        BranchTargetIndex branches(analysis_pe, discovered, unwind);
         RelocIndex relocs(analysis_pe);
 
         report.unwind_index_available = unwind.available();
         report.unwind_index_malformed = unwind.malformed();
         report.branch_index_available = branches.available();
+        report.stretches = branches.stretches();
+        report.unread_stretches = branches.unread_stretches();
         report.reloc_index_available = relocs.available();
 
         if (relocs.malformed() && policy == UnwindPolicy::Safe) {
@@ -100,6 +103,13 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
 
         for (const auto& fn : candidates) {
             std::string reason;
+
+            // First, because everything after it takes the bounds at their word. They come out of the file or its PDB, and the engines add up the sizes to decide how much room to make.
+            if (!branches.in_code(fn.rva, fn.size)) {
+                ++report.rejected_outside;
+                add_sample(report, fn.name, "is not wholly inside a section that holds code");
+                continue;
+            }
 
             const bool unwind_ok =
                 (mode == EngineMode::ControlFlowFlattening)
@@ -158,7 +168,14 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
-            if (branches.available() && branches.has_indirect_jump(fn.rva)) {
+            if (branches.is_unreadable(fn.rva, fn.size)) {
+                ++report.rejected_unreadable;
+                add_sample(report, fn.name,
+                           "part of it is not instructions, so where it goes from there is not known");
+                continue;
+            }
+
+            if (branches.has_indirect_jump(fn.rva, fn.size)) {
                 ++report.rejected_indirect;
                 add_sample(report, fn.name,
                            "contains an indirect jmp (jump table or register tail "
@@ -166,13 +183,24 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
-            if (branches.available() && branches.has_external_inbound_target(fn.rva, fn.size)) {
-                const uint32_t source = branches.first_external_source(fn.rva, fn.size);
-                ++report.rejected_inbound;
+            if (const auto ref = branches.reference_into(fn.rva, fn.size)) {
+                const char* what = "";
+                switch (ref->kind) {
+                case BranchTargetIndex::Kind::Branch:
+                    ++report.rejected_inbound;
+                    what = "branched into";
+                    break;
+                case BranchTargetIndex::Kind::Operand:
+                    ++report.rejected_operand;
+                    what = "read or pointed at";
+                    break;
+                case BranchTargetIndex::Kind::Possible:
+                    ++report.rejected_possible;
+                    what = "possibly branched into";
+                    break;
+                }
                 char buf[96];
-                std::snprintf(buf, sizeof(buf),
-                              "branched into at a non-entry address (e.g. from RVA 0x%X)",
-                              source);
+                std::snprintf(buf, sizeof(buf), "%s at a non-entry address (from RVA 0x%X)", what, ref->source);
                 add_sample(report, fn.name, buf);
                 continue;
             }
@@ -205,6 +233,11 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "  note: image has no exception directory; unwind gate inactive.\n";
     }
 
+    if (report.unread_stretches > 0) {
+        std::cout << "  note: " << report.unread_stretches << " of " << report.stretches
+                  << " stretches of code could not be read to the end; what they might branch into is left alone.\n";
+    }
+
     if (!report.branch_index_available) {
         // An index that scanned nothing passes every function. Say so rather than letting an empty rejection list read as "nothing to reject".
         std::cout << "  note: no function bodies could be scanned for inbound "
@@ -218,9 +251,25 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         for (const auto& [reason, count] : report.unwind_reasons)
             std::cout << "      " << count << " of those: " << reason << "\n";
     }
+    if (report.rejected_outside > 0) {
+        std::cout << "  - " << report.rejected_outside
+                  << " skipped: not wholly inside a section that holds code\n";
+    }
+    if (report.rejected_unreadable > 0) {
+        std::cout << "  - " << report.rejected_unreadable
+                  << " skipped: part of the body is not instructions\n";
+    }
     if (report.rejected_inbound > 0) {
         std::cout << "  - " << report.rejected_inbound
                   << " skipped: branched into at a non-entry address\n";
+    }
+    if (report.rejected_operand > 0) {
+        std::cout << "  - " << report.rejected_operand
+                  << " skipped: read, or pointed at, at a non-entry address\n";
+    }
+    if (report.rejected_possible > 0) {
+        std::cout << "  - " << report.rejected_possible
+                  << " skipped: possibly branched into by code that could not be read\n";
     }
     if (report.rejected_indirect > 0) {
         std::cout << "  - " << report.rejected_indirect
@@ -247,8 +296,9 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "      " << sample << "\n";
 
     const std::size_t rejected_total =
-        report.rejected_unwind + report.rejected_inbound +
-        report.rejected_indirect + report.rejected_reloc;
+        report.rejected_outside + report.rejected_unwind + report.rejected_oversize +
+        report.rejected_reloc + report.rejected_unreadable + report.rejected_indirect +
+        report.rejected_inbound + report.rejected_operand + report.rejected_possible;
     if (rejected_total > report.samples.size()) {
         std::cout << "      ... (" << (rejected_total - report.samples.size())
                   << " more)\n";

@@ -507,7 +507,7 @@ int mode_control_flow_flattening() {
             // Structural safety gates: x64 unwind data and inbound non-entry branches. CFF rewrites the instruction stream, so prolog unwind codes cannot be carried over -- only frames that need no unwind data may be flattened.
             {
                 auto gated = ObfuGuard::apply_safety_gates(
-                    eligible, binary_path, ObfuGuard::EngineMode::ControlFlowFlattening,
+                    eligible, functions, binary_path, ObfuGuard::EngineMode::ControlFlowFlattening,
                     ObfuGuard::unwind_policy_from_env());
                 ObfuGuard::print_eligibility_report(gated, ObfuGuard::EngineMode::ControlFlowFlattening);
                 eligible = std::move(gated.eligible);
@@ -696,7 +696,7 @@ int mode_trampoline_junkcode() {
         // Structural safety gates. Junk mode copies the body verbatim, so functions whose unwind info is prolog-only can still move; handler/chained data and inbound non-entry branches cannot be relocated and are rejected here.
         {
             auto gated = ObfuGuard::apply_safety_gates(
-                all_functions, input_pe_path, ObfuGuard::EngineMode::JunkTrampoline,
+                all_functions, all_functions, input_pe_path, ObfuGuard::EngineMode::JunkTrampoline,
                 ObfuGuard::unwind_policy_from_env());
             ObfuGuard::print_eligibility_report(gated, ObfuGuard::EngineMode::JunkTrampoline);
             all_functions = std::move(gated.eligible);

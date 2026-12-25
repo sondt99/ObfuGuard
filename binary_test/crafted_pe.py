@@ -309,13 +309,19 @@ class Run:
         self.seconds = seconds
 
 
-def obfuscate(tool: Path, source: Path, mode: int, seed: int = 7, timeout: int = 60) -> Run:
-    """One pass, with a time limit, over a copy of `source` in a directory of its own."""
+def obfuscate(tool: Path, source: Path, mode: int, seed: int = 7, timeout: int = 60,
+              beside: dict | None = None) -> Run:
+    """One pass, with a time limit, over a copy of `source` in a directory of its own.
+
+    `beside` is {name: text} for files to put next to it, which is where the tool looks for its blacklists.
+    """
     where = source.parent / f"{source.stem}_m{mode}_s{seed}"
     shutil.rmtree(where, ignore_errors=True)
     where.mkdir(parents=True)
     target = where / "t.exe"
     shutil.copyfile(source, target)
+    for name, text in (beside or {}).items():
+        (where / name).write_text(text, encoding="utf-8")
     env = dict(os.environ, OBFUGUARD_SEED=str(seed))
     began = time.monotonic()
     try:
@@ -373,8 +379,10 @@ def judge(run: Run, image: Image, want: set | None, says: str = "") -> list:
             problems.append(f"{name} was left alone and nothing is wrong with it")
     if says and says not in run.log:
         problems.append(f"the report never says {says!r}")
+    # Some of these images are wrong on purpose, and what was wrong with one before is not the engine's doing.
+    already = verify_pe.verify_pair(run.source, run.source).failures
     problems += [f"verify_pe: {f}" for f in
-                 verify_pe.verify_pair(run.source, run.produced).failures[:3]]
+                 verify_pe.verify_pair(run.source, run.produced).failures if f not in already][:3]
     if can_run():
         rvas = {name: image.labels[name] for name in image.sizes}
         was, now = call(run.source, rvas.values()), call(run.produced, rvas.values())

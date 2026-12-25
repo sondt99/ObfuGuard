@@ -28,6 +28,7 @@ Exit code 0 when every check passes, 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import bisect
 import struct
 import sys
 from pathlib import Path
@@ -721,6 +722,54 @@ def check_relocated_equivalence(orig: PE, obf: PE, res: Result) -> None:
 IMAGE_REL_BASED_ABSOLUTE = 0
 
 
+def references(pe: PE, begin: int, end: int):
+    """Every place in the image the code in [begin, end) names: (from, to, whether it is a branch). Up to the first byte that is not an instruction."""
+    code = pe.read_rva(begin, end - begin)
+    if not code:
+        return
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    for insn in md.disasm(code, begin):
+        branch = insn.group(capstone.CS_GRP_JUMP) or insn.group(capstone.CS_GRP_CALL)
+        for op in insn.operands:
+            if op.type == capstone.CS_OP_IMM and branch:
+                yield insn.address, op.imm, True
+            elif op.type == capstone.CS_OP_MEM and op.mem.base == capstone.x86.X86_REG_RIP:
+                yield insn.address, insn.address + insn.size + op.mem.disp, False
+
+
+def check_references_into_moved(orig: PE, obf: PE, res: Result) -> None:
+    """Nothing may still refer to the middle of a body that was moved away.
+
+    What is left at the old address is a jump at the top and filler under it. check_branch_targets asks this of the branches in the new code. This asks it of the code that stayed, which is where a branch the engine never saw is: in a function it did not read, because a list said it was not to be moved. A branch in a body that moved is the other check's business. An operand is not, wherever it is, because both engines keep it on the address it had.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - references into moved bodies not checked")
+        return
+    ends = {b: e for b, e, _u in orig.runtime_functions()}
+    moved = sorted((old, ends[old]) for old in entry_trampoline_moves(orig, obf) if old in ends)
+    if not moved:
+        return
+    begins = [b for b, _e in moved]
+    gone = set(begins)
+    checked = 0
+    bad = []
+    for begin, end in sorted(ends.items()):
+        for source, target, branch in references(orig, begin, end):
+            if branch and begin in gone:
+                continue
+            checked += 1
+            at = bisect.bisect_left(begins, target) - 1     # the last one that starts before it
+            if at >= 0 and target < moved[at][1]:
+                bad.append((source, target, moved[at][0], branch))
+    res.note(f"references checked against the bodies that were moved: {checked}")
+    for source, target, body, branch in bad[:10]:
+        res.fail(f"the {'branch' if branch else 'operand'} at RVA {source:#x} goes to {target:#x}, in the "
+                 f"middle of the function at {body:#x}, which was moved and its old body overwritten")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more references into bodies that were moved")
+
+
 def base_relocations(pe: PE):
     """[(type, rva)] from the BASERELOC directory, or None if it is unreadable.
 
@@ -1346,6 +1395,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_branch_targets(orig, obf, entries, res)
     check_rip_targets(orig, obf, entries, res)
     check_relocated_equivalence(orig, obf, res)
+    check_references_into_moved(orig, obf, res)
     check_chained_functions(orig, obf, res)
     check_base_relocations(orig, obf, res)
     check_data_directories(obf, res)
