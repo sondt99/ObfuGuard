@@ -158,7 +158,7 @@ Calling nothing frees `r12` from the ABI, not from the function. A leaf may use 
 
 A literal the body reads from inside itself travels with it: the word is copied into a pool past the last block, and the load is re-encoded in the wide form to reach the copy. Always the wide form, because a narrow Thumb literal load is two bytes and reaches 1020 bytes forward only, and letting keystone choose would decide how long a block is after the block had been placed.
 
-Over 23 `armeabi-v7a` libraries the engine flattens **1,005 bodies across 18 of them**, and every one passes `verify_arm32_cff.py`. What still refuses most bodies, in order of how much:
+Over 28 `armeabi-v7a` libraries the engine flattens **971 bodies**, and every one passes `verify_arm32_cff.py`. That is a figure worth reading twice: the same 28 libraries gave the build before this batch 994 flattened bodies, of which the verifier -- once it was taught to check the condition flags, the calls and the wide constants -- called **733 wrong**. Fewer bodies, and the ones that are left are the ones that work. What still refuses most bodies, in order of how much:
 
 | Refused for | Bodies |
 |---|---:|

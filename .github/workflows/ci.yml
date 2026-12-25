@@ -194,6 +194,41 @@ jobs:
           case "$out" in skipped:*|*"not checked"*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
         shell: bash
 
+      - name: A malformed ELF must be refused, not read past the end of the file
+        # Every structure the readers trust, broken one field at a time: a section header past the end, a program header count that overflows, a 64-bit DWARF length in .eh_frame that makes the CFI walk step backwards, a prel31 that wraps. On the build before this suite, 427 of 1,150 runs misbehaved.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet capstone pyelftools
+          python3 -I binary_test/selftest_elf_reject.py ./build/ObfuGuard --jobs 2
+        shell: bash
+
+      - name: A constant wider than a word must move with its 32-bit ARM body
+        # A literal pool entry and an address built in two halves both name a byte, and both were guarded as if they were four bytes wide. 57 of 58 shapes came out wrong on the build before the fix.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet capstone pyelftools
+          python3 binary_test/selftest_arm32_constants.py ./build/ObfuGuard
+        shell: bash
+
+      - name: A second pass must not leave two sections with one name
+        # An image that went through the tool twice lost the first pass's unwind rules and ended up with two sections sharing a name, which the verifier then reported four different ways.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet capstone pyelftools
+          python3 binary_test/selftest_elf_chained.py --tool ./build/ObfuGuard
+        shell: bash
+
+      - name: A call inside a flattened 32-bit ARM body must come back to the right block
+        # It ran the call and then re-entered the dispatcher in the wrong state. On the build before the fix, four of the six flattened images crash.
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
+          python3 -m pip install --quiet capstone pyelftools
+          out=$(python3 binary_test/selftest_arm32_calls.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
+          echo "$out"
+          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
+        shell: bash
+
       - name: The dispatcher must keep its state out of the function's own red zone
         # The ABI gives the 128 bytes below rsp to the function, and the flattener was writing sixteen of them on every edge between blocks. A leaf with locals there went on running and computed something else, and every structural check passed, so this one builds the shapes and the programs and runs them.
         run: |
@@ -283,7 +318,7 @@ jobs:
         #
         # Every one of them throws. Both engines enumerate bodies from .ARM.exidx, and until this existed nothing anywhere ran an exception through a body either had changed: the table was checked structurally and never exercised. A table that is well formed and wrong unwinds into the wrong frame, and no structural check sees it. They all throw because a sweep where half did measured nothing: the junk engine took no body at all from a program with no exceptions in it, both ways of building one, 0 programs and 0 bodies.
         #
-        # The junk engine only. The flattener arm was here and was taken out, because across forty compiled programs at four optimisation levels in both instruction sets it flattened nothing: a step that exercises no code is a step whose green means nothing, and it cost CI minutes to say so. The flattener is covered instead by selftest_arm32_run.py, which builds the shapes it has to refuse as well as the ones it must take and checks the result with verify_arm32_cff.py, and by the mobile corpus, where real libraries have the function shapes a compiler will not produce at this size.
+        # The junk engine only. The flattener arm was here and was taken out, because across forty compiled programs at four optimisation levels in both instruction sets it flattened almost nothing, and what it did take was the same handful of shapes every time: a step that exercises three bodies out of forty programs is a step whose green says little, and it cost CI minutes to say it. The flattener is covered instead by selftest_arm32_run.py, which builds the shapes it has to refuse as well as the ones it must take and checks the result with verify_arm32_cff.py, and by the mobile corpus, where real libraries have the function shapes a compiler will not produce at this size.
         run: |
           set -uo pipefail
           sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
@@ -491,6 +526,13 @@ jobs:
       - name: Malformed PEs must be refused, not crash
         run: python binary_test/selftest_pe_reject.py x64/Release/ObfuGuard.exe
 
+      - name: A malformed ELF must be refused, not read past the end of the file
+        run: |
+          python -m pip install --quiet capstone pyelftools
+          python -I binary_test/selftest_elf_reject.py x64/Release/ObfuGuard.exe --jobs 2
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+        shell: pwsh
+
       - name: A PE body must be moved whole, or not at all
         # The same four shapes the Linux job builds, run here because this is the host the PE engines were written for, and the only one where the PDB path exists.
         run: |
@@ -683,6 +725,76 @@ jobs:
           retention-days: 2
 
   # Opt-in: the .exe files committed to the repo were produced by an older build and are known to fail the structural checks. Kept behind a manual switch so it documents the gap without permanently reddening CI.
+  sanitizers:
+    name: Address and undefined behaviour sanitizers (Linux)
+    needs: harness
+    runs-on: ubuntu-latest
+    # The suites here feed the tool images built to be wrong. Without a sanitizer a read past the end of a mapping usually lands in the next one and the run looks fine, which is how the ELF readers carried an out-of-bounds read and a CFI walk that never terminated at the same time. Every step has its own timeout, because the bug these catch most often is the one that does not come back.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: vcpkg-linux-
+
+      - name: Set up vcpkg and dependencies
+        run: |
+          set -euo pipefail
+          if [ ! -x vcpkg/vcpkg ]; then
+            [ -d vcpkg ] || git clone --depth 1 https://github.com/microsoft/vcpkg.git
+            ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          fi
+          ./vcpkg/vcpkg install --triplet x64-linux \
+            'capstone[core,x86,arm,arm64,mips]' keystone lief asmjit zydis
+        shell: bash
+
+      - name: Save vcpkg binary cache
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Build with the sanitizers on
+        # RelWithDebInfo rather than Debug: these suites run thousands of images, and a Debug build of LIEF does not finish inside the job.
+        run: |
+          set -euo pipefail
+          cmake -B build-asan -S . -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan -j"$(nproc)"
+        shell: bash
+
+      - name: Malformed images, under the sanitizers
+        # detect_leaks=0: LIEF and the vcpkg libraries leak at exit by design, and a leak report would bury the reads and the overflows this is here for.
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:strict_string_checks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet capstone pyelftools
+          timeout 900 python3 -I binary_test/selftest_elf_reject.py ./build-asan/ObfuGuard --jobs 2
+          timeout 600 python3 binary_test/selftest_pe_reject.py ./build-asan/ObfuGuard
+        shell: bash
+
+      - name: Well-formed images, under the sanitizers
+        # The suites above feed it images built to be refused, so they exercise the readers and little else. These three run the engines end to end, which is where an overflow in the writers would be.
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:strict_string_checks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          timeout 900 python3 binary_test/selftest_elf_shared.py --tool ./build-asan/ObfuGuard
+          timeout 900 python3 binary_test/selftest_elf_jumptable.py --tool ./build-asan/ObfuGuard
+          timeout 900 python3 binary_test/selftest_elf_scan.py --tool ./build-asan/ObfuGuard
+        shell: bash
+
   fingerprint-match:
     name: The same seed must give the same bytes on both hosts
     runs-on: ubuntu-latest
