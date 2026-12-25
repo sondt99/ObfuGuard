@@ -40,4 +40,20 @@ template <class See>
     return true;
 }
 
+// Whether an x86 instruction can send control to an address it names. capstone files `loop`, `loope` and `loopne` under relative branches and not under jumps, so asking only about jumps takes one for an ordinary instruction and copies its distance to a new address unchanged.
+[[nodiscard]] inline bool x86_jumps(csh cs, const cs_insn& in) {
+    return cs_insn_group(cs, &in, X86_GRP_JUMP) || (cs_insn_group(cs, &in, X86_GRP_BRANCH_RELATIVE) && !cs_insn_group(cs, &in, X86_GRP_CALL));
+}
+[[nodiscard]] inline bool x86_transfers(csh cs, const cs_insn& in) {
+    return x86_jumps(cs, in) || cs_insn_group(cs, &in, X86_GRP_CALL);
+}
+
+// Whether control can go on past this instruction. After a call it can, as far as anyone reading the call can tell: most that end a body never return, and the hand-written ones that do run on into the code that follows.
+[[nodiscard]] inline bool x86_runs_on(csh cs, const cs_insn& in) {
+    switch (in.id) {
+    case X86_INS_JMP: case X86_INS_LJMP: case X86_INS_UD0: case X86_INS_UD1: case X86_INS_UD2: case X86_INS_HLT: case X86_INS_INT3: return false;
+    default: return !cs_insn_group(cs, &in, X86_GRP_RET) && !cs_insn_group(cs, &in, X86_GRP_IRET);
+    }
+}
+
 } // namespace ObfuGuard

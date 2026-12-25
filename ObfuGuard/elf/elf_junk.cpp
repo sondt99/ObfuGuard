@@ -120,7 +120,7 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
     std::vector<JumpTable> jts;
     std::vector<std::size_t> table_disp;   // disp32 offsets the loop must not touch
     for (std::size_t i = 0; i < n; ++i) {
-        if (!cs_insn_group(cs, &insn[i], X86_GRP_JUMP)) continue;
+        if (!x86_jumps(cs, insn[i])) continue;
         const cs_x86& x = insn[i].detail->x86;
         if (x.op_count != 1 || x.operands[0].type == X86_OP_IMM) continue;
         // `jmp *[rip+disp]` reads its destination out of memory the body does not own -- a PLT slot, a vtable entry, a function pointer -- so the ordinary displacement fixup below is the whole of what it needs.
@@ -152,8 +152,7 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
         const cs_x86& x = in.detail->x86;
         const std::size_t at = static_cast<std::size_t>(in.address - old_va);
 
-        const bool is_branch = cs_insn_group(cs, &in, X86_GRP_JUMP) ||
-                               cs_insn_group(cs, &in, X86_GRP_CALL);
+        const bool is_branch = x86_transfers(cs, in);
         if (is_branch && x.op_count == 1 && x.operands[0].type == X86_OP_IMM) {
             const uint64_t target = static_cast<uint64_t>(x.operands[0].imm);
             if (target >= lo && target < hi) {
@@ -235,8 +234,7 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
             }
         }
         if (verdict != FixResult::Ok) break;
-        const bool br = cs_insn_group(cs, &after[i], X86_GRP_JUMP) ||
-                        cs_insn_group(cs, &after[i], X86_GRP_CALL);
+        const bool br = x86_transfers(cs, after[i]);
         if (br && x.op_count == 1 && x.operands[0].type == X86_OP_IMM) {
             const uint64_t t = static_cast<uint64_t>(x.operands[0].imm);
             const bool inside = t >= new_va && t < new_va + body.size();
@@ -245,6 +243,17 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
     }
     cs_free(after, m);
     return verdict;
+}
+
+// Room for the jump that goes back to what followed the original, which a body needs when its last instruction lets control run on.
+constexpr std::size_t kRunOnLen = 5;
+
+bool runs_on(csh cs, const std::vector<uint8_t>& body, uint64_t at) {
+    cs_insn* insn = nullptr;
+    const std::size_t n = cs_disasm(cs, body.data(), body.size(), at, 0, &insn);
+    const bool on = n != 0 && x86_runs_on(cs, insn[n - 1]);
+    if (n) cs_free(insn, n);
+    return on;
 }
 
 } // namespace
@@ -295,8 +304,7 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
         if (w.primary_code(code_addr, code)) {
             const bool searched = for_each_instruction(cs, code, code_addr, 1, [&](const cs_insn& in) {
                 const cs_x86& x = in.detail->x86;
-                const bool br = cs_insn_group(cs, &in, X86_GRP_JUMP) ||
-                                cs_insn_group(cs, &in, X86_GRP_CALL);
+                const bool br = x86_transfers(cs, in);
                 if (br && x.op_count == 1 && x.operands[0].type == X86_OP_IMM)
                     targets.emplace_back(static_cast<uint64_t>(x.operands[0].imm),
                                          in.address);
@@ -350,7 +358,7 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
         const uint64_t new_va = code_va + region.size();
         const int64_t delta = static_cast<int64_t>(new_va) - static_cast<int64_t>(e.start);
         // A rebuilt switch table sits just past the body it belongs to, on a four-byte boundary. No FDE covers those bytes, so nothing reads them as code, and the original table in .rodata is left alone.
-        const uint64_t table_va = (new_va + body.size() + 3) & ~uint64_t{3};
+        const uint64_t table_va = (new_va + body.size() + kRunOnLen + 3) & ~uint64_t{3};
         std::vector<uint8_t> tables;
         const FixResult fr = fix_body(cs, w, body, e.start, delta, table_va, tables, i386);
         if (fr == FixResult::ShortBranchLeaves) { ++rep.rejected_short_branch; continue; }
@@ -361,8 +369,16 @@ ElfJunkReport elf_inject_junk(const std::string& in_path, const std::string& out
         if (fr == FixResult::GotSetup) { ++rep.rejected_got_thunk; continue; }
 
         region.insert(region.end(), body.begin(), body.end());
+        if (runs_on(cs, body, new_va) && w.is_mapped(e.start + e.size)) {
+            const int64_t rel = static_cast<int64_t>(e.start + e.size) - static_cast<int64_t>(new_va + body.size() + kRunOnLen);
+            if (fits_i32(rel)) {
+                region.push_back(0xE9);
+                region.resize(region.size() + 4);
+                put32(region, region.size() - 4, static_cast<int32_t>(rel));
+            }
+        }
         if (!tables.empty()) {
-            region.resize((region.size() + 3) & ~std::size_t{3}, 0xCC);
+            region.resize(static_cast<std::size_t>(table_va - code_va), 0xCC);
             region.insert(region.end(), tables.begin(), tables.end());
             ++rep.tables_rebuilt;
             rep.table_entries += tables.size() / 4;
