@@ -129,6 +129,18 @@ No junk is written after it either, and there is no junk pool in this engine any
 
 What this leaves at the old address is the point of [#55](https://github.com/sondt99/ObfuGuard/issues/55): the body is still readable where the symbol names it, and the copy is one direct jump away.
 
+### 6a. Why the jump still names its destination
+
+[#55](https://github.com/sondt99/ObfuGuard/issues/55) asks whether the trampoline's target should stay directly resolvable, and asks for a number rather than an assertion. Here is the number, and the decision that follows from it.
+
+**What the mode costs a reader today.** Over 18 libraries from the pinned mobile corpus, junk mode moved 170 bodies and a twenty-line script paired every one of them back to its new address by reading the five bytes of the jump: **170 of 170, 100%**. Over 40 libraries it is **2,384 recovered**. Underneath those jumps, **99.9% of the original bytes are unchanged** (46,037 of 46,083 over the 18; 537,857 of 537,911 over the 40). So the mode costs an automated reader one indirection and costs a human none at all, because the body is still readable where the symbol names it. `binary_test/` has no script for this; it was measured with `frozen/tramp.py`, which calls `verify_elf.recover_moves` on the output alone, as a reader has it.
+
+**What decides whether an obscured target is buildable.** `verify_elf.py`, `verify_arm32.py` and `verify_mips.py` each read a trampoline and assert where it lands; that is how the suite knows a body was not lost. A computed target has to stay resolvable by that same code, or the check stops being one. Resolvable by a verifier means a fixed shape -- and a fixed shape is one pattern for an analyst's script too, written once and then free. The constraint and the benefit are the same object: whatever the verifier can follow, so can the reader.
+
+**What it would cost per machine.** Three of the four have a register the ABI already treats as destroyed across a veneer: `x16`/`x17` on aarch64, `r12` on 32-bit ARM, `$at` on MIPS -- and this engine's MIPS trampoline already spends `$at`. x86-64 has none at a function entry: every general register is live or callee-saved, the flags are live, and the 128 bytes below `rsp` belong to the function, which is exactly what [#64](https://github.com/sondt99/ObfuGuard/issues/64) was. So the shape could not be the same on all four, and on the machine with the most users it could not be built at all without a gate that refuses bodies it cannot find room in -- another coverage loss, measured in bodies, for a benefit measured in one-off analyst effort.
+
+**The decision: the jump keeps naming its destination.** Obscuring it buys a pattern-matcher's worth of delay, costs coverage on x86-64, and costs the verifier the one check that proves a moved body is still reachable. What would change the decision is evidence that an obscured target is not resolvable by a fixed script -- which, by the first constraint, is the same as evidence that the verifier cannot check it. Anyone revisiting this should start by measuring function-recovery rate and `time_cfg` with `benchmark/benchmark_time_pro.py` against a crafted image, not by building the feature first.
+
 ### 7. Save
 
 ```cpp
