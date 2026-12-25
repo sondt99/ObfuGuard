@@ -736,7 +736,7 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 			if (func->frame_slot_alloc != 0 && func->was_flattened) {
 				const ObfuGuard::UnwindIndex::Entry* e = unwind_for_pdata.find(src);
 				record.unwind_override = e
-					? ObfuGuard::widen_unwind_alloc(*this->pe, e->unwind_rva, 16u)
+					? ObfuGuard::widen_unwind_alloc(*this->pe, e->unwind_rva, func->frame_slot_alloc, 16u)
 					: std::vector<uint8_t>{};
 				if (record.unwind_override.empty())
 					throw std::runtime_error("compile: could not widen the unwind info for "

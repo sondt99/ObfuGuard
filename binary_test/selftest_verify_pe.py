@@ -593,6 +593,41 @@ def main() -> int:
     run("payload of an unwind operation not read as an operation",
         payload_is_not_an_operation, failures)
 
+    # 23. A register saved in the caller's home space, by a function whose copy has a frame sixteen bytes bigger. rbx is where it was, so its unwind code has to say sixteen more. The other three descriptions of the frame are right in both copies.
+    def home_space_save(described_at: int):
+        def body(frame: int) -> bytes:
+            return (b"\x48\x89\x5C\x24\x08"                   # mov  [rsp+8], rbx
+                    b"\x57\x48\x83\xEC" + bytes([frame]) +    # push rdi ; sub rsp, frame
+                    b"\x31\xC0"                               # xor  eax, eax
+                    b"\x48\x8B\x5C\x24" + bytes([frame + 0x10]) +
+                    b"\x48\x83\xC4" + bytes([frame]) + b"\x5F\xC3")
+
+        def describe(frame: int, saved: int) -> bytes:
+            codes = (b"\x0A\x34" + struct.pack("<H", saved // 8) +        # save rbx
+                     bytes([0x0A, 0x02 | (frame // 8 - 1) << 4]) +         # allocate
+                     b"\x06\x70")                                        # push rdi
+            return bytes([0x01, 0x0A, len(codes) // 2, 0x00]) + codes
+
+        old, copy = 0x1000, 0x5000
+        xd, rvas = xdata_section([describe(0x20, 0x30), describe(0x30, described_at)])
+        small, big = body(0x20), body(0x30)
+        entry = b"\xE9" + struct.pack("<i", copy - (old + 5)) + b"\xCC" * (len(small) - 5)
+        orig = [(".text", old, small, CODE), xd]
+        obf = [(".text", old, entry, CODE), (".0Cff", copy, big, CODE), xd]
+        return pair(orig, obf, [(old, old + len(small), rvas[0])],
+                    [(old, old + len(small), rvas[0]), (copy, copy + len(big), rvas[1])])
+
+    def save_left_behind():
+        res = home_space_save(0x30)
+        assert any("stores rbx" in f for f in res.failures), res.failures
+    run("saved register described where the old frame had it rejected", save_left_behind, failures)
+
+    def save_moved():
+        res = home_space_save(0x40)
+        assert not any("stores rbx" in f for f in res.failures), res.failures
+        assert any("saved by a relocated prologue" in n and n.endswith(": 1") for n in res.notes), res.notes
+    run("saved register described where it is accepted", save_moved, failures)
+
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
     try:

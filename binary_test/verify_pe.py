@@ -1083,6 +1083,95 @@ def check_frame_allocation(obf: PE, res: Result) -> None:
                  f"code disagree")
 
 
+_NONVOLATILE = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
+
+
+def misplaced_saves(pe: PE, begin: int, unwind: int):
+    """(saves that could be compared, [(register, where the prologue put it, where the unwinder will look)]).
+
+    Both addresses are relative to rsp at the function's entry. Only a frame rsp describes by itself: with a frame register, or a chained or handled function, the offsets are counted from somewhere else or belong to another entry.
+    """
+    hdr = pe.read_rva(unwind, 4)
+    if not hdr or hdr[0] >> 3 or hdr[3] & 0x0F or not hdr[2]:
+        return 0, []
+    codes = pe.read_rva(unwind + 4, hdr[2] * 2)
+    operations = unwind_operations(codes, hdr[2], hdr[0] & 0x07) if codes else None
+    prologue = pe.read_rva(begin, hdr[1])
+    if not operations or not prologue:
+        return 0, []
+
+    x86 = capstone.x86
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    level = 0                  # rsp, less what it was at the entry
+    known = {"rsp": 0}         # registers holding an address in this frame
+    stored = {}                # register -> where the prologue put it
+    for insn in md.disasm(prologue, begin):
+        ops = insn.operands
+        if insn.mnemonic == "push":
+            level -= 8
+        elif insn.mnemonic == "sub" and insn.op_str.startswith("rsp,") and ops[1].type == x86.X86_OP_IMM:
+            level -= ops[1].imm
+        elif insn.mnemonic.startswith("mov") and len(ops) == 2 and ops[1].type == x86.X86_OP_REG:
+            source = insn.reg_name(ops[1].reg)
+            if ops[0].type == x86.X86_OP_REG and source == "rsp":
+                known[insn.reg_name(ops[0].reg)] = level
+            elif ops[0].type == x86.X86_OP_MEM and not ops[0].mem.index:
+                base = insn.reg_name(ops[0].mem.base) if ops[0].mem.base else ""
+                if base in known:
+                    stored.setdefault(source, known[base] + ops[0].mem.disp)
+        known["rsp"] = level
+
+    compared, wrong = 0, []
+    for op, info, payload in operations:
+        if op in (4, 8):
+            offset = struct.unpack("<H", payload)[0] * (8 if op == 4 else 16)
+        elif op in (5, 9):
+            offset = struct.unpack("<I", payload)[0]
+        else:
+            continue
+        register = _NONVOLATILE[info] if op in (4, 5) else f"xmm{info}"
+        if register not in stored:
+            continue
+        compared += 1
+        if stored[register] != level + offset:
+            wrong.append((register, stored[register], level + offset))
+    return compared, wrong
+
+
+def check_saved_registers(orig: PE, obf: PE, res: Result) -> None:
+    """Every register the copy's prologue stores must be where its unwind data says it is.
+
+    A frame that grows takes the caller's side of it further from rsp, and that is where MSVC keeps up to four registers: in the 32 bytes the caller leaves for the function it calls. Their unwind codes count from rsp like everything else. With the allocation widened and those codes left alone, a stack walk still finds every return address, so nothing looks wrong, and hands the caller's handler an rbx read from sixteen bytes below where rbx was put.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - saved-register check skipped")
+        return
+    old_of = {new: old for old, new in entry_trampoline_moves(orig, obf).items()}
+    described = {b: u for b, _e, u in orig.runtime_functions()}
+    checked = 0
+    bad = []
+    for begin, _end, unwind in obf.runtime_functions():
+        old = old_of.get(begin)
+        if old is None:
+            continue
+        compared, wrong = misplaced_saves(obf, begin, unwind)
+        checked += compared
+        # What was already so in the input is the compiler's business.
+        before = {r for r, _put, _said in misplaced_saves(orig, old, described[old])[1]}
+        bad += [(begin, *w) for w in wrong if w[0] not in before]
+
+    if checked:
+        res.note(f"registers saved by a relocated prologue, checked against their unwind codes: {checked}")
+    for begin, register, put, said in bad[:10]:
+        res.fail(f"function at RVA {begin:#x} stores {register} at entry rsp{put:+#x} and its "
+                 f"unwind code says entry rsp{said:+#x}; an exception through it would restore "
+                 f"the wrong value")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more registers described where they are not")
+
+
 def check_untouched_sections(orig: PE, obf: PE, res: Result) -> None:
     """No original section except .text may have its bytes changed.
 
@@ -1148,6 +1237,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_base_relocations(orig, obf, res)
     check_data_directories(obf, res)
     check_frame_allocation(obf, res)
+    check_saved_registers(orig, obf, res)
     check_untouched_sections(orig, obf, res)
     return res
 

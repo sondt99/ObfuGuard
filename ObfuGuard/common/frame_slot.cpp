@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "frame_slot.h"
+#include "byte_access.h"
 #include "unwind_codes.h"
 
 #include "Zydis/Zydis.h"
@@ -33,7 +34,8 @@ FrameSlotPlan refuse(const char* why) {
 
 } // namespace
 
-std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva, uint32_t extra) {
+std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva, uint32_t frame,
+                                        uint32_t extra) {
     std::vector<uint8_t>* buffer = pe.get_buffer();
     if (!buffer || unwind_rva == 0)
         return {};
@@ -52,12 +54,33 @@ std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva, uint32_t 
     std::vector<uint8_t> block(image + unwind_rva, image + unwind_rva + total);
     uint8_t* codes = block.data() + UNWIND_INFO_HEADER_SIZE;
 
+    // Two things change. The allocation is bigger. And a register saved at or above the old frame -- MSVC keeps up to four of them in the 32 bytes the caller leaves for the function called -- is as far from the caller as it ever was, so it is now that much further from rsp. The operand of the `mov` that saves it moves by the same rule in the flattener. Changing the first and not the second gave an unwinder that found the frame, found the return address, and then restored rbx from sixteen bytes below where it had been put.
     int widened = 0;
     bool fits = true;
     const uint8_t version = static_cast<uint8_t>(block[0] & UNWIND_INFO_VERSION_MASK);
-    const bool readable = for_each_unwind_code(codes, code_count, version, [&](const UnwindCode& code) {
-        if (code.op != UWOP_ALLOC_SMALL)
+    const auto move_save = [&](const UnwindCode& code, uint32_t unit) {
+        uint8_t* payload = codes + (code.slot + 1) * UNWIND_CODE_BYTES;
+        const uint32_t at = unit == 1 ? load_le<uint32_t>(payload) : load_le<uint16_t>(payload) * unit;
+        if (at < frame)
             return;
+        const uint64_t moved = (static_cast<uint64_t>(at) + extra) / unit;
+        if (unit == 1) {
+            fits = fits && moved <= UINT32_MAX;
+            store_le<uint32_t>(payload, static_cast<uint32_t>(moved));
+        } else {
+            fits = fits && moved <= UINT16_MAX;
+            store_le<uint16_t>(payload, static_cast<uint16_t>(moved));
+        }
+    };
+    const bool readable = for_each_unwind_code(codes, code_count, version, [&](const UnwindCode& code) {
+        switch (code.op) {
+        case UWOP_SAVE_NONVOL:     move_save(code, 8); return;
+        case UWOP_SAVE_XMM128:     move_save(code, 16); return;
+        case UWOP_SAVE_NONVOL_FAR:
+        case UWOP_SAVE_XMM128_FAR: move_save(code, 1); return;
+        case UWOP_ALLOC_SMALL:     break;
+        default:                   return;
+        }
         const uint32_t bytes = (static_cast<uint32_t>(code.info) + 1u) * 8u + extra;
         if (bytes % 8u != 0u || bytes < 8u || bytes > 128u) {
             fits = false;

@@ -18,9 +18,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from crafted_pe import (ALLOC_SMALL, CFF, EPILOG, JUNK, PUSH_NONVOL, RBX,  # noqa: E402
-                        SAVE_NONVOL, SAVE_NONVOL_FAR, Function, build, can_run, code, judge, obfuscate,
-                        tool_path, unwind_info, work)
+from crafted_pe import (ALLOC_SMALL, CFF, EPILOG, JUNK, PUSH_NONVOL, RBX, RDI, RSI,  # noqa: E402
+                        SAVE_NONVOL, SAVE_NONVOL_FAR, SAVE_XMM128, Function, build, can_run,
+                        code, judge, obfuscate, tool_path, unwind_info, work)
 
 SUB8 = b"\x48\x83\xEC\x28"                   # sub rsp, 0x28, four bytes
 ADD8 = b"\x48\x83\xC4\x28"                   # add rsp, 0x28
@@ -30,7 +30,7 @@ PROMPT = 5.0
 
 
 def framed(name: str, unwind: bytes, before=(SUB8,), after=(ADD8,), k: int = 5) -> Function:
-    """`work` with a frame around it."""
+    """`work` with `before` ahead of it and `after` in front of the return."""
     return Function(name, [
         *before,
         b"\x31\xC0\x85\xC9", ("jle", f"{name}.1"),     # xor eax, eax ; test ecx, ecx
@@ -76,6 +76,29 @@ def cases():
         False, "epilogues described by their distance from the end")
 
     yield ("an ordinary frame", framed("odd", unwind_info(4, FRAME)), True, "")
+
+    # What MSVC does with a register it needs and no push for it: into the caller's home space, before the frame exists. Its unwind code counts from rsp after the frame does, so it grows with the frame, and the operand that reads it back grows too. rsi has the same thing in the far form of the code.
+    yield ("registers saved in the home space", framed("odd", unwind_info(15, [
+        code(15, SAVE_NONVOL_FAR, RSI, struct.pack("<I", 0x38)),
+        code(15, SAVE_NONVOL, RBX, struct.pack("<H", 0x30 // 8)),
+        code(15, ALLOC_SMALL, 3), code(11, PUSH_NONVOL, RDI)]),
+        before=(b"\x48\x89\x5C\x24\x08",             # mov  [rsp+8], rbx
+                b"\x48\x89\x74\x24\x10",             # mov  [rsp+0x10], rsi
+                b"\x57\x48\x83\xEC\x20",             # push rdi ; sub rsp, 0x20
+                b"\xBB\x11\x00\x00\x00\x31\xF6"),    # mov  ebx, 0x11 ; xor esi, esi
+        after=(b"\x48\x8B\x74\x24\x38",              # mov  rsi, [rsp+0x38]
+               b"\x48\x8B\x5C\x24\x30",              # mov  rbx, [rsp+0x30]
+               b"\x48\x83\xC4\x20\x5F")), True, "")   # add  rsp, 0x20 ; pop rdi
+
+    # Saved inside the frame, at a fixed distance from rsp that does not change.
+    yield ("registers saved inside the frame", framed("odd", unwind_info(14, [
+        code(14, SAVE_XMM128, 6, struct.pack("<H", 0x10 // 16)),
+        code(9, SAVE_NONVOL, RBX, struct.pack("<H", 0x20 // 8))] + FRAME),
+        before=(SUB8, b"\x48\x89\x5C\x24\x20",       # mov  [rsp+0x20], rbx
+                b"\x0F\x29\x74\x24\x10",             # movaps [rsp+0x10], xmm6
+                b"\xBB\x11\x00\x00\x00"),           # mov  ebx, 0x11
+        after=(b"\x0F\x28\x74\x24\x10",              # movaps xmm6, [rsp+0x10]
+               b"\x48\x8B\x5C\x24\x20", ADD8)), True, "")
 
 
 def main() -> int:
