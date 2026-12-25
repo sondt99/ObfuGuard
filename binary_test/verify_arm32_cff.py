@@ -12,6 +12,7 @@ What it checks, for each body named by a trampoline in the original:
   - Every target the dispatcher names decodes as an instruction, lies inside the new body, and is named exactly once.
   - Every state the dispatcher tests is distinct, and every state any transition assigns is one the dispatcher tests.
   - Every constant a block loads through the pc is one the original body loaded. The blocks come with a pool of their own, and a load pointed at the wrong word of it is a load like any other.
+  - No block looks at the condition flags before it has set them. What it would find there is what the dispatcher's own compare left, and not what the block that ran before it did.
 
 The two about states are the point. A dispatcher that tests a state nothing assigns has a block that can never run; a transition that assigns a state the dispatcher does not test is a jump into the trap. Both produce an image that loads, and the second one produces a program that dies the first time it takes that path -- which may not be the path a test takes.
 """
@@ -22,8 +23,8 @@ import sys
 from pathlib import Path
 
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
-from capstone.arm import (ARM_INS_B, ARM_INS_CMP, ARM_INS_LDR, ARM_INS_MOV,
-                          ARM_INS_UDF, ARM_OP_IMM, ARM_OP_MEM, ARM_OP_REG,
+from capstone.arm import (ARM_INS_B, ARM_INS_CMP, ARM_INS_LDR, ARM_INS_MOV, ARM_INS_MRS,
+                          ARM_INS_UDF, ARM_OP_IMM, ARM_OP_MEM, ARM_OP_REG, ARM_REG_CPSR,
                           ARM_REG_INVALID, ARM_REG_PC)
 from elftools.elf.elffile import ELFFile
 
@@ -158,6 +159,22 @@ def constants_loaded(instructions, blob: bytes, base: int, thumb: bool) -> dict[
     return out
 
 
+def flags_from_elsewhere(block, end: int | None):
+    """The first instruction of a block that depends on flags the block has not set, if there is one."""
+    for one in block:
+        if end is not None and one.address >= end:
+            return None
+        read, written = one.regs_access()
+        under_condition = one.cc not in (0, 15)
+        if under_condition or one.id == ARM_INS_MRS or ARM_REG_CPSR in read:
+            return one
+        if one.update_flags or ARM_REG_CPSR in written:
+            return None
+        if ARM_REG_PC in written or one.id == ARM_INS_B:
+            return None
+    return None
+
+
 def check_body(blob: bytes, base: int, start: int, d, name: str, constants: set[int]) -> list[str]:
     """One flattened body, read from its first instruction to the trap and the blocks past it."""
     bad: list[str] = []
@@ -239,6 +256,10 @@ def check_body(blob: bytes, base: int, start: int, d, name: str, constants: set[
             if word not in constants:
                 bad.append(f"{start:#x}: the load at {at:#x} reads {word:#010x}, which the original "
                            "body never does")
+        one = flags_from_elsewhere(block, end)
+        if one is not None:
+            bad.append(f"{start:#x}: the block for state {value} reaches `{one.mnemonic} "
+                       f"{one.op_str}` at {one.address:#x} with the flags the dispatcher left")
         for k, one in enumerate(block):
             if one.id == ARM_INS_B and one.operands and one.operands[0].type == ARM_OP_IMM \
                     and one.operands[0].imm == dispatch:

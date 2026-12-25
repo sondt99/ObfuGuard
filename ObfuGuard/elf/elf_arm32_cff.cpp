@@ -198,6 +198,28 @@ bool names_pc_operand(const cs_insn& in) {
     return false;
 }
 
+bool conditional(const cs_insn& in) {
+    const arm_cc cc = in.detail->arm.cc;
+    return cc != ARM_CC_AL && cc != ARM_CC_INVALID;
+}
+
+// Whether a run of instructions looks at the condition flags before it sets them, and so at whatever the block that ran before it left there.
+//
+// Read off three things, because no one of them has all of it. A branch or an ARM instruction under a condition carries it in its encoding and lists no register for it; adc, sbc and rrx list one and carry no condition; and mrs does neither. An instruction that sets the flags under a condition may not have set them.
+bool wants_flags(csh cs, const cs_insn* insn, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        const cs_insn& in = insn[i];
+        if (conditional(in) || in.id == ARM_INS_MRS) return true;
+        cs_regs reads{}, writes{};
+        uint8_t nr = 0, nw = 0;
+        if (cs_regs_access(cs, &in, reads, &nr, writes, &nw) != CS_ERR_OK) return true;
+        if (std::find(reads, reads + nr, ARM_REG_CPSR) != reads + nr) return true;
+        if (in.detail->arm.update_flags || std::find(writes, writes + nw, ARM_REG_CPSR) != writes + nw)
+            return false;
+    }
+    return false;
+}
+
 // Where a branch says it goes. cbz and cbnz put the register they test first and the target second, so reading operand zero and finding no immediate says the branch is indirect when it is nothing of the kind: on libsqlcipher that was 311 of the 982 bodies refused for it.
 bool imm_target(const cs_insn& in, uint64_t& out) {
     const cs_arm& a = in.detail->arm;
@@ -334,7 +356,8 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                 !cs_insn_group(cs, &insn[i], ARM_GRP_CALL)) {
                 // A literal load reading a word inside this body is the one pc-relative shape that survives being rearranged, because the word can come along. Everything else -- an adr, an add that completes an address, a load from outside the body -- names something this does not move and cannot re-point.
                 uint64_t at = 0;
-                if (insn[i].id == ARM_INS_LDR && literal_address(insn[i], thumb, &at) &&
+                if (insn[i].id == ARM_INS_LDR && !conditional(insn[i]) &&   // it is written again without one
+                    literal_address(insn[i], thumb, &at) &&
                     at >= lo && at + 4 <= hi && a.op_count >= 1 &&
                     a.operands[0].type == ARM_OP_REG)
                     literal_at[i] = at;
@@ -419,7 +442,6 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             return pc && (lr || in.id == ARM_INS_POP || in.id == ARM_INS_LDM);
         };
         for (std::size_t i = head; i < n && shape_ok; ++i) {
-            const cs_arm& a = insn[i].detail->arm;
             const bool jump = cs_insn_group(cs, &insn[i], ARM_GRP_JUMP) != 0 &&
                               !is_return(insn[i]);
             const uint64_t after = insn[i].address + insn[i].size;
@@ -429,8 +451,8 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                 if (t >= flat_lo && t < hi) {
                     if (!is_boundary(t)) { shape_ok = false; break; }
                     leaders.insert(t);
-                } else if ((a.cc != ARM_CC_AL && a.cc != ARM_CC_INVALID) ||
-                           insn[i].id == ARM_INS_CBZ || insn[i].id == ARM_INS_CBNZ) {
+                } else if (conditional(insn[i]) || insn[i].id == ARM_INS_CBZ ||
+                           insn[i].id == ARM_INS_CBNZ) {
                     // A conditional branch leaving the body would need its own landing pad to keep its reach from the new address.
                     shape_ok = false;
                     break;
@@ -468,6 +490,13 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             }
         }
         if (!shape_ok || blocks.empty()) { drop(rep.rejected_shape); continue; }
+        // The dispatcher runs between every two blocks and compares the state, which is one more setting of the flags. `cmp / beq / bgt` is two blocks and one comparison, and the second branch would be taken or not on the dispatcher's.
+        if (std::any_of(blocks.begin(), blocks.end(), [&](const Block& b) {
+                return wants_flags(cs, insn + b.first, b.count);
+            })) {
+            drop(rep.rejected_flags);
+            continue;
+        }
 
         const auto block_of = [&](uint64_t addr, std::size_t& out) {
             for (std::size_t b = 0; b < blocks.size(); ++b)
@@ -492,8 +521,7 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             const bool has_imm = imm_target(last, t);
             const bool in_body = has_imm && t >= flat_lo && t < hi;
             const bool compare_branch = last.id == ARM_INS_CBZ || last.id == ARM_INS_CBNZ;
-            const bool conditional =
-                (a.cc != ARM_CC_AL && a.cc != ARM_CC_INVALID) || compare_branch;
+            const bool may_fall = conditional(last) || compare_branch;
             blk.next_block = b + 1;
 
             cs_regs reads{}, writes{};
@@ -503,7 +531,7 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                 for (uint8_t k = 0; k < nw; ++k)
                     if (writes[k] == ARM_REG_PC) writes_pc = true;
 
-            if (jump && conditional) {
+            if (jump && may_fall) {
                 if (!in_body || b + 1 >= blocks.size()) { shape_ok = false; break; }
                 // cbz and cbnz carry no condition code: the test is the instruction. Dropping it and writing the comparison out as cmp rX, #0 says the same thing in a form the transition below can put a condition on, and the flags it clobbers are the last thing the block does with them.
                 const char* c = nullptr;
@@ -531,6 +559,8 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             } else if (jump) {
                 blk.end = End::Tail;                 // a tail call, or a branch to a sibling
             } else if (writes_pc) {
+                // A return that may not be taken runs into what follows it, and in the new layout that is some other block.
+                if (may_fall) { shape_ok = false; break; }
                 blk.end = End::Return;               // pop {pc}, bx lr, mov pc, lr
             } else {
                 if (b + 1 >= blocks.size()) { shape_ok = false; break; }

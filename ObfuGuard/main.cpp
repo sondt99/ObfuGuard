@@ -285,6 +285,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
           << r.rejected_pc_relative << " reading the pc, "
           << r.rejected_indirect << " with an indirect branch, "
           << r.rejected_it_block << " holding an it block, "
+          << r.rejected_flags << " carrying a condition from one block into the next, "
           << r.rejected_decode << " that did not decode whole, "
           << r.rejected_mode << " whose instruction set could not be established, "
           << r.rejected_blocks << " with too few blocks, "

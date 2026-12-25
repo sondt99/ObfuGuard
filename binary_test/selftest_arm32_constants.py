@@ -209,6 +209,46 @@ def adr_of_its_own_pool(a, p):
     return code[:24] + thumb(0xA003, 0x6800) + code[28:], answer    # adr r0, #12 / ldr r0, [r0]
 
 
+def load_under_a_condition(a, p):
+    """Shaped for the flattener, in ARM. The load is not executed, and has to go on not being."""
+    return words(0xE92D4010,                # push {r4, lr}
+                 0xE3A00005, 0xE3A03001,    # mov r0, #5 / mov r3, #1
+                 0xE3530000,                # cmp r3, #0
+                 0x059F0008,                # ldreq r0, [pc, #8]
+                 0x0A000002,                # beq L2
+                 0xE3A01001, 0xEA000001,    # mov r1, #1 / b L3
+                 PLAIN,
+                 0xE3A01002,                # L2: mov r1, #2
+                 0xE0200001,                # L3: eor r0, r0, r1
+                 0xE1A00000, 0xE8BD8010), 5 ^ 1    # nop / pop {r4, pc}
+
+
+def return_under_a_condition(a, p):
+    """Shaped for the flattener, in ARM. The first return is not taken and what follows it runs."""
+    return words(0xE92D4010,                # push {r4, lr}
+                 0xE3A00007, 0xE3A03001,    # mov r0, #7 / mov r3, #1
+                 0xE3530000,                # cmp r3, #0
+                 0x0A000002,                # beq L2
+                 0xE3A01001,                # mov r1, #1
+                 0xE3530000,                # cmp r3, #0
+                 0x08BD8010,                # popeq {r4, pc}
+                 0xE3A01002,                # L2: mov r1, #2
+                 0xEAFFFFFF,                # b   L3
+                 0xE0200001,                # L3: eor r0, r0, r1
+                 0xE1A00000, 0xE8BD8010), 7 ^ 2    # nop / pop {r4, pc}
+
+
+def one_comparison_two_branches(a, p):
+    """Shaped for the flattener. `cmp / beq / bgt` is how a compiler writes the first step of a switch, and the second branch reads flags the first block set."""
+    return thumb(*[0xBF00] * 14, 0x2305, 0x2B02,   # movs r3, #5 / cmp r3, #2
+                 0xD002,                           # beq A
+                 0xDC03,                           # bgt B
+                 0x2001, 0xE003,                   # movs r0, #1 / b end
+                 0x2002, 0xE001,                   # A: movs r0, #2 / b end
+                 0x2003, 0xBF00,                   # B: movs r0, #3 / nop
+                 0x4770, 0xBF00), 3                # end: bx lr
+
+
 THUMB, ARM = False, True
 # The function, its instruction set, whether the junk engine moves it and whether the flattener takes it.
 CASES = (
@@ -233,6 +273,9 @@ CASES = (
     (one_load_in_and_out, ARM, False, False),
     (wide_load_on_a_word, THUMB, True, True),
     (adr_of_its_own_pool, THUMB, True, False),
+    (load_under_a_condition, ARM, True, False),
+    (return_under_a_condition, ARM, True, False),
+    (one_comparison_two_branches, THUMB, True, False),
 )
 
 
