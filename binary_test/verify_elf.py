@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import re
 import struct
 import sys
 from pathlib import Path
@@ -739,6 +740,56 @@ def check_entries_survive(orig: Elf, obf: Elf, res: Result) -> None:
     res.note(f"places entered from another function, checked for being overwritten: {checked}")
 
 
+def check_state_is_apart(orig: Elf, obf: Elf, res: Result) -> None:
+    """A flattened x86-64 body must not keep anything where its dispatcher keeps its state.
+
+    The dispatcher writes sixteen bytes below rsp on every edge, and those bytes belong to the function: a leaf puts its locals there. Nothing about the output looks wrong when the two overlap. Every address is mapped, every branch lands, and the program computes something else. Over the corpus 298 flattened functions named bytes the dispatcher was writing, and all of them had passed.
+
+    The place is read back out of the output, from the four instructions that save the state, and held against what the original names.
+    """
+    if capstone is None or orig.is_arm64 or orig.is_i386:
+        return
+    moves = recover_moves(orig, obf, new_executable_sections(orig, obf))
+    # mov [rsp+a], rax ; lahf ; seto al ; mov [rsp+b], rax
+    save = re.compile(rb"\x48\x89\x44\x24(.)\x9f\x0f\x90\xc0\x48\x89\x44\x24(.)", re.DOTALL)
+    sizes, new_sizes = dict(orig.fdes()), dict(obf.fdes())
+    md = capstone.Cs(capstone.CS_ARCH_X86, orig.x86_mode)
+    md.detail = True
+    rsp = capstone.x86.X86_REG_RSP
+    mem, reg = capstone.x86.X86_OP_MEM, capstone.x86.X86_OP_REG
+    checked = bad = 0
+    for start, new in sorted(moves.items()):
+        text = obf.bytes_at(new, new_sizes.get(new, 0)) or b""
+        slots = {(a[0] - 256 if a[0] > 127 else a[0]) for m in save.finditer(text) for a in m.groups()}
+        if not slots:
+            continue                       # moved, not flattened
+        body = list(md.disasm(orig.bytes_at(start, sizes[start]), start))
+        if any(i.mnemonic in ("call", "lcall") for i in body):
+            continue                       # nothing of its own can live below rsp across a call
+        checked += 1
+        still = not any(i.mnemonic in ("push", "pop", "pushfq", "popfq", "leave") or (i.operands and i.operands[0].type == reg and i.operands[0].reg == rsp) for i in body)
+        why = ""
+        for i in body:
+            for k, o in enumerate(i.operands):
+                if o.type == reg and o.reg == rsp and not (k == 0 and i.mnemonic in ("sub", "add", "and", "lea")):
+                    why = "copies rsp"
+                elif o.type == mem and rsp in (o.mem.base, o.mem.index):
+                    own = i.mnemonic == "lea" and i.operands[0].reg == rsp
+                    if (i.mnemonic == "lea" and not own) or o.mem.index:
+                        why = "forms a pointer from rsp"
+                    elif still and not own and any(o.mem.disp < s + 8 and s < o.mem.disp + max(q.size for q in i.operands) for s in slots):
+                        why = f"names [rsp{o.mem.disp:+}]"
+            if why:
+                bad += 1
+                if bad <= 10:
+                    res.fail(f"the leaf at {start:#x} {why} at {i.address:#x}, and its dispatcher keeps its state at {', '.join(f'[rsp{s:+}]' for s in sorted(slots))}")
+                break
+    if bad > 10:
+        res.fail(f"... and {bad - 10} more sharing those bytes")
+    if checked:
+        res.note(f"flattened leaves whose state was checked against their own locals: {checked}")
+
+
 def verify_pair(original: Path, obfuscated: Path) -> Result:
     res = Result()
     if ELFFile is None:
@@ -757,6 +808,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_untouched(orig, obf, res)
     check_functions_survive(orig, obf, res)
     check_entries_survive(orig, obf, res)
+    check_state_is_apart(orig, obf, res)
     check_unwind_coverage(orig, obf, res)
     check_eh_frame_hdr(obf, res)
     check_relocations(orig, obf, res)

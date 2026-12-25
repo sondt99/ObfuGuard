@@ -217,19 +217,24 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
 [[nodiscard]] int run_elf_cff(const std::string& path) {
     const std::string out = build_output_path(path, "_cff");
     const ObfuGuard::ElfCffReport r = ObfuGuard::elf_flatten(path, out, {});
+    const auto why = [&](std::ostream& o) {
+        o << "  left alone: " << r.rejected_handler << " with an exception handler, "
+          << r.rejected_indirect << " reached through an indirect jump, "
+          << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+          << r.rejected_prologue_branch << " branching out of the prologue, "
+          << r.rejected_blocks << " with too few blocks, "
+          << r.rejected_interior_entry << " entered below the top, "
+          << r.rejected_red_zone << " with nowhere below rsp shown to be free for the state, "
+          << r.rejected_shape + r.rejected_rel8 << " of a shape this does not emit.\n";
+    };
     if (r.flattened == 0) {
         std::cerr << "No function could be flattened"
                   << (r.error.empty() ? "" : ": " + r.error) << "\n";
-        std::cerr << "  left alone: " << r.rejected_handler << " with an exception handler, "
-                  << r.rejected_indirect << " reached through an indirect jump, "
-                  << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
-                  << r.rejected_prologue_branch << " branching out of the prologue, "
-                  << r.rejected_blocks << " with too few blocks, "
-                  << r.rejected_interior_entry << " entered below the top, "
-                  << r.rejected_shape + r.rejected_rel8 << " of a shape this does not emit.\n";
+        why(std::cerr);
         return 1;
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    why(std::cout);
     if (r.tables_rebuilt)
         std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
                   << r.table_entries << " case(s), each case entering the dispatcher.\n";

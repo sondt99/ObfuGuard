@@ -12,8 +12,9 @@
 #include <cstring>
 #include <limits>
 #include <map>
-#include <set>
+#include <optional>
 #include <random>
+#include <set>
 
 #include <capstone/capstone.h>
 
@@ -34,23 +35,9 @@ bool fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
 // The dispatcher's save and restore, written into the red zone. The System V ABI reserves the 128 bytes below RSP from signal delivery, so these stores survive anything that can happen between them and RSP never moves -- which is what keeps the CFI rules true while the body is being reordered.
 //
-//   mov [rsp-16], rax     48 89 44 24 F0
-//   lahf                  9F                 SF ZF AF PF CF, but not OF
-//   seto al               0F 90 C0           so OF is carried separately
-//   mov [rsp-24], rax     48 89 44 24 E8
-const uint8_t kSave[] = {0x48, 0x89, 0x44, 0x24, 0xF0,
-                         0x9F, 0x0F, 0x90, 0xC0,
-                         0x48, 0x89, 0x44, 0x24, 0xE8};
-//   mov rax, [rsp-24]     48 8B 44 24 E8
-//   add al, 0x7F          04 7F              turns OF back into the flag
-//   sahf                  9E
-//   mov rax, [rsp-16]     48 8B 44 24 F0
-const uint8_t kRestore[] = {0x48, 0x8B, 0x44, 0x24, 0xE8,
-                            0x04, 0x7F, 0x9E,
-                            0x48, 0x8B, 0x44, 0x24, 0xF0};
-
-constexpr std::size_t kSaveLen = sizeof(kSave);
-constexpr std::size_t kRestoreLen = sizeof(kRestore);
+// Reserved from signals is not the same as free. The bytes belong to the function, and a leaf keeps its own locals there, so where these sixteen go is decided body by body by state_slot().
+constexpr std::size_t kSaveLen = 14;
+constexpr std::size_t kRestoreLen = 13;
 constexpr std::size_t kMovEaxLen = 5;              // B8 imm32
 constexpr std::size_t kJmpLen = 5;                 // E9 rel32
 constexpr std::size_t kCmpLen = 5;                 // 3D imm32
@@ -58,10 +45,124 @@ constexpr std::size_t kJneLen = 6;                 // 0F 85 rel32
 constexpr std::size_t kArmLen = kCmpLen + kJneLen + kRestoreLen + kJmpLen;
 constexpr std::size_t kTransitionLen = kSaveLen + kMovEaxLen + kJmpLen;
 
-void emit(std::vector<uint8_t>& v, const uint8_t* p, std::size_t n) {
-    v.insert(v.end(), p, p + n);
+// Sixteen bytes at [rsp+slot]: the flags in the lower eight and rax in the upper.
+void emit_save(std::vector<uint8_t>& v, int slot) {
+    const uint8_t flags = static_cast<uint8_t>(slot), rax = static_cast<uint8_t>(slot + 8);
+    v.insert(v.end(), {0x48, 0x89, 0x44, 0x24, rax,       // mov [rsp+slot+8], rax
+                       0x9F,                              // lahf: SF ZF AF PF CF, but not OF
+                       0x0F, 0x90, 0xC0,                  // seto al, so OF is carried separately
+                       0x48, 0x89, 0x44, 0x24, flags});   // mov [rsp+slot], rax
+}
+void emit_restore(std::vector<uint8_t>& v, int slot) {
+    const uint8_t flags = static_cast<uint8_t>(slot), rax = static_cast<uint8_t>(slot + 8);
+    v.insert(v.end(), {0x48, 0x8B, 0x44, 0x24, flags,     // mov rax, [rsp+slot]
+                       0x04, 0x7F,                        // add al, 0x7F turns OF back into the flag
+                       0x9E,                              // sahf
+                       0x48, 0x8B, 0x44, 0x24, rax});     // mov rax, [rsp+slot+8]
 }
 
+bool is_rsp(x86_reg r) { return r == X86_REG_RSP || r == X86_REG_ESP || r == X86_REG_SP || r == X86_REG_SPL; }
+
+constexpr int kRedZone = 128;
+constexpr int kStateLen = 16;
+constexpr int kUsualSlot = -24;
+
+// Where below RSP the dispatcher can keep its sixteen bytes without touching anything the body keeps there, or nothing when that cannot be shown.
+//
+// The state is written on every edge, so whatever the body has below RSP at any edge has to be somewhere else. That is only knowable while every access to it is an instruction naming RSP and a constant. Once a pointer into the stack is in another register, the accesses go through that register and nothing here can follow them: gcc addresses an array in the red zone as `lea -0x48(%rsp), %rcx` and then only through rcx. The engine used to ask none of this. Of the 10,273 bodies it had taken over the corpus, 298 name bytes the dispatcher was writing to, and every one passed the structural check.
+//
+// A body with a call is held to less. A call writes its return address at [rsp-8] and hands everything under that to the callee, so no compiler puts a local below RSP in a function that makes one, and a pointer into its stack points at or above RSP.
+std::optional<int> state_slot(const cs_insn* insn, std::size_t n, std::size_t split) {
+    const bool leaf = std::none_of(insn, insn + n, [](const cs_insn& in) { return in.id == X86_INS_CALL || in.id == X86_INS_LCALL; });
+
+    struct Use { int64_t at; int64_t len; };       // measured from RSP where the instruction runs, then from RSP after the prologue
+    std::vector<Use> below;
+    std::vector<std::pair<std::size_t, int64_t>> in_prologue;   // index into below, and how far RSP had moved by then
+    int64_t moved = 0;
+    bool lost = false;                             // RSP is not a constant distance from the entry at every edge
+    bool lost_in_prologue = false;
+
+    for (std::size_t i = 0; i < n; ++i) {
+        const cs_insn& in = insn[i];
+        const cs_x86& x = in.detail->x86;
+        const bool stack = in.id == X86_INS_PUSH || in.id == X86_INS_POP || in.id == X86_INS_PUSHFQ || in.id == X86_INS_POPFQ;
+        const bool lea = in.id == X86_INS_LEA;
+
+        // What the instruction does to RSP. A call puts it back, and nothing after a ret or a jump out of the body is this body's.
+        bool moves = stack || in.id == X86_INS_LEAVE;
+        std::optional<int64_t> step;
+        if (stack) {
+            const int64_t width = x.op_count && x.operands[0].size == 2 ? 2 : 8;
+            step = in.id == X86_INS_PUSH || in.id == X86_INS_PUSHFQ ? -width : width;
+        }
+        uint8_t from = 0;                          // the first operand that is not RSP being moved
+        if (x.op_count == 2 && x.operands[0].type == X86_OP_REG && x.operands[0].reg == X86_REG_RSP) {
+            const cs_x86_op& by = x.operands[1];
+            if (by.type == X86_OP_IMM && (in.id == X86_INS_SUB || in.id == X86_INS_ADD || in.id == X86_INS_AND)) {
+                moves = true;
+                from = 2;
+                if (in.id == X86_INS_SUB) step = -by.imm;
+                if (in.id == X86_INS_ADD) step = by.imm;
+            } else if (lea && by.mem.base == X86_REG_RSP && by.mem.index == X86_REG_INVALID) {
+                moves = true;
+                from = 2;
+                step = by.mem.disp;
+            } else if (!leaf && (lea || (in.id == X86_INS_MOV && by.type == X86_OP_REG))) {
+                moves = true;                      // an epilogue taking RSP back from the frame pointer
+                from = 2;
+            }
+        }
+        const bool expected = moves || in.id == X86_INS_CALL || in.id == X86_INS_LCALL || in.id == X86_INS_RET;
+        if (!expected)
+            for (uint8_t k = 0; k < in.detail->regs_write_count; ++k)
+                if (is_rsp(static_cast<x86_reg>(in.detail->regs_write[k]))) return std::nullopt;
+
+        for (uint8_t k = from; k < x.op_count; ++k) {
+            const cs_x86_op& op = x.operands[k];
+            if (op.type == X86_OP_REG && is_rsp(op.reg)) {
+                // A copy of RSP, a comparison with a pointer that has to have come from one, or a switch to another stack.
+                if (leaf || k == 0) return std::nullopt;
+                continue;
+            }
+            if (op.type != X86_OP_MEM || !(is_rsp(op.mem.base) || is_rsp(op.mem.index))) continue;
+            if (lea || op.mem.index != X86_REG_INVALID) {
+                if (leaf || op.mem.disp < 0) return std::nullopt;
+                continue;
+            }
+            if (op.mem.disp >= 0) continue;
+            // The widest operand, because the size given for the memory side of some vector instructions is that of one element. The state-saving instructions write more than any operand says.
+            int64_t len = 0;
+            for (uint8_t j = 0; j < x.op_count; ++j) len = std::max<int64_t>(len, x.operands[j].size);
+            const bool block = in.id == X86_INS_FXSAVE || in.id == X86_INS_FXSAVE64 || in.id == X86_INS_FXRSTOR || in.id == X86_INS_FXRSTOR64 || in.id == X86_INS_XSAVE || in.id == X86_INS_XSAVE64 ||
+                               in.id == X86_INS_XSAVEOPT || in.id == X86_INS_XSAVEOPT64 || in.id == X86_INS_XRSTOR || in.id == X86_INS_XRSTOR64 || in.id == X86_INS_FNSTENV || in.id == X86_INS_FLDENV || in.id == X86_INS_FNSAVE || in.id == X86_INS_FRSTOR;
+            if (!leaf || stack || block || op.size == 0) return std::nullopt;
+            if (i < split) in_prologue.emplace_back(below.size(), moved);
+            below.push_back({op.mem.disp, len});
+        }
+
+        if (moves) {
+            if (i < split && step) moved += *step;
+            else lost = true;
+            if (i < split && !step) lost_in_prologue = true;
+        }
+    }
+
+    // The prologue runs before the first edge, so what it wrote is judged from where RSP is once it is done. gcc saves registers below RSP and then makes the frame over them, which leaves them above it.
+    //
+    // Belt and braces: when the prologue moves RSP by an amount only known at run time, nothing here can say where those saves ended up. Breaking this line alone changes no output and no test notices, because a function reached by a call cannot come out of its prologue with RSP above where it went in -- raising it discards the return address -- so an unmeasured move can only carry a save further from the slots, never onto them. It is kept because that argument is about the caller's ABI, which is not what the rest of this function reasons about.
+    if (!in_prologue.empty() && lost_in_prologue) return std::nullopt;
+    for (const auto& [use, then] : in_prologue) below[use].at += then - moved;
+    std::erase_if(below, [](const Use& u) { return u.at >= 0; });
+    if (below.empty()) return kUsualSlot;
+    if (lost) return std::nullopt;
+    const auto clear = [&](int slot) {
+        return std::none_of(below.begin(), below.end(), [&](const Use& u) { return u.at < slot + kStateLen && slot < u.at + u.len; });
+    };
+    if (clear(kUsualSlot)) return kUsualSlot;
+    for (int slot = -kStateLen; slot >= -kRedZone; slot -= 8)
+        if (clear(slot)) return slot;
+    return std::nullopt;
+}
 
 struct Block {
     uint64_t start = 0;          // original address of the first instruction
@@ -69,7 +170,7 @@ struct Block {
     uint32_t id = 0;
     std::size_t offset = 0;      // where it lands in the emitted region
     // What the block does when it ends.
-    enum class Exit { Fallthrough, Jump, Conditional, Terminal } exit = Exit::Terminal;
+    enum class Exit { Fallthrough, Jump, Conditional, Terminal, RunsOff } exit = Exit::Terminal;
     uint64_t taken = 0, not_taken = 0;
     std::size_t terminator_at = 0, terminator_len = 0;
     uint8_t cond_opcode = 0;     // the jcc's condition, 0x80..0x8F form
@@ -113,8 +214,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         if (w.primary_code(code_addr, code)) {
             const bool searched = for_each_instruction(cs, code, code_addr, 1, [&](const cs_insn& in) {
                 const cs_x86& x = in.detail->x86;
-                const bool br = cs_insn_group(cs, &in, X86_GRP_JUMP) ||
-                                cs_insn_group(cs, &in, X86_GRP_CALL);
+                const bool br = x86_transfers(cs, in);
                 if (br && x.op_count == 1 && x.operands[0].type == X86_OP_IMM)
                     targets.emplace_back(static_cast<uint64_t>(x.operands[0].imm), in.address);
             });
@@ -192,9 +292,12 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
         // Nothing in the prefix may branch: it is a prologue, and a branch out of it would be a branch into code that is about to be reordered.
         for (std::size_t i = 0; i < split; ++i) {
-            if (cs_insn_group(cs, &insn[i], X86_GRP_JUMP)) { shape_ok = false; break; }
+            if (x86_jumps(cs, insn[i])) { shape_ok = false; break; }
         }
         if (!shape_ok) { give_up(rep.rejected_prologue_branch); continue; }
+
+        const std::optional<int> slot = state_slot(insn, n, split);
+        if (!slot) { give_up(rep.rejected_red_zone); continue; }
 
         const uint64_t body_start = insn[split].address;
         const uint64_t body_end = e.start + e.size;
@@ -214,7 +317,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         for (std::size_t i = split; i < n && usable; ++i) {
             const cs_insn& in = insn[i];
             const cs_x86& x = in.detail->x86;
-            const bool jump = cs_insn_group(cs, &in, X86_GRP_JUMP);
+            const bool jump = x86_jumps(cs, in);
             if (jump && (x.op_count != 1 || x.operands[0].type != X86_OP_IMM)) {
                 // A switch table holds addresses inside the body, and flattening moves every one of them. Where the dispatch can be read back, each case becomes a block of its own and the table is rebuilt pointing at the dispatcher, so a case arrives the same way every other edge does.
                 JumpTable jt;
@@ -285,16 +388,16 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             blk.terminator_len = in.size;
             if (cs_insn_group(cs, &in, X86_GRP_RET)) {
                 blk.exit = Block::Exit::Terminal;
-            } else if (cs_insn_group(cs, &in, X86_GRP_JUMP) &&
+            } else if (x86_jumps(cs, in) &&
                        blocks_terminal_indirect.count(in.address)) {
                 blk.exit = Block::Exit::Terminal;
-            } else if (cs_insn_group(cs, &in, X86_GRP_JUMP)) {
+            } else if (x86_jumps(cs, in)) {
                 const uint64_t t = static_cast<uint64_t>(x.operands[0].imm);
                 const bool conditional = in.id != X86_INS_JMP;
                 if (t < body_start || t >= body_end) {
-                    // A tail call or a jump out of the body: leave the instruction alone and let it keep its own target.
+                    // A tail call or a jump out of the body: leave the instruction alone and let it keep its own target. Back to the function's own top is a tail call to itself, through the jump written there. Into the rest of that jump is into the middle of an instruction.
                     blk.exit = conditional ? Block::Exit::Conditional : Block::Exit::Terminal;
-                    if (conditional) { usable = false; break; }
+                    if (conditional || (t > e.start && t < e.start + kJmpLen)) { usable = false; break; }
                 } else if (conditional) {
                     blk.exit = Block::Exit::Conditional;
                     blk.taken = t;
@@ -313,7 +416,8 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             } else {
                 blk.exit = Block::Exit::Fallthrough;
                 blk.taken = blk.end;
-                if (blk.end >= body_end) blk.exit = Block::Exit::Terminal;
+                // Off the end of the body and into whatever follows it. The copy has something else after it, so it is sent back to where the original would have gone on.
+                if (blk.end >= body_end) blk.exit = x86_runs_on(cs, in) && w.is_mapped(body_end) ? Block::Exit::RunsOff : Block::Exit::Terminal;
             }
         }
         if (!usable) { give_up(rep.rejected_shape); continue; }
@@ -339,6 +443,8 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 cursor += kTransitionLen;
             else if (b.exit == Block::Exit::Conditional)
                 cursor += kTransitionLen * 2 - b.terminator_len + 6;
+            else if (b.exit == Block::Exit::RunsOff)
+                cursor += kJmpLen;
         }
         // One stub per case. A table entry cannot point straight at a block: every other edge reaches a block through the dispatcher, which restores the flags the transition saved, and a case that jumped directly would arrive with whatever the switch left in them. The stub is the ordinary transition, so a case is just another edge.
         std::vector<std::pair<uint64_t, std::size_t>> stubs;   // target -> offset in f
@@ -401,8 +507,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 if (!fits_i32(adj)) return false;
                 put32(f, at + x.encoding.disp_offset, static_cast<int32_t>(adj));
             }
-            const bool transfer = cs_insn_group(cs, &in, X86_GRP_CALL) ||
-                                  cs_insn_group(cs, &in, X86_GRP_JUMP);
+            const bool transfer = x86_transfers(cs, in);
             if (transfer && x.op_count == 1 && x.operands[0].type == X86_OP_IMM) {
                 if (x.encoding.imm_size != 4) return false;      // rel8 cannot be widened here
                 const int64_t rel = x.operands[0].imm -
@@ -428,7 +533,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         }
 
         const std::size_t dispatcher_at = f.size();
-        emit(f, kSave, kSaveLen);
+        emit_save(f, *slot);
         f.push_back(0xB8);
         push32(f, static_cast<int32_t>(blocks.front().id));   // first block after the prefix
         const std::size_t arms_at = f.size();
@@ -437,13 +542,13 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             push32(f, 0);                                     // id, patched below
             f.push_back(0x0F); f.push_back(0x85);
             push32(f, 0);                                     // jne, patched below
-            emit(f, kRestore, kRestoreLen);
+            emit_restore(f, *slot);
             f.push_back(0xE9);
             push32(f, 0);                                     // jmp block, patched below
         }
 
         auto transition = [&](uint32_t to_id) {
-            emit(f, kSave, kSaveLen);
+            emit_save(f, *slot);
             f.push_back(0xB8);
             push32(f, static_cast<int32_t>(to_id));
             f.push_back(0xE9);
@@ -478,6 +583,11 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 transition(id_of.count(b.taken) ? id_of[b.taken] : 0);
             } else if (b.exit == Block::Exit::Fallthrough) {
                 transition(id_of.count(b.taken) ? id_of[b.taken] : 0);
+            } else if (b.exit == Block::Exit::RunsOff) {
+                const int64_t rel = static_cast<int64_t>(body_end) - static_cast<int64_t>(new_va + f.size() + kJmpLen);
+                if (!fits_i32(rel)) { emitted_ok = false; break; }
+                f.push_back(0xE9);
+                push32(f, static_cast<int32_t>(rel));
             }
         }
         for (const auto& st : stubs) {
