@@ -208,7 +208,13 @@ A 32-bit ARM function is either ARM or Thumb, the two are not distinguishable by
 
 The usual answer is the `$a`/`$t`/`$d` mapping symbols in `.symtab`. In 30 of 32 shipping libraries `.symtab` is stripped. What survives is the low bit of a `FUNC` symbol's value in `.dynsym`, which is set for Thumb -- but `.dynsym` holds only exported symbols, and across the corpus that covers 20.7% of exidx entries.
 
-For the rest the engine decodes the body both ways and accepts the answer only when exactly one of them consumes every byte of it to the last. When both decode, or neither does, the body is left alone and counted under "whose instruction set could not be established". That refusal is the single largest category in most libraries, and it is the honest answer: guessing wrong here does not corrupt a pointer, it reinterprets the whole function.
+For the rest, two things stand in for the symbol before anything is read out of the bytes.
+
+The first is the calls. `BL` and `B` keep the instruction set they were fetched in and `BLX` with a label is there to change it, so a body whose set is already settled states the set of every body it reaches directly. Spreading that from the symbols to a fixed point settles about another fifth of the entries in a stripped C++ library, and on `libpytorch_jni_lite.so` armeabi-v7a no entry was ever reached two ways that disagreed.
+
+What neither a symbol nor a call reaches is decoded both ways, and the answer is accepted only when exactly one reading consumes every byte to the last. That test alone is not enough, because it leans towards ARM: a Thumb function keeps its constants in a pool at the end of its body, a pool is not Thumb, so the Thumb reading stops short of the end and loses, while almost any four aligned bytes are some valid ARM instruction and the ARM reading of that same Thumb body runs clean to the end and wins. On that library the two readings disagree that way for 806 of the 40,192 bodies no symbol names, and before this was understood one of them was moved as ARM with an ARM branch written over Thumb code.
+
+So the loser has to have failed early -- inside the first half of the body, where the failure is the other set's instructions rather than a pool at the end -- and the winner has to show a way out of the body, a return or a branch with no condition on it or a load into the pc, wherever the loser shows one and it does not. A body the two readings disagree about is left alone and counted under "whose instruction set could not be established".
 
 ### A literal pool is part of the function
 

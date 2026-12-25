@@ -57,7 +57,7 @@ def adr(at: int, target: int) -> int:
 
 def build(path: Path, gap_caller: bool = False, lean_index: bool = False, personality: bool = False,
           pic: bool = False, branchy: bool = False, scratch_clash: bool = False,
-          interior: bool = False) -> int:
+          interior: bool = False, blind: bool = False) -> int:
     """Write the image. With lean_index, .ARM.exidx names only _start.
 
     That is what a C library built without exceptions looks like: the linker emits one terminating entry near the end of .text and nothing else, so the index describes none of the code. Six of the forty 32-bit ARM libraries in the pinned corpus are shaped that way, libwebp-imageio.so for armv7 reaching 0.6% of its own .text while its symbol table sizes 981 functions.
@@ -249,6 +249,9 @@ def build(path: Path, gap_caller: bool = False, lean_index: bool = False, person
     dynsym_off = cursor
     syms = bytearray(struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0))
     for i, a in enumerate(starts):
+        # With blind, none of the speakers is named here, which is the state most of a stripped C++ library is in: .ARM.exidx says where the bodies are and nothing says which instruction set they are in. The engine has to work that out, and getting it wrong means an ARM branch written over Thumb code.
+        if blind:
+            continue
         # The low bit says Thumb, which is how a stripped library records it.
         syms += struct.pack("<IIIBBH", str_off[i], a | 1, body_size,
                             (STB_GLOBAL << 4) | STT_FUNC, 0, 1)
@@ -504,16 +507,19 @@ def main() -> int:
     if run_flattener(tool, qemu, want):
         return 1
     results = []
-    shapes = ((False, False, False, "an index that names every function"),
-              (True, False, False, "an index that names none of them"),
-              (True, True, False,
+    shapes = ((False, False, False, False, "an index that names every function"),
+              (True, False, False, False, "an index that names none of them"),
+              (True, True, False, False,
                "an index that names none of them and unwinds through a routine of its own"),
-              (False, False, True,
-               "every address reached by loading a constant and adding the pc"))
-    for lean, personality, pic, label in shapes:
+              (False, False, True, False,
+               "every address reached by loading a constant and adding the pc"),
+              (False, False, False, True,
+               "an index that names every function and a .dynsym that names none, so the "
+               "instruction set of each one has to be worked out"))
+    for lean, personality, pic, blind, label in shapes:
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "arm32"
-            count = build(exe, lean_index=lean, personality=personality, pic=pic)
+            count = build(exe, lean_index=lean, personality=personality, pic=pic, blind=blind)
 
             before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
             if before.returncode != 0 or before.stdout != want:
@@ -531,7 +537,12 @@ def main() -> int:
             m = re.search(r"Relocated (\d+) of", got.stdout)
             moved = int(m.group(1)) if m else 0
             # Every body in this image is movable by construction, so the count is exact and not a floor. "More than zero" is what this used to ask, and it passes with one body moved out of seven -- which is what removing the split that finds functions in an undescribed region looks like.
-            if moved != count:
+            #
+            # With blind the count is a floor of one instead. No symbol says which instruction set any of these bodies is in, so working that out from the bytes is a thing the engine may decline to do, and declining is the safe answer; what it may never do is move a body as the wrong set. The program printing what it printed and verify_arm32 reading the trampolines, both below, are what hold it to that.
+            if blind and moved == 0:
+                print(f"with {label}, nothing moved at all:\n{got.stdout}")
+                return 1
+            if not blind and moved != count:
                 print(f"with {label}, {moved} of {count} body/bodies moved; "
                       f"every one of them should have:\n{got.stdout}")
                 return 1
