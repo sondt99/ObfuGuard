@@ -49,11 +49,13 @@ private:
         size_t function_size
     );
 
-    bool create_new_section(const std::string& section_name, uint32_t initial_size = ObfuGuard::DEFAULT_SECTION_SIZE);
+    LIEF::PE::Section* add_code_section(const std::vector<uint8_t>& content);
     bool create_trampoline(uint64_t original_func_va, uint64_t new_func_va, size_t original_size);
 
     [[nodiscard]] bool loader_writes_over_jump(uint32_t rva) const;
-    std::string generate_unique_section_name(const std::string& function_name, int index);
+    [[nodiscard]] bool room_for_a_section() const;
+    [[nodiscard]] bool room_for_another_header() const;
+    [[nodiscard]] std::string unused_section_name() const;
     void compute_section_sizes(size_t content_size, uint32_t& out_raw, uint32_t& out_virtual) const;
 
 public:
@@ -64,25 +66,14 @@ public:
     [[nodiscard]] bool save_pe(const std::string& output_path);
 
     // function_sizes[i] is the full size of the body at function_rvas[i]. A body whose size is not known is not moved.
-    //
-    // section_budget: how many new sections this may create (0 = no limit). A budget, not a pre-truncated candidate list: a function the injector cannot move must not spend a slot a later one could have used.
     bool inject_multiple_function_trampolines(const std::vector<uint32_t>& function_rvas,
         const std::vector<std::string>& function_names,
         const std::vector<uint32_t>& function_sizes,
-        uint32_t section_budget = 0);
+        uint32_t& actual_injected_count);
 
     [[nodiscard]] bool in_primary_code_section(uint32_t rva) const;
     [[nodiscard]] bool already_a_trampoline(uint32_t rva) const;
     uint32_t get_current_section_count() const;
-    uint32_t calculate_max_injectable_functions() const;
-    bool check_section_limit_before_injection(uint32_t planned_injections) const;
-
-    bool inject_multiple_function_trampolines_with_limit(
-        const std::vector<uint32_t>& function_rvas,
-        const std::vector<std::string>& function_names,
-        uint32_t& actual_injected_count,
-        const std::vector<uint32_t>& function_sizes
-    );
 
     // Static methods
     [[nodiscard]] static bool inject_trampoline_to_multiple_functions_smart(

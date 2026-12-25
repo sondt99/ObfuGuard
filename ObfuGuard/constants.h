@@ -26,6 +26,8 @@ constexpr uint64_t CFF_EXPANSION_FACTOR = 20ull;
     constexpr const char* CFF_DEV_SECTION_NAME = ".0Dev";
 
     // Junk code injection constants
+    // The section relocated bodies go in is this and the first number that is free: .og0, or .og1 over an image that has one.
+    constexpr const char* JUNK_SECTION_PREFIX = ".og";
     // The five bytes of `jmp rel32`: the least a body must hold to be moved, and all that moving it overwrites.
     constexpr uint32_t MIN_TRAMPOLINE_PATCH_SIZE = 5;
     constexpr uint32_t MAX_FUNC_SCAN_SIZE = 8192;

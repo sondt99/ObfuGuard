@@ -48,7 +48,9 @@ def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None,
 
     secs = list(sections)
     table = b"".join(struct.pack("<III", *e) for e in pdata_entries)
-    pdata_rva = align(max(r + max(len(b), 1) for _n, r, b, _c in secs), SECTION_ALIGNMENT)
+    # At one address in every image, above anything a case lays out: the tool does not move `.pdata` when it adds a section, and an address that followed the last one did.
+    pdata_rva = PDATA_RVA
+    assert max(r + len(b) for _n, r, b, _c in secs) <= pdata_rva
     secs.append((".pdata", pdata_rva, table, IMAGE_SCN_MEM_READ))
 
     directory_rva, directory_len = pdata_rva, len(table)
@@ -107,6 +109,7 @@ def build_pe(sections, pdata_entries, tmp: Path, rebuilt_entries=None,
 CODE = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
 
 XDATA_RVA = 0x8000
+PDATA_RVA = 0x10000
 
 
 def unwind_info(code_count: int = 0, flags: int = 0) -> bytes:
@@ -238,7 +241,7 @@ def main() -> int:
     def prolog_body_relocated_with_entry():
         xd, (rva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, text, CODE), xd]
-        obf = [(".text", 0x1000, jumped, CODE), (".main1", 0x5000, text, CODE), xd]
+        obf = [(".text", 0x1000, jumped, CODE), (".og0", 0x5000, text, CODE), xd]
         res = pair(orig, obf, [(0x1000, 0x1041, rva)],
                    [(0x1000, 0x1041, rva), (0x5000, 0x5041, rva)])
         assert res.ok, f"relocated-with-entry reported failures: {res.failures}"
@@ -250,7 +253,7 @@ def main() -> int:
     def prolog_relocated_wrong_length():
         xd, (rva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, text, CODE), xd]
-        obf = [(".text", 0x1000, jumped, CODE), (".main1", 0x5000, text, CODE), xd]
+        obf = [(".text", 0x1000, jumped, CODE), (".og0", 0x5000, text, CODE), xd]
         res = pair(orig, obf, [(0x1000, 0x1041, rva)],
                    [(0x1000, 0x1041, rva), (0x5000, 0x5020, rva)])
         assert not res.ok, "a replacement entry of the wrong length was accepted"
@@ -271,7 +274,7 @@ def main() -> int:
                 (".rdata", 0x3000, ro_orig, IMAGE_SCN_MEM_READ)]
         obf = [(".text", 0x1000, jumped, CODE),           # a jump is always allowed there
                (".rdata", 0x3000, bytes(ro_obf), IMAGE_SCN_MEM_READ),
-               (".main1", 0x5000, text, CODE)]
+               (".og0", 0x5000, text, CODE)]
         return pair(orig, obf, [(0x1000, 0x1041, 0)], [(0x1000, 0x1041, 0)])
 
     def rdata_damaged():
@@ -301,7 +304,7 @@ def main() -> int:
         xd, (urva,) = xdata_section([unwind_info(code_count=1)])
         orig = [(".text", 0x1000, bytes(body), CODE), xd]
         obf = [(".text", 0x1000, bytes(obf_body), CODE),
-               (".cp1", copy_rva, bytes(body[:0x20]), CODE), xd]
+               (".og0", copy_rva, bytes(body[:0x20]), CODE), xd]
         # Only the SHORT function has a .pdata entry. The relocated neighbour has none -- a leaf the PDB knows and .pdata does not -- so it never claims the trampoline itself, and an over-wide scan leaves the short function as the sole claimant instead of producing a harmless tie.
         pd = [(short_rva, short_rva + short_len, urva)]
         res = pair(orig, obf, pd, pd)
@@ -320,7 +323,7 @@ def main() -> int:
         body = lambda d: b"\x48\x8b\x05" + _s.pack("<i", d) + b"\xC3"
         tramp = moved(body(orig_disp), fn, copy)
         orig = [(".text", fn, body(orig_disp), CODE)]
-        obf = [(".text", fn, tramp, CODE), (".cp1", copy, body(copy_disp), CODE)]
+        obf = [(".text", fn, tramp, CODE), (".og0", copy, body(copy_disp), CODE)]
         return pair(orig, obf, [(fn, fn + 8, 0)], [(fn, fn + 8, 0)])
 
     def rip_unadjusted():
@@ -346,7 +349,7 @@ def main() -> int:
         obf_text[stub_rva - 0x1000: stub_rva - 0x1000 + 5] = b"\xE9" + _s.pack("<i", rel)
         caller = b"\xE8" + _s.pack("<i", stub_rva - (reloc_rva + 5)) + b"\xC3"
         orig = [(".text", 0x1000, bytes(orig_text), CODE)]
-        obf = [(".text", 0x1000, bytes(obf_text), CODE), (".stub1", reloc_rva, caller, CODE)]
+        obf = [(".text", 0x1000, bytes(obf_text), CODE), (".og0", reloc_rva, caller, CODE)]
         res = pair(orig, obf, [(0x1000, 0x1041, 0)], [(0x1000, 0x1041, 0)])
         assert res.ok, f"valid trampoline reported as destroyed: {res.failures}"
     run("branch to a relocated stub's trampoline accepted", branch_to_trampoline, failures)
@@ -372,7 +375,7 @@ def main() -> int:
         body = b"\xE9" + _s.pack("<i", 2) + b"\xCC\xC3" + b"\x90" * 9
         cbody = b"\xE9" + _s.pack("<i", want) + b"\xCC\xC3" + b"\x90" * 9
         orig = [(".text", fn, body, CODE)]
-        obf = [(".text", fn, moved(body, fn, copy), CODE), (".cp1", copy, cbody, CODE)]
+        obf = [(".text", fn, moved(body, fn, copy), CODE), (".og0", copy, cbody, CODE)]
         return pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
 
     def internal_branch_unadjusted():
@@ -400,7 +403,7 @@ def main() -> int:
         tramp = moved(body, fn, copy)
         orig = [(".text", fn, body, CODE), (".more", callee, b"\xC3" * 16, CODE)]
         obf = [(".text", fn, tramp, CODE), (".more", callee, b"\xC3" * 16, CODE),
-               (".cp1", copy, cbody, CODE)]
+               (".og0", copy, cbody, CODE)]
         return pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
 
     def external_call_unadjusted():
@@ -425,7 +428,7 @@ def main() -> int:
         cbody = b"\x48\xFF\xC0\xC3" + b"\x90" * 12         # inc rax;     ret
         tramp = moved(body, fn, copy)
         orig = [(".text", fn, body, CODE)]
-        obf = [(".text", fn, tramp, CODE), (".cp1", copy, cbody, CODE)]
+        obf = [(".text", fn, tramp, CODE), (".og0", copy, cbody, CODE)]
         res = pair(orig, obf, [(fn, fn + 0x10, 0)], [(fn, fn + 0x10, 0)])
         assert not res.ok, "a copy running different instructions was accepted"
         assert any("became" in f for f in res.failures), res.failures
@@ -453,7 +456,7 @@ def main() -> int:
         orig_blocks = reloc_block(0x1000, [(site, IMAGE_REL_BASED_DIR64)])
         orig = [(".text", fn, body, CODE),
                 (".reloc", 0x9000, orig_blocks, IMAGE_SCN_MEM_READ)]
-        obf = [(".text", fn, tramp, CODE), (".cp1", copy, body, CODE),
+        obf = [(".text", fn, tramp, CODE), (".og0", copy, body, CODE),
                (".reloc", 0x9000, orig_blocks, IMAGE_SCN_MEM_READ)]
         dirs_a = {BASERELOC_DIR: (0x9000, len(orig_blocks))}
         dirs_b = dict(dirs_a)
@@ -573,7 +576,7 @@ def main() -> int:
             touched = bytearray(body)
             touched[0:5] = b"\xE9" + _s.pack("<i", copy - (primary + 5))
             obf = [(".text", primary, bytes(touched), CODE),
-                   (".cp1", copy, body[:0x20], CODE), xd]
+                   (".og0", copy, body[:0x20], CODE), xd]
         else:
             obf = [(".text", primary, body, CODE), xd]
 
@@ -595,7 +598,7 @@ def main() -> int:
 
     # 22. A move costs the original code the five bytes of its jump. The rest of the
     # range has to survive, because the entry that describes it does not promise there is one function in there. The second function in these sits 0x20 bytes into the range of the first, with no entry of its own, and .rdata holds a pointer to it.
-    def two_in_one_range(after, section=".cp1", pointer_to=0x1020, body=text):
+    def two_in_one_range(after, section=".og0", pointer_to=0x1020, body=text):
         pointer = struct.pack("<Q", 0x140000000 + pointer_to)
         blocks = reloc_block(0x3000, [(0, IMAGE_REL_BASED_DIR64)])
         rest = [(".rdata", 0x3000, pointer, IMAGE_SCN_MEM_READ), (".reloc", 0x9000, blocks, IMAGE_SCN_MEM_READ)]
@@ -657,7 +660,7 @@ def main() -> int:
         if apart:                       # the table is in a part of the function with an entry of its own
             pd[1:] = [(0x1010, 0x101A, 0), (0x101A, 0x1010 + len(other), 0)]
         orig = [(".text", 0x1000, code, CODE)]
-        obf = [(".text", 0x1000, moved(code, 0x1000, 0x5000), CODE), (".cp1", 0x5000, body[:9], CODE)]
+        obf = [(".text", 0x1000, moved(code, 0x1000, 0x5000), CODE), (".og0", 0x5000, body[:9], CODE)]
         return pair(orig, obf, pd, pd)
 
     into_the_jump = b"\xE9" + struct.pack("<i", 0x1002 - (0x101A + 5))
@@ -673,6 +676,28 @@ def main() -> int:
             assert res.ok, f"the entries of a switch table were read as code (apart={apart}): {res.failures}"
         assert not neighbour(into_the_jump, table=False, apart=True).ok
     run("switch table that reads as such a branch accepted", table_is_not_a_branch, failures)
+
+    # 24. The section table names no function, and no two sections alike.
+    def names(added: str, there: str = ".rdata"):
+        ro = (there, 0x3000, b"\x01" * 16, IMAGE_SCN_MEM_READ)
+        pd = [(0x1000, 0x1041, 0)]
+        orig = [(".text", 0x1000, text, CODE), ro]
+        obf = [(".text", 0x1000, jumped, CODE), ro, (added, 0x5000, text, CODE)]
+        return pair(orig, obf, pd, pd)
+
+    def fixed_names():
+        for good, there in ((".og0", ".rdata"), (".og1", ".og0"), (".og12", ".rdata")):
+            res = names(good, there)
+            assert res.ok, f"{good}: {res.failures}"
+        for bad in (".Decr12", ".sub_1", ".jk80", ".og", "og0", ".og0x", ".text"):
+            res = names(bad)
+            assert any("not one of the tool's fixed ones" in f for f in res.failures), (bad, res.failures)
+    run("section named after a function rejected", fixed_names, failures)
+
+    def same_name():
+        res = names(".og0", there=".og0")
+        assert any("and so is another one" in f for f in res.failures), res.failures
+    run("added section with a name already taken rejected", same_name, failures)
 
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()

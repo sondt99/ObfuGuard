@@ -288,9 +288,8 @@ def recover_moves(orig: PE, obf: PE, entries, new_code):
     plus a 1:1 match, keeps a stray 0xE9 inside junk from inventing a mapping.
 
     Both alternatives are needed, and neither alone is enough. "Section base"
-    alone assumes one function per section, which is only true while the section
-    budget allows it -- pack several copies into one section and every copy but
-    the first becomes invisible here. "RUNTIME_FUNCTION Begin" alone misses a
+    alone assumes one function per section, and every copy but the first in a
+    section would be invisible here. "RUNTIME_FUNCTION Begin" alone misses a
     relocated leaf, which correctly has no entry at all.
     """
     bases = {s["va"] for s in new_code}
@@ -1212,6 +1211,30 @@ def check_code_outside_jumps(orig: PE, obf: PE, res: Result) -> None:
         res.fail(f"... and {len(hit) - 10} more jumps under a base relocation")
 
 
+# Every name the tool gives a section: junk bodies, flattened bodies, the custom entry point, and the exception directory it rebuilds. `.0Reloc` is where a cloned relocation table would go; no engine writes one yet, and check_base_relocations() is ready for one that does.
+TOOL_SECTIONS = re.compile(r"\.og\d+|\.0Cff|\.0Dev|\.\d(Pdata|Reloc)")
+
+
+def check_section_names(orig: PE, obf: PE, res: Result) -> None:
+    """A section the tool adds must be named after nothing, and must not share its name with another.
+
+    The section table is the first thing a reader looks at. Junk mode used to name a section after each function it moved, `.Decr12`, and with a PDB beside the input that told whoever has the output which bodies were worth moving. So the names come from a fixed list and any other fails, whatever it was derived from.
+
+    Two sections of one name are legal and the loader does not mind. Whoever looks a section up by name does, the tool included: it once wrote the relocated bodies into the input's own section.
+    """
+    had = {s["va"] for s in orig.sections}
+    taken = [s["name"] for s in orig.sections]
+    for s in obf.sections:
+        if s["va"] in had:
+            continue
+        if not TOOL_SECTIONS.fullmatch(s["name"]):
+            res.fail(f"the added section {s['name']!r} at RVA {s['va']:#x} has a name that is not one of the tool's fixed ones; "
+                     f"a name taken from the input says what was moved")
+        if s["name"] in taken:
+            res.fail(f"the added section at RVA {s['va']:#x} is called {s['name']!r}, and so is another one")
+        taken.append(s["name"])
+
+
 def named_code(orig: PE):
     """[(rva, how)] for every place in the original code that the image itself names, other than by falling into it: pointers the loader relocates, exports, the entry point, and branches from one described function into the middle of another."""
     code = [(s["va"], s["va"] + (s["vsize"] or s["rsize"])) for s in orig.code_sections()]
@@ -1315,6 +1338,7 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_untouched_sections(orig, obf, res)
     check_code_outside_jumps(orig, obf, res)
     check_named_code_survives(orig, obf, res)
+    check_section_names(orig, obf, res)
     return res
 
 
