@@ -64,7 +64,7 @@ Every row carries `Format` and `Arch`, and the plotters refuse to draw one box o
 
 ### Binary size
 
-`file_size` from `benchmark.py`. Junk injection adds one section per relocated function; CFF adds a single `.0Cff` whose reservation is sized for the worst-case expansion, so the on-disk growth overstates the code actually emitted.
+`file_size` from `benchmark.py`. Junk injection adds one section holding every relocated body, plus the rebuilt unwind table, and leaves the original code where it was but for the five bytes of each jump — so the growth is close to the bytes of the bodies it moved. CFF adds a single `.0Cff` whose reservation is sized for the worst-case expansion, so there the on-disk growth overstates the code actually emitted.
 
 ### Control flow graph
 

@@ -1,6 +1,6 @@
 # ObfuGuard Documentation
 
-Official documentation for **ObfuGuard** — a post-link binary obfuscation tool for Windows PE (x86-64), 64-bit ELF (x86-64 and aarch64) and 32-bit ARM ELF — Control Flow Flattening and junk-code trampolines.
+Official documentation for **ObfuGuard** — a post-link binary obfuscation tool for Windows PE (x86-64) and ELF at both widths (x86-64, aarch64, 32-bit ARM, i386, and MIPS at either width) — Control Flow Flattening and junk-code trampolines.
 
 **Current line:** v4.2.0 · C++20 · MSVC (VS 2022) or g++/clang + CMake · Release|x64  
 
