@@ -194,6 +194,34 @@ jobs:
           case "$out" in skipped:*|*"not checked"*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
         shell: bash
 
+      - name: The dispatcher must keep its state out of the function's own red zone
+        # The ABI gives the 128 bytes below rsp to the function, and the flattener was writing sixteen of them on every edge between blocks. A leaf with locals there went on running and computed something else, and every structural check passed, so this one builds the shapes and the programs and runs them.
+        run: |
+          set -uo pipefail
+          python3 -m pip install --quiet capstone pyelftools
+          out=$(python3 binary_test/selftest_elf_redzone.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
+          echo "$out"
+          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
+        shell: bash
+
+      - name: A PE body must be moved whole, or not at all
+        # Four shapes the PE engines used to get wrong and nothing noticed: a branch too short to reach its target after the move, a frame whose saved registers moved with it and whose unwind codes did not, a function reached only from inside another body, and two exception entries that begin at one address.
+        run: |
+          set -euo pipefail
+          python3 binary_test/selftest_pe_branches.py ./build/ObfuGuard
+          python3 binary_test/selftest_pe_duplicates.py ./build/ObfuGuard
+          python3 binary_test/selftest_pe_frame.py ./build/ObfuGuard
+          python3 binary_test/selftest_pe_inbound.py ./build/ObfuGuard
+        shell: bash
+
+      - name: A PE move must cost the original code five bytes and nothing else
+        # An unwind entry's extent is not a promise that it holds one function. The junk engine used to fill the whole range, which erased a second function that nothing branched to, and named each new section after a function, which collided with a section the input already had.
+        run: |
+          set -euo pipefail
+          python3 binary_test/selftest_pe_junk_body.py ./build/ObfuGuard
+          python3 binary_test/selftest_pe_junk_names.py ./build/ObfuGuard
+        shell: bash
+
       - name: Many shapes of aarch64 program must survive both engines
         # The flattener emits instructions rather than only moving them, and a mis-encoded immediate decodes as a different address instead of failing to decode. One program at four optimisation levels does not reach enough shapes to find that; sixty generated ones do.
         run: python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
@@ -462,6 +490,27 @@ jobs:
 
       - name: Malformed PEs must be refused, not crash
         run: python binary_test/selftest_pe_reject.py x64/Release/ObfuGuard.exe
+
+      - name: A PE body must be moved whole, or not at all
+        # The same four shapes the Linux job builds, run here because this is the host the PE engines were written for, and the only one where the PDB path exists.
+        run: |
+          python binary_test/selftest_pe_branches.py x64/Release/ObfuGuard.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python binary_test/selftest_pe_duplicates.py x64/Release/ObfuGuard.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python binary_test/selftest_pe_frame.py x64/Release/ObfuGuard.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python binary_test/selftest_pe_inbound.py x64/Release/ObfuGuard.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+        shell: pwsh
+
+      - name: A PE move must cost the original code five bytes and nothing else
+        run: |
+          python binary_test/selftest_pe_junk_body.py x64/Release/ObfuGuard.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python binary_test/selftest_pe_junk_names.py x64/Release/ObfuGuard.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+        shell: pwsh
 
       - name: OBFUGUARD_SEED must pin the output
         # The seed is only worth having if it means the same thing on both hosts, which is why Rng is std::mt19937 with its own bounded draw and Fisher-Yates: std::shuffle and std::uniform_int_distribution give different answers under MSVC than under libstdc++.

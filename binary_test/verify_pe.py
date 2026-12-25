@@ -774,6 +774,31 @@ def references(pe: PE, begin: int, end: int):
                 yield insn.address, insn.address + insn.size + op.mem.disp, False
 
 
+def switch_tables(pe: PE) -> list:
+    """Where the switch tables are, in RVA order.
+
+    MSVC keeps them in .text, at the end of the function that reads them or of a part of it with an exception entry of its own, and names them by RVA: `mov ecx, [rdx + rax*4 + 0x87404]`. The entries are offsets, and four of them in a row decode as whatever they decode as -- which can be a branch into a body that moved. Reading them as code is how a verifier invents a reference that the processor will never follow.
+    """
+    out = set()
+    if capstone is None:
+        return []
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    code = [(s["va"], s["va"] + (s["vsize"] or s["rsize"])) for s in pe.code_sections()]
+    for begin, end, _u in pe.runtime_functions():
+        if end <= begin:
+            continue
+        blob = pe.read_rva(begin, end - begin)
+        if not blob:
+            continue
+        for insn in md.disasm(blob, begin):
+            for op in insn.operands:
+                if op.type == capstone.CS_OP_MEM and op.mem.scale == 4 and \
+                        op.mem.index != 0 and any(lo <= op.mem.disp < hi for lo, hi in code):
+                    out.add(op.mem.disp)
+    return sorted(out)
+
+
 def check_references_into_moved(orig: PE, obf: PE, res: Result) -> None:
     """Nothing may still refer to the middle of a body that was moved away.
 
@@ -788,9 +813,14 @@ def check_references_into_moved(orig: PE, obf: PE, res: Result) -> None:
         return
     begins = [b for b, _e in moved]
     gone = set(begins)
+    tables = switch_tables(orig)
     checked = 0
     bad = []
     for begin, end in sorted(ends.items()):
+        # Stop at the body's own switch table. Everything past it is data that happens to decode.
+        i = bisect.bisect_left(tables, begin)
+        if i < len(tables) and tables[i] < end:
+            end = tables[i]
         for source, target, branch in references(orig, begin, end):
             if branch and begin in gone:
                 continue
