@@ -165,13 +165,16 @@ void append_shdr(std::vector<uint8_t>& out, bool is64, const Shdr& s) {
     wrw(t + 8 + w, is64, s.entsize);
 }
 
-constexpr uint32_t PT_LOAD = 1;
+constexpr uint32_t PT_LOAD = 1, PT_DYNAMIC = 2, PT_INTERP = 3;
 constexpr uint32_t PT_NOTE = 4;
 constexpr uint32_t PT_GNU_EH_FRAME = 0x6474E550;
 // ARM keeps its unwind index in a segment of its own rather than behind PT_GNU_EH_FRAME, because the table it points at is not an .eh_frame_hdr.
 constexpr uint32_t PT_ARM_EXIDX = 0x70000001;
 constexpr uint32_t PF_X = 1, PF_R = 4;
-constexpr uint32_t SHT_PROGBITS = 1, SHT_NOBITS = 8, SHT_RELA = 4;
+constexpr uint32_t SHT_PROGBITS = 1, SHT_NOBITS = 8, SHT_RELA = 4, SHT_REL = 9;
+// The two packed forms Android ships: RELR, under its final number and the one the NDK used before there was one, and the older APS2 stream.
+constexpr uint32_t SHT_RELR = 19, SHT_ANDROID_RELR = 0x6FFFFF00;
+constexpr uint32_t SHT_ANDROID_REL = 0x60000001, SHT_ANDROID_RELA = 0x60000002;
 constexpr uint64_t SHF_ALLOC = 0x2, SHF_EXEC = 0x4;
 constexpr uint64_t PAGE = 0x1000;
 
@@ -183,6 +186,62 @@ constexpr uint64_t MAX_LOAD_ALIGN = 0x10000;   // 64 KB
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 [[nodiscard]] bool is_power_of_two(uint64_t v) { return v && (v & (v - 1)) == 0; }
+
+constexpr uint64_t DT_FLAGS_1 = 0x6FFFFFFB, DF_1_PIE = 0x08000000;
+
+// DT_FLAGS_1 out of the dynamic table, or zero when there is none.
+uint64_t dynamic_flags_1(const std::vector<uint8_t>& data, uint64_t offset, uint64_t size,
+                         bool is64) {
+    if (offset > data.size() || size > data.size() - offset) return 0;
+    const std::size_t width = is64 ? 8 : 4;
+    const uint8_t* const p = data.data() + static_cast<std::size_t>(offset);
+    for (std::size_t at = 0; at + 2 * width <= size; at += 2 * width) {
+        const uint64_t tag = rdw(p + at, is64);
+        if (!tag) break;
+        if (tag == DT_FLAGS_1) return rdw(p + at + width, is64);
+    }
+    return 0;
+}
+
+// Android's APS2 stream: a count and a first offset, then groups whose header says which of offset, info and addend the whole group shares, everything a signed LEB128. False when it does not read to the end as one.
+template <class IsRelative, class PointsAt, class StoredAt>
+bool collect_android_packed(const uint8_t* p, std::size_t size, const IsRelative& is_relative,
+                            const PointsAt& points_at, const StoredAt& stored_at) {
+    if (size < 4 || std::memcmp(p, "APS2", 4) != 0) return false;
+    std::size_t at = 4;
+    bool good = true;
+    const auto next = [&]() -> uint64_t {
+        uint64_t value = 0;
+        for (unsigned shift = 0; at < size && shift < 64; shift += 7) {
+            const uint8_t byte = p[at++];
+            value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+            if (byte & 0x80) continue;
+            if ((byte & 0x40) && shift + 7 < 64) value |= ~uint64_t{0} << (shift + 7);
+            return value;
+        }
+        good = false;
+        return 0;
+    };
+    constexpr uint64_t kSameInfo = 1, kSameDelta = 2, kSameAddend = 4, kHasAddend = 8;
+    uint64_t left = next(), offset = next(), addend = 0;
+    while (good && left) {
+        const uint64_t count = next(), flags = next();
+        if (!good || !count || count > left) return false;
+        left -= count;
+        const uint64_t delta = (flags & kSameDelta) ? next() : 0;
+        uint64_t info = (flags & kSameInfo) ? next() : 0;
+        if (!(flags & kHasAddend)) addend = 0;
+        else if (flags & kSameAddend) addend += next();
+        for (uint64_t i = 0; good && i < count; ++i) {
+            offset += (flags & kSameDelta) ? delta : next();
+            if (!(flags & kSameInfo)) info = next();
+            if ((flags & kHasAddend) && !(flags & kSameAddend)) addend += next();
+            if (!good || !is_relative(info)) continue;
+            if (flags & kHasAddend) points_at(addend); else stored_at(offset);
+        }
+    }
+    return good;
+}
 
 } // namespace
 
@@ -217,10 +276,16 @@ bool ElfWriter::parse() {
         error_ = "program headers run past the end of the file";
         return false;
     }
+    bool dynamic = false, interpreter = false, says_pie = false;
     for (uint16_t i = 0; i < eh.phnum; ++i) {
         const Phdr ph = read_phdr(
             data_.data() + eh.phoff + static_cast<uint64_t>(i) * eh.phentsize, elf64_);
         if (ph.type == PT_GNU_EH_FRAME) has_eh_frame_hdr_ = true;
+        if (ph.type == PT_INTERP) interpreter = true;
+        if (ph.type == PT_DYNAMIC) {
+            dynamic = true;
+            says_pie = dynamic_flags_1(data_, ph.offset, ph.filesz, elf64_) & DF_1_PIE;
+        }
         if (ph.type == PT_ARM_EXIDX) {
             arm_exidx_vaddr_ = ph.vaddr;
             arm_exidx_size_ = ph.memsz;
@@ -231,6 +296,8 @@ bool ElfWriter::parse() {
             load_align_ = std::max(load_align_, ph.align);
     }
     if (load_align_ < PAGE) load_align_ = PAGE;
+    constexpr uint16_t ET_EXEC = 2;
+    static_ = !interpreter && (dynamic ? says_pie : type_ == ET_EXEC);
 
     if (eh.shoff == 0 || eh.shnum == 0) { error_ = "no section headers"; return false; }
     const uint64_t sh_end = eh.shoff + static_cast<uint64_t>(eh.shnum) * eh.shentsize;
@@ -255,6 +322,7 @@ bool ElfWriter::parse() {
         sections_.push_back(std::move(r));
     }
     resolve_primary_code();
+    collect_pointers();
     return true;
 }
 
@@ -474,108 +542,83 @@ bool ElfWriter::save(const std::string& path) {
 }
 
 bool ElfWriter::relative_pointer_inside(uint64_t lo, uint64_t hi) const {
-    // ARM32 uses REL, not RELA: there is no addend field, and the value the loader will bias is already sitting at the place the relocation points to. So the question is the same but the answer is read from a different place, and that is handled below rather than here.
-    if (!elf64_) return elf32_relative_pointer_inside(lo, hi);
-    if (machine_ == EM_MIPS) return mips64_relative_pointer_inside(lo, hi);
-
-    // The one relocation that stores a plain address with no symbol: the loader adds the load bias to the addend and writes it down. Every other kind names a symbol, and a symbol names a function's start.
-    constexpr uint32_t R_X86_64_RELATIVE = 8;
-    constexpr uint32_t R_AARCH64_RELATIVE = 1027;
-    const uint32_t want = (machine_ == 0xB7) ? R_AARCH64_RELATIVE : R_X86_64_RELATIVE;
-
-    struct Rela { uint64_t offset, info, addend; };
-    // The size is the file's, not this compiler's: an entsize that disagrees means these are not the entries this reads, and the section is skipped.
-    constexpr uint64_t kRelaSize = 24;
-    static_assert(sizeof(Rela) == kRelaSize, "Elf64_Rela is three 8-byte fields");
-
-    for (const SectionRec& s : sections_) {
-        if (s.type != SHT_RELA || s.entsize != kRelaSize || s.nobits()) continue;
-        // Both halves matter. The first keeps the start inside the file; the second is written as a subtraction so a huge sh_size cannot wrap.
-        if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
-
-        const std::size_t base = static_cast<std::size_t>(s.offset);
-        const std::size_t count = static_cast<std::size_t>(s.size / kRelaSize);
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::size_t at = base + i * kRelaSize;   // a byte offset, not an index
-            Rela r{};
-            std::memcpy(&r, data_.data() + at, kRelaSize);
-            if (static_cast<uint32_t>(r.info & 0xFFFFFFFFu) != want) continue;
-            // Strictly inside: the first byte is the function itself, and a pointer to it is ordinary -- a vtable slot, an &f taken.
-            if (r.addend > lo && r.addend < hi) return true;
-        }
-    }
-    return false;
+    // Something here could not be read, so nothing can be said about what points where. The caller treats a true as "do not move this body", which is the safe answer.
+    if (!pointers_known_) return true;
+    // Strictly inside: the first byte is the function itself, and a pointer to it is ordinary -- a vtable slot, an &f taken. A pointer into the middle is a table of labels.
+    const auto it = std::upper_bound(pointers_.begin(), pointers_.end(), lo);
+    return it != pointers_.end() && *it < hi;
 }
 
-bool ElfWriter::mips64_relative_pointer_inside(uint64_t lo, uint64_t hi) const {
-    // MIPS64 packs r_info unlike anything else: the symbol index is the low four bytes and the relocation is three one-byte types above it, applied in order, with the first of them in the highest byte. Reading the low byte -- which is what every other 64-bit machine here wants -- finds 0 on every entry and reports that nothing points anywhere.
-    //
-    // It is also REL and not RELA at this width, so there is no addend and the value the loader will bias is sitting at the address the entry names, as on ARM32 and i386.
-    constexpr uint32_t R_MIPS_REL32 = 3;
-    constexpr uint32_t SHT_REL = 9;
-    constexpr uint64_t kRelSize = 16;
-
-    for (const SectionRec& s : sections_) {
-        if (s.type != SHT_REL || s.entsize != kRelSize || s.nobits()) continue;
-        if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
-
-        const std::size_t base = static_cast<std::size_t>(s.offset);
-        const std::size_t count = static_cast<std::size_t>(s.size / kRelSize);
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::size_t at = base + i * static_cast<std::size_t>(kRelSize);
-            uint64_t offset = 0, info = 0;
-            std::memcpy(&offset, data_.data() + at, 8);
-            std::memcpy(&info, data_.data() + at + 8, 8);
-            if (static_cast<uint32_t>((info >> 56) & 0xFF) != R_MIPS_REL32) continue;
-            uint64_t slot = 0;
-            if (!file_offset_of(offset, 8, slot)) continue;
-            uint64_t stored = 0;
-            std::memcpy(&stored, data_.data() + static_cast<std::size_t>(slot), 8);
-            // Strictly inside: a pointer to the first byte is an address taken, a pointer into the middle is a table of labels.
-            if (stored > lo && stored < hi) return true;
-        }
-    }
-    return false;
-}
-
-bool ElfWriter::elf32_relative_pointer_inside(uint64_t lo, uint64_t hi) const {
-    // The relative relocation with no symbol is the only kind that names an address rather than a symbol, and it is what the two 64-bit cases above look for as well. REL has no addend field: the value to be biased is stored at the address the relocation points at, so it is read out of the image rather than out of the relocation.
+void ElfWriter::collect_pointers() {
+    // Every address a relocation makes the loader write down without naming a symbol, read once. It used to be read again for every body asked about, which on a library with tens of thousands of both was most of the run.
     //
     // The number differs per machine and nothing else does. Getting it wrong does not fail: it matches no relocation, the scan reports that nothing points into the body, and a jump table in .data.rel.ro keeps pointing at bytes that have been overwritten with a trampoline.
-    constexpr uint32_t R_ARM_RELATIVE = 23;
-    constexpr uint32_t R_386_RELATIVE = 8;
-    constexpr uint32_t SHT_REL = 9;
-    constexpr uint64_t kRelSize = 8;
-
-    // R_MIPS_REL32 is MIPS's relative relocation, and unlike the other two it is also what the loader uses for an ordinary symbol reference, so a hit here is read exactly as it is elsewhere: a pointer into the middle of a body means that body does not move.
-    constexpr uint32_t R_MIPS_REL32 = 3;
-
+    constexpr uint32_t R_X86_64_RELATIVE = 8, R_AARCH64_RELATIVE = 1027, R_ARM_RELATIVE = 23,
+                       R_386_RELATIVE = 8, R_MIPS_REL32 = 3;
+    // R_MIPS_REL32 is also what the loader uses for an ordinary symbol reference, so a hit there is read exactly as it is elsewhere.
     uint32_t relative = 0;
-    if (machine_ == EM_ARM) relative = R_ARM_RELATIVE;
+    if (machine_ == EM_AARCH64) relative = R_AARCH64_RELATIVE;
+    else if (machine_ == EM_X86_64) relative = R_X86_64_RELATIVE;
+    else if (machine_ == EM_ARM) relative = R_ARM_RELATIVE;
     else if (machine_ == EM_386) relative = R_386_RELATIVE;
     else if (machine_ == EM_MIPS) relative = R_MIPS_REL32;
-    // An ELF32 machine this does not know the number for. Saying so beats guessing: the caller treats a true as "do not move this body", which is the safe answer.
-    else return true;
+    else return;                      // pointers_known_ stays false
+    pointers_known_ = true;
+
+    const std::size_t width = elf64_ ? 8 : 4;
+    const auto is_relative = [&](uint64_t info) {
+        // MIPS64 packs r_info unlike anything else: the symbol index is the low four bytes and the relocation is three one-byte types above it, applied in order, with the first of them in the highest byte. Reading the low byte, which is what every other 64-bit machine here wants, finds 0 on every entry.
+        if (machine_ == EM_MIPS && elf64_) return ((info >> 56) & 0xFF) == relative;
+        return (elf64_ ? (info & 0xFFFFFFFFu) : (info & 0xFFu)) == relative;
+    };
+    const auto points_at = [&](uint64_t target) {
+        // Bit 0 of a pointer to ARM code says which instruction set it is entered in and is no part of the address. Left in, every pointer to a Thumb function reads as a pointer one byte inside it, and every function with its address taken was refused as holding a label table.
+        pointers_.push_back(machine_ == EM_ARM ? target & ~uint64_t{1} : target);
+    };
+    // REL and RELR have no addend: the value the loader will bias is already sitting at the place the relocation names.
+    const auto stored_at = [&](uint64_t where) {
+        uint64_t slot = 0;
+        if (file_offset_of(where, width, slot))
+            points_at(rdw(data_.data() + static_cast<std::size_t>(slot), elf64_));
+    };
 
     for (const SectionRec& s : sections_) {
-        if (s.type != SHT_REL || s.entsize != kRelSize || s.nobits()) continue;
+        if (s.nobits()) continue;
+        // Written as a subtraction so a huge sh_size cannot wrap.
         if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
+        const uint8_t* const base = data_.data() + static_cast<std::size_t>(s.offset);
+        const std::size_t size = static_cast<std::size_t>(s.size);
 
-        const std::size_t base = static_cast<std::size_t>(s.offset);
-        const std::size_t count = static_cast<std::size_t>(s.size / kRelSize);
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::size_t at = base + i * static_cast<std::size_t>(kRelSize);
-            const uint32_t where = rd32(data_.data() + at);
-            const uint32_t info = rd32(data_.data() + at + 4);
-            if ((info & 0xFFu) != relative) continue;
-            uint64_t slot = 0;
-            if (!file_offset_of(where, 4, slot)) continue;
-            const uint64_t target = rd32(data_.data() + static_cast<std::size_t>(slot));
-            // Strictly inside, for the same reason as above: a pointer to the first byte is an address taken, a pointer into the middle is a table of labels.
-            if (target > lo && target < hi) return true;
+        if (s.type == SHT_REL || s.type == SHT_RELA) {
+            // The size is the file's, not this compiler's: an entsize that disagrees means these are not the entries this reads.
+            const std::size_t entry = width * (s.type == SHT_RELA ? 3 : 2);
+            if (s.entsize != entry) continue;
+            for (std::size_t at = 0; at + entry <= size; at += entry) {
+                if (!is_relative(rdw(base + at + width, elf64_))) continue;
+                if (s.type == SHT_RELA) points_at(rdw(base + at + 2 * width, elf64_));
+                else stored_at(rdw(base + at, elf64_));
+            }
+        } else if (s.type == SHT_RELR || s.type == SHT_ANDROID_RELR) {
+            // Relative relocations and nothing else, packed. An even word is an address to relocate; an odd one is a bitmap over the words that follow the last address, one bit each above the marker.
+            uint64_t next = 0;
+            for (std::size_t at = 0; at + width <= size; at += width) {
+                const uint64_t word = rdw(base + at, elf64_);
+                if (!(word & 1)) {
+                    stored_at(word);
+                    next = word + width;
+                    continue;
+                }
+                for (std::size_t bit = 1; bit < width * 8; ++bit)
+                    if ((word >> bit) & 1) stored_at(next + (bit - 1) * width);
+                next += (width * 8 - 1) * width;
+            }
+        } else if (s.type == SHT_ANDROID_REL || s.type == SHT_ANDROID_RELA) {
+            if (!collect_android_packed(base, size, is_relative, points_at, stored_at))
+                pointers_known_ = false;
         }
     }
-    return false;
+    std::sort(pointers_.begin(), pointers_.end());
+    pointers_.erase(std::unique(pointers_.begin(), pointers_.end()), pointers_.end());
 }
 
 bool ElfWriter::retarget_arm_exidx(uint64_t vaddr, uint64_t size) {

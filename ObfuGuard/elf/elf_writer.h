@@ -59,7 +59,6 @@ public:
     //
     // What it does not see: the same table in a program that is not position independent, where the addresses are written into the file and no relocation describes them. Finding those would mean reading the table, which means knowing which bytes are one -- the problem this avoids by asking the loader's own record instead. A shared library, which is what this engine is aimed at, always has that record.
     [[nodiscard]] bool relative_pointer_inside(uint64_t lo, uint64_t hi) const;
-    [[nodiscard]] bool mips64_relative_pointer_inside(uint64_t lo, uint64_t hi) const;
 
     // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any work is done rather than after.
     [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }
@@ -82,6 +81,11 @@ public:
     // ARM's unwind index, as PT_ARM_EXIDX describes it. Zero size means the image has none, which on ARM32 means no engine here can find a function boundary: .eh_frame is empty in every shipping library measured, and this table is what replaces it.
     [[nodiscard]] uint64_t arm_exidx_vaddr() const noexcept { return arm_exidx_vaddr_; }
     [[nodiscard]] uint64_t arm_exidx_size() const noexcept { return arm_exidx_size_; }
+
+    // No dynamic loader will ever map this image: a fixed-address executable with no PT_DYNAMIC, or a static PIE, which has one, says it is a PIE and names no interpreter.
+    //
+    // It matters on 32-bit ARM because such a program has a PT_ARM_EXIDX like any other and does not use it. Its unwinder is libgcc's, which with no loader to ask reads the table between __exidx_start and __exidx_end, two addresses the linker wrote into the code, so a rebuilt table is read by nothing. The 64-bit engines need no such question: a static program has no PT_GNU_EH_FRAME.
+    [[nodiscard]] bool statically_linked() const noexcept { return static_; }
 
     // Re-points PT_ARM_EXIDX at a rebuilt table, the way retarget_eh_frame_hdr re-points PT_GNU_EH_FRAME. The unwinder finds the table through this segment and nothing else, so a rebuilt one can live in appended memory. False when there is no such segment to re-point.
     bool retarget_arm_exidx(uint64_t vaddr, uint64_t size);
@@ -106,13 +110,15 @@ private:
 
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
 
-    // The ELF32/REL half of relative_pointer_inside. Split out rather than branched inline because the two read different structures from different sections, and interleaving them would hide both. Named for the width, not the machine: ARM and i386 differ only in the number that means "relative", and the structure walked is the same Elf32_Rel.
-    [[nodiscard]] bool elf32_relative_pointer_inside(uint64_t lo, uint64_t hi) const;
+    // Reads every relocation that stores a plain address into pointers_, whichever of the four encodings holds it: REL, RELA, RELR or Android's APS2.
+    void collect_pointers();
 
     bool ok_ = false;
     std::string error_;
     std::vector<uint8_t> data_;
     std::vector<SectionRec> sections_;
+    std::vector<uint64_t> pointers_;    // what collect_pointers found, sorted
+    bool pointers_known_ = false;       // false when the machine or a packed stream is not one this reads
     std::vector<uint8_t> appended_;     // new content, page-aligned after the file
     uint64_t append_vaddr_ = 0;         // where appended_ will be mapped
     uint64_t append_offset_ = 0;        // and where it starts in the file
@@ -121,6 +127,7 @@ private:
     // What the loader will be asked to map on, taken from the image rather than assumed: Android builds every segment to 16 KB and a device with 16 KB pages cannot map a segment that is only 4 KB congruent.
     uint64_t load_align_ = 0;
     bool has_eh_frame_hdr_ = false;
+    bool static_ = false;
     bool little_endian_ = true;
     uint16_t type_ = 0;
     bool elf64_ = true;

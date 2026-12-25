@@ -97,13 +97,18 @@ class Image:
         self.mapped = [(s.header.sh_addr, s.header.sh_size, s.data()) for s in self.alloc]
         # Addresses .dynsym gives a sized function for. The engine is allowed to put a trampoline at one of these even when the original index had no entry there, because inside a span the index marks EXIDX_CANTUNWIND there is no unwind rule to contradict -- see elf_arm_exidx.h. Read here from the original image so the set is derived rather than taken on trust.
         self.sized_funcs = set()
+        # And every address a symbol says a function begins at, sized or not. A jump may be written over the first bytes of one of these and over no other.
+        self.funcs = set()
         for sec in self.elf.iter_sections():
             if sec.name not in (".dynsym", ".symtab"):
                 continue
             try:
                 for sy in sec.iter_symbols():
-                    if (sy["st_info"]["type"] == "STT_FUNC" and sy["st_size"] >= 8
-                            and sy["st_value"]):
+                    if (sy["st_info"]["type"] != "STT_FUNC" or not sy["st_value"]
+                            or sy["st_shndx"] == "SHN_UNDEF"):
+                        continue
+                    self.funcs.add(sy["st_value"] & ~1)
+                    if sy["st_size"] >= 8:
                         self.sized_funcs.add(sy["st_value"] & ~1)
             except Exception:
                 pass
@@ -270,6 +275,11 @@ def main() -> int:
                                f"this engine emits: {tramp[:4].hex()}")
                     continue
             sizes[old_addr] = n
+            # One index entry covers every neighbour whose unwinding is identical, so the function after a two-byte one sits inside a four-byte jump over it. Nothing else here notices: the entry has one trampoline, one new body and one description, all correct.
+            for inside in range(old_addr + 2, old_addr + n, 2):
+                if inside in orig.funcs:
+                    bad.append(f"the jump at {old_addr:#x} is {n} bytes long and runs over the "
+                               f"function a symbol names at {inside:#x}")
             if target not in by_addr:
                 bad.append(f"the trampoline at {old_addr:#x} jumps to {target:#x}, "
                            "which no index entry describes")

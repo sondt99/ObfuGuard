@@ -167,8 +167,39 @@ def main() -> int:
                 print(f"  {line[:150]}")
             return 1
 
+        # The same program with no dynamic loader. It has a PT_ARM_EXIDX and never looks at it: its unwinder reads the table between two linker symbols, so with bodies moved it dies in std::terminate on the first throw. Refused by name, by both engines, is the right answer.
+        fixed = d / "fixed"
+        built = subprocess.run([cc, "-O1", "-mthumb", "-static", "-o", str(fixed),
+                                str(d / "cold.cpp")], capture_output=True, text=True)
+        if built.returncode != 0:
+            print(f"skipped: this toolchain would not link it statically\n"
+                  f"{built.stderr.strip()[:400]}")
+            return 0
+        # And as a static PIE, which not every toolchain can link. The tool only reads it, so the dynamic program with its PT_INTERP struck out is one as far as anything it asks can tell.
+        image = bytearray(prog.read_bytes())
+        table = int.from_bytes(image[28:32], "little")
+        for i in range(int.from_bytes(image[44:46], "little")):
+            at = table + i * int.from_bytes(image[42:44], "little")
+            if int.from_bytes(image[at:at + 4], "little") == 3:
+                image[at:at + 4] = bytes(4)
+        pie = d / "pie"
+        pie.write_bytes(bytes(image))
+        for static in (fixed, pie):
+            if static is pie and int.from_bytes(image[16:18], "little") != 3:
+                continue                    # this toolchain does not build PIE by default
+            for choice, suffix in ((1, "_cff"), (2, "_junk")):
+                got = subprocess.run([str(args.tool)], input=f"{choice}\n{static}\n",
+                                     capture_output=True, text=True, timeout=300,
+                                     cwd=str(args.tool.parent))
+                said = got.stdout + got.stderr
+                if static.with_name(static.name + suffix).is_file() or "statically linked" not in said:
+                    print(f"a statically linked program ({static.name}) was not refused by name "
+                          f"by engine {choice}:\n{said.strip()[-400:]}")
+                    return 1
+
     print(f"a range entered below its first instruction, with an exception raised under it: "
-          f"{moved} body/bodies moved and it still prints {before.stdout.strip()!r}")
+          f"{moved} body/bodies moved and it still prints {before.stdout.strip()!r}; the same "
+          f"program linked statically is refused by both engines")
     return 0
 
 

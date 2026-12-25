@@ -387,6 +387,32 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
         print("32-bit ARM ET_DYN image whose bodies carry a value in ip across a block "
               "boundary: all refused, as they have to be")
 
+    # The flattener carries its own copy of the branch scan, so the branch no index entry covers has to be put in front of it too and not only in front of the junk engine further down. One fewer body than the plain branchy image: the first is branched into, and the last covers _start as it does there.
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "arm32"
+        count = build(exe, branchy=True, gap_caller=True)
+        before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
+        if before.returncode != 0 or before.stdout != want:
+            print(f"the flattenable gap-caller image does not work before obfuscation: "
+                  f"rc={before.returncode} out={before.stdout!r}")
+            return 1
+        got = subprocess.run([str(tool)], input=f"1\n{exe}\n", capture_output=True, text=True)
+        out = exe.parent / f"{exe.name}_cff"
+        m = re.search(r"Flattened (\d+) of", got.stdout)
+        flattened = int(m.group(1)) if m else 0
+        if flattened != count - 2:
+            print(f"{flattened} bodies flattened, where {count - 2} should be: the one "
+                  f"branched into from before the first index entry has to be refused")
+            return 1
+        out.chmod(0o755)
+        after = subprocess.run([qemu, str(out)], capture_output=True, text=True)
+        if after.returncode != 0 or after.stdout != want:
+            print(f"the flattened gap-caller image stopped working: rc={after.returncode} "
+                  f"out={after.stdout!r}")
+            return 1
+        print(f"32-bit ARM ET_DYN image with an interior branch outside the index, "
+              f"flattened: {flattened} taken, that one refused")
+
     # Nothing here is entered at its first instruction, which is the shape the junk engine used to refuse outright. Five are entered sixteen bytes in: everything past the jump it leaves behind is the code that was always there, and these entries already say EXIDX_CANTUNWIND, so moving the body takes away no unwind rule that existed. The sixth is entered two bytes in, where the jump itself will be, and no description makes that safe.
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "arm32"

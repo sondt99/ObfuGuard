@@ -3,7 +3,6 @@
 #include "elf_arm32_junk.h"
 
 #include <algorithm>
-#include <limits>
 #include <utility>
 
 #include <capstone/capstone.h>
@@ -38,6 +37,11 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
                     "would be read by nothing";
         return rep;
     }
+    if (w.statically_linked()) {
+        rep.error = "this image is statically linked, so a rebuilt unwind index would be read by "
+                    "nothing: such a program finds .ARM.exidx through linker symbols instead";
+        return rep;
+    }
 
     arm32::Decoders dec;
     if (!arm32::open_decoders(dec)) {
@@ -45,106 +49,8 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         return rep;
     }
 
-    // Every direct branch target in the program's own code, with where it came from, so a body something enters inside the jump left behind is left alone. A compiler's cold fragment gets an index entry of its own and looks exactly like a small function, but control arrives by a branch at whatever offset that branch names.
-    //
-    // Which instruction set each body is, settled before anything reads a branch out of it. The scan below used to read the whole code section twice, once as Thumb and once as ARM, and merge: decoding Thumb bytes as ARM does not fail, it yields instructions, and many of them look like branches to addresses nothing branches to. Over twelve libraries those phantoms refused 26,486 bodies for being entered below the top where 12,977 are really entered there.
-    //
-    // Decided here and reused in the loop, so the work moves rather than doubles.
-    std::vector<arm32::Mode> modes(idx.entries().size(), arm32::Mode::Unknown);
-    {
-        std::size_t at = 0;
-        for (const ExidxEntry& e : idx.entries()) {
-            const std::size_t slot = at++;
-            if (!e.size || !w.in_primary_code(e.start, e.size)) continue;
-            const std::vector<uint8_t> body = w.read(e.start, e.size);
-            if (body.size() != e.size) continue;
-            const arm32::Mode stated = e.mode_known
-                                           ? (e.thumb ? arm32::Mode::Thumb : arm32::Mode::Arm)
-                                           : arm32::Mode::Unknown;
-            modes[slot] = arm32::decide_mode(dec, body, e.start, stated);
-        }
-    }
-
-    // Only the bytes of the trampoline are overwritten, so a branch landing past them still runs the original instructions at their original addresses and every relative reference in them still resolves. The unwinding survives too, now that the rebuilt index leaves a vacated range describing what it always described: those surviving instructions run with the frame they always ran with. A branch landing inside the jump does not survive, and that is what this finds.
-    //
-    // Collected in both instruction sets and merged. Which one a given run of bytes is cannot be known before the bodies are classified, and a target missed because the wrong decoder was used is a body wrongly judged safe.
-    std::vector<std::pair<uint64_t, uint64_t>> targets;
-    {
-        uint64_t code_addr = 0;
-        std::vector<uint8_t> code;
-        if (w.primary_code(code_addr, code)) {
-            // Restarted after every stop, which is the difference between scanning a section and scanning its first few instructions. A code section holds literal pools, label tables and bytes of the other instruction set, and cs_disasm stops dead at the first of them: run once over conscrypt's .text it returned 25 instructions out of two hundred kilobytes. A branch this scan does not see is a branch the check below cannot know about.
-            const auto read_as = [&](csh cs, std::size_t step, std::size_t from, std::size_t to) {
-                for (std::size_t off = from; off + step <= to;) {
-                    cs_insn* all = nullptr;
-                    const std::size_t n = cs_disasm(cs, code.data() + off, to - off,
-                                                    code_addr + off, 0, &all);
-                    for (std::size_t i = 0; i < n; ++i) {
-                        if (!cs_insn_group(cs, &all[i], ARM_GRP_JUMP) &&
-                            !cs_insn_group(cs, &all[i], ARM_GRP_CALL))
-                            continue;
-                        const cs_arm& a = all[i].detail->arm;
-                        for (uint8_t k = 0; k < a.op_count; ++k) {
-                            if (a.operands[k].type != ARM_OP_IMM) continue;
-                            targets.emplace_back(static_cast<uint64_t>(a.operands[k].imm),
-                                                 all[i].address);
-                            break;
-                        }
-                    }
-                    std::size_t consumed = 0;
-                    if (n) {
-                        consumed = static_cast<std::size_t>(all[n - 1].address + all[n - 1].size)
-                                   - (code_addr + off);
-                        cs_free(all, n);
-                    }
-                    // Past whatever decoded, then one step past the byte that stopped it.
-                    off += consumed + step;
-                }
-            };
-
-            // A body whose set was settled is read in that set alone. Whatever no entry covers is still read both ways: a PLT stub or any code the index does not describe can branch into a body, and a target missed there is a body moved out from under a live reference.
-            std::vector<std::pair<std::size_t, std::size_t>> settled;
-            std::size_t at = 0;
-            for (const ExidxEntry& e : idx.entries()) {
-                const arm32::Mode m = modes[at++];
-                if (m == arm32::Mode::Unknown || e.start < code_addr) continue;
-                const std::size_t from = static_cast<std::size_t>(e.start - code_addr);
-                if (from >= code.size()) continue;
-                const std::size_t to = std::min(code.size(),
-                                                from + static_cast<std::size_t>(e.size));
-                if (to <= from) continue;
-                read_as(m == arm32::Mode::Thumb ? dec.thumb : dec.arm,
-                        m == arm32::Mode::Thumb ? 2u : 4u, from, to);
-                settled.emplace_back(from, to);
-            }
-            std::sort(settled.begin(), settled.end());
-            std::size_t gap = 0;
-            for (const auto& [from, to] : settled) {
-                if (from > gap) {
-                    read_as(dec.thumb, 2, gap, from);
-                    read_as(dec.arm, 4, gap, from);
-                }
-                gap = std::max(gap, to);
-            }
-            if (gap < code.size()) {
-                read_as(dec.thumb, 2, gap, code.size());
-                read_as(dec.arm, 4, gap, code.size());
-            }
-        }
-        std::sort(targets.begin(), targets.end());
-        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
-    }
-    // A branch from outside landing on the bytes the trampoline will overwrite is fatal however the body is described: what it jumps to is half a jump. Twelve is the worst case, because which trampoline a body gets is not known until its new address is.
-    const auto entered_into_the_head = [&](uint64_t start, uint64_t size) {
-        const uint64_t head = std::min<uint64_t>(size, arm32::trampoline_size());
-        auto it = std::upper_bound(targets.begin(), targets.end(),
-                                   std::make_pair(start, std::numeric_limits<uint64_t>::max()));
-        for (; it != targets.end() && it->first < start + head; ++it) {
-            const uint64_t from = it->second;
-            if (from < start || from >= start + size) return true;
-        }
-        return false;
-    };
+    const std::vector<arm32::Mode> modes = arm32::settle_modes(dec, w, idx);
+    const arm32::Entrances entrances(dec, w, idx, modes);
 
     struct Move {
         const ExidxEntry* entry = nullptr;
@@ -178,11 +84,6 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
         if (e.start % 4) { ++rep.rejected_alignment; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_inner; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_not_code; continue; }
-        // Everything past the jump is left exactly as it was, so a branch from outside into the middle of a vacated body still runs the code it always ran, and the rebuilt index goes on describing that range the way it described it before. A branch landing inside the jump is the one that cannot work, whatever the body is: what it arrives at is half an instruction.
-        if (entered_into_the_head(e.start, e.size)) {
-            ++rep.rejected_interior_entry;
-            continue;
-        }
         // A pointer into the middle of this body is a table of labels, and moving the body would leave the table naming the old addresses.
         if (w.relative_pointer_inside(e.start, e.start + e.size)) {
             ++rep.rejected_indirect;
@@ -194,9 +95,15 @@ ElfArm32JunkReport elf_arm32_inject_junk(const std::string& in_path,
 
         const arm32::Mode mode = settled_mode;
         if (mode == arm32::Mode::Unknown) { ++rep.rejected_mode; continue; }
-        ++rep.eligible;
 
         const uint64_t new_va = code_va + region.size();
+        if (arm32::head_is_shared(dec, idx, entrances, mode, body, e.start,
+                                  arm32::trampoline_size_for(e.start, new_va, mode))) {
+            ++rep.rejected_interior_entry;
+            continue;
+        }
+        ++rep.eligible;
+
         switch (arm32::fix_body(dec, w, mode, body, e.start, new_va)) {
         case arm32::FixResult::Ok: break;
         case arm32::FixResult::Undecodable:    ++rep.rejected_undecodable; continue;

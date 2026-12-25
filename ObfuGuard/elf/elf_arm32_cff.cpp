@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <limits>
 #include <random>
 #include <set>
 #include <utility>
@@ -232,6 +231,11 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                     "would be read by nothing";
         return rep;
     }
+    if (w.statically_linked()) {
+        rep.error = "this image is statically linked, so a rebuilt unwind index would be read by "
+                    "nothing: such a program finds .ARM.exidx through linker symbols instead";
+        return rep;
+    }
 
     arm32::Decoders dec;
     if (!arm32::open_decoders(dec)) {
@@ -242,96 +246,8 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
     const char* seed_text = std::getenv("OBFUGUARD_SEED");
     std::mt19937_64 rng(seed_text ? std::strtoull(seed_text, nullptr, 10) : 0x5eed5eed5eedULL);
 
-    // Which instruction set each body is, settled before the scan reads a branch out of it, and reused in the loop below so the work moves rather than doubles. Reading Thumb bytes as ARM does not fail, it produces instructions, and the branches among them point at addresses nothing branches to -- the junk engine refused 26,486 bodies over twelve libraries on those phantoms where 12,977 are really entered inside.
-    std::vector<arm32::Mode> modes(idx.entries().size(), arm32::Mode::Unknown);
-    {
-        std::size_t at = 0;
-        for (const ExidxEntry& e : idx.entries()) {
-            const std::size_t slot = at++;
-            if (!e.size || !w.in_primary_code(e.start, e.size)) continue;
-            const std::vector<uint8_t> body = w.read(e.start, e.size);
-            if (body.size() != e.size) continue;
-            const arm32::Mode stated = e.mode_known
-                                           ? (e.thumb ? arm32::Mode::Thumb : arm32::Mode::Arm)
-                                           : arm32::Mode::Unknown;
-            modes[slot] = arm32::decide_mode(dec, body, e.start, stated);
-        }
-    }
-
-    // Every direct branch target in the program's own code, so a body something enters below its first byte is left alone. Same scan and the same reasoning as the junk engine, and it matters more here: flattening rewrites the body's interior, so a branch landing inside it would arrive at bytes that are no longer the instruction it meant.
-    std::vector<std::pair<uint64_t, uint64_t>> targets;
-    {
-        uint64_t code_addr = 0;
-        std::vector<uint8_t> code;
-        if (w.primary_code(code_addr, code)) {
-            const auto read_as = [&](csh cs, std::size_t step, std::size_t from, std::size_t to) {
-                for (std::size_t off = from; off + step <= to;) {
-                    cs_insn* all = nullptr;
-                    const std::size_t n = cs_disasm(cs, code.data() + off, to - off,
-                                                    code_addr + off, 0, &all);
-                    for (std::size_t i = 0; i < n; ++i) {
-                        if (!cs_insn_group(cs, &all[i], ARM_GRP_JUMP) &&
-                            !cs_insn_group(cs, &all[i], ARM_GRP_CALL))
-                            continue;
-                        const cs_arm& a = all[i].detail->arm;
-                        for (uint8_t k = 0; k < a.op_count; ++k) {
-                            if (a.operands[k].type != ARM_OP_IMM) continue;
-                            targets.emplace_back(static_cast<uint64_t>(a.operands[k].imm),
-                                                 all[i].address);
-                            break;
-                        }
-                    }
-                    std::size_t consumed = 0;
-                    if (n) {
-                        consumed = static_cast<std::size_t>(all[n - 1].address + all[n - 1].size)
-                                   - (code_addr + off);
-                        cs_free(all, n);
-                    }
-                    off += consumed + step;
-                }
-            };
-
-            // A body whose set is settled is read in that set alone; bytes no entry covers are read both ways, because the only region of an image no entry covers is in front of the first one and anything there can still branch into a body.
-            std::vector<std::pair<std::size_t, std::size_t>> settled;
-            std::size_t at = 0;
-            for (const ExidxEntry& e : idx.entries()) {
-                const arm32::Mode m = modes[at++];
-                if (m == arm32::Mode::Unknown || e.start < code_addr) continue;
-                const std::size_t from = static_cast<std::size_t>(e.start - code_addr);
-                if (from >= code.size()) continue;
-                const std::size_t to = std::min(code.size(),
-                                                from + static_cast<std::size_t>(e.size));
-                if (to <= from) continue;
-                read_as(m == arm32::Mode::Thumb ? dec.thumb : dec.arm,
-                        m == arm32::Mode::Thumb ? 2u : 4u, from, to);
-                settled.emplace_back(from, to);
-            }
-            std::sort(settled.begin(), settled.end());
-            std::size_t gap = 0;
-            for (const auto& [from, to] : settled) {
-                if (from > gap) {
-                    read_as(dec.thumb, 2, gap, from);
-                    read_as(dec.arm, 4, gap, from);
-                }
-                gap = std::max(gap, to);
-            }
-            if (gap < code.size()) {
-                read_as(dec.thumb, 2, gap, code.size());
-                read_as(dec.arm, 4, gap, code.size());
-            }
-        }
-        std::sort(targets.begin(), targets.end());
-        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
-    }
-    const auto entered_below_the_top = [&](uint64_t start, uint64_t size) {
-        auto it = std::upper_bound(targets.begin(), targets.end(),
-                                   std::make_pair(start, std::numeric_limits<uint64_t>::max()));
-        for (; it != targets.end() && it->first < start + size; ++it) {
-            const uint64_t from = it->second;
-            if (from < start || from >= start + size) return true;
-        }
-        return false;
-    };
+    const std::vector<arm32::Mode> modes = arm32::settle_modes(dec, w, idx);
+    const arm32::Entrances entrances(dec, w, idx, modes);
 
     struct Move {
         const ExidxEntry* entry = nullptr;
@@ -358,7 +274,6 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
         if (e.start % 4) { ++rep.rejected_small; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_shape; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_shape; continue; }
-        if (entered_below_the_top(e.start, e.size)) { ++rep.rejected_interior_entry; continue; }
         if (w.relative_pointer_inside(e.start, e.start + e.size)) {
             ++rep.rejected_indirect;
             continue;
@@ -369,6 +284,15 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
 
         const arm32::Mode mode = settled_mode;
         if (mode == arm32::Mode::Unknown) { ++rep.rejected_mode; continue; }
+        // Only the jump's own bytes. Everything past them is left as it was, so a branch from outside into the middle of this body runs the instructions it always ran, unflattened and with the frame the index still describes. Refusing every body with such a branch is what this used to do, and the junk engine had already stopped.
+        if (arm32::head_is_shared(dec, idx, entrances, mode, body, e.start,
+                                  arm32::trampoline_size_for(e.start, code_va + region.size(),
+                                                             mode))) {
+            ++rep.rejected_interior_entry;
+            continue;
+        }
+
+        body.resize(body.size() - arm32::padding_after(dec, mode, body, e.start));
 
         const bool thumb = mode == arm32::Mode::Thumb;
         const csh cs = thumb ? dec.thumb : dec.arm;
@@ -382,9 +306,9 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
         };
         uint64_t decoded = 0;
         for (std::size_t i = 0; i < n; ++i) decoded += insn[i].size;
-        if (!n || decoded != e.size) { drop(rep.rejected_decode); continue; }
+        if (!n || decoded != body.size()) { drop(rep.rejected_decode); continue; }
 
-        const uint64_t lo = e.start, hi = e.start + e.size;
+        const uint64_t lo = e.start, hi = e.start + body.size();
 
         // Where the dispatcher keeps its state. A body that calls nothing may use r12 for its whole length: AAPCS makes it call-clobbered, and with no call there is nothing to clobber it. A body that calls something has to borrow a register its own prologue already pushed and its code never reads or writes, so the frame the unwind recipe describes is the frame that exists.
         bool calls = false, reads_pc = false, indirect = false, has_it = false;

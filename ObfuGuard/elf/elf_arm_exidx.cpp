@@ -294,6 +294,12 @@ bool ArmExidxIndex::has_inner_entry(uint64_t addr, uint64_t size) const {
     return it != entries_.end() && it->start < addr + size;
 }
 
+bool ArmExidxIndex::names_a_function_inside(uint64_t lo, uint64_t hi) const {
+    const auto it = std::upper_bound(modes_.begin(), modes_.end(), lo,
+                                     [](uint64_t v, const auto& m) { return v < m.first; });
+    return it != modes_.end() && it->first < hi;
+}
+
 std::size_t ArmExidxIndex::count(ExidxClass c) const {
     return static_cast<std::size_t>(
         std::count_if(entries_.begin(), entries_.end(),

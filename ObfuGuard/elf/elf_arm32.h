@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <capstone/capstone.h>
@@ -40,6 +41,41 @@ void close_decoders(Decoders& d);
 // Which instruction set the body is written in, given what .dynsym said. `stated` is Mode::Unknown when no symbol named this address.
 [[nodiscard]] Mode decide_mode(const Decoders& d, const std::vector<uint8_t>& body,
                                uint64_t addr, Mode stated);
+
+// Which instruction set each entry of the index is written in, in the index's own order. Settled for the whole image before anything reads a branch out of it: decoding Thumb bytes as ARM does not fail, it yields instructions, and many of them look like branches to addresses nothing branches to. Over twelve libraries those phantoms refused 26,486 bodies for being entered below the top where 12,977 are really entered there.
+[[nodiscard]] std::vector<Mode> settle_modes(const Decoders& d, const ElfWriter& w,
+                                             const ArmExidxIndex& idx);
+
+// Every direct branch in the program's own code, as where it lands and where it came from. A compiler's cold fragment gets an index entry of its own and looks exactly like a small function, but control arrives by a branch at whatever offset that branch names.
+class Entrances {
+public:
+    Entrances(const Decoders& d, const ElfWriter& w, const ArmExidxIndex& idx,
+              const std::vector<Mode>& modes);
+
+    // Something outside [start, start + size) branches to an address strictly inside (start, start + reach).
+    [[nodiscard]] bool from_outside(uint64_t start, uint64_t size, uint64_t reach) const;
+    // Something inside [start, start + size) branches to exactly `at`.
+    [[nodiscard]] bool from_within(uint64_t start, uint64_t size, uint64_t at) const;
+
+private:
+    std::vector<std::pair<uint64_t, uint64_t>> targets_;
+};
+
+// Would the jump left at `start` destroy something other than the function that starts there?
+//
+// Only the bytes of the jump are overwritten. Whatever lies past them still runs the original instructions at their original addresses, with the frame the rebuilt index goes on describing, so all that has to be asked is who else arrives inside those few bytes. Three things can, and a branch is only one of them:
+//
+//   - A direct branch from another function.
+//   - A symbol. One index entry covers every neighbour whose unwinding is identical, so `bx lr` two bytes long and the exported function straight after it are one entry, and a four-byte jump over the first takes the second one's opening instruction with it. No branch in the image says so: the caller is another library, or a vtable slot whose relocation names the symbol. 81 exported functions across eleven of 23 shipping libraries were being cut this way.
+//   - The same neighbour with its symbol stripped, reached through an address the code computes. What gives it away is that the first function has already left before the jump ends, and what follows is neither padding nor somewhere it branches itself.
+[[nodiscard]] bool head_is_shared(const Decoders& d, const ArmExidxIndex& idx,
+                                  const Entrances& in, Mode mode,
+                                  const std::vector<uint8_t>& body, uint64_t start,
+                                  std::size_t jump);
+
+// How many bytes at the end of a body are alignment and no part of the function. A Thumb function of an odd number of halfwords is followed by one, inside the extent the index gives it, and it reads as a block that goes nowhere.
+[[nodiscard]] std::size_t padding_after(const Decoders& d, Mode mode,
+                                        const std::vector<uint8_t>& body, uint64_t start);
 
 enum class FixResult : uint8_t {
     Ok = 0,

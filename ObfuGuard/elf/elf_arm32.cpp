@@ -81,6 +81,26 @@ bool is_indirect_transfer(csh cs, const cs_insn& in) {
     return true;
 }
 
+// An instruction the next one is never reached from: a return, a jump through a register, a branch with no condition on it, a load that writes the pc.
+bool never_falls_through(csh cs, const cs_insn& in) {
+    const cs_arm& a = in.detail->arm;
+    if (a.cc != ARM_CC_AL && a.cc != ARM_CC_INVALID) return false;
+    if (in.id == ARM_INS_CBZ || in.id == ARM_INS_CBNZ) return false;
+    if (cs_insn_group(cs, &in, ARM_GRP_CALL)) return false;
+    if (cs_insn_group(cs, &in, ARM_GRP_JUMP)) return true;
+    for (uint8_t k = 0; k < a.op_count; ++k)
+        if (a.operands[k].type == ARM_OP_REG && a.operands[k].reg == ARM_REG_PC &&
+            (a.operands[k].access & CS_AC_WRITE))
+            return true;
+    return false;
+}
+
+// What an assembler or a linker puts between functions, a halfword at a time: nop, mov r8, r8, zeros, and lld's trap.
+bool is_padding(const std::vector<uint8_t>& v, std::size_t at) {
+    const unsigned half = static_cast<unsigned>(v[at]) | (static_cast<unsigned>(v[at + 1]) << 8);
+    return half == 0xBF00 || half == 0x46C0 || half == 0 || half == 0xD4D4;
+}
+
 // Reads PC as data: a literal load, an ADR, an ADD of PC. These are how ARM32 names an address, and whether one survives a move depends on where it points.
 //
 // The architectural value of PC is not the instruction's address. It is the address plus eight in ARM and plus four in Thumb, and for a literal load it is then rounded down to a word boundary. Getting that wrong by four is not a cosmetic error: the target decides whether a reference points inside the body, which decides whether the body may move, and a target computed four bytes high can place a reference that actually sits just below the body inside it. That accepts a body that must be refused.
@@ -247,6 +267,148 @@ bool reencode_literal_load(const Decoders& d, Mode mode, const cs_insn& in, uint
     if (good) out.assign(enc, enc + len);
     ks_free(enc);
     return good;
+}
+
+std::vector<Mode> settle_modes(const Decoders& d, const ElfWriter& w, const ArmExidxIndex& idx) {
+    std::vector<Mode> modes(idx.entries().size(), Mode::Unknown);
+    std::size_t at = 0;
+    for (const ExidxEntry& e : idx.entries()) {
+        Mode& mode = modes[at++];
+        if (!e.size || !w.in_primary_code(e.start, e.size)) continue;
+        const std::vector<uint8_t> body = w.read(e.start, e.size);
+        if (body.size() != e.size) continue;
+        const Mode stated = e.mode_known ? (e.thumb ? Mode::Thumb : Mode::Arm) : Mode::Unknown;
+        mode = decide_mode(d, body, e.start, stated);
+    }
+    return modes;
+}
+
+Entrances::Entrances(const Decoders& d, const ElfWriter& w, const ArmExidxIndex& idx,
+                     const std::vector<Mode>& modes) {
+    uint64_t code_addr = 0;
+    std::vector<uint8_t> code;
+    if (!w.primary_code(code_addr, code)) return;
+
+    // Restarted after every stop, which is the difference between scanning a section and scanning its first few instructions. A code section holds literal pools, label tables and bytes of the other instruction set, and cs_disasm stops dead at the first of them: run once over conscrypt's .text it returned 25 instructions out of two hundred kilobytes. A branch this scan does not see is a branch nothing downstream can know about.
+    const auto read_as = [&](Mode mode, std::size_t from, std::size_t to) {
+        const csh cs = mode == Mode::Thumb ? d.thumb : d.arm;
+        const std::size_t step = mode == Mode::Thumb ? 2 : 4;
+        for (std::size_t off = from; off + step <= to;) {
+            cs_insn* all = nullptr;
+            const std::size_t n = cs_disasm(cs, code.data() + off, to - off, code_addr + off, 0,
+                                            &all);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!cs_insn_group(cs, &all[i], ARM_GRP_JUMP) &&
+                    !cs_insn_group(cs, &all[i], ARM_GRP_CALL))
+                    continue;
+                const cs_arm& a = all[i].detail->arm;
+                for (uint8_t k = 0; k < a.op_count; ++k) {
+                    if (a.operands[k].type != ARM_OP_IMM) continue;
+                    targets_.emplace_back(static_cast<uint64_t>(a.operands[k].imm),
+                                          all[i].address);
+                    break;
+                }
+            }
+            std::size_t consumed = 0;
+            if (n) {
+                consumed = static_cast<std::size_t>(all[n - 1].address + all[n - 1].size -
+                                                    (code_addr + off));
+                cs_free(all, n);
+            }
+            // Past whatever decoded, then one step past the byte that stopped it.
+            off += consumed + step;
+        }
+    };
+
+    // A body whose set was settled is read in that set alone. Whatever no entry covers is read both ways: a PLT stub or any code the index does not describe can branch into a body, and a target missed there is a body moved out from under a live reference.
+    std::vector<std::pair<std::size_t, std::size_t>> settled;
+    std::size_t at = 0;
+    for (const ExidxEntry& e : idx.entries()) {
+        const Mode mode = modes[at++];
+        if (mode == Mode::Unknown || e.start < code_addr) continue;
+        const std::size_t from = static_cast<std::size_t>(e.start - code_addr);
+        if (from >= code.size()) continue;
+        const std::size_t to = std::min(code.size(), from + static_cast<std::size_t>(e.size));
+        if (to <= from) continue;
+        read_as(mode, from, to);
+        settled.emplace_back(from, to);
+    }
+    std::sort(settled.begin(), settled.end());
+    settled.emplace_back(code.size(), code.size());
+    std::size_t gap = 0;
+    for (const auto& [from, to] : settled) {
+        if (from > gap) {
+            read_as(Mode::Thumb, gap, from);
+            read_as(Mode::Arm, gap, from);
+        }
+        gap = std::max(gap, to);
+    }
+    std::sort(targets_.begin(), targets_.end());
+    targets_.erase(std::unique(targets_.begin(), targets_.end()), targets_.end());
+}
+
+bool Entrances::from_outside(uint64_t start, uint64_t size, uint64_t reach) const {
+    auto it = std::lower_bound(targets_.begin(), targets_.end(),
+                               std::make_pair(start + 1, uint64_t{0}));
+    for (; it != targets_.end() && it->first < start + reach; ++it)
+        if (it->second < start || it->second >= start + size) return true;
+    return false;
+}
+
+bool Entrances::from_within(uint64_t start, uint64_t size, uint64_t at) const {
+    auto it = std::lower_bound(targets_.begin(), targets_.end(), std::make_pair(at, start));
+    return it != targets_.end() && it->first == at && it->second < start + size;
+}
+
+bool head_is_shared(const Decoders& d, const ArmExidxIndex& idx, const Entrances& in, Mode mode,
+                    const std::vector<uint8_t>& body, uint64_t start, std::size_t jump) {
+    if (in.from_outside(start, body.size(), jump)) return true;
+    if (idx.names_a_function_inside(start, start + jump)) return true;
+
+    const std::size_t head = std::min(jump, body.size());
+    const csh cs = mode == Mode::Thumb ? d.thumb : d.arm;
+    cs_insn* insn = nullptr;
+    const std::size_t n = cs_disasm(cs, body.data(), head, start, 0, &insn);
+    std::size_t left_at = head;
+    for (std::size_t i = 0; i < n; ++i) {
+        // Under an it block nothing here says whether the next instruction runs.
+        if (insn[i].id == ARM_INS_IT) break;
+        if (!never_falls_through(cs, insn[i])) continue;
+        left_at = static_cast<std::size_t>(insn[i].address - start) + insn[i].size;
+        break;
+    }
+    if (n) cs_free(insn, n);
+
+    for (std::size_t at = left_at; at + 2 <= head; at += 2) {
+        // A loop whose test is at the bottom opens with a branch to it, and the bytes after that branch are the loop's own.
+        if (in.from_within(start, body.size(), start + at)) return false;
+        if (!is_padding(body, at)) return true;
+    }
+    return false;
+}
+
+std::size_t padding_after(const Decoders& d, Mode mode, const std::vector<uint8_t>& body,
+                          uint64_t start) {
+    // ARM code is padded a word at a time and has to be cut there.
+    const std::size_t step = mode == Mode::Thumb ? 2 : 4;
+    std::size_t end = body.size() - body.size() % step;
+    if (end != body.size()) return 0;
+    const auto padded = [&](std::size_t at) {
+        return is_padding(body, at) && (step == 2 || is_padding(body, at + 2));
+    };
+    while (end > step && padded(end - step)) end -= step;
+    if (end == body.size()) return 0;
+
+    // Only what follows an instruction that has already left. Zeros after anything else are a literal pool, or instructions.
+    const csh cs = mode == Mode::Thumb ? d.thumb : d.arm;
+    cs_insn* insn = nullptr;
+    const std::size_t n = cs_disasm(cs, body.data(), end, start, 0, &insn);
+    if (!n) return 0;
+    const cs_insn& last = insn[n - 1];
+    const bool left = last.address + last.size == start + end && never_falls_through(cs, last) &&
+                      (n < 2 || insn[n - 2].id != ARM_INS_IT);
+    cs_free(insn, n);
+    return left ? body.size() - end : 0;
 }
 
 FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,

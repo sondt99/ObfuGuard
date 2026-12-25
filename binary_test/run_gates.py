@@ -45,6 +45,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         # The tool behind --tool.
         "selftest_arm32_cold_entry.py": ["--tool", str(tool),
                                          "--verifier-python", args.python] + cross,
+        "selftest_arm32_neighbours.py": ["--tool", str(tool),
+                                         "--verifier-python", args.python] + cross,
         "selftest_arm64_sdata8.py": ["--tool", str(tool),
                                      "--verifier-python", args.python] + a64,
         "selftest_elf_aarch64.py": ["--tool", str(tool)],

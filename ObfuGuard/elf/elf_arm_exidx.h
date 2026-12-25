@@ -70,6 +70,9 @@ public:
     // True when another entry starts strictly inside [addr, addr+size). A body that contains another described range cannot be moved as one piece, for the same reason it cannot on the other two machines.
     [[nodiscard]] bool has_inner_entry(uint64_t addr, uint64_t size) const;
 
+    // True when a function symbol names an address strictly inside (lo, hi). One entry covers every neighbour whose unwinding is identical, so the function an entry starts with is often not the only one in it, and a caller holding the symbol of another never branches to it from anywhere in this image.
+    [[nodiscard]] bool names_a_function_inside(uint64_t lo, uint64_t hi) const;
+
     [[nodiscard]] std::size_t count(ExidxClass c) const;
 
     // How many bodies the image exports a symbol for, which is how many have a known instruction set. Reported rather than inferred, because the fraction decides how much of a library an engine can touch.

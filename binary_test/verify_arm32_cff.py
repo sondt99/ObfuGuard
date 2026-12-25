@@ -62,18 +62,60 @@ def function_starts(before: dict) -> list[int]:
     return out
 
 
-def trampoline_targets(before: dict, after: dict, dec: dict,
+def symbol_starts(path: Path) -> list[int]:
+    """Where the symbol tables say a function begins.
+
+    The engine splits a long EXIDX_CANTUNWIND span on these, because a C library built without exceptions has an index that describes none of its code. Reading the index alone, this script saw no trampoline in three flattened builds of libsqlitejdbc.so and had checked none of the nineteen bodies in them.
+    """
+    out = []
+    with open(path, "rb") as fh:
+        for sec in ELFFile(fh).iter_sections():
+            if sec["sh_type"] not in ("SHT_DYNSYM", "SHT_SYMTAB"):
+                continue
+            for sym in sec.iter_symbols():
+                if (sym["st_info"]["type"] == "STT_FUNC" and sym["st_value"]
+                        and sym["st_shndx"] != "SHN_UNDEF"):
+                    out.append(sym["st_value"] & ~1)
+    return out
+
+
+# The longest form a trampoline takes, arm32::trampoline_size().
+TRAMPOLINE = 12
+
+
+def unexplained_changes(before: dict, after: dict, tramps: list) -> list[str]:
+    """Bytes of .text that differ and belong to no trampoline this script found.
+
+    Without it, a trampoline at an address neither table names is simply not looked at, and an image nobody checked reads the same as one that passed.
+    """
+    addr, old = before[".text"]
+    _, new = after[".text"]
+    if len(old) != len(new):
+        return [f".text went from {len(old)} bytes to {len(new)}"]
+    allowed = set()
+    for start, _, _ in tramps:
+        allowed.update(range(start - addr, start - addr + TRAMPOLINE))
+    stray = [i for i in range(len(old)) if old[i] != new[i] and i not in allowed]
+    if not stray:
+        return []
+    return [f"{addr + stray[0]:#x}: {len(stray)} byte(s) of .text changed outside every "
+            f"trampoline found, starting here"]
+
+
+def trampoline_targets(starts: list[int], before: dict, after: dict, dec: dict,
                        flat: tuple[int, int]) -> tuple[list, list]:
-    """For each function the index names whose first bytes changed: where it now goes."""
+    """For each function either table names whose first bytes changed: where it now goes."""
     addr, old = before[".text"]
     _, new = after[".text"]
     base, size = flat
     found, bad = [], []
-    for start in function_starts(before):
+    for i, start in enumerate(starts):
         off = start - addr
         if off < 0 or off + 4 > min(len(old), len(new)):
             continue
-        if old[off:off + 4] == new[off:off + 4]:
+        # Its own bytes and no further. A two-byte function in front of one that was flattened is untouched, and the four bytes at its address hold half of the next one's jump.
+        own = min(4, starts[i + 1] - start) if i + 1 < len(starts) else 4
+        if old[off:off + own] == new[off:off + own]:
             continue
         hit = None
         for name, d in dec.items():
@@ -94,7 +136,8 @@ def trampoline_targets(before: dict, after: dict, dec: dict,
 def check_body(blob: bytes, base: int, start: int, d, name: str) -> list[str]:
     """One flattened body, read from its first instruction to the trap and the blocks past it."""
     bad: list[str] = []
-    ins = list(d.disasm(blob[start - base:], start))
+    # Every decode here is held to the instructions that are looked at. Left open, each one reads the section to its end, and a library with eight hundred flattened bodies took over half an hour.
+    ins = list(d.disasm(blob[start - base:], start, 8))
     if len(ins) < 4:
         return [f"{start:#x}: the body does not decode"]
 
@@ -122,7 +165,7 @@ def check_body(blob: bytes, base: int, start: int, d, name: str) -> list[str]:
     guard = 0
     while guard < 512:
         guard += 1
-        pair = list(d.disasm(blob[at - base:], at))
+        pair = list(d.disasm(blob[at - base:], at, 2))
         if not pair:
             bad.append(f"{at:#x}: the dispatcher does not decode")
             break
@@ -162,8 +205,8 @@ def check_body(blob: bytes, base: int, start: int, d, name: str) -> list[str]:
 
     # Every state any block assigns has to be one the dispatcher tests.
     for value, target in tested.items():
-        block = list(d.disasm(blob[target - base:], target))
-        for k, one in enumerate(block[:64]):
+        block = list(d.disasm(blob[target - base:], target, 64))
+        for k, one in enumerate(block):
             if one.id == ARM_INS_B and one.operands and one.operands[0].type == ARM_OP_IMM \
                     and one.operands[0].imm == dispatch:
                 for j in range(max(0, k - 3), k):
@@ -192,7 +235,9 @@ def main() -> int:
     base, blob = after[flat]
     dec = decoders()
 
-    tramps, bad = trampoline_targets(before, after, dec, (base, len(blob)))
+    starts = sorted(set(function_starts(before)) | set(symbol_starts(before_path)))
+    tramps, bad = trampoline_targets(starts, before, after, dec, (base, len(blob)))
+    bad += unexplained_changes(before, after, tramps)
     if not tramps:
         print("no trampoline was found, so nothing was flattened")
         return 1

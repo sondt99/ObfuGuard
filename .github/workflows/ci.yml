@@ -3,9 +3,12 @@
 name: CI
 
 on:
+  # No step here reads a document, so a commit that changes nothing else has nothing to run. The whole suite is two hosts and about twenty gates, and a failure is a mail to somebody.
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
@@ -259,6 +262,19 @@ jobs:
           out=$(python3 binary_test/selftest_arm32_cold_entry.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
           echo "$out"
           # A skip is the honest answer on a machine missing a toolchain and the wrong one here, where the cross g++ and qemu are installed just above. Green has to mean the gate ran.
+          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
+        shell: bash
+
+      - name: A 32-bit ARM function must survive a jump over the empty one before it
+        # The linker folds neighbours whose unwinding is identical into one .ARM.exidx entry, so a four-byte jump over a two-byte function takes the first instruction of the next one with it. No branch in the image says anyone enters there: the caller is another library holding the symbol, or an address the code computed. The junk engine did this to 81 exported functions across eleven of 23 shipping libraries and the flattener to 3, and every structural check passed.
+        #
+        # It builds that shape, calls everything through both engines, and also re-encodes the image's relative relocations as RELR and as Android's packed stream, because an engine that reads one encoding of three makes a different decision about the same library.
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
+          python3 -m pip install --quiet capstone pyelftools
+          out=$(python3 binary_test/selftest_arm32_neighbours.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
+          echo "$out"
           case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
         shell: bash
 
