@@ -485,10 +485,10 @@ jobs:
         shell: pwsh
 
       - name: Install dependencies
-        # LIEF dominates this step; the cache above is what keeps it tolerable. capstone[x86,arm,arm64]: the vcpkg port declares NO default-features, so every architecture is opt-in. A plain capstone:x64-windows builds a library with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH -- which is exactly how junk mode failed. arm64 is there for the aarch64 engine, which fails the same way without it. keystone has no features at all.
+        # LIEF dominates this step; the cache above is what keeps it tolerable. capstone[x86,arm,arm64,mips]: the vcpkg port declares NO default-features, so every architecture is opt-in. A plain capstone:x64-windows builds a library with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH -- which is exactly how junk mode failed. arm64 is there for the aarch64 engine, which fails the same way without it. keystone has no features at all. mips was missing here while the two Linux installs had it, so every MIPS body on this host was refused with "capstone would not open for 32-bit MIPS" and selftest_elf_reject.py reported 83 of them.
         run: |
           ./vcpkg/vcpkg.exe install `
-            capstone[x86,arm,arm64]:x64-windows `
+            capstone[x86,arm,arm64,mips]:x64-windows `
             keystone:x64-windows `
             lief:x64-windows `
             asmjit:x64-windows `
