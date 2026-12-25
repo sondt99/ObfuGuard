@@ -24,6 +24,7 @@ struct ElfArm32CffReport {
     std::size_t rejected_pc_relative = 0;
     std::size_t rejected_indirect = 0;
     std::size_t rejected_it_block = 0;
+    std::size_t rejected_flags = 0;            // one block tests what another one compared
     std::size_t rejected_blocks = 0;
     std::size_t rejected_shape = 0;
     std::size_t rejected_reach = 0;

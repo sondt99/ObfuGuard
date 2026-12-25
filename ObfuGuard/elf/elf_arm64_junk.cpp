@@ -91,7 +91,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
         const FdeEntry* fde;
         std::vector<uint8_t> body;
         uint64_t new_va = 0;
-        uint32_t bti = 0;
+        std::vector<uint8_t> jump;
     };
     std::vector<Move> moves;
     std::vector<uint8_t> region;
@@ -135,9 +135,13 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
         case arm64::FixResult::NotCode:        ++rep.rejected_not_code; continue;
         }
 
+        // A branch carries a hundred and twenty-eight megabytes. Asked here and not when the jumps are written, because by then the copy and its unwind entry are in the image, and a body nothing jumps to is a body that was not moved, however the image has grown.
+        std::vector<uint8_t> jump;
+        if (!arm64::trampoline(e.start, new_va, bti, jump)) { ++rep.rejected_reach; continue; }
+
         region.insert(region.end(), body.begin(), body.end());
         region.resize((region.size() + 15) & ~std::size_t{15}, 0x00);
-        moves.push_back({&e, std::move(body), new_va, bti});
+        moves.push_back({&e, std::move(body), new_va, std::move(jump)});
     }
     cs_close(&cs);
 
@@ -159,10 +163,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
     //
     // Only the bytes the branch occupies are overwritten. Filling the rest of the body looks tidier and is wrong: an FDE's range is not a promise that it holds one function. glibc's aarch64 _start is described by a single FDE covering 0x400940..0x40097c, and __wrap_main sits at 0x400974 inside it with no FDE of its own -- so has_inner_entry cannot see it, filling the range erases it, and the indirect call that __libc_start_main makes to it lands on the fill. Leaving those bytes alone costs nothing that matters: they are unreachable when the FDE really did describe one function, and still correct when it did not.
     for (const Move& m : moves) {
-        std::vector<uint8_t> tramp;
-        if (!arm64::trampoline(m.fde->start, m.new_va, m.bti, tramp)) continue;
-        if (tramp.size() > m.fde->size) continue;
-        if (w.patch(m.fde->start, tramp)) {
+        if (w.patch(m.fde->start, m.jump)) {
             ++rep.moved;
             rep.moves.emplace_back(m.fde->start, m.new_va);
         }

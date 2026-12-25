@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Thai Son Dinh (sondt)
-"""A 32-bit MIPS program, obfuscated and then run under qemu.
+"""A MIPS program, obfuscated and then run under qemu, at both widths and at the addresses where the jump left behind changes shape.
 
 The structural check in verify_mips.py reads the output. This runs it, which is the only thing that can catch a trampoline that assembles cleanly and jumps somewhere useless, or a branch whose re-encoded offset is off by one word.
 
@@ -57,7 +57,7 @@ done_{n}:
     nop
 """
 
-# Every speaker ends by branching out of itself to this, which no FDE covers and which therefore never moves. That is the point of it: a branch whose target stays put while the branch itself moves is the one thing the engine has to re-encode, and a body whose branches all stay inside it would never exercise that at all. All six keep the same frame, so one epilogue serves them.
+# Every speaker ends by branching out of itself to this. That is the point of it: a branch whose target stays put while the branch itself moves is the one thing the engine has to re-encode, and a body whose branches all stay inside would say nothing about it. It is a function of its own, sixteen bytes long, with _start right after it. The shortest jump is sixteen bytes and every other form is longer, so it moves only where the shortest one reaches, and anywhere else the jump would run on over the first instructions of _start.
 EPILOGUE = """
     {ld}    $ra, 24($sp)
     {addi}  $sp, $sp, 32
@@ -133,16 +133,18 @@ def pad4(b: bytes, fill: bytes = b"\x00") -> bytes:
     return b + fill * ((-len(b)) % 4)
 
 
-def build(path: Path, pie: bool = False, bits: int = 32) -> int:
+def build(path: Path, pie: bool = False, bits: int = 32, base: int = BASE) -> int:
     """One PT_LOAD holding code, messages, .eh_frame and .eh_frame_hdr."""
     abi = Abi(bits)
-    code_at = BASE + 0x1000
+    code_at = base + 0x1000
+    # Every address the program itself uses is written as two sixteen-bit halves plus $s0. Where the image sits higher than two halves reach, $s0 holds the part they leave out.
+    high = base - BASE if not pie else 0
 
     def speaker(i: int, msg_at: int, at: int, epilogue_at: int) -> bytes:
         head_ = assemble(SPEAKER.format(n=i, tag=0x1234 + i, addi=abi.addi, st=abi.st,
                                         add=abi.add, write=abi.write,
-                                        msg_hi=(msg_at >> 16) & 0xFFFF,
-                                        msg_lo=msg_at & 0xFFFF,
+                                        msg_hi=((msg_at - high) >> 16) & 0xFFFF,
+                                        msg_lo=(msg_at - high) & 0xFFFF,
                                         length=len(MESSAGES[i])), at, abi)
         # In a relocatable image `j` is simply wrong: it carries an absolute address that nothing fixes up at load time, which is why the real MIPS library has none. There the exit is always the relative form.
         return head_ + leave_body(at + len(head_), epilogue_at, not pie and i % 2 == 1)
@@ -151,7 +153,7 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
     cursor, starts, sizes = code_at, [], []
     for i in range(len(MESSAGES)):
         starts.append(cursor)
-        n = len(speaker(i, 0x40000000, cursor, cursor + 0x100))
+        n = len(speaker(i, high + 0x40000000, cursor, cursor + 0x100))
         sizes.append(n)
         cursor += n
     epilogue_at = cursor
@@ -165,11 +167,15 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
         prologue = (f"bal pc_here\npc_here:\nlui $s0, {(after_bal >> 16) & 0xFFFF}\n"
                     f"ori $s0, $s0, {after_bal & 0xFFFF}\n{abi.sub} $s0, $ra, $s0\n")
         call = f"{abi.add} $t9, $t9, $s0\njalr $t9\n"
+    elif high:
+        prologue = (f"lui $s0, {(high >> 32) & 0xFFFF}\nori $s0, $s0, {(high >> 16) & 0xFFFF}\n"
+                    f"dsll $s0, $s0, 16\nori $s0, $s0, {high & 0xFFFF}\n")
+        call = f"{abi.add} $t9, $t9, $s0\njalr $t9\n"
     else:
         prologue = "li $s0, 0\n"
         call = "jalr $t9\n"
     start_src = prologue + "".join(
-        f"lui $t9, {(a >> 16) & 0xFFFF}\nori $t9, $t9, {a & 0xFFFF}\n{call}"
+        f"lui $t9, {((a - high) >> 16) & 0xFFFF}\nori $t9, $t9, {(a - high) & 0xFFFF}\n{call}"
         for a in starts) + f"li $a0, 0\nli $v0, {abi.exit}\nsyscall\n"
     start_body = assemble(start_src, start_at, abi)
 
@@ -198,7 +204,10 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
     eh_at = (blob_end + 3) & ~3
     frame = bytearray(cie)
     fde_at = []
-    for a, n in zip(starts, sizes):
+    described = list(zip(starts + [epilogue_at], sizes + [len(epilogue)]))
+    if len(epilogue) != 16:
+        raise SystemExit(f"the epilogue is {len(epilogue)} bytes and has to be sixteen")
+    for a, n in described:
         here = eh_at + len(frame)
         fde_at.append(here)
         # Eight-byte fields at n64, four at o32: the one place in the entry the width shows.
@@ -212,8 +221,8 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
     hdr_at = eh_at + len(frame)
     hdr = bytearray(struct.pack("<BBBB", 1, 0x1B, 0x03, 0x3B))
     hdr += struct.pack("<i", eh_at - (hdr_at + 4))
-    hdr += struct.pack("<I", len(starts))
-    for a, f in zip(starts, fde_at):
+    hdr += struct.pack("<I", len(described))
+    for (a, _n), f in zip(described, fde_at):
         hdr += struct.pack("<ii", a - hdr_at, f - hdr_at)
     hdr = bytes(hdr)
 
@@ -222,10 +231,10 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
 
     nph = 3
     note_off = abi.ehdr_len + abi.phdr_len * nph
-    data = bytearray(b"\x00" * (code_at - BASE))
+    data = bytearray(b"\x00" * (code_at - base))
     data[note_off:note_off + len(note)] = note
-    data[code_at - BASE:code_at - BASE + len(code_blob)] = code_blob
-    data = bytearray(data.ljust(eh_at - BASE, b"\x00")) + frame + hdr
+    data[code_at - base:code_at - base + len(code_blob)] = code_blob
+    data = bytearray(data.ljust(eh_at - base, b"\x00")) + frame + hdr
     # What PT_LOAD maps. The string table and the section headers come after it and are not mapped, so they are not counted here.
     total = len(data)
 
@@ -250,10 +259,10 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
                            0, 0, align, entsize)
 
     shdrs = (shdr(b"", 0, 0, 0, 0, 0, 0) +
-             shdr(b".text", 1, 0x6, code_at, code_at - BASE, len(code), 4) +
-             shdr(b".eh_frame", 1, 0x2, eh_at, eh_at - BASE, len(frame), 4) +
-             shdr(b".eh_frame_hdr", 1, 0x2, hdr_at, hdr_at - BASE, len(hdr), 4) +
-             shdr(b".note.gnu.build-id", 7, 0x2, BASE + note_off, note_off, len(note), 4) +
+             shdr(b".text", 1, 0x6, code_at, code_at - base, len(code), 4) +
+             shdr(b".eh_frame", 1, 0x2, eh_at, eh_at - base, len(frame), 4) +
+             shdr(b".eh_frame_hdr", 1, 0x2, hdr_at, hdr_at - base, len(hdr), 4) +
+             shdr(b".note.gnu.build-id", 7, 0x2, base + note_off, note_off, len(note), 4) +
              shdr(b".shstrtab", 3, 0, 0, shstr_off, len(shstr), 1))
     data += shdrs
 
@@ -267,9 +276,9 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
             # ELF64 puts p_flags second, not second to last: the one field whose move between the widths produces a header that parses and is wrong.
             struct.pack("<IIQQQQQQ", t, fl, o, v, v, sz, sz, al)
             for t, fl, o, v, sz, al in (
-                (PT_LOAD, 5, 0, BASE, total, 0x1000),
-                (PT_NOTE, 4, note_off, BASE + note_off, len(note), 4),
-                (PT_GNU_EH_FRAME, 4, hdr_at - BASE, hdr_at, len(hdr), 4)))
+                (PT_LOAD, 5, 0, base, total, 0x1000),
+                (PT_NOTE, 4, note_off, base + note_off, len(note), 4),
+                (PT_GNU_EH_FRAME, 4, hdr_at - base, hdr_at, len(hdr), 4)))
     else:
         ehdr = struct.pack("<16sHHIIIIIHHHHHH", ident, etype, EM_MIPS, 1, start_at,
                            abi.ehdr_len, sh_off, 0x1001, abi.ehdr_len,
@@ -277,9 +286,9 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
         phdrs = b"".join(
             struct.pack("<8I", t, o, v, v, sz, sz, fl, al)
             for t, fl, o, v, sz, al in (
-                (PT_LOAD, 5, 0, BASE, total, 0x1000),
-                (PT_NOTE, 4, note_off, BASE + note_off, len(note), 4),
-                (PT_GNU_EH_FRAME, 4, hdr_at - BASE, hdr_at, len(hdr), 4)))
+                (PT_LOAD, 5, 0, base, total, 0x1000),
+                (PT_NOTE, 4, note_off, base + note_off, len(note), 4),
+                (PT_GNU_EH_FRAME, 4, hdr_at - base, hdr_at, len(hdr), 4)))
     data[0:len(ehdr)] = ehdr
     data[abi.ehdr_len:abi.ehdr_len + len(phdrs)] = phdrs
     path.write_bytes(bytes(data))
@@ -288,7 +297,11 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    """The finished process. One that does not finish in time counts as having ended with 124: a jump into the wrong place is as likely to go round for ever as to crash."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30, **kw)
+    except subprocess.TimeoutExpired as late:
+        return subprocess.CompletedProcess(cmd, 124, (late.stdout or b"").decode("utf-8", "replace"), "still running after 30 s")
 
 
 def main() -> int:
@@ -301,50 +314,76 @@ def main() -> int:
         return 2
 
     want = "".join(MESSAGES)
+    verifier = Path(__file__).resolve().with_name("verify_mips.py")
+    speakers = len(MESSAGES)
+    all_of_them = speakers + 1               # and the sixteen bytes they leave through
+    # Two things change what the engine writes and each has a wrong answer that runs. ET_EXEC against ET_DYN decides whether the trampoline may name an address or has to compute one -- written as a fixed-address image first, the same program ran perfectly after obfuscation and told nothing. o32 against n64 decides whether the add is addu or daddu, and addu is right exactly while every address fits in 32 bits.
+    #
+    # A third one hid behind the address all four of those are built at. Below 2 GB, building the destination out of two sixteen-bit halves is right on both processors. From 0x80000000 a 64-bit one sign-extends the result, and from 2^32 two halves are not enough, so an n64 program is built on either side of each line. 0x120000000 is where the GNU linker puts one that asked for nothing.
+    images = [(bits, pie, BASE, speakers if pie else all_of_them) for bits in (32, 64) for pie in (False, True)]
+    images += [(64, False, 0x90000000, speakers), (64, False, 0x120000000, speakers), (64, False, 0x9234560000, speakers),
+               # The code ends just below 0x80000000 and what is appended begins at it. That line is also the edge of a 256 MB region, so the half that leaves through `j` has to stay where it is.
+               (64, False, 0x7FFFE000, speakers // 2)]
     ran = 0
-    # Four images, because two things change what the engine writes and each has a wrong answer that runs. ET_EXEC against ET_DYN decides whether the trampoline may name an address or has to compute one -- written as a fixed-address image first, the same program ran perfectly after obfuscation and told nothing. o32 against n64 decides whether the add is addu or daddu, and addu is right exactly while every address fits in 32 bits.
-    for bits in (32, 64):
+    missing = set()
+    for bits, pie, base, expected in images:
         abi = Abi(bits)
         qemu = shutil.which(abi.qemu)
         if not qemu:
-            print(f"{abi.qemu} is not installed - the {bits}-bit half did not run")
+            if bits not in missing:
+                print(f"{abi.qemu} is not installed - the {bits}-bit half did not run")
+            missing.add(bits)
             continue
-        for pie in (False, True):
-            kind = (f"{bits}-bit "
-                    + ("ET_DYN (the loader may put it anywhere)" if pie
-                       else "ET_EXEC (fixed address)"))
-            with tempfile.TemporaryDirectory() as tmp:
-                exe = Path(tmp) / "mips"
-                build(exe, pie=pie, bits=bits)
+        kind = (f"{bits}-bit " + ("ET_DYN (the loader may put it anywhere)" if pie else "ET_EXEC (fixed address)")
+                + (f" at {base:#x}" if base != BASE else ""))
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "mips"
+            build(exe, pie=pie, bits=bits, base=base)
 
-                before = run([qemu, str(exe)])
-                if before.returncode != 0 or before.stdout != want:
-                    print(f"{kind}: the program does not work before obfuscation: "
-                          f"rc={before.returncode} out={before.stdout!r}")
-                    return 1
+            before = run([qemu, str(exe)])
+            if before.returncode != 0 or before.stdout != want:
+                print(f"{kind}: the program does not work before obfuscation: "
+                      f"rc={before.returncode} out={before.stdout!r}")
+                return 1
 
-                got = run([str(tool)], input=f"2\n{exe}\n")
-                out = exe.parent / f"{exe.name}_junk"
-                if not out.is_file():
-                    print(f"{kind}: the tool wrote no output:\n{got.stdout}\n{got.stderr}")
-                    return 1
-                m = re.search(r"Relocated (\d+) of (\d+) eligible", got.stdout)
-                moved = int(m.group(1)) if m else 0
-                if moved == 0:
-                    print(f"{kind}: no body was moved, so nothing was tested:\n{got.stdout}")
-                    return 1
-                out.chmod(0o755)
+            got = run([str(tool)], input=f"2\n{exe}\n")
+            out = exe.parent / f"{exe.name}_junk"
+            if not out.is_file():
+                print(f"{kind}: the tool wrote no output:\n{got.stdout}\n{got.stderr}")
+                return 1
+            m = re.search(r"Relocated (\d+) of (\d+) eligible", got.stdout)
+            moved = int(m.group(1)) if m else 0
+            out.chmod(0o755)
 
-                after = run([qemu, str(out)])
-                if after.returncode != before.returncode or after.stdout != before.stdout:
-                    print(f"{kind}: the obfuscated program behaves differently\n"
-                          f"  before: rc={before.returncode} {before.stdout!r}\n"
-                          f"  after:  rc={after.returncode} {after.stdout!r}\n"
-                          f"  {moved} body/bodies were relocated")
-                    return 1
-                print(f"MIPS {kind}: {moved} body/bodies relocated, output identical "
-                      f"before and after, exit code {after.returncode}")
-                ran += 1
+            after = run([qemu, str(out)])
+            if after.returncode != before.returncode or after.stdout != before.stdout:
+                print(f"{kind}: the obfuscated program behaves differently\n"
+                      f"  before: rc={before.returncode} {before.stdout!r}\n"
+                      f"  after:  rc={after.returncode} {after.stdout!r}\n"
+                      f"  {moved} body/bodies were relocated")
+                return 1
+            if moved != expected:
+                print(f"{kind}: {moved} bodies were moved and {expected} should have been:\n{got.stdout}")
+                return 1
+            # Running says the jumps arrive. This says where: that the address each one builds is the address its body was moved to, and that the unwinder is told about the same one.
+            read = run([sys.executable, str(verifier), str(exe), str(out)])
+            if read.returncode != 0:
+                print(f"{kind}: the program runs and verify_mips.py does not accept it:\n{read.stdout}{read.stderr}")
+                return 1
+            print(f"MIPS {kind}: {moved} body/bodies relocated, output identical "
+                  f"before and after, exit code {after.returncode}")
+            ran += 1
+
+    # No program can be loaded here, and four pieces of sixteen bits cannot name it either. What matters is that the engine says so instead of leaving out the bits that do not fit.
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "mips"
+        build(exe, bits=64, base=1 << 50)
+        got = run([str(tool)], input=f"2\n{exe}\n")
+        reason = f"{all_of_them} at an address the jump left behind cannot carry"
+        if (exe.parent / f"{exe.name}_junk").exists() or reason not in got.stdout:
+            print(f"an image at 2^50 has to be refused and counted, and this is what came back:\n{got.stdout}{got.stderr}")
+            return 1
+        print("MIPS 64-bit ET_EXEC at 2^50: refused, every body counted")
     if not ran:
         print("no MIPS emulator is installed - the test did not run")
         return 2

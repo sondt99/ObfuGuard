@@ -4,7 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "elf_bounds.h"
 
 namespace ObfuGuard {
 
@@ -32,6 +35,8 @@ public:
     [[nodiscard]] uint64_t next_section_vaddr(uint64_t align = 16) const;
 
     // Overwrites bytes already in the image, by virtual address. Used for the trampoline that replaces a body that moved.
+    //
+    // False when the address holds the ELF header or the program headers, whatever section says it is code: those are the tables save() is about to walk and write through, and an image that puts a function there would have the tool choose its own offsets.
     bool patch(uint64_t vaddr, const std::vector<uint8_t>& bytes);
 
     // True when [vaddr, vaddr+size) lies in the program's own code section. The PE engines learned to ask this the hard way; on ELF the first thing it keeps out is the PLT, whose single FDE covers a run of 16-byte stubs that callers jump into at every offset but the first.
@@ -62,6 +67,9 @@ public:
 
     // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any work is done rather than after.
     [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }
+
+    // Where that segment points in the image as it was read: the table the unwinder uses now, whichever section it is in.
+    [[nodiscard]] uint64_t eh_frame_hdr_vaddr() const noexcept { return eh_frame_hdr_vaddr_; }
 
     // Big-endian ELF exists and ships -- MIPS and PowerPC both -- and an engine that reads words one way only has to be able to ask.
     [[nodiscard]] bool little_endian() const noexcept { return little_endian_; }
@@ -110,6 +118,12 @@ private:
 
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
 
+    // The name a new section gets: the one asked for, or when the image has a section called that already, the same with a higher number where the 0 is. An image that comes through twice has .0junk and .1junk. Nothing in the format requires names to differ, and everything that looks a section up by name expects them to.
+    [[nodiscard]] std::string free_name(const std::string& name) const;
+
+    // Nothing in a program lies above this. In a 32-bit image it is the last address there is; in a 64-bit one it is 2^62, far past the 2^56 any processor gives a program, and low enough that the distance between two addresses, and that distance added to a third, are numbers a signed 64-bit integer holds.
+    [[nodiscard]] uint64_t top_address() const noexcept { return elf64_ ? uint64_t{1} << 62 : 0xFFFFFFFFu; }
+
     // Reads every relocation that stores a plain address into pointers_, whichever of the four encodings holds it: REL, RELA, RELR or Android's APS2.
     void collect_pointers();
 
@@ -117,6 +131,8 @@ private:
     std::string error_;
     std::vector<uint8_t> data_;
     std::vector<SectionRec> sections_;
+    SectionMap mapped_;                 // where the original sections' bytes are, by address
+    std::vector<std::pair<uint64_t, uint64_t>> occupied_;   // what every section covers, as [first, last] and merged
     std::vector<uint64_t> pointers_;    // what collect_pointers found, sorted
     bool pointers_known_ = false;       // false when the machine or a packed stream is not one this reads
     std::vector<uint8_t> appended_;     // new content, page-aligned after the file
@@ -124,9 +140,12 @@ private:
     uint64_t append_offset_ = 0;        // and where it starts in the file
     uint64_t entry_ = 0;
     uint64_t max_vaddr_ = 0;
+    uint64_t phoff_ = 0;
+    uint64_t ph_bytes_ = 0;             // the whole program header table
     // What the loader will be asked to map on, taken from the image rather than assumed: Android builds every segment to 16 KB and a device with 16 KB pages cannot map a segment that is only 4 KB congruent.
     uint64_t load_align_ = 0;
     bool has_eh_frame_hdr_ = false;
+    uint64_t eh_frame_hdr_vaddr_ = 0;
     bool static_ = false;
     bool little_endian_ = true;
     uint16_t type_ = 0;

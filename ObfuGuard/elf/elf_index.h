@@ -32,16 +32,18 @@ struct FdeEntry {
     uint64_t cie_offset = 0;
     uint64_t cie_vaddr = 0;
     uint64_t cie_bytes = 0;
+    // Offset, within the FDE, of the pointer back to its CIE: four, or twelve when the entry opens with the escape to a 64-bit length.
+    uint32_t cie_pointer_at = 4;
     // Offset, within the FDE, of the encoded initial_location field. Copying an FDE to a new address and patching these four bytes is enough to describe a body that moved: every CFI rule after them is an offset from the function's start and does not care where that start is.
     uint32_t initial_loc_at = 0;
     uint8_t fde_enc = 0;       // the DW_EH_PE encoding of that field
     // A body with a handler can move too, as long as the two pointers that travel with it are re-encoded. Both are pcrel in practice, so both change meaning when their bytes land at a new address: the CIE's personality routine, and the FDE's pointer to its LSDA. What the LSDA itself holds does not move -- its call-site table is written in offsets from the function's start, exactly like the CFI rules.
-    uint32_t lsda_at = 0;          // offset, within the FDE, of the LSDA pointer
+    uint32_t lsda_at = 0;          // offset, within the FDE, of the LSDA pointer; 0 when it is not relative to its own address
     uint8_t lsda_enc = 0;
     uint64_t lsda_addr = 0;
     // Where the rules themselves start, within the FDE. Flattening has to know how far into the body the last of them applies.
     uint32_t cfi_at = 0;
-    uint32_t personality_at = 0;   // offset, within the CIE, of its pointer
+    uint32_t personality_at = 0;   // offset, within the CIE, of its pointer; 0 when it is not relative to its own address
     uint8_t personality_enc = 0;
     uint64_t personality_addr = 0;
     bool cie_has_personality = false;

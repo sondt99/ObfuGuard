@@ -35,10 +35,12 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
             a64 += ["--cxx-include", args.arm64_cxx_include]
     return {
         # The tool as a positional argument.
+        "selftest_arm32_constants.py": [str(tool)],
         "selftest_arm32_run.py": [str(tool)],
         "selftest_arm32_synthetic.py": [str(tool)],
         "selftest_cff_prologue_call.py": [str(tool)],
         "selftest_determinism.py": [str(tool)],
+        "selftest_elf_reject.py": [str(tool)],
         "selftest_i386_pic.py": [str(tool)],
         "selftest_mips_synthetic.py": [str(tool)],
         "selftest_pe_branches.py": [str(tool)],
@@ -49,6 +51,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_pe_junk_names.py": [str(tool)],
         "selftest_pe_reject.py": [str(tool)],
         # The tool behind --tool.
+        "selftest_arm32_calls.py": ["--tool", str(tool),
+                                    "--verifier-python", args.python] + cross,
         "selftest_arm32_cold_entry.py": ["--tool", str(tool),
                                          "--verifier-python", args.python] + cross,
         "selftest_arm32_neighbours.py": ["--tool", str(tool),
@@ -56,6 +60,7 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_arm64_sdata8.py": ["--tool", str(tool),
                                      "--verifier-python", args.python] + a64,
         "selftest_elf_aarch64.py": ["--tool", str(tool)],
+        "selftest_elf_chained.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_jumptable.py": ["--tool", str(tool)],
         "selftest_elf_scan.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_redzone.py": ["--tool", str(tool), "--verifier-python", args.python],

@@ -26,6 +26,8 @@ struct ElfJunkReport {
     std::size_t rejected_interior_entry = 0;
     // i386 only. A position-independent i386 function that reaches global data calls a thunk that returns its own address, then adds `_GLOBAL_OFFSET_TABLE_ - .` to it. That immediate is computed from where the add sits, so the same bytes at a new address name a different place, and nothing in the instruction says it is anything but an ordinary add. 7% of the bodies in the corpus do this; refusing them is cheaper than guessing which adds are which.
     std::size_t rejected_got_thunk = 0;
+    // MIPS only. The jump left behind has to build its destination out of sixteen-bit pieces, and this counts the bodies whose new address is past the top of the forty-eight bits the longest form carries, or too far from the original for the form that adds a distance.
+    std::size_t rejected_unreachable = 0;
     std::size_t tables_rebuilt = 0;    // switch dispatches recovered
     std::size_t table_entries = 0;
     std::string error;

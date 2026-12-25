@@ -24,7 +24,7 @@ struct MovedBody {
 //
 // An aarch64 image carries all of it in exactly the same shape as an x86-64 one: "zR" augmentation, pointer encoding 0x1B, .eh_frame_hdr version 1 with a 0x3B search table. Measured across the Android NDK's own aarch64 libraries, those FDEs cover 99.7-100% of .text. So this is written once and both engines use it.
 //
-// Adds .0ehfrm and .0ehhdr to the writer and repoints PT_GNU_EH_FRAME at the new header. False means nothing was written and the image is unchanged.
+// Adds .0ehfrm and .0ehhdr to the writer and repoints PT_GNU_EH_FRAME at the new header. False means some body could not be described, and then the writer must not be saved: code that has moved and has no unwind rules is worse than no output.
 [[nodiscard]] bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx,
                                   const std::vector<MovedBody>& moves);
 

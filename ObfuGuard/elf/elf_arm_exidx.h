@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "elf_bounds.h"
+
 namespace ObfuGuard {
 
 // The same question elf_index asks, for a machine that answers it elsewhere.
@@ -81,13 +83,14 @@ public:
 private:
     // Only what this reader needs from a section header. Declared here rather than in the .cpp because the symbol pass runs over the same list the extab lookups walk, and both are members.
     struct Section {
-        std::string name;
+        bool is_exidx = false;
         uint32_t type = 0, link = 0;
         uint64_t flags = 0, addr = 0, offset = 0, size = 0, entsize = 0;
     };
 
     bool parse(const std::string& path);
-    bool read_dynsym_modes();
+    // False when the tables claim more bytes than the file has.
+    [[nodiscard]] bool read_dynsym_modes();
 
     // A C library built without exceptions has an index that exists only to say "do not unwind here": libsqlitejdbc for Android arm has seven entries, every one of them EXIDX_CANTUNWIND, and one of those spans 1044616 of its 1044684 bytes of code. Read literally that is a single body the size of the library, which no engine can move, and the library is refused for having nothing eligible.
     //
@@ -108,6 +111,7 @@ private:
     uint64_t code_end_ = 0;          // bounds the last entry's extent
     std::vector<uint8_t> data_;
     std::vector<Section> sections_;
+    SectionMap mapped_;
     std::vector<ExidxEntry> entries_;
     // address -> thumb, from .dynsym. Kept sorted for a binary search.
     std::vector<std::pair<uint64_t, bool>> modes_;

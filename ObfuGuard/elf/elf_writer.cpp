@@ -3,6 +3,7 @@
 #include "elf_writer.h"
 
 #include "elf_arm_exidx.h"   // EM_ARM
+#include "elf_bounds.h"
 #include "elf_index.h"       // EM_386
 #include "elf_mips_junk.h"   // EM_MIPS
 
@@ -10,6 +11,7 @@
 #include <array>
 #include <cstring>
 #include <fstream>
+#include <string>
 
 namespace ObfuGuard {
 namespace {
@@ -165,6 +167,17 @@ void append_shdr(std::vector<uint8_t>& out, bool is64, const Shdr& s) {
     wrw(t + 8 + w, is64, s.entsize);
 }
 
+// One name out of the section-name table, bounded by the table and not by a NUL the file may not contain. False when it runs off the end: a table that does not end in a NUL is not one the specification allows. An offset past the end of the table names nothing, which is what an unnamed section has.
+[[nodiscard]] bool read_name(const uint8_t* table, uint64_t size, uint64_t at, std::string& out) {
+    out.clear();
+    if (at >= size) return true;
+    const uint8_t* const from = table + at;
+    const void* const end = std::memchr(from, 0, static_cast<std::size_t>(size - at));
+    if (!end) return false;
+    out.assign(from, static_cast<const uint8_t*>(end));
+    return true;
+}
+
 constexpr uint32_t PT_LOAD = 1, PT_DYNAMIC = 2, PT_INTERP = 3;
 constexpr uint32_t PT_NOTE = 4;
 constexpr uint32_t PT_GNU_EH_FRAME = 0x6474E550;
@@ -176,6 +189,8 @@ constexpr uint32_t SHT_PROGBITS = 1, SHT_NOBITS = 8, SHT_RELA = 4, SHT_REL = 9;
 constexpr uint32_t SHT_RELR = 19, SHT_ANDROID_RELR = 0x6FFFFF00;
 constexpr uint32_t SHT_ANDROID_REL = 0x60000001, SHT_ANDROID_RELA = 0x60000002;
 constexpr uint64_t SHF_ALLOC = 0x2, SHF_EXEC = 0x4;
+// Section indices from here up are reserved, and an e_shnum that would reach them is written another way that nothing here writes.
+constexpr std::size_t SHN_LORESERVE = 0xFF00;
 constexpr uint64_t PAGE = 0x1000;
 
 // An image may ask to be mapped on something coarser than a 4 KB page, and Android asks for 16 KB: a device with 16 KB pages refuses a library whose segments are only 4 KB congruent, which is the whole of that compatibility break.
@@ -187,12 +202,15 @@ uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 [[nodiscard]] bool is_power_of_two(uint64_t v) { return v && (v & (v - 1)) == 0; }
 
+constexpr const char* kNoRoomAbove = "the image is mapped up to the end of its address space, "
+                                     "which leaves nowhere to put new code";
+
 constexpr uint64_t DT_FLAGS_1 = 0x6FFFFFFB, DF_1_PIE = 0x08000000;
 
 // DT_FLAGS_1 out of the dynamic table, or zero when there is none.
 uint64_t dynamic_flags_1(const std::vector<uint8_t>& data, uint64_t offset, uint64_t size,
                          bool is64) {
-    if (offset > data.size() || size > data.size() - offset) return 0;
+    if (!span_fits(offset, size, data.size())) return 0;
     const std::size_t width = is64 ? 8 : 4;
     const uint8_t* const p = data.data() + static_cast<std::size_t>(offset);
     for (std::size_t at = 0; at + 2 * width <= size; at += 2 * width) {
@@ -204,8 +222,10 @@ uint64_t dynamic_flags_1(const std::vector<uint8_t>& data, uint64_t offset, uint
 }
 
 // Android's APS2 stream: a count and a first offset, then groups whose header says which of offset, info and addend the whole group shares, everything a signed LEB128. False when it does not read to the end as one.
+//
+// A group that shares all three spends no bytes on its entries, so ten bytes can ask for 2^62 of them. `most` is how many there could possibly be: each one relocates a word of its own, and the words are in the file.
 template <class IsRelative, class PointsAt, class StoredAt>
-bool collect_android_packed(const uint8_t* p, std::size_t size, const IsRelative& is_relative,
+bool collect_android_packed(const uint8_t* p, std::size_t size, uint64_t most, const IsRelative& is_relative,
                             const PointsAt& points_at, const StoredAt& stored_at) {
     if (size < 4 || std::memcmp(p, "APS2", 4) != 0) return false;
     std::size_t at = 4;
@@ -224,6 +244,7 @@ bool collect_android_packed(const uint8_t* p, std::size_t size, const IsRelative
     };
     constexpr uint64_t kSameInfo = 1, kSameDelta = 2, kSameAddend = 4, kHasAddend = 8;
     uint64_t left = next(), offset = next(), addend = 0;
+    if (left > most) return false;
     while (good && left) {
         const uint64_t count = next(), flags = next();
         if (!good || !count || count > left) return false;
@@ -272,15 +293,20 @@ bool ElfWriter::parse() {
 
     if (eh.phoff == 0 || eh.phnum == 0) { error_ = "no program headers"; return false; }
     if (eh.phentsize < phdr_size(elf64_)) { error_ = "program headers too small"; return false; }
-    if (eh.phoff + static_cast<uint64_t>(eh.phnum) * eh.phentsize > data_.size()) {
+    if (!table_fits(eh.phoff, eh.phnum, eh.phentsize, data_.size())) {
         error_ = "program headers run past the end of the file";
         return false;
     }
+    phoff_ = eh.phoff;
+    ph_bytes_ = static_cast<uint64_t>(eh.phnum) * eh.phentsize;
     bool dynamic = false, interpreter = false, says_pie = false;
     for (uint16_t i = 0; i < eh.phnum; ++i) {
         const Phdr ph = read_phdr(
             data_.data() + eh.phoff + static_cast<uint64_t>(i) * eh.phentsize, elf64_);
-        if (ph.type == PT_GNU_EH_FRAME) has_eh_frame_hdr_ = true;
+        if (ph.type == PT_GNU_EH_FRAME) {
+            has_eh_frame_hdr_ = true;
+            eh_frame_hdr_vaddr_ = ph.vaddr;
+        }
         if (ph.type == PT_INTERP) interpreter = true;
         if (ph.type == PT_DYNAMIC) {
             dynamic = true;
@@ -291,36 +317,65 @@ bool ElfWriter::parse() {
             arm_exidx_size_ = ph.memsz;
         }
         if (ph.type != PT_LOAD) continue;
+        if (!span_fits(ph.vaddr, ph.memsz, top_address())) {
+            error_ = "a segment runs past the end of the address space";
+            return false;
+        }
         max_vaddr_ = std::max(max_vaddr_, ph.vaddr + ph.memsz);
         if (is_power_of_two(ph.align) && ph.align <= MAX_LOAD_ALIGN)
             load_align_ = std::max(load_align_, ph.align);
     }
     if (load_align_ < PAGE) load_align_ = PAGE;
+    // New code goes above everything the image maps, on the next boundary but one. How much of it there is comes later, and save() asks again.
+    if (!span_fits(max_vaddr_, 3 * load_align_, top_address())) { error_ = kNoRoomAbove; return false; }
     constexpr uint16_t ET_EXEC = 2;
     static_ = !interpreter && (dynamic ? says_pie : type_ == ET_EXEC);
 
     if (eh.shoff == 0 || eh.shnum == 0) { error_ = "no section headers"; return false; }
-    const uint64_t sh_end = eh.shoff + static_cast<uint64_t>(eh.shnum) * eh.shentsize;
-    if (sh_end > data_.size() || eh.shentsize < shdr_size(elf64_)) {
+    if (!table_fits(eh.shoff, eh.shnum, eh.shentsize, data_.size()) || eh.shentsize < shdr_size(elf64_)) {
         error_ = "section headers run past the end of the file";
         return false;
     }
-    if (eh.shstrndx >= eh.shnum) { error_ = "bad section-name index"; return false; }
+    // Zero is a legal way to say there are no names, and section zero is where save() would then write the ones it adds.
+    if (eh.shstrndx == 0 || eh.shstrndx >= eh.shnum) { error_ = "bad section-name index"; return false; }
     const Shdr strtab = read_shdr(
         data_.data() + eh.shoff + static_cast<uint64_t>(eh.shstrndx) * eh.shentsize, elf64_);
-    if (strtab.offset + strtab.size > data_.size()) { error_ = "section names outside the file"; return false; }
+    if (!span_fits(strtab.offset, strtab.size, data_.size())) { error_ = "section names outside the file"; return false; }
 
+    uint64_t names_left = data_.size();
     for (uint16_t i = 0; i < eh.shnum; ++i) {
         const Shdr sh = read_shdr(
             data_.data() + eh.shoff + static_cast<uint64_t>(i) * eh.shentsize, elf64_);
         SectionRec r;
-        if (sh.name < strtab.size)
-            r.name = reinterpret_cast<const char*>(data_.data() + strtab.offset + sh.name);
+        if (!read_name(data_.data() + strtab.offset, strtab.size, sh.name, r.name)) {
+            error_ = "a section name runs past the end of the name table";
+            return false;
+        }
+        // Every section may name the same long string, and each one is copied.
+        if (r.name.size() > names_left) { error_ = "the section names are longer than the file holding them"; return false; }
+        names_left -= r.name.size();
         r.type = sh.type; r.flags = sh.flags; r.addr = sh.addr; r.offset = sh.offset;
         r.size = sh.size; r.link = sh.link; r.info = sh.info;
         r.addralign = sh.addralign; r.entsize = sh.entsize;
         sections_.push_back(std::move(r));
     }
+    for (const SectionRec& s : sections_) {
+        if (!s.addr || !s.size) continue;
+        if (!span_fits(s.addr, s.size, top_address())) {
+            error_ = "a section runs past the end of the address space";
+            return false;
+        }
+        if (!s.nobits()) mapped_.add(s.addr, s.size, s.offset);
+        occupied_.emplace_back(s.addr, s.addr + s.size - 1);
+    }
+    if (!mapped_.settle(data_.size())) { error_ = kSectionsOverlap; return false; }
+    std::sort(occupied_.begin(), occupied_.end());
+    std::size_t kept = 0;
+    for (const auto& [first, last] : occupied_) {
+        if (kept && first <= occupied_[kept - 1].second) occupied_[kept - 1].second = std::max(occupied_[kept - 1].second, last);
+        else occupied_[kept++] = {first, last};
+    }
+    occupied_.resize(kept);
     resolve_primary_code();
     collect_pointers();
     return true;
@@ -330,7 +385,7 @@ void ElfWriter::resolve_primary_code() {
     for (std::size_t i = 0; i < sections_.size(); ++i) {
         const SectionRec& s = sections_[i];
         if (!s.addr || s.nobits()) continue;
-        if (entry_ && entry_ >= s.addr && entry_ < s.addr + s.size) { primary_ = i; return; }
+        if (entry_ && span_inside(entry_, 1, s.addr, s.size)) { primary_ = i; return; }
     }
     for (std::size_t i = 0; i < sections_.size(); ++i) {
         const SectionRec& s = sections_[i];
@@ -342,14 +397,18 @@ void ElfWriter::resolve_primary_code() {
 }
 
 bool ElfWriter::file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const {
-    for (const SectionRec& s : sections_) {
-        if (!s.addr || s.type == SHT_NOBITS) continue;
-        if (vaddr >= s.addr && vaddr + size <= s.addr + s.size) {
-            out = s.offset + (vaddr - s.addr);
-            return out + size <= data_.size();
-        }
-    }
-    return false;
+    return mapped_.offset_of(vaddr, size, out);
+}
+
+std::string ElfWriter::free_name(const std::string& name) const {
+    const auto taken = [this](const std::string& want) {
+        return std::any_of(sections_.begin(), sections_.end(), [&](const SectionRec& s) { return s.name == want; });
+    };
+    const std::size_t digit = name.find('0');
+    std::string candidate = name;
+    for (unsigned n = 1; digit != std::string::npos && taken(candidate); ++n)
+        candidate = name.substr(0, digit) + std::to_string(n) + name.substr(digit + 1);
+    return candidate;
 }
 
 uint64_t ElfWriter::add_section(const std::string& name,
@@ -365,13 +424,15 @@ uint64_t ElfWriter::add_section(const std::string& name,
     appended_.insert(appended_.end(), content.begin(), content.end());
 
     SectionRec r;
-    r.name = name;
+    r.name = free_name(name);
     r.type = SHT_PROGBITS;
     r.flags = executable ? (SHF_ALLOC | SHF_EXEC) : SHF_ALLOC;
     r.addr = append_vaddr_ + off_in_region;
     r.offset = append_offset_ + off_in_region;
     r.size = content.size();
     r.addralign = 16;
+    // Above everything already there, so the list stays in order.
+    occupied_.emplace_back(r.addr, r.addr + r.size - 1);
     sections_.push_back(std::move(r));
     return append_vaddr_ + off_in_region;
 }
@@ -386,6 +447,8 @@ bool ElfWriter::patch(uint64_t vaddr, const std::vector<uint8_t>& bytes) {
     if (!ok_ || bytes.empty()) return false;
     uint64_t off = 0;
     if (!file_offset_of(vaddr, bytes.size(), off)) return false;
+    const auto touches = [&](uint64_t from, uint64_t size) { return off < from + size && from < off + bytes.size(); };
+    if (touches(0, ehdr_size(elf64_)) || touches(phoff_, ph_bytes_)) return false;
     std::memcpy(data_.data() + off, bytes.data(), bytes.size());
     return true;
 }
@@ -393,13 +456,13 @@ bool ElfWriter::patch(uint64_t vaddr, const std::vector<uint8_t>& bytes) {
 bool ElfWriter::in_primary_code(uint64_t vaddr, uint64_t size) const {
     if (primary_ == kNoSection) return false;
     const SectionRec& s = sections_[primary_];
-    return vaddr >= s.addr && vaddr + size <= s.addr + s.size;
+    return span_inside(vaddr, size, s.addr, s.size);
 }
 
 bool ElfWriter::primary_code(uint64_t& addr, std::vector<uint8_t>& bytes) const {
     if (primary_ == kNoSection) return false;
     const SectionRec& s = sections_[primary_];
-    if (s.offset + s.size > data_.size()) return false;
+    if (!span_fits(s.offset, s.size, data_.size())) return false;
     addr = s.addr;
     bytes.assign(data_.begin() + static_cast<std::ptrdiff_t>(s.offset),
                  data_.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
@@ -407,9 +470,9 @@ bool ElfWriter::primary_code(uint64_t& addr, std::vector<uint8_t>& bytes) const 
 }
 
 bool ElfWriter::is_mapped(uint64_t vaddr) const {
-    for (const SectionRec& s : sections_)
-        if (s.addr && vaddr >= s.addr && vaddr < s.addr + s.size) return true;
-    return false;
+    const auto after = std::upper_bound(occupied_.begin(), occupied_.end(), vaddr,
+                                        [](uint64_t v, const auto& span) { return v < span.first; });
+    return after != occupied_.begin() && vaddr <= (after - 1)->second;
 }
 
 std::vector<uint8_t> ElfWriter::read(uint64_t vaddr, uint64_t size) const {
@@ -427,6 +490,14 @@ bool ElfWriter::retarget_eh_frame_hdr(uint64_t vaddr) {
 
 bool ElfWriter::save(const std::string& path) {
     if (!ok_) return false;
+    if (!appended_.empty() && !span_fits(append_vaddr_, appended_.size(), top_address())) {
+        error_ = kNoRoomAbove;
+        return false;
+    }
+    if (sections_.size() >= SHN_LORESERVE) {
+        error_ = "the image has as many sections as a section table can count, so none can be added";
+        return false;
+    }
 
     std::vector<uint8_t> out = data_;
     Ehdr eh = read_ehdr(out.data(), elf64_);
@@ -573,6 +644,8 @@ void ElfWriter::collect_pointers() {
     };
     const auto points_at = [&](uint64_t target) {
         // Bit 0 of a pointer to ARM code says which instruction set it is entered in and is no part of the address. Left in, every pointer to a Thumb function reads as a pointer one byte inside it, and every function with its address taken was refused as holding a label table.
+        // One per word of the file is as many as there can be. RELR asks for sixty-three with every eight bytes, and nothing stops it asking for the same sixty-three again.
+        if (pointers_.size() >= data_.size() / width) { pointers_known_ = false; return; }
         pointers_.push_back(machine_ == EM_ARM ? target & ~uint64_t{1} : target);
     };
     // REL and RELR have no addend: the value the loader will bias is already sitting at the place the relocation names.
@@ -582,10 +655,17 @@ void ElfWriter::collect_pointers() {
             points_at(rdw(data_.data() + static_cast<std::size_t>(slot), elf64_));
     };
 
+    uint64_t unread = data_.size();
     for (const SectionRec& s : sections_) {
         if (s.nobits()) continue;
-        // Written as a subtraction so a huge sh_size cannot wrap.
-        if (s.offset > data_.size() || s.size > data_.size() - s.offset) continue;
+        if (!span_fits(s.offset, s.size, data_.size())) continue;
+        const bool holds_relocations = s.type == SHT_REL || s.type == SHT_RELA || s.type == SHT_RELR ||
+                                       s.type == SHT_ANDROID_RELR || s.type == SHT_ANDROID_REL ||
+                                       s.type == SHT_ANDROID_RELA;
+        if (!holds_relocations) continue;
+        // Any number of headers can name the same bytes, and reading them once for each is work the size of the file says nothing about.
+        if (s.size > unread) { pointers_known_ = false; break; }
+        unread -= s.size;
         const uint8_t* const base = data_.data() + static_cast<std::size_t>(s.offset);
         const std::size_t size = static_cast<std::size_t>(s.size);
 
@@ -613,7 +693,7 @@ void ElfWriter::collect_pointers() {
                 next += (width * 8 - 1) * width;
             }
         } else if (s.type == SHT_ANDROID_REL || s.type == SHT_ANDROID_RELA) {
-            if (!collect_android_packed(base, size, is_relative, points_at, stored_at))
+            if (!collect_android_packed(base, size, data_.size() / width, is_relative, points_at, stored_at))
                 pointers_known_ = false;
         }
     }

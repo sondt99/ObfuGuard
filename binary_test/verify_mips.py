@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Thai Son Dinh (sondt)
-"""A relocated 32-bit MIPS body must still mean what it meant.
+"""A relocated MIPS body must still mean what it meant.
 
 MIPS finds its functions in .eh_frame, the way x86-64 does, so the shape of this is verify_elf.py's rather than verify_arm32.py's. What differs is what can go wrong when a word moves.
 
   * A conditional branch is PC-relative over a 16-bit word offset. Inside the body the distance does not change; leaving it, the distance does, and the engine has to re-encode it. Either way the address it names must be the same address it named before.
   * `j` and `jal` are not relative: they carry 26 bits of word address and take the top four bits from the delay slot's own program counter. The same word at a new address names the same place only while both sit in one 256 MB region.
   * An indirect jump through anything but $ra or $t9 is a dispatch whose table the engine cannot see, and must not have been moved.
-  * The trampoline left behind is sixteen bytes -- lui $at, ori $at, jr $at, nop -- and must not touch $t9, because the body it jumps to builds $gp out of $t9 and would otherwise compute it from nothing.
+  * The trampoline left behind builds an address in $at, jumps through it and does nothing in the delay slot. It must not touch $t9, because the body it jumps to builds $gp out of $t9 and would otherwise compute it from nothing. How many instructions building the address takes depends on the address, so they are carried out here rather than matched against a pattern: what matters is the number they leave in the register, on a processor of that width.
 
 Usage:
     python3 verify_mips.py original.so obfuscated.so
@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import bisect
+import re
 import struct
 import sys
 from pathlib import Path
@@ -56,11 +57,10 @@ class Image:
         return None
 
     def fdes(self):
-        """(start, length) for every FDE. The engine does not grow the original .eh_frame -- it cannot, without moving everything after it -- so it writes a complete replacement into .0ehfrm and repoints PT_GNU_EH_FRAME at a rebuilt header. Both are read here, because the output's description of itself is whichever one the unwinder will reach."""
+        """(start, length) for every FDE. The engine does not grow the original .eh_frame -- it cannot, without moving everything after it -- so it describes what it moved in a section of its own, .0ehfrm for the first pass over an image and .1ehfrm for the next, and repoints PT_GNU_EH_FRAME at a rebuilt header. All of them are read here, because the header has to index all of them."""
         out = []
-        for name in (".0ehfrm", ".eh_frame"):
-            s = self.elf.get_section_by_name(name)
-            if s is None:
+        for s in self.elf.iter_sections():
+            if s.name != ".eh_frame" and not re.fullmatch(r"\.\d+ehfrm", s.name):
                 continue
             d, base, off = s.data(), s.header.sh_addr, 0
             while off + 16 <= len(d):
@@ -82,10 +82,10 @@ class Image:
 
     def eh_frame_hdr_entries(self):
         """Every address the binary-search table indexes, which is what the unwinder actually consults. A body described by an FDE the header does not index is described by nothing at run time."""
-        s = self.elf.get_section_by_name(".0ehhdr") or self.elf.get_section_by_name(".eh_frame_hdr")
-        if s is None:
+        seg = next((g for g in self.elf.iter_segments() if g.header.p_type == "PT_GNU_EH_FRAME"), None)
+        if seg is None:
             return None
-        d, base = s.data(), s.header.sh_addr
+        d, base = seg.data(), seg.header.p_vaddr
         if len(d) < 12 or d[0] != 1 or d[3] != 0x3B:
             return None                      # not the sdata4|datarel table this reads
         (count,) = struct.unpack_from("<I", d, 8)
@@ -95,8 +95,50 @@ class Image:
         out = []
         for i in range(count):
             (loc,) = struct.unpack_from("<i", d, 12 + i * 8)
-            out.append((base + loc) & 0xFFFFFFFF)
+            out.append((base + loc) & self.mask)
         return out
+
+
+AT, T9 = 1, 25
+TRAMPOLINE_MAX = 28              # lui, ori, dsll, ori, daddu, jr, nop
+
+
+def trampoline(blob: bytes, entered_at: int, wide: bool, relocatable: bool):
+    """(where it goes, how long it is, "") for the jump at the start of `blob`, or (None, 0, what is wrong with it).
+
+    The words are carried out one at a time the way the processor would, with $t9 holding the address the function was entered at when the image is relocatable and nothing when it is not. Anything but the few instructions a trampoline is made of, and any register but $at, is a reason to stop.
+    """
+    top = (1 << 64) - 1 if wide else (1 << 32) - 1
+
+    def signed32(v: int) -> int:
+        v &= 0xFFFFFFFF
+        return (v - (1 << 32) if v >> 31 else v) & top
+
+    at, bias_added = None, False
+    words = struct.unpack(f"<{len(blob) // 4}I", blob[:len(blob) // 4 * 4])
+    for i, w in enumerate(words):
+        op, rs, rt, rd, shift, funct = w >> 26, w >> 21 & 31, w >> 16 & 31, w >> 11 & 31, w >> 6 & 31, w & 63
+        if op == 0x0F and rs == 0 and rt == AT:
+            at = signed32((w & 0xFFFF) << 16)
+        elif op == 0x0D and rt == AT and rs in (0, AT):
+            if rs == AT and at is None:
+                return None, 0, "uses $at before anything is in it"
+            at = (at if rs == AT else 0) | (w & 0xFFFF)
+        elif op == 0 and funct == 0x38 and rs == 0 and rt == rd == AT and wide and at is not None:
+            at = (at << shift) & top
+        elif op == 0 and funct == (0x2D if wide else 0x21) and {rs, rt} == {AT, T9} and rd == AT and at is not None:
+            if not relocatable:
+                return None, 0, "adds $t9 in an image that is not relocatable, where nothing promises what $t9 holds"
+            at, bias_added = (at + entered_at) & top, True
+        elif op == 0 and funct == 0x08 and rs == AT and at is not None:
+            if i + 1 >= len(words) or words[i + 1] != 0:
+                return None, 0, "has something other than nop in its delay slot"
+            if relocatable and not bias_added:
+                return None, 0, "is in a relocatable image and does not add $t9, so it names a link-time address"
+            return at, 4 * (i + 2), ""
+        else:
+            return None, 0, f"is not one this knows: word {i} is {w:#010x}"
+    return None, 0, "does not reach a jump"
 
 
 def region(addr: int) -> int:
@@ -143,9 +185,8 @@ def main() -> int:
                      | capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
 
-    # ET_DYN. The trampoline's shape follows from it: five words that add $t9 rather than four that name an address.
+    # ET_DYN. The trampoline has to add $t9 there, because the loader's bias is in $t9 and in nothing else it can reach. Without it the jump names a link-time address and lands outside the library.
     relocatable = orig.elf.header.e_type == "ET_DYN"
-    tramp = 20 if relocatable else 16
 
     old_max = max(s.header.sh_addr + s.header.sh_size for s in orig.alloc)
     old_fdes = dict(orig.fdes())
@@ -157,50 +198,22 @@ def main() -> int:
 
     # Which body each moved one came from: the FDE the engine copied keeps its length, and the trampoline left behind names the new address.
     pairs = []
+    tramp_at: dict[int, int] = {}            # where each trampoline is, and how many bytes it takes
     for old_addr, old_len in sorted(old_fdes.items()):
-        head = orig.read(old_addr, tramp)
-        now = obf.read(old_addr, tramp)
+        shown = min(old_len, TRAMPOLINE_MAX)
+        head, now = orig.read(old_addr, shown), obf.read(old_addr, shown)
         if head is None or now is None or head == now:
             continue
-        now = now + b"\x00" * (20 - len(now))
-        words = list(struct.unpack("<5I", now))
-        lui, ori = words[0], words[1]
-        if (lui >> 26) != 0x0F or ((lui >> 16) & 0x1F) != 1:
-            bad.append(f"the bytes at {old_addr:#x} changed but do not begin a trampoline")
-            continue
-        if (ori >> 26) != 0x0D or ((ori >> 21) & 0x1F) != 1 or ((ori >> 16) & 0x1F) != 1:
-            bad.append(f"the trampoline at {old_addr:#x} does not complete its address with ori $at")
-            continue
-        value = ((lui & 0xFFFF) << 16) | (ori & 0xFFFF)
-        # In a relocatable image the third word must add $t9, because the loader's bias is in $t9 and in nothing else the trampoline can reach. Its absence is not a style difference: the jump would name a link-time address and land outside the library.
-        if relocatable:
-            addu = words[2]
-            # daddu where the registers are 64 bits: addu would add the low half and sign-extend, which is right only while every address fits in 32 bits.
-            want_funct = 0x2D if wide else 0x21
-            if (addu & 0x3F) != want_funct or ((addu >> 21) & 0x1F) != 1 or \
-                    ((addu >> 16) & 0x1F) != 25 or ((addu >> 11) & 0x1F) != 1:
-                bad.append(f"the trampoline at {old_addr:#x} is in a relocatable image and "
-                           "does not add $t9, so it names a link-time address")
-                continue
-            jr, nop = words[3], words[4]
-            # lui/ori builds a sign-extended 32-bit distance, so a body placed below the original comes out right.
-            dest = (old_addr + struct.unpack('<i', struct.pack('<I', value))[0]) & orig.mask
-        else:
-            jr, nop = words[2], words[3]
-            dest = value
-        if (jr & 0x3F) != 0x08 or ((jr >> 21) & 0x1F) != 1:
-            bad.append(f"the trampoline at {old_addr:#x} does not jump through $at, "
-                       "which is the one register it may use")
-            continue
-        if nop != 0:
-            bad.append(f"the trampoline at {old_addr:#x} has something other than nop "
-                       "in its delay slot")
+        dest, taken, wrong = trampoline(now, old_addr, wide, relocatable)
+        if wrong:
+            bad.append(f"the trampoline at {old_addr:#x} {wrong}")
             continue
         if dest < old_max:
             bad.append(f"the trampoline at {old_addr:#x} jumps to {dest:#x}, which is not "
                        "in the appended region")
             continue
         pairs.append((old_addr, old_len, dest))
+        tramp_at[old_addr] = taken
 
     if len(pairs) != len(moved):
         bad.append(f"{len(pairs)} trampoline(s) point into the new region but "
@@ -304,7 +317,6 @@ def main() -> int:
                        "cannot work")
 
     # Nothing outside a trampoline may change in executable memory.
-    tramp_at = {a for a, _l, _d in pairs}
     for s in orig.alloc:
         if not (s.header.sh_flags & 0x4):
             continue
@@ -320,7 +332,7 @@ def main() -> int:
         base = s.header.sh_addr
         stray = [base + i for i in range(len(o))
                  if o[i] != nd[i]
-                 and not any(a <= base + i < a + tramp for a in tramp_at)]
+                 and not any(a <= base + i < a + n for a, n in tramp_at.items())]
         if stray:
             bad.append(f"section {s.name} changed in {len(stray)} byte(s) outside any "
                        f"trampoline, the first at {stray[0]:#x}")
