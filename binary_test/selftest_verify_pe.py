@@ -579,6 +579,20 @@ def main() -> int:
         assert res.ok, f"an untouched split function was rejected: {res.failures}"
     run("untouched chained-split function accepted", chained_left_alone, failures)
 
+    # 22. An unwind operation with a payload must be stepped over whole. The offset of this saved xmm register is 0x00100200, and the second byte of that is 0x02, which read as an operation is an allocation of 8 bytes. The function allocates 0x100300, correctly described by the operation after it, and used to be reported as wrong by the difference.
+    def payload_is_not_an_operation():
+        body = b"\x48\x81\xEC\x00\x03\x10\x00" + b"\x90" * 0x18 + b"\xC3"
+        codes = (b"\x07\x69" + struct.pack("<I", 0x00100200) +      # save xmm6, far
+                 b"\x07\x11" + struct.pack("<I", 0x00100300))       # allocate, 32-bit size
+        block = bytes([0x01, 0x07, len(codes) // 2, 0x00]) + codes
+        xd, rvas = xdata_section([block])
+        secs = [(".text", 0x1000, body, CODE), xd]
+        pd = [(0x1000, 0x1000 + len(body), rvas[0])]
+        res = pair(secs, secs, pd, pd)
+        assert res.ok, f"a payload was read as an allocation: {res.failures}"
+    run("payload of an unwind operation not read as an operation",
+        payload_is_not_an_operation, failures)
+
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
     try:

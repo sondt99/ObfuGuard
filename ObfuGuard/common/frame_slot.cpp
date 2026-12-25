@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "frame_slot.h"
+#include "unwind_codes.h"
 
 #include "Zydis/Zydis.h"
 
@@ -15,15 +16,8 @@ constexpr uint8_t UNWIND_FLAG_EHANDLER = 0x1;
 constexpr uint8_t UNWIND_FLAG_UHANDLER = 0x2;
 constexpr uint8_t UNWIND_FLAG_CHAININFO = 0x4;
 constexpr uint8_t UNWIND_INFO_HEADER_SIZE = 4;
-constexpr uint8_t UNWIND_CODE_SIZE = 2;
+constexpr uint8_t UNWIND_INFO_VERSION_MASK = 0x07;
 constexpr uint8_t UNWIND_INFO_FLAGS_SHIFT = 3;
-
-constexpr uint8_t UWOP_PUSH_NONVOL = 0;
-constexpr uint8_t UWOP_ALLOC_LARGE = 1;
-constexpr uint8_t UWOP_ALLOC_SMALL = 2;
-constexpr uint8_t UWOP_SET_FPREG = 3;
-constexpr uint8_t UWOP_SAVE_NONVOL = 4;
-constexpr uint8_t UWOP_SAVE_XMM128 = 8;
 
 // The slot the dispatcher gets, and the amount every allocation grows by. 16 keeps the 16-byte stack alignment the ABI requires at every call.
 constexpr uint32_t kSlotBytes = 16;
@@ -35,16 +29,6 @@ FrameSlotPlan refuse(const char* why) {
     FrameSlotPlan plan;
     plan.reason = why;
     return plan;
-}
-
-// How many 2-byte slots this unwind operation occupies in the codes array.
-uint8_t slots_for(uint8_t op, uint8_t info) {
-    switch (op) {
-    case UWOP_ALLOC_LARGE: return info == 0 ? 2 : 3;
-    case UWOP_SAVE_NONVOL: return 2;
-    case UWOP_SAVE_XMM128: return 2;
-    default:               return 1;
-    }
 }
 
 } // namespace
@@ -61,7 +45,7 @@ std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva, uint32_t 
     const uint8_t code_count = image[unwind_rva + 2];
     // The block is header + codes, and the codes array is padded to an even count so the whole thing stays 4-byte aligned.
     const std::size_t padded = (static_cast<std::size_t>(code_count) + 1u) & ~std::size_t{1};
-    const std::size_t total = UNWIND_INFO_HEADER_SIZE + padded * UNWIND_CODE_SIZE;
+    const std::size_t total = UNWIND_INFO_HEADER_SIZE + padded * UNWIND_CODE_BYTES;
     if (static_cast<std::size_t>(unwind_rva) + total > image_size)
         return {};
 
@@ -69,20 +53,21 @@ std::vector<uint8_t> widen_unwind_alloc(pe64& pe, uint32_t unwind_rva, uint32_t 
     uint8_t* codes = block.data() + UNWIND_INFO_HEADER_SIZE;
 
     int widened = 0;
-    for (uint8_t i = 0; i < code_count;) {
-        const uint8_t op = static_cast<uint8_t>(codes[i * 2 + 1] & 0x0F);
-        const uint8_t info = static_cast<uint8_t>(codes[i * 2 + 1] >> 4);
-        if (op == UWOP_ALLOC_SMALL) {
-            const uint32_t bytes = (static_cast<uint32_t>(info) + 1u) * 8u + extra;
-            if (bytes % 8u != 0u || bytes < 8u || bytes > 128u)
-                return {};
-            codes[i * 2 + 1] = static_cast<uint8_t>(
-                (((bytes / 8u) - 1u) << 4) | UWOP_ALLOC_SMALL);
-            ++widened;
+    bool fits = true;
+    const uint8_t version = static_cast<uint8_t>(block[0] & UNWIND_INFO_VERSION_MASK);
+    const bool readable = for_each_unwind_code(codes, code_count, version, [&](const UnwindCode& code) {
+        if (code.op != UWOP_ALLOC_SMALL)
+            return;
+        const uint32_t bytes = (static_cast<uint32_t>(code.info) + 1u) * 8u + extra;
+        if (bytes % 8u != 0u || bytes < 8u || bytes > 128u) {
+            fits = false;
+            return;
         }
-        i = static_cast<uint8_t>(i + slots_for(op, info));
-    }
-    if (widened != 1)
+        codes[code.slot * UNWIND_CODE_BYTES + 1] = static_cast<uint8_t>(
+            (((bytes / 8u) - 1u) << 4) | UWOP_ALLOC_SMALL);
+        ++widened;
+    });
+    if (!readable || !fits || widened != 1)
         return {};
     return block;
 }
@@ -106,6 +91,8 @@ bool frame_slot_enabled() {
 
 FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
                               uint32_t func_rva, uint32_t func_size) {
+    if (idx.malformed())
+        return refuse("the exception directory is present but unreadable");
     const UnwindIndex::Entry* entry = idx.find(func_rva);
     if (!entry)
         return refuse("no RUNTIME_FUNCTION starts here");
@@ -145,27 +132,41 @@ FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
         return refuse("frame pointer (UWOP_SET_FPREG)");
 
     if (static_cast<std::size_t>(entry->unwind_rva) + UNWIND_INFO_HEADER_SIZE +
-            static_cast<std::size_t>(code_count) * UNWIND_CODE_SIZE > image_size)
+            static_cast<std::size_t>(code_count) * UNWIND_CODE_BYTES > image_size)
         return refuse("unwind codes outside the image");
 
-    const uint8_t* codes = ui + UNWIND_INFO_HEADER_SIZE;
+    const uint8_t version = static_cast<uint8_t>(ui[0] & UNWIND_INFO_VERSION_MASK);
     uint32_t alloc_size = 0;
-    uint32_t alloc_index = 0;
     int allocs = 0;
-    for (uint8_t i = 0; i < code_count;) {
-        const uint8_t op = static_cast<uint8_t>(codes[i * 2 + 1] & 0x0F);
-        const uint8_t info = static_cast<uint8_t>(codes[i * 2 + 1] >> 4);
-        if (op == UWOP_SET_FPREG)
-            return refuse("frame pointer (UWOP_SET_FPREG)");
-        if (op == UWOP_ALLOC_LARGE)
-            return refuse("alloc large (sub rsp, imm32)");
-        if (op == UWOP_ALLOC_SMALL) {
-            ++allocs;
-            alloc_size = (static_cast<uint32_t>(info) + 1u) * 8u;
-            alloc_index = i;
-        }
-        i = static_cast<uint8_t>(i + slots_for(op, info));
-    }
+    const char* unsupported = nullptr;
+    const bool readable = for_each_unwind_code(
+        ui + UNWIND_INFO_HEADER_SIZE, code_count, version, [&](const UnwindCode& code) {
+            switch (code.op) {
+            case UWOP_ALLOC_SMALL:
+                ++allocs;
+                alloc_size = (static_cast<uint32_t>(code.info) + 1u) * 8u;
+                break;
+            case UWOP_SET_FPREG:
+                unsupported = "frame pointer (UWOP_SET_FPREG)";
+                break;
+            case UWOP_ALLOC_LARGE:
+                unsupported = "alloc large (sub rsp, imm32)";
+                break;
+            case UWOP_SAVE_XMM_OR_EPILOG:
+            case UWOP_SAVE_XMM_FAR_OR_SPARE:
+                // In version 2 these say how long the epilogue is and how far each one ends from the end of the function, and the unwinder takes their word for it instead of reading the code. Flattening puts blocks and jumps between the epilogues and the end, so in the copy they would name bytes that are something else.
+                unsupported = version == 1 ? "an unwind code no released compiler writes"
+                                           : "epilogues described by their distance from the end";
+                break;
+            default:
+                break;
+            }
+        });
+    // Before anything the walk found, because a walk that failed may have been reading payload as operations.
+    if (!readable)
+        return refuse("unwind codes that cannot be read to their end");
+    if (unsupported)
+        return refuse(unsupported);
     if (allocs != 1)
         return refuse("not exactly one UWOP_ALLOC_SMALL");
     if (alloc_size + kSlotBytes > kMaxImm8)
@@ -178,8 +179,6 @@ FrameSlotPlan plan_frame_slot(pe64& pe, const UnwindIndex& idx,
     FrameSlotPlan plan;
     plan.prolog_size = prolog_size;
     plan.alloc_size = alloc_size;
-    plan.unwind_rva = entry->unwind_rva;
-    plan.alloc_code_index = alloc_index;
 
     bool prolog_boundary = (prolog_size == 0);
     bool saw_sub = false;

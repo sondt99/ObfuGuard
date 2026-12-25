@@ -193,6 +193,7 @@
     <ClInclude Include="common\function_discovery.h" />
     <ClInclude Include="common\function_filter.h" />
     <ClInclude Include="common\unwind_index.h" />
+    <ClInclude Include="common\unwind_codes.h" />
     <ClInclude Include="common\branch_target_index.h" />
     <ClInclude Include="common\reloc_index.h" />
     <ClInclude Include="common\pe_format.h" />

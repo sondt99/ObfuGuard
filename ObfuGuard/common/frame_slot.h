@@ -25,8 +25,6 @@ struct FrameSlotPlan {
 
     uint32_t prolog_size = 0;    // SizeOfProlog: kept byte-identical
     uint32_t alloc_size = 0;     // N, from UWOP_ALLOC_SMALL
-    uint32_t unwind_rva = 0;
-    uint32_t alloc_code_index = 0;  // which unwind-code slot holds the alloc
 
     uint32_t sub_offset = 0;              // `sub rsp, N`, inside the prologue
     std::vector<uint32_t> dealloc_offsets;  // every `add rsp, N`

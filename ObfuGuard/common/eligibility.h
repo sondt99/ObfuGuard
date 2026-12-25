@@ -5,6 +5,7 @@
 #include "unwind_index.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,8 @@ struct EligibilityReport {
     // CFF only: of the functions rejected for having prolog codes, how many could instead carry the dispatcher's state inside their own frame (see frame_slot.h), and how many of those need no displacement adjusted.
     std::size_t frame_slot_usable = 0;
     std::size_t frame_slot_no_fixups = 0;
+    // CFF only: what the rejected_unwind functions were refused for, reason by reason. The samples below name the first few functions of a run; this accounts for all of them.
+    std::map<std::string, std::size_t> unwind_reasons;
 
     // Up to a handful of "<name>: <reason>" lines for the operator.
     std::vector<std::string> samples;

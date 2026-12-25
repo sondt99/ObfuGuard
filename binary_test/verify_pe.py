@@ -995,6 +995,25 @@ def check_chained_functions(orig: PE, obf: PE, res: Result) -> None:
 WRITABLE_SECTIONS = {".text"}
 
 
+def unwind_operations(codes: bytes, count: int, version: int):
+    """[(op, info, payload)] for the `count` slots of an UNWIND_INFO, or None if they cannot be read.
+
+    An operation takes one, two or three slots. Stepping over one by the wrong number reads its payload as further operations, and a payload is an arbitrary number: it can spell any opcode there is. Mirrors common/unwind_codes.h.
+    """
+    slots_of = {0: 1, 2: 1, 3: 1, 4: 2, 5: 3, 6: 2 if version == 1 else 1, 7: 3, 8: 2, 9: 3, 10: 1}
+    out = []
+    at = 0
+    while at < count:
+        packed = codes[at * 2 + 1]
+        op, info = packed & 0xF, packed >> 4
+        slots = {0: 2, 1: 3}.get(info) if op == 1 else slots_of.get(op)
+        if slots is None or at + slots > count:
+            return None
+        out.append((op, info, codes[at * 2 + 2:(at + slots) * 2]))
+        at += slots
+    return out
+
+
 def check_frame_allocation(obf: PE, res: Result) -> None:
     """The prologue's `sub rsp, N` and its UWOP_ALLOC_SMALL must agree.
 
@@ -1011,7 +1030,7 @@ def check_frame_allocation(obf: PE, res: Result) -> None:
     so in a second, and it is cheap: decode the prologue, read the code, compare
     two numbers.
     """
-    UWOP_ALLOC_LARGE, UWOP_ALLOC_SMALL, UWOP_SET_FPREG = 1, 2, 3
+    UWOP_ALLOC_SMALL, UWOP_SET_FPREG = 2, 3
     checked = 0
     bad = []
     for begin, end, unwind in obf.runtime_functions():
@@ -1024,20 +1043,12 @@ def check_frame_allocation(obf: PE, res: Result) -> None:
         codes = obf.read_rva(unwind + 4, count * 2)
         if not codes:
             continue
-        alloc = None
-        i = 0
-        while i < count:
-            op, info = codes[i * 2 + 1] & 0xF, codes[i * 2 + 1] >> 4
-            if op == UWOP_SET_FPREG:
-                alloc = None
-                break
-            if op == UWOP_ALLOC_SMALL:
-                if alloc is not None:      # more than one: not our shape
-                    alloc = None
-                    break
-                alloc = (info + 1) * 8
-            i += 1 + (2 if op == UWOP_ALLOC_LARGE and info == 0 else
-                      (3 if op == UWOP_ALLOC_LARGE else 0)) + (1 if op in (4, 8) else 0)
+        operations = unwind_operations(codes, count, hdr[0] & 0x07)
+        if operations is None or any(op == UWOP_SET_FPREG for op, _i, _p in operations):
+            continue
+        # More than one allocation is not our shape.
+        allocs = [(info + 1) * 8 for op, info, _p in operations if op == UWOP_ALLOC_SMALL]
+        alloc = allocs[0] if len(allocs) == 1 else None
         if alloc is None:
             continue
 

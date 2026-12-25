@@ -44,10 +44,8 @@ TIMEOUT = 600
 
 sys.path.insert(0, str(HERE))
 
-SECTION_ALIGNMENT = 0x1000
-FILE_ALIGNMENT = 0x200
-IMAGE_SCN_CODE = 0x60000020        # CNT_CODE | MEM_EXECUTE | MEM_READ
-IMAGE_SCN_RDATA = 0x40000040       # CNT_INITIALIZED_DATA | MEM_READ
+from crafted_pe import (IMAGE_SCN_CODE, IMAGE_SCN_RDATA, SECTION_ALIGNMENT,  # noqa: E402
+                        align, header_size, write_image)
 
 
 def max_sections() -> int:
@@ -80,10 +78,6 @@ def tool_path() -> Path:
     sys.exit("ObfuGuard not found; pass its path or set OBFUGUARD_EXE")
 
 
-def align(value: int, to: int) -> int:
-    return (value + to - 1) // to * to
-
-
 def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
              header_slack: int = 0, chained: tuple = ()) -> Path:
     """A PE32+ with one function per entry in `fn_sizes`, all `xor rax,rax; ret`.
@@ -103,7 +97,7 @@ def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
     first of them half its real length.
     """
     count = 3 + filler_sections
-    headers = align(0x40 + 0x18 + 0xF0 + 40 * count + header_slack, FILE_ALIGNMENT)
+    headers = header_size(count, header_slack)
     # A section may not begin inside the headers, so .text starts after them.
     text_rva = align(max(headers, SECTION_ALIGNMENT), SECTION_ALIGNMENT)
 
@@ -145,44 +139,7 @@ def build_pe(fn_sizes, path: Path, *, filler_sections: int = 0,
         secs.append((f".f{i:03d}", nxt, b"\0" * 16, IMAGE_SCN_RDATA))
         nxt += SECTION_ALIGNMENT
 
-    raw = headers
-    laid = []
-    for name, rva, blob, chars in secs:
-        rsize = align(max(len(blob), 1), FILE_ALIGNMENT)
-        laid.append((name, rva, blob, chars, raw, rsize))
-        raw += rsize
-    size_of_image = align(max(r + max(len(b), 1) for _n, r, b, _c, _p, _s in laid),
-                          SECTION_ALIGNMENT)
-
-    data = bytearray(raw)
-    data[0:2] = b"MZ"
-    lfanew = 0x40
-    struct.pack_into("<I", data, 0x3C, lfanew)
-    struct.pack_into("<I", data, lfanew, 0x00004550)                 # "PE\0\0"
-    struct.pack_into("<HHIIIHH", data, lfanew + 4,
-                     0x8664, len(laid), 0, 0, 0, 0xF0, 0x22)
-    opt = lfanew + 24
-    struct.pack_into("<H", data, opt, 0x20B)                         # PE32+
-    struct.pack_into("<I", data, opt + 16, text_rva)                 # entry point
-    struct.pack_into("<Q", data, opt + 24, 0x140000000)              # ImageBase
-    struct.pack_into("<II", data, opt + 32, SECTION_ALIGNMENT, FILE_ALIGNMENT)
-    struct.pack_into("<I", data, opt + 56, size_of_image)
-    struct.pack_into("<I", data, opt + 60, headers)
-    struct.pack_into("<H", data, opt + 70, 0x8160)                   # DllCharacteristics
-    struct.pack_into("<I", data, opt + 108, 16)                      # NumberOfRvaAndSizes
-    struct.pack_into("<II", data, opt + 112 + 3 * 8, pdata_rva, len(table))
-
-    table_off = opt + 0xF0
-    for i, (name, rva, blob, chars, praw, rsize) in enumerate(laid):
-        off = table_off + i * 40
-        data[off:off + 8] = name.encode().ljust(8, b"\0")
-        struct.pack_into("<IIII", data, off + 8, max(len(blob), 1), rva, rsize, praw)
-        struct.pack_into("<I", data, off + 36, chars)
-        data[praw:praw + len(blob)] = blob
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(bytes(data))
-    return path
+    return write_image(path, secs, (pdata_rva, len(table)), text_rva, header_slack)
 
 
 SLACK = {"header_slack": 4096}

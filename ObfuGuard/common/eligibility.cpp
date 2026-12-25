@@ -125,7 +125,13 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                             --report.rejected_unwind;
                             frame_alloc = plan.alloc_size;
                             frame_prolog = plan.prolog_size;
+                        } else {
+                            ++report.unwind_reasons["OBFUGUARD_CFF_FRAME=0"];
                         }
+                    } else {
+                        ++report.unwind_reasons[plan.reason];
+                        if (unwind.classify(fn.rva) == UnwindClass::PrologOnly)
+                            reason += ", and there is no room in its own frame: " + plan.reason;
                     }
                 }
                 if (frame_alloc == 0) {
@@ -216,6 +222,9 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
     if (report.rejected_unwind > 0) {
         std::cout << "  - " << report.rejected_unwind
                   << " skipped: unwind data cannot be honored at the new address\n";
+        // Empty under the junk engine, which has no frame to make room in.
+        for (const auto& [reason, count] : report.unwind_reasons)
+            std::cout << "      " << count << " of those: " << reason << "\n";
     }
     if (report.rejected_inbound > 0) {
         std::cout << "  - " << report.rejected_inbound
