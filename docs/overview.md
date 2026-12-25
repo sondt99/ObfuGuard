@@ -33,8 +33,9 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 ### 2. Junk code injection (trampoline)
 
 - PE x86-64, and ELF on x86-64, i386, aarch64, 32-bit ARM and MIPS  
-- Moves function bodies into **new PE sections**  
-- At the original RVA: optional junk + **`jmp rel32`** to the new body  
+- Moves function bodies into a **new section**: one added PE section, or one appended ELF section  
+- At the original entry: a jump to the new body, and nothing else. No junk is written there, on any machine: the entry has to stay flag-safe, so the jump is the first thing a caller executes. The form is the machine's own -- `jmp rel32` on x86, `B` or `B.W` or `LDR`+`ADD`+`BX` on 32-bit ARM, `B` on aarch64, `lui`/`ori`/`jr` on MIPS  
+- The rest of the range the unwind entry describes is left byte for byte: that extent is no promise that one function lives in it  
 - Relocates relative `call`/`jmp` and RIP-relative operands  
 - **Auto** mode: all eligible functions (size + blacklist), largest first, section-limited  
 - **Manual** mode: interactive multi-select by index  
@@ -57,11 +58,16 @@ The seven ELF engines have their own, and share none of the above — no PDB, no
 
 ```
 ELF path
-  → ObfuGuard::ElfIndex      (program headers, symbol table, .eh_frame FDEs)
+  → ObfuGuard::ElfIndex      (program headers, symbol table, and the bounds:
+                              .eh_frame FDEs everywhere except 32-bit ARM,
+                              which reads .ARM.exidx through PT_ARM_EXIDX)
   → ObfuGuard::ElfWriter     (append-only: new sections, PT_NOTE → PT_LOAD)
-  → elf_cff / elf_junk       (x86-64)   or
-    elf_arm64_cff / _junk    (aarch64, through the elf_arm64 instruction layer)
-  → ObfuGuard::rebuild_unwind  (.eh_frame + .eh_frame_hdr beside the new code)
+  → elf_cff / elf_junk         (x86-64, and junk only on i386)   or
+    elf_arm64_cff / _junk      (aarch64, through the elf_arm64 instruction layer)   or
+    elf_arm32_cff / _junk      (32-bit ARM, through elf_arm32 and elf_arm_exidx)   or
+    elf_mips_junk              (MIPS at both widths, junk only)
+  → ObfuGuard::rebuild_unwind  (.eh_frame + .eh_frame_hdr beside the new code,
+                              or .ARM.exidx on 32-bit ARM)
   → output ELF
 ```
 
@@ -95,7 +101,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 |---------|---------|
 | [Zydis](https://github.com/zyantific/zydis) | PE CFF disassembly |
 | [AsmJit](https://github.com/asmjit/asmjit) | CFF-related codegen support |
-| [Capstone](https://github.com/capstone-engine/capstone) | PE junk disasm / reloc, and all five ELF engines (x86-64, aarch64, 32-bit ARM) |
+| [Capstone](https://github.com/capstone-engine/capstone) | PE junk disasm / reloc, and all seven ELF engines (x86-64 and i386, aarch64, 32-bit ARM, MIPS) |
 | [Keystone](https://github.com/keystone-engine/keystone) | Junk assembly |
 | [LIEF](https://github.com/lief-project/LIEF) | Junk PE rewrite |
 | DbgHelp (Windows SDK) | PDB enumeration |

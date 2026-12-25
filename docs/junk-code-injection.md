@@ -2,30 +2,31 @@
 
 ## Overview
 
-Junk injection increases instruction noise and scatters real logic into **new PE sections**. Each selected function is:
+Junk injection moves a function's body out of the address its symbol names. Each selected function is:
 
-1. **Copied** (with relative fixups) into a dedicated section  
-2. **Hooked** at the original RVA with a **trampoline** (`jmp` to the new VA), padded with neutral junk / multi-byte NOPs  
+1. **Copied** (with every relative reference re-encoded) into one added section
+2. **Hooked** at the original entry with a **trampoline**: a jump to the copy, and nothing else
 
-**Support:** this page documents the **PE (x86-64)** engine — `junkcode/`, `common/`, LIEF + Capstone + Keystone.
+No junk is written at the entry and none is written over the body. The entry has to stay flag-safe, so the jump is the first thing a caller executes, which leaves no room before it; and the range an unwind entry describes is no promise that one function lives in it, so filling the rest of it erases whatever else was in there. Both are measured: see [#55](https://github.com/sondt99/ObfuGuard/issues/55) for what that leaves readable, and [#56](https://github.com/sondt99/ObfuGuard/issues/56) for the function the fill erased.
 
-Two further relocation engines exist for ELF, reached through the same menu option 2: `elf/elf_junk.cpp` (x86-64) and `elf/elf_arm64_junk.cpp` (aarch64). They append their own sections and rebuild `.eh_frame` rather than `.pdata`.
+**Support:** this page documents the **PE (x86-64)** engine — `junkcode/`, `common/`, LIEF + Capstone.
+
+Four further relocation engines exist for ELF, reached through the same menu option 2: `elf/elf_junk.cpp` (x86-64 and i386), `elf/elf_arm64_junk.cpp` (aarch64), `elf/elf_arm32_junk.cpp` (32-bit ARM) and `elf/elf_mips_junk.cpp` (MIPS at both widths). They append their own sections and rebuild `.eh_frame` rather than `.pdata`.
 
 PoC screenshots: `PoC/junkcode/`.
 
 ## Concept
 
 ```
-.text @ original RVA                    new section ".xxxxN"
-─────────────────────                   ────────────────────
- [ junk? ]                               push rbp
- [ E9 rel32  ──────────────► ]           mov rdx, rdx     ; junk
- [ dead junk / NOP pad ]                 mov rbp, rsp
-                                         ...
+.text @ the original entry              added section ".og0"
+──────────────────────────              ─────────────────────
+ [ E9 rel32  ──────────────► ]           push rbp
+ [ the original bytes, untouched ]       mov rbp, rsp
+ [ ... ]                                 ...
                                          ret
 ```
 
-Execution always enters at the original RVA, then jumps to the relocated body.
+Execution enters at the original entry and jumps to the relocated body. Everything below those five bytes is the original code, byte for byte: it is no longer reached, and it is left there because something else may be.
 
 ## Pipeline
 
