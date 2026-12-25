@@ -563,6 +563,10 @@ int mode_control_flow_flattening() {
         // Entry-point stub is not fully wired; do not write EP metadata into the code section
         obf.run(new_section, false);
 
+        // Functions the gates let through and the engine then could not move. Each has had its own line on stderr; this is the count.
+        for (const auto& [reason, count] : obf.get_left_out())
+            std::cout << "  - " << count << " left as they were: " << reason << "\n";
+
         if (obf.get_flattened_function_count() == 0) {
             std::cerr << "Error: No functions were flattened (all skipped or empty).\n";
             return 1;
@@ -601,7 +605,7 @@ int mode_control_flow_flattening() {
 
         std::cout << "\nSuccessfully control-flow-flattened "
             << obf.get_flattened_function_count() << " function(s)"
-            << " (of " << sym_functions.size() << " eligible; jumptable funcs skipped).\n";
+            << " (of " << sym_functions.size() << " eligible).\n";
         std::cout << "Output saved to: " << output << std::endl;
     }
     catch (const std::runtime_error& e) {

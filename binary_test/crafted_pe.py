@@ -348,8 +348,8 @@ def moved(run: Run, image: Image) -> set:
     return out
 
 
-def judge(run: Run, image: Image, want: set, says: str = "", skip_calls=()) -> list:
-    """What is wrong with a pass that should have moved exactly `want`.
+def judge(run: Run, image: Image, want: set | None, says: str = "") -> list:
+    """What is wrong with a pass that should have moved exactly `want`, or, if that is None, something.
 
     `says` is text the report has to contain, because a refusal nobody can read is not one. Every function is called before and after, moved or not: the ones left alone are the ones something else may have broken.
     """
@@ -363,7 +363,10 @@ def judge(run: Run, image: Image, want: set, says: str = "", skip_calls=()) -> l
         return [f"wrote no output at all: {last[:150]}"]
     problems = []
     got = moved(run, image)
-    if got != want:
+    if want is None:
+        if not got:
+            problems.append("nothing was moved")
+    elif got != want:
         for name in sorted(got - want):
             problems.append(f"{name} was moved and must be left alone")
         for name in sorted(want - got):
@@ -373,11 +376,10 @@ def judge(run: Run, image: Image, want: set, says: str = "", skip_calls=()) -> l
     problems += [f"verify_pe: {f}" for f in
                  verify_pe.verify_pair(run.source, run.produced).failures[:3]]
     if can_run():
-        for name in image.sizes:
-            if name in skip_calls:
-                continue
-            rva = image.labels[name]
-            before, after = call(run.source, rva), call(run.produced, rva)
+        rvas = {name: image.labels[name] for name in image.sizes}
+        was, now = call(run.source, rvas.values()), call(run.produced, rvas.values())
+        for name, rva in rvas.items():
+            before, after = was[rva], now[rva]
             if isinstance(before, str):
                 problems.append(f"{name} does not work before obfuscation: {before}")
             elif before != after:
@@ -402,18 +404,24 @@ def can_run() -> bool:
         ctypes.sizeof(ctypes.c_void_p) == 8
 
 
-def call(path: Path, rva: int, arguments=ARGUMENTS, timeout: int = CALL_TIMEOUT):
-    """The answers of the function at `rva` for each argument, or a string saying how it died."""
+def call(path: Path, rvas, arguments=ARGUMENTS, timeout: int = CALL_TIMEOUT) -> dict:
+    """{rva: the function's answer for each argument, or a string saying how it died}."""
+    rvas = list(rvas)
     try:
         r = subprocess.run(
-            [sys.executable, "-I", str(HERE / "crafted_pe.py"), str(path), hex(rva)] +
-            [str(a) for a in arguments],
+            [sys.executable, "-I", str(HERE / "crafted_pe.py"), str(path),
+             ",".join(hex(rva) for rva in rvas)] + [str(a) for a in arguments],
             capture_output=True, text=True, timeout=timeout)
+        said = "" if not r.returncode else f"died, exit code {r.returncode:#x}"
     except subprocess.TimeoutExpired:
-        return f"still running after {timeout}s"
-    if r.returncode:
-        return f"died, exit code {r.returncode}"
-    return [int(x) for x in r.stdout.split()]
+        said = f"still running after {timeout}s"
+    if not said:
+        return {rva: [int(x) for x in line.split()]
+                for rva, line in zip(rvas, r.stdout.splitlines())}
+    if len(rvas) == 1:
+        return {rvas[0]: said}
+    # One of them took the process with it. Each gets a process of its own, to say which.
+    return {rva: answer for one in rvas for rva, answer in call(path, [one], arguments, timeout).items()}
 
 
 def _map(path: Path):
@@ -444,21 +452,20 @@ def _map(path: Path):
 
 
 def _child(argv) -> int:
-    path, rva = Path(argv[0]), int(argv[1], 16)
-    base, size, _keep = _map(path)
-    target = base + rva
-    if os.name != "nt":
-        # The functions here are written to the Windows convention: argument in rcx, and 32 bytes above the return address that belong to the function called. Linux passes it in rdi and promises no such thing, so the call goes through a few instructions that provide both.
-        thunk = (b"\x48\x83\xEC\x28"                                   # sub  rsp, 0x28
-                 b"\x48\x89\xF9"                                       # mov  rcx, rdi
-                 b"\x48\xB8" + struct.pack("<Q", target) +             # mov  rax, target
-                 b"\xFF\xD0"                                           # call rax
-                 b"\x48\x83\xC4\x28\xC3")                              # add  rsp, 0x28 ; ret
-        at = base + size - SECTION_ALIGNMENT
-        ctypes.memmove(at, thunk, len(thunk))
-        target = at
-    fn = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint64)(target)
-    print(*[fn(int(a)) for a in argv[2:]], flush=True)
+    base, size, _keep = _map(Path(argv[0]))
+    for rva in argv[1].split(","):
+        target = base + int(rva, 16)
+        if os.name != "nt":
+            # The functions here are written to the Windows convention: argument in rcx, and 32 bytes above the return address that belong to the function called. Linux passes it in rdi and promises no such thing, so the call goes through a few instructions that provide both.
+            thunk = (b"\x48\x83\xEC\x28"                               # sub  rsp, 0x28
+                     b"\x48\x89\xF9"                                   # mov  rcx, rdi
+                     b"\x48\xB8" + struct.pack("<Q", target) +         # mov  rax, target
+                     b"\xFF\xD0"                                       # call rax
+                     b"\x48\x83\xC4\x28\xC3")                          # add  rsp, 0x28 ; ret
+            target = base + size - SECTION_ALIGNMENT
+            ctypes.memmove(target, thunk, len(thunk))
+        fn = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint64)(target)
+        print(*[fn(int(a)) for a in argv[2:]], flush=True)
     os._exit(0)
 
 
