@@ -25,7 +25,7 @@ constexpr uint32_t kMaxState = 255;
 enum class End {
     Fallthrough,   // the next instruction is a leader: one transition
     Uncond,        // a branch to a block: one transition in place of the branch
-    Tail,          // a branch out of the body: kept as it is
+    Tail,          // a branch out of the body: written again for its new place
     Conditional,   // two successors: a transition that picks between two states
     Return,        // nothing follows
 };
@@ -231,6 +231,9 @@ bool imm_target(const cs_insn& in, uint64_t& out) {
     return false;
 }
 
+// A call, which capstone files under the jumps as well. It ends a block like one, so that the dispatcher runs between it and what comes after it, but it comes back, and a jump does not.
+bool is_call(csh cs, const cs_insn& in) { return cs_insn_group(cs, &in, ARM_GRP_CALL) != 0; }
+
 } // namespace
 
 ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::string& out_path,
@@ -308,10 +311,9 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
 
         const arm32::Mode mode = settled_mode;
         if (mode == arm32::Mode::Unknown) { ++rep.rejected_mode; continue; }
+        const std::size_t jump_over = arm32::trampoline_size_for(e.start, code_va + region.size(), mode);
         // Only the jump's own bytes. Everything past them is left as it was, so a branch from outside into the middle of this body runs the instructions it always ran, unflattened and with the frame the index still describes. Refusing every body with such a branch is what this used to do, and the junk engine had already stopped.
-        if (arm32::head_is_shared(dec, idx, entrances, mode, body, e.start,
-                                  arm32::trampoline_size_for(e.start, code_va + region.size(),
-                                                             mode))) {
+        if (arm32::head_is_shared(dec, idx, entrances, mode, body, e.start, jump_over)) {
             ++rep.rejected_interior_entry;
             continue;
         }
@@ -340,7 +342,7 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
         std::vector<uint64_t> literal_at(n, 0);   // per instruction: the word it reads, or zero
         for (std::size_t i = 0; i < n; ++i) {
             const cs_arm& a = insn[i].detail->arm;
-            if (cs_insn_group(cs, &insn[i], ARM_GRP_CALL)) calls = true;
+            if (is_call(cs, insn[i])) calls = true;
             if (insn[i].id == ARM_INS_IT) has_it = true;
             if (insn[i].id == ARM_INS_PUSH || insn[i].id == ARM_INS_STMDB) {
                 if (i < 3)
@@ -352,8 +354,7 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             // pop {r4, pc} names the pc because that is how a function returns, not because it reads anything relative to it. Capstone does not file it under the jump group, so the test above does not exclude it, and counting it refused 1963 of the bodies in eight libraries -- more than any other pc shape.
             const bool pops_to_pc = insn[i].id == ARM_INS_POP || insn[i].id == ARM_INS_LDM;
             if (!pops_to_pc && names_pc_operand(insn[i]) &&
-                !cs_insn_group(cs, &insn[i], ARM_GRP_JUMP) &&
-                !cs_insn_group(cs, &insn[i], ARM_GRP_CALL)) {
+                !cs_insn_group(cs, &insn[i], ARM_GRP_JUMP) && !is_call(cs, insn[i])) {
                 // A literal load reading a word inside this body is the one pc-relative shape that survives being rearranged, because the word can come along. Everything else -- an adr, an add that completes an address, a load from outside the body -- names something this does not move and cannot re-point.
                 uint64_t at = 0;
                 if (insn[i].id == ARM_INS_LDR && !conditional(insn[i]) &&   // it is written again without one
@@ -387,7 +388,7 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             // Leaving the function is not an indirect jump: bx lr and mov pc, lr read the link register, pop {pc} takes it off the stack the prologue put it on. Calling through a register is not one either -- blx r3 comes back to the instruction after it, and the address it comes back to is pushed at run time, so where the block sits makes no difference. A shared library compiled PIC calls through a register constantly, and counting those refused 998 bodies of libsqlcipher's 1004.
             const bool returns = writes_pc && (reads_lr || insn[i].id == ARM_INS_POP ||
                                                insn[i].id == ARM_INS_LDM);
-            const bool call = cs_insn_group(cs, &insn[i], ARM_GRP_CALL) != 0;
+            const bool call = is_call(cs, insn[i]);
             uint64_t ignored = 0;
             if (!returns && !call && cs_insn_group(cs, &insn[i], ARM_GRP_JUMP) &&
                 !imm_target(insn[i], ignored))
@@ -446,7 +447,10 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                               !is_return(insn[i]);
             const uint64_t after = insn[i].address + insn[i].size;
             uint64_t t = 0;
-            if (jump && imm_target(insn[i], t)) {
+            if (jump && imm_target(insn[i], t) && is_call(cs, insn[i])) {
+                // A body that calls itself goes in through the jump at its old address, and one that calls further in runs the bytes left behind there, both like everybody else. What it cannot call is the middle of the jump.
+                if (t > lo && t < lo + jump_over) { shape_ok = false; break; }
+            } else if (jump && imm_target(insn[i], t)) {
                 if (t >= lo && t < flat_lo) { shape_ok = false; break; }   // back into the head
                 if (t >= flat_lo && t < hi) {
                     if (!is_boundary(t)) { shape_ok = false; break; }
@@ -516,7 +520,8 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
             if (!blk.count) { shape_ok = false; break; }
             const cs_insn& last = insn[blk.first + blk.count - 1];
             const cs_arm& a = last.detail->arm;
-            const bool jump = cs_insn_group(cs, &last, ARM_GRP_JUMP) != 0 && !is_return(last);
+            const bool call = is_call(cs, last);
+            const bool jump = cs_insn_group(cs, &last, ARM_GRP_JUMP) != 0 && !is_return(last) && !call;
             uint64_t t = 0;
             const bool has_imm = imm_target(last, t);
             const bool in_body = has_imm && t >= flat_lo && t < hi;
@@ -531,7 +536,10 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                 for (uint8_t k = 0; k < nw; ++k)
                     if (writes[k] == ARM_REG_PC) writes_pc = true;
 
-            if (jump && may_fall) {
+            if (call) {
+                // With nothing after it in the body, it is a call that does not return.
+                blk.end = b + 1 < blocks.size() ? End::Fallthrough : End::Return;
+            } else if (jump && may_fall) {
                 if (!in_body || b + 1 >= blocks.size()) { shape_ok = false; break; }
                 // cbz and cbnz carry no condition code: the test is the instruction. Dropping it and writing the comparison out as cmp rX, #0 says the same thing in a form the transition below can put a condition on, and the flags it clobbers are the last thing the block does with them.
                 const char* c = nullptr;
@@ -574,8 +582,8 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                 if (literal_at[at_i] && insn[at_i].size == 2) kept += 2;   // narrow becomes wide
             }
             switch (blk.end) {
-            case End::Return:
-            case End::Tail:        blk.bytes = kept; break;
+            case End::Return:      blk.bytes = kept; break;
+            case End::Tail:        blk.bytes = kept - last.size + branch_len; break;
             case End::Uncond:      blk.bytes = kept - last.size + one_way; break;
             case End::Fallthrough: blk.bytes = kept + one_way; break;
             case End::Conditional:
@@ -670,6 +678,14 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                         cs_reg_name(cs, static_cast<unsigned>(in.detail->arm.operands[0].reg));
                     shape_ok = rd && emit_literal(ks, cs, rd, where(slot), where(out.size()),
                                                   thumb, out);
+                    continue;
+                }
+                // A distance measured from where this used to be. What it leads to has not moved.
+                uint64_t t = 0;
+                const bool leaves = blk.end == End::Tail && i + 1 == keep_insns;
+                if ((leaves || is_call(cs, in)) && imm_target(in, t)) {
+                    shape_ok = emit_branch(ks, cs, !leaves ? in.mnemonic : thumb ? "b.w" : "b", t,
+                                           where(out.size()), branch_len, out);
                     continue;
                 }
                 out.insert(out.end(), body.begin() + static_cast<long>(in.address - lo),

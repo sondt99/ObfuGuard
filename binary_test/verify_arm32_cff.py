@@ -12,6 +12,8 @@ What it checks, for each body named by a trampoline in the original:
   - Every target the dispatcher names decodes as an instruction, lies inside the new body, and is named exactly once.
   - Every state the dispatcher tests is distinct, and every state any transition assigns is one the dispatcher tests.
   - Every constant a block loads through the pc is one the original body loaded. The blocks come with a pool of their own, and a load pointed at the wrong word of it is a load like any other.
+  - Every call and every branch out of the body goes somewhere the original body's did. The distance is in the instruction, and copied as it was it leads somewhere else from the new place.
+  - No block runs off its own end. What follows it in the new layout is some other block, and not the one that followed it before. One block of a body may end in a call: a function whose last instruction calls something that does not return has nothing behind it to run on into.
   - No block looks at the condition flags before it has set them. What it would find there is what the dispatcher's own compare left, and not what the block that ran before it did.
 
 The two about states are the point. A dispatcher that tests a state nothing assigns has a block that can never run; a transition that assigns a state the dispatcher does not test is a jump into the trap. Both produce an image that loads, and the second one produces a program that dies the first time it takes that path -- which may not be the path a test takes.
@@ -19,13 +21,14 @@ The two about states are the point. A dispatcher that tests a state nothing assi
 
 from __future__ import annotations
 
+import bisect
 import sys
 from pathlib import Path
 
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
-from capstone.arm import (ARM_INS_B, ARM_INS_CMP, ARM_INS_LDR, ARM_INS_MOV, ARM_INS_MRS,
-                          ARM_INS_UDF, ARM_OP_IMM, ARM_OP_MEM, ARM_OP_REG, ARM_REG_CPSR,
-                          ARM_REG_INVALID, ARM_REG_PC)
+from capstone.arm import (ARM_GRP_CALL, ARM_GRP_JUMP, ARM_INS_B, ARM_INS_CMP, ARM_INS_LDR,
+                          ARM_INS_MOV, ARM_INS_MRS, ARM_INS_NOP, ARM_INS_UDF, ARM_OP_IMM,
+                          ARM_OP_MEM, ARM_OP_REG, ARM_REG_CPSR, ARM_REG_INVALID, ARM_REG_PC)
 from elftools.elf.elffile import ELFFile
 
 
@@ -137,16 +140,31 @@ def trampoline_targets(starts: list[int], before: dict, after: dict, dec: dict,
     return found, bad
 
 
+def goes_for_good(one) -> bool:
+    """Whether this always goes somewhere else and does not come back. A call writes the pc too."""
+    return (one.cc in (0, 15) and not one.group(ARM_GRP_CALL)
+            and (one.id == ARM_INS_B or ARM_REG_PC in one.regs_access()[1]))
+
+
+def leaves_for(instructions, lo: int, hi: int) -> dict[int, int]:
+    """Where each call and each branch out of [lo, hi) is, and where it goes. One through a register says nothing."""
+    out = {}
+    for one in instructions:
+        if not (one.group(ARM_GRP_JUMP) or one.group(ARM_GRP_CALL)):
+            continue
+        for op in one.operands:
+            if op.type == ARM_OP_IMM and not lo <= op.imm < hi:
+                out[one.address] = op.imm
+    return out
+
+
 def up_to_the_way_out(block) -> list:
     """The instructions of a block as far as the first that always goes somewhere else."""
-    for k, one in enumerate(block):
-        if one.cc in (0, 15) and (one.id == ARM_INS_B or ARM_REG_PC in one.regs_access()[1]):
-            return block[:k + 1]
-    return block
+    return block[:next((k + 1 for k, one in enumerate(block) if goes_for_good(one)), None)]
 
 
-def constants_loaded(instructions, blob: bytes, base: int, thumb: bool) -> dict[int, int]:
-    """Where each literal load is, and the word it puts in its register."""
+def constants_loaded(instructions, blob: bytes, base: int, thumb: bool) -> dict[int, tuple[int, int]]:
+    """Where each literal load is, with the place it reads and the word it puts in its register."""
     out = {}
     for one in instructions:
         if one.id != ARM_INS_LDR:
@@ -155,7 +173,7 @@ def constants_loaded(instructions, blob: bytes, base: int, thumb: bool) -> dict[
             if op.type == ARM_OP_MEM and op.mem.base == ARM_REG_PC and op.mem.index == ARM_REG_INVALID:
                 at = ((one.address + (4 if thumb else 8)) & ~3) + op.mem.disp - base
                 if 0 <= at <= len(blob) - 4:
-                    out[one.address] = int.from_bytes(blob[at:at + 4], "little")
+                    out[one.address] = base + at, int.from_bytes(blob[at:at + 4], "little")
     return out
 
 
@@ -175,8 +193,9 @@ def flags_from_elsewhere(block, end: int | None):
     return None
 
 
-def check_body(blob: bytes, base: int, start: int, d, name: str, constants: set[int]) -> list[str]:
-    """One flattened body, read from its first instruction to the trap and the blocks past it."""
+def check_body(blob: bytes, base: int, start: int, d, name: str, constants: set[int],
+               elsewhere: set[int], limit: int) -> list[str]:
+    """One flattened body, read from its first instruction to the trap and the blocks past it. Nothing of it is at limit or beyond."""
     bad: list[str] = []
     # Every decode here is held to the instructions that are looked at. Left open, each one reads the section to its end, and a library with eight hundred flattened bodies took over half an hour.
     ins = list(d.disasm(blob[start - base:], start, 8))
@@ -247,12 +266,34 @@ def check_body(blob: bytes, base: int, start: int, d, name: str, constants: set[
 
     # Every state any block assigns has to be one the dispatcher tests.
     places = sorted(tested.values())
+    thumb = name == "thumb"
+
+    def reads(until: int) -> list:
+        return [list(d.disasm(blob[a - base:b - base], a)) for a, b in zip(places, places[1:] + [until])]
+
+    # Behind the block laid out last is the pool, which is not code, and it begins at the lowest word anything loads.
+    pool = min((at for code in reads(limit) for at, _ in constants_loaded(up_to_the_way_out(code), blob, base, thumb).values()
+                if at > places[-1]), default=limit)
+    laid_out = dict(zip(places, reads(min(pool, limit))))
+    dead_end = False
     for value, target in tested.items():
         block = list(d.disasm(blob[target - base:], target, 64))
         end = next((t for t in places if t > target), None)
-        # The block laid out last has the pool behind it, and the next body behind that.
-        whole = d.disasm(blob[target - base:end - base], target) if end is not None else up_to_the_way_out(block)
-        for at, word in constants_loaded(whole, blob, base, name == "thumb").items():
+        whole = up_to_the_way_out(laid_out[target])
+        if not whole or not goes_for_good(whole[-1]):
+            # The call the original body ends with, which does not return. In the last block there may be padding behind it, and padding is not told from code.
+            k = next((k for k in range(len(whole) - 1, -1, -1) if whole[k].group(ARM_GRP_CALL)), None)
+            behind = [one for one in whole[k + 1:] if one.id != ARM_INS_NOP] if k is not None else []
+            zeros = not any(blob[one.address - base:one.address - base + one.size].strip(b"\0") for one in behind)
+            if k is None or dead_end or (behind and (end is not None or not zeros)):
+                bad.append(f"{start:#x}: the block for state {value} can run on into what is laid out behind it")
+            else:
+                dead_end = True
+                whole = whole[:k + 1]
+        for at, goes in leaves_for(whole, dispatch, dispatch + 1).items():      # nothing else in here is branched to
+            if goes not in elsewhere:
+                bad.append(f"{start:#x}: the branch at {at:#x} goes to {goes:#x}, where the original body never went")
+        for at, (_, word) in constants_loaded(whole, blob, base, thumb).items():
             if word not in constants:
                 bad.append(f"{start:#x}: the load at {at:#x} reads {word:#010x}, which the original "
                            "body never does")
@@ -289,7 +330,8 @@ def main() -> int:
     base, blob = after[flat]
     dec = decoders()
 
-    starts = sorted(set(function_starts(before)) | set(symbol_starts(before_path)))
+    indexed = sorted(set(function_starts(before)))
+    starts = sorted(set(indexed) | set(symbol_starts(before_path)))
     tramps, bad = trampoline_targets(starts, before, after, dec, (base, len(blob)))
     bad += unexplained_changes(before, after, tramps)
     if not tramps:
@@ -298,16 +340,21 @@ def main() -> int:
 
     checked = 0
     code_at, code = before[".text"]
+    laid = sorted(target for _, target, _ in tramps) + [base + len(blob)]
     for old_addr, target, name in tramps:
         checked += 1
-        after_it = next((a for a in starts if a > old_addr), code_at + len(code))
+        # One index entry may cover several functions the symbol table tells apart, and the engine takes what the entry covers.
+        after_it = next((a for a in (indexed if old_addr in indexed else starts) if a > old_addr), code_at + len(code))
         body, at, was = code[old_addr - code_at:after_it - code_at], 0, []
         while at < len(body):                   # past a constant that does not decode, and on
             some = list(dec[name].disasm(body[at:], old_addr + at))
             was += some
             at += sum(one.size for one in some) or (2 if name == "thumb" else 4)
         loaded = constants_loaded(was, code, code_at, name == "thumb")
-        bad += check_body(blob, base, target, dec[name], name, set(loaded.values()))
+        # Inside as well as outside: functions that share an entry call each other.
+        elsewhere = set(leaves_for(was, 0, 0).values())
+        limit = laid[bisect.bisect_right(laid, target)]
+        bad += check_body(blob, base, target, dec[name], name, {word for _, word in loaded.values()}, elsewhere, limit)
 
     print(f"  {checked} flattened body/bodies checked, {len(bad)} problem(s)")
     for line in bad[:20]:

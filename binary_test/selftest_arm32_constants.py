@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Thai Son Dinh (sondt)
-"""Every way a 32-bit ARM body reaches a constant or an address through the pc, moved and flattened and run.
+"""Every way a 32-bit ARM body reaches a constant, an address or another function through the pc, moved and flattened and run.
 
 A constant pool sits inside the function, so the bytes of a constant are read by the disassembler along with the code, and what the engine may do with them depends on how the body gets at them. A vldr of a double and an ldrd take eight bytes where an ldr takes four, and the second four of a constant may look exactly like a call; written again for the new address, it is a different constant. A two-byte adr names an address and capstone says nowhere that it read the pc. An add of the pc completes the constant in the register it reads, which is not always the one it writes.
 
@@ -171,9 +171,8 @@ def one_constant_two_pairs(a, p):
 
 
 def one_constant_in_and_out(a, p):
-    """The same again, close enough to the top of the body that one address is the word in front of it and the other is the body's own first."""
-    code = one_constant_two_pairs(a, p)[0][:-4]
-    return code + words(-20), LEAD ^ int.from_bytes(code[:4], "little")
+    """The same again, with a constant that makes one address the body's own last word and the other the first word past it. It is a constant that decodes, or the body would be refused for not being code."""
+    return one_constant_two_pairs(a, p)[0][:-4] + words(16), 16 ^ TAIL
 
 
 def one_load_two_adds(a, p):
@@ -189,8 +188,7 @@ def one_load_two_adds(a, p):
 
 
 def one_load_in_and_out(a, p):
-    code = one_load_two_adds(a, p)[0][:-4]
-    return code + words(-16), LEAD ^ int.from_bytes(code[:4], "little")
+    return one_load_two_adds(a, p)[0][:-4] + words(16), 16 ^ TAIL
 
 
 def wide_load_on_a_word(a, p):
@@ -217,7 +215,7 @@ def load_under_a_condition(a, p):
                  0x059F0008,                # ldreq r0, [pc, #8]
                  0x0A000002,                # beq L2
                  0xE3A01001, 0xEA000001,    # mov r1, #1 / b L3
-                 PLAIN,
+                 0xE1A01001,                # the constant, and as code, mov r1, r1
                  0xE3A01002,                # L2: mov r1, #2
                  0xE0200001,                # L3: eor r0, r0, r1
                  0xE1A00000, 0xE8BD8010), 5 ^ 1    # nop / pop {r4, pc}
@@ -249,6 +247,65 @@ def one_comparison_two_branches(a, p):
                  0x4770, 0xBF00), 3                # end: bx lr
 
 
+def calls_and_comes_back(a, p):
+    """Shaped for the flattener. A call is measured from where it is made, and what follows it has to be what followed it."""
+    return (thumb(0xB570, 0x2405, *[0xBF00] * 13)     # push {r4, r5, r6, lr} / movs r4, #5
+            + thumb_bl(a + 30, p)           # bl the pool
+            + thumb(0x2851, 0xD101,         # cmp r0, #0x51 / bne L2
+                    0x3401, 0xE000,         # adds r4, #1 / b L3
+                    0x2400,                 # L2: movs r4, #0
+                    0x4060, 0xBD70)), ANSWER ^ 6    # L3: eors r0, r4 / pop {r4, r5, r6, pc}
+
+
+def calls_the_other_instruction_set(a, p):
+    """The same in ARM, where the pool is reached by a blx and the distance is written in two places."""
+    away = p - (a + 20 + 8)
+    blx = 0xFA000000 | (away >> 2 & 0xFFFFFF) | (away >> 1 & 1) << 24
+    return words(0xE92D4070,                # push {r4, r5, r6, lr}
+                 0xE3A04005,                # mov  r4, #5
+                 0xE1A00000, 0xE1A00000, 0xE1A00000,
+                 blx,                       # blx  the pool
+                 0xE3500051,                # cmp  r0, #0x51
+                 0x1A000002,                # bne  L2
+                 0xE0244000,                # eor  r4, r4, r0
+                 0xE1A00004,                # mov  r0, r4
+                 0xE8BD8070,                # pop  {r4, r5, r6, pc}
+                 0xE3A00000,                # L2: mov r0, #0
+                 0xE8BD8070), ANSWER ^ 5    # pop  {r4, r5, r6, pc}
+
+
+def leaves_by_a_branch(a, p):
+    """Shaped for the flattener. The last thing it does is go to another function, which returns for it."""
+    at = a + 46
+    return thumb(*[0xBF00] * 16, 0x2305, 0x2B02,   # movs r3, #5 / cmp r3, #2
+                 0xD001,                           # beq A
+                 0x2001, 0xE001,                   # movs r0, #1 / b end
+                 0x2002, 0xBF00,                   # A: movs r0, #2 / nop
+                 0xE000 | ((p - (at + 4)) >> 1 & 0x7FF)), ANSWER   # end: b the pool
+
+
+def calls_itself_at(a, entry):
+    """Enters itself a second time past its push, and that time it comes back without a pop."""
+    skip = (entry - a) // 2 - 1
+    return (thumb(0xB570, *[0xBF00] * skip,           # push {r4, r5, r6, lr}
+                  0x2801, 0xD012 - skip,              # entry: cmp r0, #1 / beq leaf
+                  0x2405, *[0xBF00] * (13 - skip),    # movs r4, #5
+                  0x2001)                             # movs r0, #1
+            + thumb_bl(a + 36, entry)                 # bl entry
+            + thumb(0x4060, 0xBD70,                   # eors r0, r4 / pop {r4, r5, r6, pc}
+                    0x2007, 0x4770)), 7 ^ 5           # leaf: movs r0, #7 / bx lr
+
+
+def calls_itself_under_the_jump(a, p):
+    """Shaped for the flattener. What it calls is the second half of the jump that goes over its first four bytes."""
+    return calls_itself_at(a, a + 2)
+
+
+def calls_itself_past_the_jump(a, p):
+    """What it calls is still there, and still does what it did."""
+    return calls_itself_at(a, a + 4)
+
+
 THUMB, ARM = False, True
 # The function, its instruction set, whether the junk engine moves it and whether the flattener takes it.
 CASES = (
@@ -276,6 +333,11 @@ CASES = (
     (load_under_a_condition, ARM, True, False),
     (return_under_a_condition, ARM, True, False),
     (one_comparison_two_branches, THUMB, True, False),
+    (calls_and_comes_back, THUMB, True, True),
+    (calls_the_other_instruction_set, ARM, True, True),
+    (leaves_by_a_branch, THUMB, False, True),
+    (calls_itself_under_the_jump, THUMB, True, False),
+    (calls_itself_past_the_jump, THUMB, True, True),
 )
 
 
@@ -384,7 +446,7 @@ def main() -> int:
             print(line, file=sys.stderr)
         print(f"{len(bad)} thing(s) wrong in {runs} runs", file=sys.stderr)
         return 1
-    print(f"{runs // 2} ways of reaching a constant through the pc, {runs} runs: {moved[2]} bodies "
+    print(f"{runs // 2} ways of reaching something through the pc, {runs} runs: {moved[2]} bodies "
           f"moved and {moved[1]} flattened, the rest refused, every one of them returning what it "
           "returned before")
     return 0
