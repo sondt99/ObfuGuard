@@ -11,8 +11,9 @@ What it checks, for each body named by a trampoline in the original:
   - The dispatcher is a run of compare-and-branch-if-equal pairs testing that same register, ending in a trap.
   - Every target the dispatcher names decodes as an instruction, lies inside the new body, and is named exactly once.
   - Every state the dispatcher tests is distinct, and every state any transition assigns is one the dispatcher tests.
+  - Every constant a block loads through the pc is one the original body loaded. The blocks come with a pool of their own, and a load pointed at the wrong word of it is a load like any other.
 
-That last pair is the point. A dispatcher that tests a state nothing assigns has a block that can never run; a transition that assigns a state the dispatcher does not test is a jump into the trap. Both produce an image that loads, and the second one produces a program that dies the first time it takes that path -- which may not be the path a test takes.
+The two about states are the point. A dispatcher that tests a state nothing assigns has a block that can never run; a transition that assigns a state the dispatcher does not test is a jump into the trap. Both produce an image that loads, and the second one produces a program that dies the first time it takes that path -- which may not be the path a test takes.
 """
 
 from __future__ import annotations
@@ -21,7 +22,9 @@ import sys
 from pathlib import Path
 
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
-from capstone.arm import ARM_INS_B, ARM_INS_CMP, ARM_INS_MOV, ARM_INS_UDF, ARM_OP_IMM, ARM_OP_REG
+from capstone.arm import (ARM_INS_B, ARM_INS_CMP, ARM_INS_LDR, ARM_INS_MOV,
+                          ARM_INS_UDF, ARM_OP_IMM, ARM_OP_MEM, ARM_OP_REG,
+                          ARM_REG_INVALID, ARM_REG_PC)
 from elftools.elf.elffile import ELFFile
 
 
@@ -133,7 +136,29 @@ def trampoline_targets(starts: list[int], before: dict, after: dict, dec: dict,
     return found, bad
 
 
-def check_body(blob: bytes, base: int, start: int, d, name: str) -> list[str]:
+def up_to_the_way_out(block) -> list:
+    """The instructions of a block as far as the first that always goes somewhere else."""
+    for k, one in enumerate(block):
+        if one.cc in (0, 15) and (one.id == ARM_INS_B or ARM_REG_PC in one.regs_access()[1]):
+            return block[:k + 1]
+    return block
+
+
+def constants_loaded(instructions, blob: bytes, base: int, thumb: bool) -> dict[int, int]:
+    """Where each literal load is, and the word it puts in its register."""
+    out = {}
+    for one in instructions:
+        if one.id != ARM_INS_LDR:
+            continue
+        for op in one.operands:
+            if op.type == ARM_OP_MEM and op.mem.base == ARM_REG_PC and op.mem.index == ARM_REG_INVALID:
+                at = ((one.address + (4 if thumb else 8)) & ~3) + op.mem.disp - base
+                if 0 <= at <= len(blob) - 4:
+                    out[one.address] = int.from_bytes(blob[at:at + 4], "little")
+    return out
+
+
+def check_body(blob: bytes, base: int, start: int, d, name: str, constants: set[int]) -> list[str]:
     """One flattened body, read from its first instruction to the trap and the blocks past it."""
     bad: list[str] = []
     # Every decode here is held to the instructions that are looked at. Left open, each one reads the section to its end, and a library with eight hundred flattened bodies took over half an hour.
@@ -204,8 +229,16 @@ def check_body(blob: bytes, base: int, start: int, d, name: str) -> list[str]:
         seen[target] = value
 
     # Every state any block assigns has to be one the dispatcher tests.
+    places = sorted(tested.values())
     for value, target in tested.items():
         block = list(d.disasm(blob[target - base:], target, 64))
+        end = next((t for t in places if t > target), None)
+        # The block laid out last has the pool behind it, and the next body behind that.
+        whole = d.disasm(blob[target - base:end - base], target) if end is not None else up_to_the_way_out(block)
+        for at, word in constants_loaded(whole, blob, base, name == "thumb").items():
+            if word not in constants:
+                bad.append(f"{start:#x}: the load at {at:#x} reads {word:#010x}, which the original "
+                           "body never does")
         for k, one in enumerate(block):
             if one.id == ARM_INS_B and one.operands and one.operands[0].type == ARM_OP_IMM \
                     and one.operands[0].imm == dispatch:
@@ -243,9 +276,17 @@ def main() -> int:
         return 1
 
     checked = 0
+    code_at, code = before[".text"]
     for old_addr, target, name in tramps:
         checked += 1
-        bad += check_body(blob, base, target, dec[name], name)
+        after_it = next((a for a in starts if a > old_addr), code_at + len(code))
+        body, at, was = code[old_addr - code_at:after_it - code_at], 0, []
+        while at < len(body):                   # past a constant that does not decode, and on
+            some = list(dec[name].disasm(body[at:], old_addr + at))
+            was += some
+            at += sum(one.size for one in some) or (2 if name == "thumb" else 4)
+        loaded = constants_loaded(was, code, code_at, name == "thumb")
+        bad += check_body(blob, base, target, dec[name], name, set(loaded.values()))
 
     print(f"  {checked} flattened body/bodies checked, {len(bad)} problem(s)")
     for line in bad[:20]:

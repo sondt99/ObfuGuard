@@ -138,15 +138,15 @@ bool emit_branch(ks_engine* ks, csh cs, const char* mnemonic, uint64_t target, u
 }
 
 // The word a pc-relative load reads, if that is what this is. The pc a Thumb load sees is its own address plus four, rounded down to a word; in ARM it is plus eight and already aligned.
-bool literal_address(const cs_insn& in, uint64_t* out) {
+//
+// Which of the two it is has to be told. A wide Thumb load on a word boundary is four bytes at a multiple of four, exactly like an ARM one, and read as one it names the word after the right one.
+bool literal_address(const cs_insn& in, bool thumb, uint64_t* out) {
     const cs_arm& a = in.detail->arm;
     for (uint8_t k = 0; k < a.op_count; ++k) {
         if (a.operands[k].type != ARM_OP_MEM) continue;
         if (a.operands[k].mem.base != ARM_REG_PC) continue;
         if (a.operands[k].mem.index != ARM_REG_INVALID) return false;
-        const uint64_t pc = (in.size == 4 && in.address % 4 == 0)
-                                ? in.address + 8
-                                : (in.address + 4) & ~uint64_t{3};
+        const uint64_t pc = thumb ? (in.address + 4) & ~uint64_t{3} : in.address + 8;
         const int64_t disp = a.operands[k].mem.disp;
         *out = static_cast<uint64_t>(static_cast<int64_t>(pc) + disp);
         return true;
@@ -174,7 +174,7 @@ bool emit_literal(ks_engine* ks, csh cs, const char* rd, uint64_t target, uint64
         const std::size_t n = cs_disasm(cs, enc, len, at, 0, &back);
         if (n == 1 && back[0].size == 4) {
             uint64_t got = 0;
-            good = literal_address(back[0], &got) && got == target;
+            good = literal_address(back[0], thumb, &got) && got == target;
         }
         if (n) cs_free(back, n);
     }
@@ -187,6 +187,8 @@ bool emit_literal(ks_engine* ks, csh cs, const char* rd, uint64_t target, uint64
 //
 // Asked of the operands and not of cs_regs_access, which answers a different question. Every relative branch reads the pc to work out where it goes, and svc reads it to record where to come back to; neither names a byte. Going by the register access refused all six speakers of the synthetic image, and 1022 bodies of libsqlcipher, for instructions that would have survived being moved perfectly well.
 bool names_pc_operand(const cs_insn& in) {
+    // The two-byte Thumb adr is the one form that names a byte and has no pc among its operands.
+    if (in.id == ARM_INS_ADR) return true;
     const cs_arm& a = in.detail->arm;
     for (uint8_t k = 0; k < a.op_count; ++k) {
         if (a.operands[k].type == ARM_OP_REG && a.operands[k].reg == ARM_REG_PC) return true;
@@ -332,7 +334,7 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
                 !cs_insn_group(cs, &insn[i], ARM_GRP_CALL)) {
                 // A literal load reading a word inside this body is the one pc-relative shape that survives being rearranged, because the word can come along. Everything else -- an adr, an add that completes an address, a load from outside the body -- names something this does not move and cannot re-point.
                 uint64_t at = 0;
-                if (insn[i].id == ARM_INS_LDR && literal_address(insn[i], &at) &&
+                if (insn[i].id == ARM_INS_LDR && literal_address(insn[i], thumb, &at) &&
                     at >= lo && at + 4 <= hi && a.op_count >= 1 &&
                     a.operands[0].type == ARM_OP_REG)
                     literal_at[i] = at;

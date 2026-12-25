@@ -35,6 +35,7 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
             a64 += ["--cxx-include", args.arm64_cxx_include]
     return {
         # The tool as a positional argument.
+        "selftest_arm32_constants.py": [str(tool)],
         "selftest_arm32_run.py": [str(tool)],
         "selftest_arm32_synthetic.py": [str(tool)],
         "selftest_cff_prologue_call.py": [str(tool)],

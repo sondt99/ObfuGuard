@@ -99,16 +99,7 @@ def prel31(target: int, at: int) -> int:
 
 def build(path: pathlib.Path) -> dict[str, int]:
     """Write a loadable ELF32 ARM shared object. Addresses equal file offsets, which a linker would not do and nothing here requires."""
-    ehdr_size, phdr_size, shdr_size = 52, 32, 40
-    nphdr = 3
-    cursor = ehdr_size + nphdr * phdr_size
-    cursor = (cursor + 3) & ~3
-
-    note_off = cursor
-    note = struct.pack("<III", 4, 0, 1) + b"ARM\0" + struct.pack("<I", 0)
-    cursor = (note_off + len(note) + 3) & ~3
-
-    text_off = cursor
+    text_off = TEXT_OFF
     # Two passes: the first fixes every address, the second fills in the calls,
     # because a BL cannot be encoded before both ends are known. Placeholders
     # are the same length as the real thing, so nothing shifts between passes.
@@ -134,20 +125,34 @@ def build(path: pathlib.Path) -> dict[str, int]:
         if len(body) != sizes[name]:
             raise SystemExit(f"{name} changed size between passes")
         text += body
-    while len(text) % 4:
-        text += b"\0"
+    write_image(path, bytes(text), addrs, sizes, ARM_BODIES)
+    return addrs
+
+
+EHDR_SIZE, PHDR_SIZE, SHDR_SIZE, PHDRS = 52, 32, 40, 3
+NOTE = struct.pack("<III", 4, 0, 1) + b"ARM\0" + struct.pack("<I", 0)
+NOTE_OFF = EHDR_SIZE + PHDRS * PHDR_SIZE
+TEXT_OFF = (NOTE_OFF + len(NOTE) + 3) & ~3
+
+
+def write_image(path: pathlib.Path, text: bytes, addrs: dict[str, int], sizes: dict[str, int],
+                arm_bodies, entry: int = 0) -> None:
+    """Wrap a .text that starts at TEXT_OFF in everything the tool reads to know what is in it: an index entry and a sized symbol for each function, in the order they lie."""
+    ehdr_size, phdr_size, shdr_size, nphdr = EHDR_SIZE, PHDR_SIZE, SHDR_SIZE, PHDRS
+    note, note_off, text_off = NOTE, NOTE_OFF, TEXT_OFF
+    text += b"\0" * (-len(text) % 4)
     cursor = text_off + len(text)
 
     exidx_off = cursor
     entries = bytearray()
-    for i, name in enumerate(BODIES):
+    for i, name in enumerate(addrs):
         at = exidx_off + i * 8
         entries += struct.pack("<II", prel31(addrs[name], at), EXIDX_CANTUNWIND)
     cursor = exidx_off + len(entries)
 
     # A .dynsym, because that is where a stripped shipping library says which instruction set a function is in: the low bit of an exported FUNC symbol's value is set for Thumb. Without one the engine has to decide by decoding the body both ways, and an eight-byte Thumb sequence very often decodes cleanly as two ARM instructions as well -- which is a refusal, not a guess, and would leave this test with nothing to check.
     dynstr, str_off = bytearray(b"\0"), {}
-    for name in BODIES:
+    for name in addrs:
         str_off[name] = len(dynstr)
         dynstr += name.encode() + b"\0"
     dynstr_off = cursor
@@ -156,8 +161,8 @@ def build(path: pathlib.Path) -> dict[str, int]:
 
     dynsym_off = cursor
     syms = bytearray(struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0))
-    for name in BODIES:
-        value = addrs[name] if name in ARM_BODIES else (addrs[name] | 1)
+    for name in addrs:
+        value = addrs[name] if name in arm_bodies else (addrs[name] | 1)
         syms += struct.pack("<IIIBBH", str_off[name], value, sizes[name],
                             (STB_GLOBAL << 4) | STT_FUNC, 0, 1)
     cursor = dynsym_off + len(syms)
@@ -197,7 +202,7 @@ def build(path: pathlib.Path) -> dict[str, int]:
     ))
 
     ehdr = (b"\x7fELF" + bytes((1, 1, 1, 0)) + b"\0" * 8
-            + struct.pack("<HHIIIIIHHHHHH", 3, EM_ARM, 1, 0, ehdr_size, shoff,
+            + struct.pack("<HHIIIIIHHHHHH", 3, EM_ARM, 1, entry, ehdr_size, shoff,
                           0x5000200, ehdr_size, phdr_size, nphdr, shdr_size,
                           len(names), names.index(".shstrtab")))
 
@@ -210,7 +215,6 @@ def build(path: pathlib.Path) -> dict[str, int]:
     put(exidx_off, bytes(entries)); put(dynstr_off, bytes(dynstr))
     put(dynsym_off, bytes(syms)); put(shstr_off, bytes(shstr)); put(shoff, sections)
     path.write_bytes(bytes(out))
-    return addrs
 
 
 def main() -> int:

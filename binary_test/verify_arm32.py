@@ -15,6 +15,8 @@ What it checks, for an original and an obfuscated copy of the same library:
   * the entry left behind at each old address is EXIDX_CANTUNWIND, which is what a trampoline that establishes no frame deserves.
   * each trampoline decodes to a load of the right destination, in the right instruction set, with the Thumb bit set when and only when the body is Thumb.
   * every direct branch in a moved body points where the same branch pointed before the move. This is the check the first version of this file did not have, and the engine shipped a bug straight past it: a BL copied verbatim to a new address kept its PC-relative immediate and so called a function about 790 KB away from the one it meant. Every structural check passed on that image and busybox segfaulted on everything but `echo`.
+  * every constant a moved body reads out of itself is the constant it was, over as many bytes as the load takes. A vldr of a double and an ldrd take eight, and the last four of those decode as an instruction as readily as the first.
+  * no moved body names an address through the pc in a way a move breaks: a two-byte adr of something outside the body, or an add of the pc to anything but a constant the body loaded.
   * no relocation points into a body that moved.
 
 Usage:
@@ -26,9 +28,12 @@ import struct
 import sys
 
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
-from capstone.arm import (ARM_GRP_CALL, ARM_GRP_JUMP, ARM_INS_ADD, ARM_INS_LDR,
-                          ARM_OP_IMM, ARM_OP_MEM, ARM_OP_REG, ARM_REG_INVALID,
-                          ARM_REG_PC)
+from capstone.arm import (ARM_GRP_CALL, ARM_GRP_JUMP, ARM_INS_ADD, ARM_INS_ADR,
+                          ARM_INS_CBNZ, ARM_INS_CBZ, ARM_INS_IT, ARM_INS_LDR,
+                          ARM_INS_LDRB, ARM_INS_LDRH, ARM_INS_LDRSB, ARM_INS_LDRSH,
+                          ARM_INS_POP, ARM_INS_VLDR, ARM_OP_IMM, ARM_OP_MEM,
+                          ARM_OP_REG, ARM_REG_INVALID, ARM_REG_PC, ARM_REG_S0,
+                          ARM_REG_S31, ARM_SFT_INVALID)
 from elftools.elf.elffile import ELFFile
 
 EXIDX_CANTUNWIND = 1
@@ -79,6 +84,66 @@ def prel31(word: int, at: int) -> int:
     if raw & 0x40000000:
         raw -= 0x80000000
     return (at + raw) & 0xFFFFFFFF
+
+
+def read_width(x) -> int:
+    """How many bytes a pc-relative load takes. A doubleword and a double are eight, and so is anything not known to be less."""
+    if x.id == ARM_INS_VLDR:
+        return 4 if ARM_REG_S0 <= x.operands[0].reg <= ARM_REG_S31 else 8
+    return {ARM_INS_LDR: 4, ARM_INS_LDRH: 2, ARM_INS_LDRSH: 2,
+            ARM_INS_LDRB: 1, ARM_INS_LDRSB: 1}.get(x.id, 8)
+
+
+def pc_added_to(x) -> int:
+    """The one whole register an add puts the pc on top of, or zero. `add r3, pc` reads what it writes; `add r3, pc, r4` does not, and the constant that matters there is r4's."""
+    if x.id != ARM_INS_ADD or len(x.operands) not in (2, 3) or x.operands[0].reg == ARM_REG_PC:
+        return 0
+    read = x.operands if len(x.operands) == 2 else x.operands[1:]
+    if any(op.type != ARM_OP_REG or op.shift.type != ARM_SFT_INVALID for op in read):
+        return 0
+    others = [op.reg for op in read if op.reg != ARM_REG_PC]
+    return others[0] if len(others) == 1 else 0
+
+
+def instructions_read(dec, blob: bytes, addr: int) -> set[int]:
+    """Where the instructions of a body are to somebody who reads it from one end to the other, scanning past stops."""
+    found, pos = set(), 0
+    while pos < len(blob):
+        n = 0
+        for x in dec.disasm(blob[pos:], addr + pos):
+            found.add(x.address - addr)
+            n = x.address + x.size - (addr + pos)
+        if n == 0:
+            break
+        pos += n
+    return found
+
+
+def stepped_over(dec, blob: bytes, addr: int):
+    """The instructions of a body that reading it straight through does not come across, found by following its branches.
+
+    A constant in the middle of a body whose last halfword is the first half of a longer instruction takes the first half of the code behind it along, and everything else here that looks for branches and loads reads straight through.
+    """
+    read, seen, todo = instructions_read(dec, blob, addr), set(), [0]
+    while todo:
+        at, covered = todo.pop(), 0
+        while 0 <= at < len(blob) and at not in seen:
+            seen.add(at)
+            x = next(dec.disasm(blob[at:at + 4], addr + at, 1), None)
+            if x is None:
+                break
+            if at not in read:
+                yield x
+            jump = x.group(ARM_GRP_JUMP)
+            if jump or x.group(ARM_GRP_CALL):
+                todo += [op.imm - addr for op in x.operands
+                         if op.type == ARM_OP_IMM and addr <= op.imm < addr + len(blob)]
+            goes = (x.cc in (0, 15) and x.id not in (ARM_INS_CBZ, ARM_INS_CBNZ) and not x.group(ARM_GRP_CALL)
+                    and (jump or ARM_REG_PC in x.regs_access()[1]))
+            if goes and not covered:
+                break
+            covered = covered - 1 if covered else len(x.mnemonic) - 1 if x.id == ARM_INS_IT else 0
+            at += x.size
 
 
 class Image:
@@ -336,13 +401,10 @@ def main() -> int:
             found = {}
             for x in ins:
                 _r, w = x.regs_access()
-                if (x.id == ARM_INS_ADD and len(x.operands) >= 2
-                        and x.operands[0].type == ARM_OP_REG
-                        and any(op.type == ARM_OP_REG and op.reg == ARM_REG_PC
-                                for op in x.operands)):
-                    src = lit_at.get(x.operands[0].reg)
-                    if src is not None:
-                        found[src] = x.address + (4 if thumb else 8)
+                base = pc_added_to(x)
+                src = lit_at.get(base) if base else None
+                if src is not None:
+                    found[src] = x.address + (4 if thumb else 8)
                 for reg in w:
                     lit_at.pop(reg, None)
                 for op in x.operands:
@@ -351,6 +413,45 @@ def main() -> int:
                             and x.id == ARM_INS_LDR and x.operands[0].type == ARM_OP_REG):
                         lit_at[x.operands[0].reg] = x.address - addr
             return found
+
+        def pc_uses(dec, blob, addr, thumb):
+            """Everything in a body that reaches bytes through the pc, as three lists.
+
+            Constants the body reads out of itself, as (offset of the load, offset of the constant, how many bytes of it). Two-byte adrs, as (offset, address named). And offsets of instructions that take the pc as a number, other than an add of it to a constant the body loaded.
+            """
+            reads, named, taken = [], [], []
+            pos, lit_at = 0, set()
+            while pos < len(blob):
+                n = 0
+                for x in dec.disasm(blob[pos:], addr + pos):
+                    off = x.address - addr
+                    n = off + x.size - pos
+                    pc = (x.address + (4 if thumb else 8)) & ~3
+                    if x.id == ARM_INS_ADR:
+                        named += [(off, pc + op.imm) for op in x.operands
+                                  if op.type == ARM_OP_IMM]
+                    literal = None
+                    for op in x.operands:
+                        if op.type == ARM_OP_MEM and op.mem.base == ARM_REG_PC:
+                            if op.mem.index != ARM_REG_INVALID:
+                                taken.append(off)
+                                continue
+                            at = (pc + op.mem.disp) & 0xFFFFFFFF
+                            literal = x.id == ARM_INS_LDR and x.operands[0].reg
+                            if addr <= at < addr + len(blob):
+                                reads.append((off, at - addr, read_width(x)))
+                    if (any(op.type == ARM_OP_REG and op.reg == ARM_REG_PC
+                            for op in x.operands[1:])
+                            and x.id != ARM_INS_POP and not x.mnemonic.startswith("ldm")
+                            and pc_added_to(x) not in lit_at):
+                        taken.append(off)
+                    lit_at -= set(x.regs_access()[1])
+                    if literal:
+                        lit_at.add(literal)
+                if n == 0:
+                    break
+                pos += n
+            return reads, named, taken
 
         def literal_loads(dec, blob, addr, thumb):
             """Word loads through the pc as {offset: (size, target)}, scanning past stops."""
@@ -398,10 +499,10 @@ def main() -> int:
             pic = pic_bases(md[thumb], before, old_addr, thumb)
             delta = (new_addr - old_addr) & 0xFFFFFFFF
             # A pool word is four bytes that may decode as a perfectly good branch, or as a perfectly good literal load, and one the engine corrected decodes as something else afterwards. Bytes this body reads as a literal are data, whatever they disassemble to, so they are left out of both comparisons.
+            reads, named, taken = pc_uses(md[thumb], before, old_addr, thumb)
             data = set()
-            for _off, (_isize, target) in was_lit.items():
-                if old_addr <= target < old_addr + size:
-                    data.update(range(target - old_addr, target - old_addr + 4))
+            for _off, at, width in reads:
+                data.update(range(at, at + width))
 
             # A byte may differ only inside a branch or a literal load this engine was entitled to rewrite. Everywhere else the body is a copy.
             writable = set()
@@ -413,6 +514,48 @@ def main() -> int:
             for off, (_isize, target) in was_lit.items():
                 if off in pic and old_addr <= target < old_addr + size:
                     writable.update(range(target - old_addr, target - old_addr + 4))
+            corrected = {i for off, (_isize, target) in was_lit.items()
+                         if off in pic and old_addr <= target < old_addr + size
+                         for i in range(target - old_addr, target - old_addr + 4)}
+            for off, at, width in reads:
+                if off not in data and at + width > size:
+                    bad.append(f"the load at offset {off} of the body moved from {old_addr:#x} to "
+                               f"{new_addr:#x} takes {width} byte(s), and the body ends "
+                               f"{size - at} into them")
+                if width != 4 and corrected & set(range(at, at + width)):
+                    bad.append(f"the load at offset {off} of the body from {old_addr:#x} takes "
+                               f"{width} byte(s), some of them the constant of a pc-relative "
+                               "pair, which cannot be right for both")
+                elif (before[at:at + width] != after[at:at + width]
+                      and not set(range(at, at + width)) <= corrected):
+                    bad.append(f"the {width} byte(s) the load at offset {off} reads out of the "
+                               f"body moved from {old_addr:#x} to {new_addr:#x} were "
+                               f"{before[at:at + width].hex()} and are now "
+                               f"{after[at:at + width].hex()}")
+            for off, target in named:
+                if off not in data and not old_addr <= target < old_addr + size:
+                    bad.append(f"the adr at offset {off} of the body moved from {old_addr:#x} "
+                               f"to {new_addr:#x} named {target:#x}, outside the body, and "
+                               f"now names {target - old_addr + new_addr:#x}")
+            for off in taken:
+                if off not in data:
+                    bad.append(f"the body moved from {old_addr:#x} to {new_addr:#x} takes the "
+                               f"pc as a number at offset {off}, and nothing corrects what "
+                               "it makes of it")
+
+            for x in stepped_over(md[thumb], before, old_addr):
+                off = x.address - old_addr
+                branches_out = [op.imm & 0xFFFFFFFF for op in x.operands if op.type == ARM_OP_IMM
+                                and (x.group(ARM_GRP_JUMP) or x.group(ARM_GRP_CALL))
+                                and not old_addr <= op.imm < old_addr + size]
+                for target in branches_out:
+                    now = at_same_boundary(after, new_addr, off, x.size)
+                    if now is None or target not in [op.imm & 0xFFFFFFFF for op in now.operands
+                                                     if op.type == ARM_OP_IMM]:
+                        bad.append(f"the branch at offset {off} of the body moved from {old_addr:#x} "
+                                   f"to {new_addr:#x} went to {target:#x} and now does not; it is behind "
+                                   "a constant that hides it from anything reading straight through")
+
             stray = [i for i, (x, y) in enumerate(zip(before, after))
                      if x != y and i not in writable]
             if stray:

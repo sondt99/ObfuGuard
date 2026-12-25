@@ -74,8 +74,9 @@ def build(path: Path, gap_caller: bool = False, lean_index: bool = False, person
     text_off = cursor
     # Every speaker is the same size however long its message is, so one pass settles the layout and the second only fills in addresses that were already reserved. In lean_index mode they are padded past the split's four-kilobyte floor; the padding is nops, which decode, because a body that does not decode end to end is refused for that reason instead.
     # A branchy speaker is shaped for the flattener instead: four blocks, no pc-relative reference, and nothing it calls, so r12 is free to carry the dispatcher's state. It ends on its return, because padding after one would put the last block's final instruction somewhere control never reaches and the engine refuses a block with no successor.
-    body_size = (32 if interior else
-                 52 if branchy else (1024 if lean_index else (64 if pic else 16)))
+    # Every other speaker carries its message in its own last twelve bytes, which is the only place a two-byte adr may find it. They used to share a pool past _start, and the tool moved them and the program went on printing the right thing, because every speaker and the pool had been moved by the same distance: the last index entry runs to the end of the code, so _start took the pool along. selftest_arm32_constants.py is what happens when it does not.
+    body_size = (44 if interior else
+                 52 if branchy else (1024 if lean_index else (64 if pic else 28)))
     # A block before every index entry, which is the only place a true gap can be: an entry's extent runs to the next entry's start, and the last one runs to the end of the code, so anything after the first entry is inside one. The engine reads bytes no entry covers in both instruction sets, and nothing proved that mattered until this.
     prologue = 4 if gap_caller else 0
     starts = [text_off + prologue + i * body_size for i in range(len(MESSAGES))]
@@ -96,6 +97,9 @@ def build(path: Path, gap_caller: bool = False, lean_index: bool = False, person
     if lean_index:
         msg_at = [a + 16 for a in starts]
         msg_base = None
+    elif not pic and not branchy:
+        msg_at = [a + body_size - 12 for a in starts]
+        msg_base = (start_at + start_size + 3) & ~3
     elif pic:
         msg_base = (start_at + start_size + 3) & ~3
         off = msg_base
@@ -110,7 +114,9 @@ def build(path: Path, gap_caller: bool = False, lean_index: bool = False, person
         for m in MESSAGES:
             msg_at.append(off)
             off += (len(m) + 3) & ~3
-    if not pic:
+    if not pic and not branchy:
+        msgs = b""
+    elif branchy:
         msgs = b"".join(m.encode().ljust((len(m) + 3) & ~3, b"\0") for m in MESSAGES)
 
     text = bytearray()
@@ -176,7 +182,8 @@ def build(path: Path, gap_caller: bool = False, lean_index: bool = False, person
                        0x2704,                  # movs r7, #4
                        0xDF00,                  # svc  #0
                        0xBD00)                  # pop  {pc}
-            text += hw(*([0xBF00] * ((body_size - 16) // 2)))
+            text += hw(*([0xBF00] * ((body_size - 28) // 2)))
+            text += m.encode().ljust(12, b"\0")
             continue
         # Sixteen bytes of nothing in front, so that _start can branch past anything a trampoline could occupy and still land on a real instruction.
         head = 8 if interior else 0
@@ -193,6 +200,8 @@ def build(path: Path, gap_caller: bool = False, lean_index: bool = False, person
             blob = m.encode().ljust((len(m) + 3) & ~3, b"\0")
             text += blob
             text += hw(*([0xBF00] * ((body_size - 16 - len(blob)) // 2)))
+        else:
+            text += m.encode().ljust(12, b"\0")
     for i, a in enumerate(starts):
         if branchy:
             at = start_at + i * 8
@@ -213,12 +222,12 @@ def build(path: Path, gap_caller: bool = False, lean_index: bool = False, person
             raise SystemExit("the generated image did not land where it was laid out")
     cursor = text_off + len(text)
 
-    # Only the speakers get an index entry, so only the speakers are what the engine sees as functions. _start is not one, and must not move: nothing would be left to enter the program at.
-    #
-    # With lean_index the index names _start alone, and the speakers are reachable only through the symbol table. _start still must not move, and it does not: it has no sized symbol either.
+    # The speakers get an index entry each. With lean_index the index names _start alone, and the speakers are reachable only through the symbol table.
     exidx_off = cursor
     entries = bytearray()
-    described = [start_at] if lean_index else list(starts)
+    # A speaker that carries its message in its own last bytes ends there, and _start has an entry of its own. Without one the last speaker would run on over _start, message in the middle, and a body that reads bytes it names through an adr says nowhere where they end: everything after them would be data, the calls _start makes included.
+    own_start = not (lean_index or pic or branchy)
+    described = [start_at] if lean_index else list(starts) + [start_at] * own_start
     extab_off = exidx_off + len(described) * 8 if personality else None
     for i, a in enumerate(described):
         here = exidx_off + i * 8
@@ -307,7 +316,7 @@ def build(path: Path, gap_caller: bool = False, lean_index: bool = False, person
     # In lean_index mode the index names _start, so the engine can move that too: seven describable bodies, not six. It still enters at the original address, where a trampoline now is.
     #
     # The personality shape used to expect six, because the one entry naming an unwind routine of its own was refused. It is not any more: the routine is named by a prel31 inside .ARM.extab, and .ARM.extab does not move, while the rebuilt index recomputes the word pointing at it from wherever the new table sits. So seven, the same as without it, and a count that drops back to six is that refusal returning.
-    return len(starts) + (1 if lean_index else 0)
+    return len(starts) + (1 if lean_index or own_start else 0)
 
 
 def run_flattener(tool: Path, qemu: str, want: str) -> int:
