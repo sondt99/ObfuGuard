@@ -28,6 +28,7 @@ Exit code 0 when every check passes, 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import bisect
 import struct
 import sys
 from pathlib import Path
@@ -234,6 +235,42 @@ def check_pdata(pe: PE, res: Result) -> list[tuple[int, int, int]]:
 UNWIND_FLAG_EHANDLER = 0x1
 UNWIND_FLAG_UHANDLER = 0x2
 UNWIND_FLAG_CHAININFO = 0x4
+
+
+def look_up(table: list, rva: int):
+    """The entry the unwinder finds for `rva`, by the search RtlLookupFunctionEntry makes."""
+    low, high = 0, len(table) - 1
+    while low <= high:
+        middle = (low + high) // 2
+        begin, end, _unwind = table[middle]
+        if rva < begin:
+            high = middle - 1
+        elif rva >= end:
+            low = middle + 1
+        else:
+            return table[middle]
+    return None
+
+
+def check_unwind_lookups(orig: PE, obf: PE, res: Result) -> None:
+    """Every address the old exception table had an answer for must have the same answer in the new one.
+
+    The code at the old addresses is still there, and still unwound: the functions that were not moved, and the jump at the top of the ones that were. Where entries overlap the search returns whichever it meets first, and which that is depends on how many entries there are. A table that keeps every old entry and only adds to them can still change what is found.
+    """
+    before, after = orig.runtime_functions(), obf.runtime_functions()
+    edges = sorted({rva for begin, end, _u in before for rva in (begin, end)})
+    bad = []
+    for rva in edges:
+        was = look_up(before, rva)
+        now = look_up(after, rva)
+        if was is not None and now != was:
+            bad.append((rva, was, now))
+    res.note(f"addresses looked up in the old exception table and the new: {len(edges)}")
+    for rva, was, now in bad[:10]:
+        res.fail(f"the unwinder used to find the entry {was[0]:#x}-{was[1]:#x} (unwind info {was[2]:#x}) for RVA "
+                 f"{rva:#x} and now finds " + (f"{now[0]:#x}-{now[1]:#x} (unwind info {now[2]:#x})" if now else "none"))
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more addresses the unwinder finds another entry for")
 
 
 def classify_unwind(pe: PE, unwind_rva: int) -> str:
@@ -721,6 +758,54 @@ def check_relocated_equivalence(orig: PE, obf: PE, res: Result) -> None:
 IMAGE_REL_BASED_ABSOLUTE = 0
 
 
+def references(pe: PE, begin: int, end: int):
+    """Every place in the image the code in [begin, end) names: (from, to, whether it is a branch). Up to the first byte that is not an instruction."""
+    code = pe.read_rva(begin, end - begin)
+    if not code:
+        return
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    for insn in md.disasm(code, begin):
+        branch = insn.group(capstone.CS_GRP_JUMP) or insn.group(capstone.CS_GRP_CALL)
+        for op in insn.operands:
+            if op.type == capstone.CS_OP_IMM and branch:
+                yield insn.address, op.imm, True
+            elif op.type == capstone.CS_OP_MEM and op.mem.base == capstone.x86.X86_REG_RIP:
+                yield insn.address, insn.address + insn.size + op.mem.disp, False
+
+
+def check_references_into_moved(orig: PE, obf: PE, res: Result) -> None:
+    """Nothing may still refer to the middle of a body that was moved away.
+
+    What is left at the old address is a jump at the top and filler under it. check_branch_targets asks this of the branches in the new code. This asks it of the code that stayed, which is where a branch the engine never saw is: in a function it did not read, because a list said it was not to be moved. A branch in a body that moved is the other check's business. An operand is not, wherever it is, because both engines keep it on the address it had.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - references into moved bodies not checked")
+        return
+    ends = {b: e for b, e, _u in orig.runtime_functions()}
+    moved = sorted((old, ends[old]) for old in entry_trampoline_moves(orig, obf) if old in ends)
+    if not moved:
+        return
+    begins = [b for b, _e in moved]
+    gone = set(begins)
+    checked = 0
+    bad = []
+    for begin, end in sorted(ends.items()):
+        for source, target, branch in references(orig, begin, end):
+            if branch and begin in gone:
+                continue
+            checked += 1
+            at = bisect.bisect_left(begins, target) - 1     # the last one that starts before it
+            if at >= 0 and target < moved[at][1]:
+                bad.append((source, target, moved[at][0], branch))
+    res.note(f"references checked against the bodies that were moved: {checked}")
+    for source, target, body, branch in bad[:10]:
+        res.fail(f"the {'branch' if branch else 'operand'} at RVA {source:#x} goes to {target:#x}, in the "
+                 f"middle of the function at {body:#x}, which was moved and its old body overwritten")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more references into bodies that were moved")
+
+
 def base_relocations(pe: PE):
     """[(type, rva)] from the BASERELOC directory, or None if it is unreadable.
 
@@ -995,6 +1080,25 @@ def check_chained_functions(orig: PE, obf: PE, res: Result) -> None:
 WRITABLE_SECTIONS = {".text"}
 
 
+def unwind_operations(codes: bytes, count: int, version: int):
+    """[(op, info, payload)] for the `count` slots of an UNWIND_INFO, or None if they cannot be read.
+
+    An operation takes one, two or three slots. Stepping over one by the wrong number reads its payload as further operations, and a payload is an arbitrary number: it can spell any opcode there is. Mirrors common/unwind_codes.h.
+    """
+    slots_of = {0: 1, 2: 1, 3: 1, 4: 2, 5: 3, 6: 2 if version == 1 else 1, 7: 3, 8: 2, 9: 3, 10: 1}
+    out = []
+    at = 0
+    while at < count:
+        packed = codes[at * 2 + 1]
+        op, info = packed & 0xF, packed >> 4
+        slots = {0: 2, 1: 3}.get(info) if op == 1 else slots_of.get(op)
+        if slots is None or at + slots > count:
+            return None
+        out.append((op, info, codes[at * 2 + 2:(at + slots) * 2]))
+        at += slots
+    return out
+
+
 def check_frame_allocation(obf: PE, res: Result) -> None:
     """The prologue's `sub rsp, N` and its UWOP_ALLOC_SMALL must agree.
 
@@ -1011,7 +1115,7 @@ def check_frame_allocation(obf: PE, res: Result) -> None:
     so in a second, and it is cheap: decode the prologue, read the code, compare
     two numbers.
     """
-    UWOP_ALLOC_LARGE, UWOP_ALLOC_SMALL, UWOP_SET_FPREG = 1, 2, 3
+    UWOP_ALLOC_SMALL, UWOP_SET_FPREG = 2, 3
     checked = 0
     bad = []
     for begin, end, unwind in obf.runtime_functions():
@@ -1024,20 +1128,12 @@ def check_frame_allocation(obf: PE, res: Result) -> None:
         codes = obf.read_rva(unwind + 4, count * 2)
         if not codes:
             continue
-        alloc = None
-        i = 0
-        while i < count:
-            op, info = codes[i * 2 + 1] & 0xF, codes[i * 2 + 1] >> 4
-            if op == UWOP_SET_FPREG:
-                alloc = None
-                break
-            if op == UWOP_ALLOC_SMALL:
-                if alloc is not None:      # more than one: not our shape
-                    alloc = None
-                    break
-                alloc = (info + 1) * 8
-            i += 1 + (2 if op == UWOP_ALLOC_LARGE and info == 0 else
-                      (3 if op == UWOP_ALLOC_LARGE else 0)) + (1 if op in (4, 8) else 0)
+        operations = unwind_operations(codes, count, hdr[0] & 0x07)
+        if operations is None or any(op == UWOP_SET_FPREG for op, _i, _p in operations):
+            continue
+        # More than one allocation is not our shape.
+        allocs = [(info + 1) * 8 for op, info, _p in operations if op == UWOP_ALLOC_SMALL]
+        alloc = allocs[0] if len(allocs) == 1 else None
         if alloc is None:
             continue
 
@@ -1070,6 +1166,208 @@ def check_frame_allocation(obf: PE, res: Result) -> None:
     if len(bad) > 10:
         res.fail(f"... and {len(bad) - 10} more functions whose allocation and unwind "
                  f"code disagree")
+
+
+def frame_steps(pe: PE, begin: int, end: int, prolog: int):
+    """(what the prologue takes from rsp, [what each `add rsp, imm` gives back]), or None if the prologue takes nothing."""
+    body = pe.read_rva(begin, max(end - begin, 0))
+    if not body:
+        return None
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    taken, given = None, []
+    for insn in md.disasm(body, begin):
+        if insn.mnemonic not in ("sub", "add") or len(insn.operands) != 2 or \
+                insn.operands[0].type != capstone.x86.X86_OP_REG or \
+                insn.operands[0].reg != capstone.x86.X86_REG_RSP or \
+                insn.operands[1].type != capstone.x86.X86_OP_IMM:
+            continue
+        amount = insn.operands[1].imm * (1 if insn.mnemonic == "sub" else -1)
+        if insn.address < begin + prolog and amount > 0:
+            taken = (taken or 0) + amount
+        elif amount < 0:
+            given.append(-amount)
+    return None if taken is None else (taken, given)
+
+
+def check_frame_release(orig: PE, obf: PE, res: Result) -> None:
+    """Every way out of a relocated function must give back the frame its prologue took.
+
+    check_frame_allocation compares the prologue with its description. It says nothing about the other end, and a copy whose `add rsp` grew while its `sub rsp` did not has a perfect description of a frame that is released sixteen bytes too far: the function returns to whatever is there. What each `add rsp` leaves over is compared with what it left over in the original, so a function that does something unusual with its stack is held to its own habits and not to a rule.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - frame-release check skipped")
+        return
+    moves = entry_trampoline_moves(orig, obf)
+    before = {b: (e, u) for b, e, u in orig.runtime_functions()}
+    after = {b: (e, u) for b, e, u in obf.runtime_functions()}
+    checked = 0
+    bad = []
+    for old, new in sorted(moves.items()):
+        if new not in after:
+            continue
+        steps = []
+        for pe, begin, (end, unwind) in ((orig, old, before[old]), (obf, new, after[new])):
+            hdr = pe.read_rva(unwind, 4)
+            steps.append(frame_steps(pe, begin, end, hdr[1]) if hdr else None)
+        if steps[0] is None:
+            continue
+        if steps[1] is None:
+            bad.append((new, f"takes no frame, and the original took {steps[0][0]:#x} bytes"))
+            continue
+        checked += len(steps[1][1])
+        (took, gave), (takes, gives) = steps
+        left = sorted(took - g for g in gave)
+        leaves = sorted(takes - g for g in gives)
+        if left != leaves:
+            bad.append((new, f"takes {takes:#x} bytes and gives back "
+                             f"{', '.join(hex(g) for g in gives) or 'nothing'}, and the original took "
+                             f"{took:#x} and gave back {', '.join(hex(g) for g in gave) or 'nothing'}"))
+
+    if checked:
+        res.note(f"ways out of a relocated frame checked against the way in: {checked}")
+    for begin, what in bad[:10]:
+        res.fail(f"function at RVA {begin:#x} {what}; it would return to the wrong address")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more functions that do not give back the frame they took")
+
+
+def prologue_offsets(pe: PE, begin: int, unwind: int):
+    """(where the prologue's pushes and `sub rsp` end, where its unwind codes say they do), as offsets into it, or None."""
+    hdr = pe.read_rva(unwind, 4)
+    if not hdr or hdr[0] >> 3 or not hdr[2]:
+        return None
+    codes = pe.read_rva(unwind + 4, hdr[2] * 2)
+    prologue = pe.read_rva(begin, hdr[1])
+    if not codes or not prologue or unwind_operations(codes, hdr[2], hdr[0] & 0x07) is None:
+        return None
+    said, at = [], 0
+    for op, _info, payload in unwind_operations(codes, hdr[2], hdr[0] & 0x07):
+        if op in (0, 1, 2):                        # a push, or an allocation of either size
+            said.append(codes[at * 2])
+        at += 1 + len(payload) // 2
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    done = [insn.address + insn.size - begin for insn in md.disasm(prologue, begin)
+            if insn.mnemonic == "push" or (insn.mnemonic == "sub" and insn.op_str.startswith("rsp,"))]
+    return sorted(done), sorted(said)
+
+
+def check_prologue_offsets(orig: PE, obf: PE, res: Result) -> None:
+    """Every push and allocation must be over by the byte its unwind code names, and not before.
+
+    That offset is how the unwinder knows, for a thread stopped inside a prologue, which of its instructions have run. It is a count of bytes, so an engine that makes any instruction of the prologue longer has to move every code after it. MSVC puts a branch in front of the first push when a function can return before it needs a frame, and a branch is the instruction that gets longer.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - prologue-offset check skipped")
+        return
+    described = {b: u for b, _e, u in orig.runtime_functions()}
+    new_unwind = {b: u for b, _e, u in obf.runtime_functions()}
+    checked = 0
+    bad = []
+    for old, new in sorted(entry_trampoline_moves(orig, obf).items()):
+        before = prologue_offsets(orig, old, described[old])
+        if before is None or before[0] != before[1] or new not in new_unwind:
+            continue
+        checked += 1
+        after = prologue_offsets(obf, new, new_unwind[new])
+        if after is None or after[0] != after[1]:
+            bad.append((new, after))
+    if checked:
+        res.note(f"relocated prologues whose unwind offsets were checked: {checked}")
+    for begin, after in bad[:10]:
+        res.fail(f"function at RVA {begin:#x} has a prologue whose pushes and allocation end at "
+                 f"{after[0] if after else '?'} and unwind codes that say {after[1] if after else '?'}")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more prologues that do not match their unwind codes")
+
+
+_NONVOLATILE = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
+
+
+def misplaced_saves(pe: PE, begin: int, unwind: int):
+    """(saves that could be compared, [(register, where the prologue put it, where the unwinder will look)]).
+
+    Both addresses are relative to rsp at the function's entry. Only a frame rsp describes by itself: with a frame register, or a chained or handled function, the offsets are counted from somewhere else or belong to another entry.
+    """
+    hdr = pe.read_rva(unwind, 4)
+    if not hdr or hdr[0] >> 3 or hdr[3] & 0x0F or not hdr[2]:
+        return 0, []
+    codes = pe.read_rva(unwind + 4, hdr[2] * 2)
+    operations = unwind_operations(codes, hdr[2], hdr[0] & 0x07) if codes else None
+    prologue = pe.read_rva(begin, hdr[1])
+    if not operations or not prologue:
+        return 0, []
+
+    x86 = capstone.x86
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    level = 0                  # rsp, less what it was at the entry
+    known = {"rsp": 0}         # registers holding an address in this frame
+    stored = {}                # register -> where the prologue put it
+    for insn in md.disasm(prologue, begin):
+        ops = insn.operands
+        if insn.mnemonic == "push":
+            level -= 8
+        elif insn.mnemonic == "sub" and insn.op_str.startswith("rsp,") and ops[1].type == x86.X86_OP_IMM:
+            level -= ops[1].imm
+        elif insn.mnemonic.startswith("mov") and len(ops) == 2 and ops[1].type == x86.X86_OP_REG:
+            source = insn.reg_name(ops[1].reg)
+            if ops[0].type == x86.X86_OP_REG and source == "rsp":
+                known[insn.reg_name(ops[0].reg)] = level
+            elif ops[0].type == x86.X86_OP_MEM and not ops[0].mem.index:
+                base = insn.reg_name(ops[0].mem.base) if ops[0].mem.base else ""
+                if base in known:
+                    stored.setdefault(source, known[base] + ops[0].mem.disp)
+        known["rsp"] = level
+
+    compared, wrong = 0, []
+    for op, info, payload in operations:
+        if op in (4, 8):
+            offset = struct.unpack("<H", payload)[0] * (8 if op == 4 else 16)
+        elif op in (5, 9):
+            offset = struct.unpack("<I", payload)[0]
+        else:
+            continue
+        register = _NONVOLATILE[info] if op in (4, 5) else f"xmm{info}"
+        if register not in stored:
+            continue
+        compared += 1
+        if stored[register] != level + offset:
+            wrong.append((register, stored[register], level + offset))
+    return compared, wrong
+
+
+def check_saved_registers(orig: PE, obf: PE, res: Result) -> None:
+    """Every register the copy's prologue stores must be where its unwind data says it is.
+
+    A frame that grows takes the caller's side of it further from rsp, and that is where MSVC keeps up to four registers: in the 32 bytes the caller leaves for the function it calls. Their unwind codes count from rsp like everything else. With the allocation widened and those codes left alone, a stack walk still finds every return address, so nothing looks wrong, and hands the caller's handler an rbx read from sixteen bytes below where rbx was put.
+    """
+    if capstone is None:
+        res.warn("capstone not installed - saved-register check skipped")
+        return
+    old_of = {new: old for old, new in entry_trampoline_moves(orig, obf).items()}
+    described = {b: u for b, _e, u in orig.runtime_functions()}
+    checked = 0
+    bad = []
+    for begin, _end, unwind in obf.runtime_functions():
+        old = old_of.get(begin)
+        if old is None:
+            continue
+        compared, wrong = misplaced_saves(obf, begin, unwind)
+        checked += compared
+        # What was already so in the input is the compiler's business.
+        before = {r for r, _put, _said in misplaced_saves(orig, old, described[old])[1]}
+        bad += [(begin, *w) for w in wrong if w[0] not in before]
+
+    if checked:
+        res.note(f"registers saved by a relocated prologue, checked against their unwind codes: {checked}")
+    for begin, register, put, said in bad[:10]:
+        res.fail(f"function at RVA {begin:#x} stores {register} at entry rsp{put:+#x} and its "
+                 f"unwind code says entry rsp{said:+#x}; an exception through it would restore "
+                 f"the wrong value")
+    if len(bad) > 10:
+        res.fail(f"... and {len(bad) - 10} more registers described where they are not")
 
 
 def check_untouched_sections(orig: PE, obf: PE, res: Result) -> None:
@@ -1130,13 +1428,18 @@ def verify_pair(original: Path, obfuscated: Path) -> Result:
     check_structure(obf, res)
     entries = check_pdata(obf, res)
     check_unwind_coverage(orig, obf, entries, res)
+    check_unwind_lookups(orig, obf, res)
     check_branch_targets(orig, obf, entries, res)
     check_rip_targets(orig, obf, entries, res)
     check_relocated_equivalence(orig, obf, res)
+    check_references_into_moved(orig, obf, res)
     check_chained_functions(orig, obf, res)
     check_base_relocations(orig, obf, res)
     check_data_directories(obf, res)
     check_frame_allocation(obf, res)
+    check_frame_release(orig, obf, res)
+    check_saved_registers(orig, obf, res)
+    check_prologue_offsets(orig, obf, res)
     check_untouched_sections(orig, obf, res)
     return res
 

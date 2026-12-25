@@ -579,6 +579,156 @@ def main() -> int:
         assert res.ok, f"an untouched split function was rejected: {res.failures}"
     run("untouched chained-split function accepted", chained_left_alone, failures)
 
+    # 22. An unwind operation with a payload must be stepped over whole. The offset of this saved xmm register is 0x00100200, and the second byte of that is 0x02, which read as an operation is an allocation of 8 bytes. The function allocates 0x100300, correctly described by the operation after it, and used to be reported as wrong by the difference.
+    def payload_is_not_an_operation():
+        body = b"\x48\x81\xEC\x00\x03\x10\x00" + b"\x90" * 0x18 + b"\xC3"
+        codes = (b"\x07\x69" + struct.pack("<I", 0x00100200) +      # save xmm6, far
+                 b"\x07\x11" + struct.pack("<I", 0x00100300))       # allocate, 32-bit size
+        block = bytes([0x01, 0x07, len(codes) // 2, 0x00]) + codes
+        xd, rvas = xdata_section([block])
+        secs = [(".text", 0x1000, body, CODE), xd]
+        pd = [(0x1000, 0x1000 + len(body), rvas[0])]
+        res = pair(secs, secs, pd, pd)
+        assert res.ok, f"a payload was read as an allocation: {res.failures}"
+    run("payload of an unwind operation not read as an operation",
+        payload_is_not_an_operation, failures)
+
+    # 23. A register saved in the caller's home space, by a function whose copy has a frame sixteen bytes bigger. rbx is where it was, so its unwind code has to say sixteen more. The other three descriptions of the frame are right in both copies.
+    def home_space_save(described_at: int):
+        def body(frame: int) -> bytes:
+            return (b"\x48\x89\x5C\x24\x08"                   # mov  [rsp+8], rbx
+                    b"\x57\x48\x83\xEC" + bytes([frame]) +    # push rdi ; sub rsp, frame
+                    b"\x31\xC0"                               # xor  eax, eax
+                    b"\x48\x8B\x5C\x24" + bytes([frame + 0x10]) +
+                    b"\x48\x83\xC4" + bytes([frame]) + b"\x5F\xC3")
+
+        def describe(frame: int, saved: int) -> bytes:
+            codes = (b"\x0A\x34" + struct.pack("<H", saved // 8) +        # save rbx
+                     bytes([0x0A, 0x02 | (frame // 8 - 1) << 4]) +         # allocate
+                     b"\x06\x70")                                        # push rdi
+            return bytes([0x01, 0x0A, len(codes) // 2, 0x00]) + codes
+
+        old, copy = 0x1000, 0x5000
+        xd, rvas = xdata_section([describe(0x20, 0x30), describe(0x30, described_at)])
+        small, big = body(0x20), body(0x30)
+        entry = b"\xE9" + struct.pack("<i", copy - (old + 5)) + b"\xCC" * (len(small) - 5)
+        orig = [(".text", old, small, CODE), xd]
+        obf = [(".text", old, entry, CODE), (".0Cff", copy, big, CODE), xd]
+        return pair(orig, obf, [(old, old + len(small), rvas[0])],
+                    [(old, old + len(small), rvas[0]), (copy, copy + len(big), rvas[1])])
+
+    def save_left_behind():
+        res = home_space_save(0x30)
+        assert any("stores rbx" in f for f in res.failures), res.failures
+    run("saved register described where the old frame had it rejected", save_left_behind, failures)
+
+    def save_moved():
+        res = home_space_save(0x40)
+        assert not any("stores rbx" in f for f in res.failures), res.failures
+        assert any("saved by a relocated prologue" in n and n.endswith(": 1") for n in res.notes), res.notes
+    run("saved register described where it is accepted", save_moved, failures)
+
+    # 24. A copy with a frame sixteen bytes bigger, two ways out of it, and one of the two not told. Its unwind data is right: that describes the way in.
+    def two_ways_out(second_release: int):
+        def body(frame: int, second: int) -> bytes:
+            return (b"\x48\x83\xEC" + bytes([frame]) + b"\x85\xC9\x74\x05"    # sub rsp ; test ; je +5
+                    b"\x48\x83\xC4" + bytes([frame]) + b"\xC3"
+                    b"\x48\x83\xC4" + bytes([second]) + b"\xC3")
+
+        old, copy = 0x1000, 0x5000
+        xd, rvas = xdata_section([bytes([1, 4, 1, 0, 4, 0x02 | (f // 8 - 1) << 4, 0, 0]) for f in (0x28, 0x38)])
+        small, big = body(0x28, 0x28), body(0x38, second_release)
+        entry = b"\xE9" + struct.pack("<i", copy - (old + 5)) + b"\xCC" * (len(small) - 5)
+        return pair([(".text", old, small, CODE), xd],
+                    [(".text", old, entry, CODE), (".0Cff", copy, big, CODE), xd],
+                    [(old, old + len(small), rvas[0])],
+                    [(old, old + len(small), rvas[0]), (copy, copy + len(big), rvas[1])])
+
+    def one_way_out_not_widened():
+        res = two_ways_out(0x28)
+        assert any("return to the wrong address" in f for f in res.failures), res.failures
+    run("way out that gives back the old frame rejected", one_way_out_not_widened, failures)
+
+    def every_way_out_widened():
+        res = two_ways_out(0x38)
+        assert not any("wrong address" in f for f in res.failures), res.failures
+        assert any("checked against the way in: 2" in n for n in res.notes), res.notes
+    run("ways out that all give back the new frame accepted", every_way_out_widened, failures)
+
+    # 25. A function that can return before it has a frame. The branch in front of the push had to be made four bytes longer in the copy, and everything after it ends four bytes later.
+    def prologue_grew(offsets: bytes):
+        def describe(size: int, allocated: int, pushed: int) -> bytes:
+            return bytes([1, size, 2, 0, allocated, 0x32, pushed, 0x30])
+
+        rest = b"\x53\x48\x83\xEC\x20\x31\xC0\x48\x83\xC4\x20\x5B\xC3"   # push rbx ; sub ; ... ; pop ; ret
+        small = b"\x85\xC9\x74\x0C" + rest                              # test ecx, ecx ; je ret
+        big = b"\x85\xC9\x0F\x84\x0C\x00\x00\x00" + rest
+        old, copy = 0x1000, 0x5000
+        xd, rvas = xdata_section([describe(9, 9, 5), describe(*offsets)])
+        entry = b"\xE9" + struct.pack("<i", copy - (old + 5)) + b"\xCC" * (len(small) - 5)
+        return pair([(".text", old, small, CODE), xd],
+                    [(".text", old, entry, CODE), (".0Cff", copy, big, CODE), xd],
+                    [(old, old + len(small), rvas[0])],
+                    [(old, old + len(small), rvas[0]), (copy, copy + len(big), rvas[1])])
+
+    def offsets_not_moved():
+        # SizeOfProlog was told and the codes were not.
+        res = prologue_grew(bytes([13, 9, 5]))
+        assert any("unwind codes that say" in f for f in res.failures), res.failures
+    run("unwind codes that count from the old prologue rejected", offsets_not_moved, failures)
+
+    def offsets_moved():
+        res = prologue_grew(bytes([13, 13, 9]))
+        assert not any("unwind codes that say" in f for f in res.failures), res.failures
+        assert any("unwind offsets were checked: 1" in n for n in res.notes), res.notes
+    run("unwind codes that count from the new prologue accepted", offsets_moved, failures)
+
+    # 26. One function moved, and one that stayed and goes into the middle of it. `what` is the instruction it does that with, whose last four bytes are the distance.
+    def goes_into_moved(what: bytes, offset: int):
+        old, stayed, copy = 0x1000, 0x1040, 0x5000
+        body = b"\x31\xC0\x83\xC0\x03\x83\xC0\x05\xC3"            # xor eax, eax ; add eax, 3 ; add eax, 5 ; ret
+        source = what + struct.pack("<i", old + offset - (stayed + len(what) + 4)) + b"\xC3"
+        xd, rvas = xdata_section([bytes([1, 0, 0, 0])])
+        entry = b"\xE9" + struct.pack("<i", copy - (old + 5)) + b"\xCC" * (len(body) - 5)
+        gap = b"\xCC" * (stayed - old - len(body))
+        table = [(old, old + len(body), rvas[0]), (stayed, stayed + len(source), rvas[0])]
+        return pair([(".text", old, body + gap + source, CODE), xd],
+                    [(".text", old, entry + gap + source, CODE), (".0Cff", copy, body, CODE), xd],
+                    table, table + [(copy, copy + len(body), rvas[0])])
+
+    for title, what in (("branch", b"\xE9"), ("operand", b"\x48\x8D\x05")):
+        def into_the_middle(what=what, title=title):
+            res = goes_into_moved(what, 5)
+            assert any(f"the {title} at" in f and "in the middle of the function" in f
+                       for f in res.failures), res.failures
+        run(f"{title} left behind that goes into a moved body rejected", into_the_middle, failures)
+
+        def to_the_top(what=what):
+            res = goes_into_moved(what, 0)
+            assert not any("in the middle of the function" in f for f in res.failures), res.failures
+            assert any("references checked against the bodies" in n for n in res.notes), res.notes
+        run(f"{title} left behind that goes to the top of a moved body accepted", to_the_top, failures)
+
+    # 27. A pair of entries with one begin. The table grows by what was moved, and the search arrives at the other of the two.
+    def pair_with(added: int, entries: list, kept: list):
+        xd, rvas = xdata_section([bytes([1, 0, 0, 0]), bytes([1, 0, 0, 0, 0, 0, 0, 0])])
+        secs = [(".text", 0x1000, b"\x90" * 0x80, CODE), (".0Cff", 0x5000, b"\x90" * 0x80, CODE), xd]
+        rows = [(b, e, rvas[u]) for b, e, u in entries]
+        more = [(0x5000 + i * 16, 0x5010 + i * 16, rvas[0]) for i in range(added)]
+        return pair(secs, secs, rows, [(b, e, rvas[u]) for b, e, u in kept] + more)
+
+    double = [(0x1000, 0x1020, 0), (0x1000, 0x1020, 1), (0x1020, 0x1030, 0)]
+
+    def other_answer():
+        res = pair_with(3, double, double)          # the middle of three is the second, the middle of six the third
+        assert any("the unwinder used to find" in f for f in res.failures), res.failures
+    run("exception table that answers differently for an old address rejected", other_answer, failures)
+
+    def same_answer():
+        res = pair_with(3, double, double[1:])      # without the one that was never found
+        assert not any("the unwinder used to find" in f for f in res.failures), res.failures
+    run("exception table that answers the same for every old address accepted", same_answer, failures)
+
     for f in tmp.glob("synthetic_*.exe"):
         f.unlink()
     try:

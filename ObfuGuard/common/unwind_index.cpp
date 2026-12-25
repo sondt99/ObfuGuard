@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <tuple>
 
 namespace ObfuGuard {
 namespace {
@@ -94,8 +95,8 @@ UnwindIndex::UnwindIndex(pe64& pe) {
         e.unwind_rva = raw.unwind;
         e.cls = UnwindClass::Malformed;
 
-        // An entry whose range is inverted or whose UNWIND_INFO header falls outside the image is unusable; keep it classified Malformed so that callers reject the function instead of silently moving it.
-        const bool range_ok = raw.end > raw.begin;
+        // An entry whose range is inverted, or runs off the end of the image, or whose UNWIND_INFO header falls outside the image is unusable; keep it classified Malformed so that callers reject the function instead of silently moving it.
+        const bool range_ok = raw.end > raw.begin && raw.end <= image_size;
         const bool header_ok =
             raw.unwind != 0 &&
             static_cast<std::size_t>(raw.unwind) + UNWIND_INFO_HEADER_SIZE <= image_size;
@@ -129,21 +130,33 @@ UnwindIndex::UnwindIndex(pe64& pe) {
         entries_.push_back(e);
     }
 
+    const auto fields = [](const Entry& e) { return std::tie(e.begin, e.end, e.unwind_rva); };
     std::sort(entries_.begin(), entries_.end(),
-              [](const Entry& a, const Entry& b) { return a.begin < b.begin; });
+              [&fields](const Entry& a, const Entry& b) { return fields(a) < fields(b); });
+    entries_.erase(std::unique(entries_.begin(), entries_.end(),
+                               [&fields](const Entry& a, const Entry& b) { return fields(a) == fields(b); }),
+                   entries_.end());
 
-    by_begin_.reserve(entries_.size());
-    for (std::size_t i = 0; i < entries_.size(); ++i) {
-        // Duplicate Begin RVAs would make the lookup ambiguous; keep the first and let has_inner_entry()/Malformed handling cover the rest.
-        by_begin_.emplace(entries_[i].begin, i);
+    reach_.reserve(entries_.size());
+    for (const Entry& e : entries_) {
+        // An end outside the image is a wrong number and not a long function. Taking its word for it would put everything after it inside that one entry.
+        const uint32_t end = e.end <= image_size ? e.end : 0;
+        reach_.push_back(reach_.empty() ? end : (std::max)(reach_.back(), end));
     }
 }
 
+std::vector<UnwindIndex::Entry>::const_iterator UnwindIndex::starting_from(uint32_t rva) const {
+    return std::lower_bound(entries_.begin(), entries_.end(), rva,
+                            [](const Entry& e, uint32_t value) { return e.begin < value; });
+}
+
 const UnwindIndex::Entry* UnwindIndex::find(uint32_t func_rva) const {
-    auto it = by_begin_.find(func_rva);
-    if (it == by_begin_.end())
-        return nullptr;
-    return &entries_[it->second];
+    const auto it = starting_from(func_rva);
+    return it != entries_.end() && it->begin == func_rva ? &*it : nullptr;
+}
+
+bool UnwindIndex::has_duplicate_entry(uint32_t func_rva) const {
+    return find(func_rva) != nullptr && has_inner_entry(func_rva, 1);
 }
 
 UnwindClass UnwindIndex::classify(uint32_t func_rva) const {
@@ -157,21 +170,17 @@ bool UnwindIndex::has_inner_entry(uint32_t func_rva, uint32_t size) const {
 
     const uint64_t limit = static_cast<uint64_t>(func_rva) + size;
 
-    // entries_ is sorted by begin: find the first entry strictly after func_rva.
-    auto it = std::upper_bound(entries_.begin(), entries_.end(), func_rva,
-                               [](uint32_t value, const Entry& e) { return value < e.begin; });
+    auto it = starting_from(func_rva);
+    if (it != entries_.end() && it->begin == func_rva)
+        ++it;   // the one find() returns, and so the one the function is judged on
 
     return it != entries_.end() && static_cast<uint64_t>(it->begin) < limit;
 }
 
 bool UnwindIndex::is_inside_other_entry(uint32_t func_rva) const {
-    // First entry whose begin is strictly greater than func_rva.
-    auto it = std::upper_bound(entries_.begin(), entries_.end(), func_rva,
-                               [](uint32_t value, const Entry& e) { return value < e.begin; });
-    if (it == entries_.begin())
-        return false;
-    --it;  // greatest entry with begin <= func_rva
-    return it->begin < func_rva && func_rva < it->end;
+    // Not only the nearest one before it: a short entry may lie between this address and a long one that covers both.
+    const auto before = starting_from(func_rva) - entries_.begin();
+    return before > 0 && func_rva < reach_[static_cast<std::size_t>(before) - 1];
 }
 
 namespace {

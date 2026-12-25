@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -118,7 +119,7 @@ std::vector<FunctionInfo> functions_from_pdata(pe64& pe) {
     }
     std::sort(raw_entries.begin(), raw_entries.end(),
               [](const RawRuntimeFunction& a, const RawRuntimeFunction& b) {
-                  return a.begin < b.begin;
+                  return std::tie(a.begin, a.end, a.unwind) < std::tie(b.begin, b.end, b.unwind);
               });
 
     std::unordered_set<uint32_t> is_continuation;

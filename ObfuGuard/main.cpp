@@ -513,7 +513,7 @@ int mode_control_flow_flattening() {
             // Structural safety gates: x64 unwind data and inbound non-entry branches. CFF rewrites the instruction stream, so prolog unwind codes cannot be carried over -- only frames that need no unwind data may be flattened.
             {
                 auto gated = ObfuGuard::apply_safety_gates(
-                    eligible, binary_path, ObfuGuard::EngineMode::ControlFlowFlattening,
+                    eligible, functions, binary_path, ObfuGuard::EngineMode::ControlFlowFlattening,
                     ObfuGuard::unwind_policy_from_env());
                 ObfuGuard::print_eligibility_report(gated, ObfuGuard::EngineMode::ControlFlowFlattening);
                 eligible = std::move(gated.eligible);
@@ -526,8 +526,7 @@ int mode_control_flow_flattening() {
                 sf.size = f.size;
                 sf.obfuscate = true;
                 sf.cff_flattening = true;
-                sf.frame_slot_alloc = f.frame_slot_alloc;
-                sf.frame_slot_prolog = f.frame_slot_prolog;
+                sf.frame_slot = f.frame_slot;
                 sym_functions.push_back(sf);
                 // Checked accumulation (avoid uint32 wrap).
                 //
@@ -569,6 +568,10 @@ int mode_control_flow_flattening() {
         // Entry-point stub is not fully wired; do not write EP metadata into the code section
         obf.run(new_section, false);
 
+        // Functions the gates let through and the engine then could not move. Each has had its own line on stderr; this is the count.
+        for (const auto& [reason, count] : obf.get_left_out())
+            std::cout << "  - " << count << " left as they were: " << reason << "\n";
+
         if (obf.get_flattened_function_count() == 0) {
             std::cerr << "Error: No functions were flattened (all skipped or empty).\n";
             return 1;
@@ -607,7 +610,7 @@ int mode_control_flow_flattening() {
 
         std::cout << "\nSuccessfully control-flow-flattened "
             << obf.get_flattened_function_count() << " function(s)"
-            << " (of " << sym_functions.size() << " eligible; jumptable funcs skipped).\n";
+            << " (of " << sym_functions.size() << " eligible).\n";
         std::cout << "Output saved to: " << output << std::endl;
     }
     catch (const std::runtime_error& e) {
@@ -699,7 +702,7 @@ int mode_trampoline_junkcode() {
         // Structural safety gates. Junk mode copies the body verbatim, so functions whose unwind info is prolog-only can still move; handler/chained data and inbound non-entry branches cannot be relocated and are rejected here.
         {
             auto gated = ObfuGuard::apply_safety_gates(
-                all_functions, input_pe_path, ObfuGuard::EngineMode::JunkTrampoline,
+                all_functions, all_functions, input_pe_path, ObfuGuard::EngineMode::JunkTrampoline,
                 ObfuGuard::unwind_policy_from_env());
             ObfuGuard::print_eligibility_report(gated, ObfuGuard::EngineMode::JunkTrampoline);
             all_functions = std::move(gated.eligible);

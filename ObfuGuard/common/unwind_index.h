@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace ObfuGuard {
@@ -52,21 +51,28 @@ public:
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
     [[nodiscard]] const std::vector<Entry>& entries() const noexcept { return entries_; }
 
-    // Entry whose Begin == func_rva, or nullptr.
+    // Entry whose Begin == func_rva, or nullptr. The lowest of them in the order described at entries_ when there are several.
     [[nodiscard]] const Entry* find(uint32_t func_rva) const;
 
     // Classification of the entry starting exactly at func_rva.
     [[nodiscard]] UnwindClass classify(uint32_t func_rva) const;
 
-    // True if any RUNTIME_FUNCTION starts strictly inside (func_rva, func_rva + size). MSVC emits separate entries for catch/finally funclets that live inside the parent's PDB-reported range; moving the parent would strand them.
+    // True if the directory describes func_rva more than once, and not the same way each time. Whatever is decided about such a function is decided on one of its descriptions and goes against the other.
+    [[nodiscard]] bool has_duplicate_entry(uint32_t func_rva) const;
+
+    // True if any RUNTIME_FUNCTION but the one find() returns starts in [func_rva, func_rva + size). MSVC emits separate entries for catch/finally funclets that live inside the parent's PDB-reported range; moving the parent would strand them.
     [[nodiscard]] bool has_inner_entry(uint32_t func_rva, uint32_t size) const;
 
-    // True if some other entry's [begin, end) strictly contains func_rva. find() only matches an exact Begin, so a PDB-reported chunk interior to a live function (separated/cold code, S_SEPCODE, an ICF-folded tail) classified as None -- "true leaf, nothing to preserve" -- and sailed through both gates.
+    // True if any entry that starts before func_rva reaches past it. find() only matches an exact Begin, so a PDB-reported chunk interior to a live function (separated/cold code, S_SEPCODE, an ICF-folded tail) classified as None -- "true leaf, nothing to preserve" -- and sailed through both gates.
     [[nodiscard]] bool is_inside_other_entry(uint32_t func_rva) const;
 
 private:
-    std::vector<Entry> entries_;                      // sorted ascending by begin
-    std::unordered_map<uint32_t, std::size_t> by_begin_;
+    // The first entry that starts at or after `rva`.
+    [[nodiscard]] std::vector<Entry>::const_iterator starting_from(uint32_t rva) const;
+
+    // Ascending by begin, then end, then unwind_rva, without repetitions. The order has to be a total one: std::sort leaves entries it finds equal wherever the implementation likes, libstdc++ and MSVC like different places, and what the tool decided about two entries with one begin used to depend on which of them had built it.
+    std::vector<Entry> entries_;
+    std::vector<uint32_t> reach_;                     // reach_[i] is the highest end among entries_[0..i]
     bool available_ = false;
     bool malformed_ = false;
 };

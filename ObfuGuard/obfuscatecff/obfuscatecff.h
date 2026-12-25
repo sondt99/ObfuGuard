@@ -6,16 +6,17 @@
 #include "Zydis/Zydis.h"
 #include "../pdbparser/pdbparser.h"
 
+#include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <cstddef>
 #include <asmjit/asmjit.h>
+#include "../common/frame_slot.h"
 #include "../common/pdata_builder.h"
 class obfuscatecff {
 private:
     pe64* pe;
-    static ZydisFormatter formatter;
-    static ZydisDecoder decoder;
     struct func_id_instr_id {
         int func_id;
         int inst_index;
@@ -57,7 +58,8 @@ public:
             uint32_t size;
         } relative;
 
-        uint64_t location_of_data;
+        // Where a relative operand pointed in the image as it came in: the target of a branch, or the data a RIP-relative operand names. It is set for every instruction that was read from the image, whether or not the destination turns out to be moving too, so there is somewhere to go back to if it does not.
+        uint64_t original_destination;
 
         // Initialiser order follows DECLARATION order. It did not, and g++ warned (-Wreorder) where MSVC said nothing: members are always initialised in declaration order regardless of how the list is written, so a list in a different order documents something the compiler is not doing.
         instruction_t()
@@ -70,14 +72,15 @@ public:
             has_relative(false),
             isjmpcall(false),
             relative{ 0, 0, 0, 0 },
-            location_of_data(0) {
+            original_destination(0) {
         }
 
         void load_relative_info(); // Get relative jump information from Zydis instruction
         void load(int funcid, const std::vector<uint8_t>& raw_data); // Load from raw bytes
         void load(int funcid, ZydisDisassembledInstruction zyinstruction, uint64_t address);
         void reload();
-        void print();
+        bool widen(); // Give a short branch its long form, if it has one
+        int64_t displacement_to(uint64_t destination) const; // From where relocate() put this instruction
     };
 
     struct function_t {
@@ -93,12 +96,12 @@ public:
         };
 
         bool cff_flattening = true;   // requested
-        bool has_jumptables = false;
+        bool staying = false;         // refused, and about to be taken out of the list
         bool was_flattened = false;   // actually achieved, set by apply_control_flow_flattening
 
-        // Non-zero when this function was admitted because it can carry the dispatcher's state inside its own frame. The flattener then keeps the prologue byte-identical, widens the allocation by 16, and uses [rsp+frame_slot_alloc] instead of push/pushfq -- so RSP is never disturbed and the prolog unwind codes keep describing the frame.
-        uint32_t frame_slot_alloc = 0;
-        uint32_t frame_slot_prolog = 0;
+        // Set by the gate for a function admitted because it can carry the dispatcher's state inside its own frame. The flattener then keeps the prologue's shape, makes the edits in `frame`, and uses [rsp+alloc_size] instead of push/pushfq -- so RSP is never disturbed and the prolog unwind codes keep describing the frame.
+        bool needs_frame_slot = false;
+        std::optional<ObfuGuard::FrameSlotPlan> frame;
     };
 
 private:
@@ -107,31 +110,35 @@ private:
 
     uint32_t total_size_used;
 
-    bool find_inst_at_dst(uint64_t dst, instruction_t** instptr, function_t** funcptr);
+    // func_id -> position in `functions`. An id is an allocation counter and not a position: create_functions() uses one up and then drops the function when it cannot be fully decoded, and others are left out later.
+    std::unordered_map<int, std::size_t> func_index_;
 
-    void remove_jumptables();
+    // How many functions the engine itself left where they were, by reason.
+    std::map<std::string, std::size_t> left_out_;
 
-    bool analyze_functions();
+    const char* why_it_must_stay(const function_t& func) const;
+
+    void count_left_out(const std::string& name, const std::string& reason);
+
+    void leave_out(function_t& func, const std::string& reason);
+
+    bool drop_left_out();
+
+    void analyze_functions();
 
     void relocate(PIMAGE_SECTION_HEADER new_section);
 
-    bool find_instruction_by_id(int funcid, int instid, instruction_t* inst) const;
-
     static void rebuild_inst_id_index(function_t& func);
 
-    // Single widening pass. Returns false on a hard error; sets *out_widened when it rewrote a branch, in which case the caller must run it again.
-    bool fix_relative_jmps(function_t* func, bool* out_widened);
+    std::optional<uint64_t> destination_of(const instruction_t& inst) const;
 
-    bool convert_relative_jmps();
+    void settle_layout(PIMAGE_SECTION_HEADER new_section);
 
-    bool apply_relocations(PIMAGE_SECTION_HEADER new_section);
+    void write_bodies();
 
     bool write_relocated_bytes(const instruction_t& instruction) const;
 
     void compile(PIMAGE_SECTION_HEADER new_section);
-
-    // Reverse translate generated machine code to instruction_t for further processing
-    std::vector<instruction_t> instructions_from_jit(uint8_t* jit_code, uint32_t jit_size);
 
     // Apply control flow flattening technique to a function
     bool apply_control_flow_flattening(std::vector<obfuscatecff::function_t>::iterator& func_iter);
@@ -154,7 +161,9 @@ public:
     // Every body this run relocated, for the exception-directory rebuild.
     const std::vector<ObfuGuard::MovedFunction>& get_moved() const { return moved_; }
 
-    // Functions that were not skipped (no jumptable) after analysis
     uint32_t get_flattened_function_count() const;
+
+    // Functions that passed every gate and that the engine then found it could not move, by reason. Each one is still where it was, byte for byte.
+    const std::map<std::string, std::size_t>& get_left_out() const { return left_out_; }
 
 };

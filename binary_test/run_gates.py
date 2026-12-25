@@ -41,6 +41,10 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_determinism.py": [str(tool)],
         "selftest_i386_pic.py": [str(tool)],
         "selftest_mips_synthetic.py": [str(tool)],
+        "selftest_pe_branches.py": [str(tool)],
+        "selftest_pe_duplicates.py": [str(tool)],
+        "selftest_pe_frame.py": [str(tool)],
+        "selftest_pe_inbound.py": [str(tool)],
         "selftest_pe_reject.py": [str(tool)],
         # The tool behind --tool.
         "selftest_arm32_cold_entry.py": ["--tool", str(tool),

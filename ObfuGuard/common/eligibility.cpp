@@ -53,6 +53,7 @@ UnwindPolicy unwind_policy_from_env() {
 }
 
 EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates,
+                                     const std::vector<FunctionInfo>& discovered,
                                      const std::string& binary_path,
                                      EngineMode mode,
                                      UnwindPolicy policy) {
@@ -72,12 +73,14 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
         pe64 analysis_pe(binary_path);
 
         UnwindIndex unwind(analysis_pe);
-        BranchTargetIndex branches(analysis_pe, candidates);
+        BranchTargetIndex branches(analysis_pe, discovered, unwind);
         RelocIndex relocs(analysis_pe);
 
         report.unwind_index_available = unwind.available();
         report.unwind_index_malformed = unwind.malformed();
         report.branch_index_available = branches.available();
+        report.stretches = branches.stretches();
+        report.unread_stretches = branches.unread_stretches();
         report.reloc_index_available = relocs.available();
 
         if (relocs.malformed() && policy == UnwindPolicy::Safe) {
@@ -101,34 +104,47 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
         for (const auto& fn : candidates) {
             std::string reason;
 
+            // First, because everything after it takes the bounds at their word. They come out of the file or its PDB, and the engines add up the sizes to decide how much room to make.
+            if (!branches.in_code(fn.rva, fn.size)) {
+                ++report.rejected_outside;
+                add_sample(report, fn.name, "is not wholly inside a section that holds code");
+                continue;
+            }
+
+            // The unwind gate below would turn it down too, for having an entry that starts inside it, and that is true and no help to anyone looking for the reason.
+            if (unwind.has_duplicate_entry(fn.rva)) {
+                ++report.rejected_duplicate;
+                add_sample(report, fn.name, "the exception directory describes it more than once, and not the same way");
+                continue;
+            }
+
             const bool unwind_ok =
                 (mode == EngineMode::ControlFlowFlattening)
                     ? cff_unwind_allows(unwind, fn.rva, fn.size, policy, reason)
                     : junk_unwind_allows(unwind, fn.rva, fn.size, policy, reason);
 
-            uint32_t frame_alloc = 0;
-            uint32_t frame_prolog = 0;
+            bool widen_frame = false;
             if (!unwind_ok) {
-                ++report.rejected_unwind;
                 // Count what a frame slot would buy, for the functions this is about to drop. Measuring it on every run is how the claim stays honest as the corpus changes, instead of being a number somebody wrote down once.
                 if (mode == EngineMode::ControlFlowFlattening) {
                     const FrameSlotPlan plan =
                         plan_frame_slot(analysis_pe, unwind, fn.rva, fn.size);
                     if (plan.usable) {
                         ++report.frame_slot_usable;
-                        if (plan.fixup_offsets.empty())
+                        if (plan.displacements == 0)
                             ++report.frame_slot_no_fixups;
-
-                        // Admitted on the strength of the frame slot. Displacements reaching above the old frame -- stack arguments and the return address -- move with it, and the flattener rewrites each one.
-                        if (frame_slot) {
-                            // Admitted -- but NOT short-circuited. Everything below (base relocations, indirect jumps, inbound branches) applies to this function exactly as it applies to any other, and jumping straight to `eligible` skipped all of it. That is how a function whose body a chained RUNTIME_FUNCTION still describes came to be flattened: 64 of 75 programs, on Windows only, because PDB discovery reports a function and its continuations as one range while .pdata keeps them apart.
-                            --report.rejected_unwind;
-                            frame_alloc = plan.alloc_size;
-                            frame_prolog = plan.prolog_size;
-                        }
+                        if (!frame_slot)
+                            ++report.unwind_reasons["OBFUGUARD_CFF_FRAME=0"];
+                        // Admitted -- but NOT short-circuited. Everything below (base relocations, indirect jumps, inbound branches) applies to this function exactly as it applies to any other, and jumping straight to `eligible` skipped all of it. That is how a function whose body a chained RUNTIME_FUNCTION still describes came to be flattened: 64 of 75 programs, on Windows only, because PDB discovery reports a function and its continuations as one range while .pdata keeps them apart.
+                        widen_frame = frame_slot;
+                    } else {
+                        ++report.unwind_reasons[plan.reason];
+                        if (unwind.classify(fn.rva) == UnwindClass::PrologOnly)
+                            reason += ", and there is no room in its own frame: " + plan.reason;
                     }
                 }
-                if (frame_alloc == 0) {
+                if (!widen_frame) {
+                    ++report.rejected_unwind;
                     add_sample(report, fn.name, reason);
                     continue;
                 }
@@ -159,7 +175,14 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
-            if (branches.available() && branches.has_indirect_jump(fn.rva)) {
+            if (branches.is_unreadable(fn.rva, fn.size)) {
+                ++report.rejected_unreadable;
+                add_sample(report, fn.name,
+                           "part of it is not instructions, so where it goes from there is not known");
+                continue;
+            }
+
+            if (branches.has_indirect_jump(fn.rva, fn.size)) {
                 ++report.rejected_indirect;
                 add_sample(report, fn.name,
                            "contains an indirect jmp (jump table or register tail "
@@ -167,20 +190,30 @@ EligibilityReport apply_safety_gates(const std::vector<FunctionInfo>& candidates
                 continue;
             }
 
-            if (branches.available() && branches.has_external_inbound_target(fn.rva, fn.size)) {
-                const uint32_t source = branches.first_external_source(fn.rva, fn.size);
-                ++report.rejected_inbound;
+            if (const auto ref = branches.reference_into(fn.rva, fn.size)) {
+                const char* what = "";
+                switch (ref->kind) {
+                case BranchTargetIndex::Kind::Branch:
+                    ++report.rejected_inbound;
+                    what = "branched into";
+                    break;
+                case BranchTargetIndex::Kind::Operand:
+                    ++report.rejected_operand;
+                    what = "read or pointed at";
+                    break;
+                case BranchTargetIndex::Kind::Possible:
+                    ++report.rejected_possible;
+                    what = "possibly branched into";
+                    break;
+                }
                 char buf[96];
-                std::snprintf(buf, sizeof(buf),
-                              "branched into at a non-entry address (e.g. from RVA 0x%X)",
-                              source);
+                std::snprintf(buf, sizeof(buf), "%s at a non-entry address (from RVA 0x%X)", what, ref->source);
                 add_sample(report, fn.name, buf);
                 continue;
             }
 
             FunctionInfo admitted = fn;
-            admitted.frame_slot_alloc = frame_alloc;
-            admitted.frame_slot_prolog = frame_prolog;
+            admitted.frame_slot = widen_frame;
             report.eligible.push_back(std::move(admitted));
         }
     }
@@ -207,6 +240,11 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "  note: image has no exception directory; unwind gate inactive.\n";
     }
 
+    if (report.unread_stretches > 0) {
+        std::cout << "  note: " << report.unread_stretches << " of " << report.stretches
+                  << " stretches of code could not be read to the end; what they might branch into is left alone.\n";
+    }
+
     if (!report.branch_index_available) {
         // An index that scanned nothing passes every function. Say so rather than letting an empty rejection list read as "nothing to reject".
         std::cout << "  note: no function bodies could be scanned for inbound "
@@ -216,10 +254,33 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
     if (report.rejected_unwind > 0) {
         std::cout << "  - " << report.rejected_unwind
                   << " skipped: unwind data cannot be honored at the new address\n";
+        // Empty under the junk engine, which has no frame to make room in.
+        for (const auto& [reason, count] : report.unwind_reasons)
+            std::cout << "      " << count << " of those: " << reason << "\n";
+    }
+    if (report.rejected_outside > 0) {
+        std::cout << "  - " << report.rejected_outside
+                  << " skipped: not wholly inside a section that holds code\n";
+    }
+    if (report.rejected_duplicate > 0) {
+        std::cout << "  - " << report.rejected_duplicate
+                  << " skipped: described more than once by the exception directory\n";
+    }
+    if (report.rejected_unreadable > 0) {
+        std::cout << "  - " << report.rejected_unreadable
+                  << " skipped: part of the body is not instructions\n";
     }
     if (report.rejected_inbound > 0) {
         std::cout << "  - " << report.rejected_inbound
                   << " skipped: branched into at a non-entry address\n";
+    }
+    if (report.rejected_operand > 0) {
+        std::cout << "  - " << report.rejected_operand
+                  << " skipped: read, or pointed at, at a non-entry address\n";
+    }
+    if (report.rejected_possible > 0) {
+        std::cout << "  - " << report.rejected_possible
+                  << " skipped: possibly branched into by code that could not be read\n";
     }
     if (report.rejected_indirect > 0) {
         std::cout << "  - " << report.rejected_indirect
@@ -246,8 +307,9 @@ void print_eligibility_report(const EligibilityReport& report, EngineMode mode) 
         std::cout << "      " << sample << "\n";
 
     const std::size_t rejected_total =
-        report.rejected_unwind + report.rejected_inbound +
-        report.rejected_indirect + report.rejected_reloc;
+        report.rejected_outside + report.rejected_duplicate + report.rejected_unwind + report.rejected_oversize +
+        report.rejected_reloc + report.rejected_unreadable + report.rejected_indirect +
+        report.rejected_inbound + report.rejected_operand + report.rejected_possible;
     if (rejected_total > report.samples.size()) {
         std::cout << "      ... (" << (rejected_total - report.samples.size())
                   << " more)\n";

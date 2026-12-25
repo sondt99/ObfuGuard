@@ -13,9 +13,8 @@ struct FunctionInfo {
     uint32_t rva = 0;
     uint32_t size = 0;
 
-    // Set only when the CFF gate accepted this function on the strength of a frame slot (see common/frame_slot.h). Zero means the ordinary rules applied and the engine must not widen anything.
-    uint32_t frame_slot_alloc = 0;   // N, the allocation the prologue makes
-    uint32_t frame_slot_prolog = 0;  // SizeOfProlog: kept byte-identical
+    // Set only when the CFF gate accepted this function on the strength of a frame slot (see common/frame_slot.h). Clear means the ordinary rules applied and the engine must not widen anything.
+    bool frame_slot = false;
 };
 
 } // namespace ObfuGuard

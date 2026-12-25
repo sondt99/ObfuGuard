@@ -2,11 +2,11 @@
 // Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "obfuscatecff.h"
-#include "../common/frame_slot.h"
 #include "../common/rng.h"
 #include "../common/byte_access.h"
 #include "../constants.h"
 #include <iostream>
+#include <optional>
 #include <bit>
 #include <cstdint>
 #include <climits>
@@ -20,25 +20,18 @@
 #include <vector>
 #define REG_PAIR(zreg, areg) { ZYDIS_REGISTER_##zreg, asmjit::x86::areg }
 
-ZydisFormatter obfuscatecff::formatter;
-ZydisDecoder obfuscatecff::decoder;
 int obfuscatecff::instruction_id = 0;
 
-// `inline`, not `__forceinline`: the latter is an MSVC keyword and this function is ordinary C++ with no reason to be host-specific.
-inline int _strcmp(const char* s1, const char* s2)
-{
-	while (*s1 && (*s1 == *s2))
-	{
-		s1++;
-		s2++;
-	}
-	return *reinterpret_cast<const unsigned char*>(s1) - *reinterpret_cast<const unsigned char*>(s2);
-}
-
 namespace {
-	// Narrowing a branch displacement that does not fit the encoded field would silently redirect control flow to a wrong address. Flattening inserts dispatcher transitions between blocks, so originally-short jumps routinely outgrow rel8 -- these must fail, not truncate.
-	[[nodiscard]] inline bool fits_int8(int64_t v) noexcept { return v >= INT8_MIN && v <= INT8_MAX; }
-	[[nodiscard]] inline bool fits_int16(int64_t v) noexcept { return v >= INT16_MIN && v <= INT16_MAX; }
+	// Narrowing a displacement that does not fit the encoded field would silently redirect control flow to a wrong address, so every one is checked before it is written.
+	[[nodiscard]] bool fits_field(int64_t v, uint32_t bits) noexcept {
+		if (bits == 8) return v >= INT8_MIN && v <= INT8_MAX;
+		return bits == 32 && v >= INT32_MIN && v <= INT32_MAX;
+	}
+
+	[[nodiscard]] bool is_immediate(const ZydisDecodedOperand& operand) noexcept {
+		return operand.type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+	}
 }
 
 // Initialize obfuscatecff with pe64 object
@@ -48,10 +41,6 @@ obfuscatecff::obfuscatecff(pe64* pe_image)
 	// instruction_id is static (see obfuscatecff.h); reset it so ids restart at 0 for every run rather than accumulating across instances.
 	instruction_id = 0;
 	this->pe = pe_image;
-	if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
-		throw std::runtime_error("failed to init decoder");
-	if (!ZYAN_SUCCESS(ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL)))
-		throw std::runtime_error("failed to init formatter");
 }
 
 void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms) {
@@ -83,8 +72,7 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms
 			func_rva < text_start ||
 			func_end > text_end ||
 			func_end > image_size) {
-			std::cerr << "Warning: skipping function '" << function.name
-				<< "' — offset/size out of .text/image bounds.\n";
+			this->count_left_out(function.name, "it is not wholly inside .text");
 			continue;
 		}
 
@@ -98,8 +86,7 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms
 		function_t new_function(current_func_id, function.name, function.offset, function.size);
 
 		new_function.cff_flattening = function.cff_flattening;
-		new_function.frame_slot_alloc = function.frame_slot_alloc;
-		new_function.frame_slot_prolog = function.frame_slot_prolog;
+		new_function.needs_frame_slot = function.frame_slot;
 
 		std::vector <uint64_t> runtime_addresses;
 
@@ -124,9 +111,7 @@ void obfuscatecff::create_functions(const std::vector<pdbparser::sym_func>& syms
 
 		// Fail closed on partial decode. Zydis stops at the first undecodable byte (data in code, inline jump table, padding). Accepting a partial instruction list would flatten only the prefix while compile() still overwrites the *whole* PDB-reported body with padding, destroying the tail of the function.
 		if (offset != function.size) {
-			std::cerr << "Warning: skipping function '" << function.name
-				<< "' — decoded only " << offset << " of " << function.size
-				<< " bytes (undecodable byte at offset " << offset << ").\n";
+			this->count_left_out(function.name, "part of it is not code that can be read");
 			// Drop the partial tracking entries: they carry this function's inst_index values but no func_id, so leaving them behind would let another function's branch resolve to a bogus target.
 			for (uint64_t addr : runtime_addresses)
 				this->runtime_addr_track.erase(addr);
@@ -191,164 +176,108 @@ int obfuscatecff::custom_main(int argc, char* argv[]) {
 #endif // _MSC_VER
 
 
-// Find instruction at specific runtime address
-bool obfuscatecff::find_inst_at_dst(uint64_t target_addr, instruction_t** out_instruction, function_t** out_function) {
-	// Check if address is in runtime records
-	auto it = runtime_addr_track.find(target_addr);
-	if (it == runtime_addr_track.end()) {
-		return false;
+// Why this function has to stay where it is, or null. Nothing here depends on where anything ends up, so it is asked once, before any function is changed.
+//
+// An indirect JMP (`jmp rax`, `jmp qword ptr [r9+rax*8]`) is the reliable sign of a jump table: its destination is computed at runtime from the original layout, and nothing in this pipeline can rewrite it. Recognising the table-setup idiom instead only catches MSVC's `lea rX,[__ImageBase]` lowering and misses absolute-address tables, `lea rX,[rip+table]`, tables reached through a register, and tail calls -- all of which would be flattened and destroyed. The idiom is kept as a second signal, for a function whose table setup is visible and whose indirect branch is not in this body. An indirect CALL is deliberately not refused: it returns to the following instruction, so moving it changes nothing.
+const char* obfuscatecff::why_it_must_stay(const function_t& func) const {
+	const uint64_t image_base = reinterpret_cast<uint64_t>(this->pe->get_buffer()->data());
+	const uint64_t start = func.instructions.front().runtime_address;
+
+	for (const auto& inst : func.instructions) {
+		const ZydisDecodedInstruction& info = inst.zyinstr.info;
+		if (info.mnemonic == ZYDIS_MNEMONIC_JMP && info.operand_count > 0 && !is_immediate(inst.zyinstr.operands[0]))
+			return "it ends in an indirect jmp, whose destination cannot be rewritten";
+		if (!inst.has_relative)
+			continue;
+
+		// The forms the relocation knows: a branch with one or four bytes of displacement, and a RIP-relative operand with four. What is left is `xbegin`, whose operand is a place to go when a transaction fails, and an address-size override that makes the operand EIP-relative.
+		const bool known = inst.isjmpcall ? inst.relative.size == 8 || inst.relative.size == 32
+			: inst.relative.size == 32 && inst.zyinstr.info.raw.disp.size == 32;
+		if (!known)
+			return "it holds a relative operand in a form that cannot be relocated";
+
+		if (!inst.isjmpcall && inst.original_destination == image_base)
+			return "it takes the address of the image, which is how a jump table is reached";
+
+		// A branch to an address inside this body where none of its instructions starts: two readings of the same bytes, only one of which is in the list. The copy will hold that one, and the branch would go on to the original, where by then there is something else.
+		if (inst.isjmpcall && inst.original_destination > start && inst.original_destination < start + func.size &&
+			is_immediate(inst.zyinstr.operands[0]) && !this->runtime_addr_track.contains(inst.original_destination))
+			return "it branches into the middle of one of its own instructions";
 	}
-
-	const auto& track_info = it->second;
-
-	// func_id is an allocation counter, NOT a position: create_functions() consumes an id and then drops the function when it cannot be fully decoded, so ids are unique but no longer dense. Indexing `functions` with one reads the wrong function -- or past the end of the vector.
-	auto func_it = std::find_if(functions.begin(), functions.end(),
-		[&](const function_t& f) { return f.func_id == track_info.func_id; });
-	if (func_it == functions.end())
-		return false;
-	*out_function = &(*func_it);
-
-	// If function uses jump tables then skip
-	if ((*out_function)->has_jumptables) {
-		return false;
-	}
-
-	if (track_info.inst_index < 0 ||
-		static_cast<std::size_t>(track_info.inst_index) >= (*out_function)->instructions.size())
-		return false;
-
-	// Return pointer to corresponding instruction
-	*out_instruction = &(*out_function)->instructions[static_cast<std::size_t>(track_info.inst_index)];
-	return true;
+	return nullptr;
 }
 
-// Mark functions whose control flow cannot survive relocation, so later passes skip them.
-//
-// Two gates, in order of reliability:
-//
-//  1. Indirect JMP (`jmp rax`, `jmp qword ptr [r9+rax*8]`). This is a *positive*
-//     test: the destination is computed at runtime from the original layout, and
-//     nothing in this pipeline can rewrite it. Recognising the table-setup idiom
-//     instead (gate 2) only catches MSVC's `lea rX,[__ImageBase]` lowering and
-//     misses absolute-address tables, `lea rX,[rip+table]`, tables reached through
-//     a register, and tail calls -- all of which would be flattened and destroyed.
-//     Indirect CALL is deliberately NOT rejected: it returns to the following
-//     instruction, so relocation does not invalidate it.
-//
-//  2. The original __ImageBase idiom, kept as a cheap extra signal for functions
-//     whose table setup is visible but whose indirect branch is not in this body.
-void obfuscatecff::remove_jumptables() {
-	for (auto& func : functions) {
-		for (auto& instr : func.instructions) {
-			// Gate 1: any JMP whose operand is not an immediate is indirect.
-			if (instr.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
-				instr.zyinstr.info.operand_count > 0 &&
-				instr.zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-				func.has_jumptables = true;
-				break;
-			}
+void obfuscatecff::count_left_out(const std::string& name, const std::string& reason) {
+	std::cerr << "Warning: leaving '" << name << "' as it is: " << reason << ".\n";
+	++this->left_out_[reason];
+}
 
-			// Gate 2: 32-bit relative reference that is not a jump/call
-			if (instr.has_relative && !instr.isjmpcall && instr.relative.size == 32) {
+void obfuscatecff::leave_out(function_t& func, const std::string& reason) {
+	this->count_left_out(func.name, reason);
+	func.staying = true;
+}
 
-				// Calculate the actual address that this instruction references
-				int32_t rel_offset = ObfuGuard::load_le<int32_t>(&instr.raw_bytes[instr.relative.offset]);
-				uint64_t resolved_address = instr.runtime_address + ObfuGuard::as_offset(rel_offset) + instr.zyinstr.info.length;
+// Take out the functions that are staying. Any branch to one goes to its original address, where it still is.
+bool obfuscatecff::drop_left_out() {
+	const auto dropped = std::erase_if(this->functions, [](const function_t& func) { return func.staying; });
+	this->func_index_.clear();
+	for (std::size_t i = 0; i < this->functions.size(); ++i)
+		this->func_index_[this->functions[i].func_id] = i;
+	return dropped != 0;
+}
 
-				// If address points to beginning of file buffer, mark this function as having jumptable
-				if (resolved_address == reinterpret_cast<uint64_t>(this->pe->get_buffer()->data())) {
-					func.has_jumptables = true;
-					break; // No need to check more instructions in this function
-				}
-			}
+// Decide which functions can move at all, and find the instruction each branch between them goes to.
+void obfuscatecff::analyze_functions() {
+	for (auto& func : this->functions) {
+		if (const char* reason = this->why_it_must_stay(func))
+			this->leave_out(func, reason);
+	}
+	this->drop_left_out();
+
+	for (auto& func : this->functions) {
+		for (auto& inst : func.instructions) {
+			if (!inst.isjmpcall)
+				continue;
+			// A branch with no target here keeps going to its original address. That is what an unresolved one means, and also a `call [rip+x]`, whose operand is data.
+			inst.relative.target_inst_id = -1;
+			if (!is_immediate(inst.zyinstr.operands[0]))
+				continue;
+			const auto found = this->runtime_addr_track.find(inst.original_destination);
+			if (found == this->runtime_addr_track.end())
+				continue;
+			const auto owner = this->func_index_.find(found->second.func_id);
+			if (owner == this->func_index_.end())
+				continue;
+			const function_t& target = this->functions[owner->second];
+			inst.relative.target_func_id = target.func_id;
+			inst.relative.target_inst_id =
+				target.instructions[static_cast<std::size_t>(found->second.inst_index)].inst_id;
 		}
 	}
 }
 
-// analyze suitable functions for obfuscation and analyze instructions related to relative addresses of the function
-bool obfuscatecff::analyze_functions() {
-
-	this->remove_jumptables();
-
-	for (auto func = functions.begin(); func != functions.end(); func++) {
-		if (!func->has_jumptables) {
-			for (auto instruction = func->instructions.begin(); instruction != func->instructions.end(); instruction++) {
-
-				if (instruction->has_relative) {
-
-					if (instruction->isjmpcall) {
-
-						uint64_t absolute_address = 0;
-
-						if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instruction->zyinstr.info, &instruction->zyinstr.operands[0], instruction->runtime_address, reinterpret_cast<ZyanU64*>(&absolute_address))))
-							return false;
-
-						obfuscatecff::instruction_t* instptr;
-						obfuscatecff::function_t* funcptr;
-
-						if (!this->find_inst_at_dst(absolute_address, &instptr, &funcptr)) {
-							instruction->relative.target_inst_id = -1;
-							continue;
-						}
-
-						instruction->relative.target_inst_id = instptr->inst_id;
-						instruction->relative.target_func_id = funcptr->func_id;
-					}
-					else {
-
-						uint64_t original_data = instruction->runtime_address + instruction->zyinstr.info.length;
-
-						switch (instruction->relative.size) {
-						case 8:
-							original_data += ObfuGuard::as_offset(ObfuGuard::load_le<int8_t>(&instruction->raw_bytes.data()[instruction->relative.offset]));
-							break;
-						case 16:
-							original_data += ObfuGuard::as_offset(ObfuGuard::load_le<int16_t>(&instruction->raw_bytes.data()[instruction->relative.offset]));
-							break;
-						case 32:
-							original_data += ObfuGuard::as_offset(ObfuGuard::load_le<int32_t>(&instruction->raw_bytes.data()[instruction->relative.offset]));
-							break;
-						}
-						instruction->location_of_data = original_data;
-					}
-				}
-			}
-		}
-	}
-
-	return true;
-}
-
-// relocate code segment in section
+// Give every instruction its address in the new section, in the order the functions come. One that does not fit in what is left of the section stays behind, and the next one is tried in the same place.
 void obfuscatecff::relocate(PIMAGE_SECTION_HEADER new_section) {
 	auto* image = pe->get_buffer()->data();
-	const size_t image_size = pe->get_buffer()->size();
+	const uint64_t section_end = std::min<uint64_t>(
+		static_cast<uint64_t>(new_section->VirtualAddress) + new_section->Misc.VirtualSize,
+		pe->get_buffer()->size());
 	// Payload starts after a reserved header region inside the new section
-	const uint32_t payload_rva_base = new_section->VirtualAddress + ObfuGuard::PE_SECTION_ALIGNMENT;
-	uint32_t used_memory = 0;
+	const uint64_t payload_rva_base = static_cast<uint64_t>(new_section->VirtualAddress) + ObfuGuard::PE_SECTION_ALIGNMENT;
+	uint64_t next = payload_rva_base;
 
-	for (auto func = functions.begin(); func != functions.end(); ++func) {
-		if (func->has_jumptables)
-			continue;
-		uint32_t instr_ctr = 0;
-		for (auto instruction = func->instructions.begin(); instruction != func->instructions.end(); ++instruction) {
-			const uint64_t abs_rva = static_cast<uint64_t>(payload_rva_base) + used_memory + instr_ctr;
-			if (abs_rva + instruction->zyinstr.info.length > image_size) {
-				throw std::runtime_error(
-					"CFF relocate: instruction would write past end of PE image buffer");
-			}
-			// Payload lives after PE_SECTION_ALIGNMENT reserved bytes inside the section
-			if (ObfuGuard::PE_SECTION_ALIGNMENT + used_memory + instr_ctr +
-				instruction->zyinstr.info.length > new_section->Misc.VirtualSize) {
-				throw std::runtime_error(
-					"CFF relocate: flattened code exceeds reserved .0Cff section size");
-			}
-			instruction->relocated_address = reinterpret_cast<uint64_t>(image) + abs_rva;
-			instr_ctr += instruction->zyinstr.info.length;
+	for (auto& func : this->functions) {
+		uint64_t at = next;
+		for (auto& inst : func.instructions) {
+			inst.relocated_address = reinterpret_cast<uint64_t>(image) + at;
+			at += inst.zyinstr.info.length;
 		}
-		used_memory += instr_ctr;
+		if (at > section_end)
+			this->leave_out(func, "its flattened body does not fit in what is left of the new section");
+		else
+			next = at;
 	}
-	this->total_size_used = used_memory + ObfuGuard::PE_SECTION_ALIGNMENT;
+	this->total_size_used = static_cast<uint32_t>(next - payload_rva_base) + ObfuGuard::PE_SECTION_ALIGNMENT;
 }
 
 void obfuscatecff::rebuild_inst_id_index(function_t& func) {
@@ -359,302 +288,98 @@ void obfuscatecff::rebuild_inst_id_index(function_t& func) {
 	}
 }
 
-// find instruction based on instruction id and function id
-bool obfuscatecff::find_instruction_by_id(int funcid, int instid, instruction_t* inst) const {
+// Where a relative operand has to point from the new section, or nothing if it names an instruction its own function no longer has.
+std::optional<uint64_t> obfuscatecff::destination_of(const instruction_t& inst) const {
+	if (!inst.isjmpcall || inst.relative.target_inst_id == -1)
+		return inst.original_destination;
+	const auto owner = this->func_index_.find(inst.relative.target_func_id);
+	if (owner == this->func_index_.end())
+		return inst.original_destination;   // that function was left where it was
+	const function_t& func = this->functions[owner->second];
+	const auto index = func.inst_id_index.find(inst.relative.target_inst_id);
+	if (index == func.inst_id_index.end())
+		return std::nullopt;
+	const instruction_t& target = func.instructions[index->second];
+	// The entry of a moved function is also reachable at its old address, through the jump left there, and the long form uses that.
+	if (target.is_first_instruction && inst.relative.size == 32)
+		return target.runtime_address;
+	return target.relocated_address;
+}
 
-	auto func = std::find_if(this->functions.begin(), this->functions.end(), [&](const obfuscatecff::function_t& candidate) {
-		return candidate.func_id == funcid;
-		});
-	if (func == this->functions.end())
+// Rewrite a two-byte branch in its long form. False for one that has none: loop, loope, loopne, jrcxz and jecxz only come with one byte of displacement.
+bool obfuscatecff::instruction_t::widen() {
+	if (!this->isjmpcall || this->relative.size != 8 || this->relative.offset == 0)
 		return false;
-	auto idx_it = func->inst_id_index.find(instid);
-	if (idx_it != func->inst_id_index.end() && idx_it->second < func->instructions.size()) {
-		*inst = func->instructions[idx_it->second];
-		return true;
-	}
-	// Fallback linear scan (keeps correctness if index was not rebuilt after inserts)
-	for (const auto& instruction : func->instructions) {
-		if (instruction.inst_id == instid) {
-			*inst = instruction;
-			return true;
-		}
-	}
-	return false;
-}
-
-//convert jump instructions to 16-bit form
-uint16_t rel8_to16(ZydisMnemonic mnemonic) {
-	static const std::unordered_map<ZydisMnemonic, uint16_t> jump_map = {
-		{ZYDIS_MNEMONIC_JNBE, 0x870F},
-		{ZYDIS_MNEMONIC_JB,   0x820F},
-		{ZYDIS_MNEMONIC_JBE,  0x860F},
-		{ZYDIS_MNEMONIC_JL,   0x8C0F},
-		{ZYDIS_MNEMONIC_JLE,  0x8E0F},
-		{ZYDIS_MNEMONIC_JNB,  0x830F},
-		{ZYDIS_MNEMONIC_JNL,  0x8D0F},
-		{ZYDIS_MNEMONIC_JNLE, 0x8F0F},
-		{ZYDIS_MNEMONIC_JNO,  0x810F},
-		{ZYDIS_MNEMONIC_JNP,  0x8B0F},
-		{ZYDIS_MNEMONIC_JNS,  0x890F},
-		{ZYDIS_MNEMONIC_JNZ,  0x850F},
-		{ZYDIS_MNEMONIC_JO,   0x800F},
-		{ZYDIS_MNEMONIC_JP,   0x8A0F},
-		{ZYDIS_MNEMONIC_JS,   0x880F},
-		{ZYDIS_MNEMONIC_JZ,   0x840F},
-		{ZYDIS_MNEMONIC_JMP,  0xE990}
-	};
-	auto it = jump_map.find(mnemonic);
-	return (it != jump_map.end()) ? it->second : 0;
-}
-
-// fix jump instructions by relative address
-bool obfuscatecff::fix_relative_jmps(function_t* func, bool* out_widened) {
-
-	*out_widened = false;
-
-	for (auto instruction_iter = func->instructions.begin(); instruction_iter != func->instructions.end(); instruction_iter++) {
-
-		if (instruction_iter->isjmpcall && instruction_iter->relative.target_inst_id != -1) {
-
-			instruction_t inst{};
-
-			if (!this->find_instruction_by_id(instruction_iter->relative.target_func_id, instruction_iter->relative.target_inst_id, &inst)) {
-				return false;
-			}
-
-
-			switch (instruction_iter->relative.size) {
-			case 8: {
-				// 64-bit: the operands are uint64_t addresses, so narrowing to int here wrapped a multi-gigabyte difference back into rel8/rel16 range and skipped the widening that keeps the branch correct.
-				const int64_t distance = static_cast<int64_t>(inst.relocated_address)
-					- static_cast<int64_t>(instruction_iter->relocated_address)
-					- static_cast<int64_t>(instruction_iter->zyinstr.info.length);
-				if (distance > 127 || distance < -128) {
-
-					if (instruction_iter->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
-
-
-						instruction_iter->raw_bytes.resize(5);
-						ObfuGuard::store_le<uint8_t>(instruction_iter->raw_bytes.data(), 0xE9);
-						ObfuGuard::store_le<int32_t>(&instruction_iter->raw_bytes.data()[1], static_cast<int32_t>(inst.relocated_address - instruction_iter->relocated_address - instruction_iter->zyinstr.info.length));
-
-						instruction_iter->reload();
-
-						// Only shift *following* instructions (not the expanded one)
-						for (auto instruction_iter2 = instruction_iter + 1;
-							instruction_iter2 != func->instructions.end(); ++instruction_iter2) {
-							instruction_iter2->relocated_address += 3;
-						}
-
-						// Layout changed: every later instruction moved, so the scan must restart. The caller re-runs this pass.
-						*out_widened = true;
-						return true;
-
-					}
-					else {
-
-						uint16_t new_opcode = rel8_to16(instruction_iter->zyinstr.info.mnemonic);
-						if (new_opcode == 0) {
-							// No known 32-bit encoding for this short conditional — fail closed
-							return false;
-						}
-						instruction_iter->raw_bytes.resize(6);
-						ObfuGuard::store_le<uint16_t>(instruction_iter->raw_bytes.data(), new_opcode);
-						ObfuGuard::store_le<int32_t>(&instruction_iter->raw_bytes.data()[2], static_cast<int32_t>(inst.relocated_address - instruction_iter->relocated_address - instruction_iter->zyinstr.info.length));
-
-						instruction_iter->reload();
-
-						for (auto instruction2 = instruction_iter + 1;
-							instruction2 != func->instructions.end(); ++instruction2) {
-							instruction2->relocated_address += 4;
-						}
-
-						// Layout changed: every later instruction moved, so the scan must restart. The caller re-runs this pass.
-						*out_widened = true;
-						return true;
-					}
-
-				}
-				break;
-			}
-
-			case 16: {
-				// 64-bit: the operands are uint64_t addresses, so narrowing to int here wrapped a multi-gigabyte difference back into rel8/rel16 range and skipped the widening that keeps the branch correct.
-				const int64_t distance = static_cast<int64_t>(inst.relocated_address)
-					- static_cast<int64_t>(instruction_iter->relocated_address)
-					- static_cast<int64_t>(instruction_iter->zyinstr.info.length);
-				if (distance > 32767 || distance < -32768)
-				{
-
-					return false;
-				}
-				break;
-			}
-			case 32: {
-				int64_t distance = static_cast<int64_t>(inst.relocated_address) - static_cast<int64_t>(instruction_iter->relocated_address) - static_cast<int64_t>(instruction_iter->zyinstr.info.length);
-				if (distance > INT32_MAX || distance < INT32_MIN)
-				{
-
-					return false;
-				}
-				break;
-			}
-			default:
-			{
-				return false;
-			}
-			}
-		}
-	}
+	// The displacement is the last byte and the opcode the one before it. Anything ahead of that is a prefix, a branch hint or an MPX `bnd`, and no processor has acted on either in years.
+	const uint8_t opcode = this->raw_bytes[this->relative.offset - 1];
+	if (opcode == 0xEB)
+		this->raw_bytes = { 0xE9, 0, 0, 0, 0 };
+	else if ((opcode & 0xF0) == 0x70)
+		this->raw_bytes = { 0x0F, static_cast<uint8_t>(opcode + 0x10), 0, 0, 0, 0 };
+	else
+		return false;
+	this->reload();
 	return true;
 }
 
-// apply relative jmp fix for all functions without jumptables
-bool obfuscatecff::convert_relative_jmps() {
-	for (auto func = functions.begin(); func != functions.end(); ++func) {
-
-		if (func->has_jumptables)
-			continue;
-
-		// Drive the widening to a fixed point. This used to be recursion inside fix_relative_jmps with a hard cap of depth 100, which aborted the whole run for any function with more than 100 conditional branches -- routine after flattening, since the 12-byte transition inserted between every pair of blocks pushes nearly every original rel8 jcc out of range. An instruction widens at most once (rel8 -> rel32), so the number of passes is bounded by the instruction count.
-		const std::size_t max_passes = func->instructions.size() + 1;
-		bool widened = true;
-		std::size_t pass = 0;
-
-		while (widened) {
-			if (pass++ >= max_passes)
-				return false; // not converging; fail closed rather than emit a guess
-			if (!this->fix_relative_jmps(&(*func), &widened))
-				return false;
+// Lay the functions out, and go on until every displacement fits the field it goes in.
+//
+// A branch that does not reach gets its long form, whether it goes to an instruction that moved or to an address that did not. The second kind used to be passed over here, and they are the ones that need it most: the body goes megabytes away and the target stays. A function holding something that cannot be made to reach is left where it was. It is that function's problem and not the run's -- one `jrcxz` used to cost the whole file.
+//
+// It ends because every pass but the last either lengthens a branch, which can happen to each one once, or leaves a function out.
+void obfuscatecff::settle_layout(PIMAGE_SECTION_HEADER new_section) {
+	for (bool settled = false; !settled;) {
+		settled = true;
+		this->relocate(new_section);
+		for (auto& func : this->functions) {
+			for (auto& inst : func.instructions) {
+				if (func.staying)
+					break;
+				if (!inst.has_relative)
+					continue;
+				const std::optional<uint64_t> destination = this->destination_of(inst);
+				if (!destination) {
+					this->leave_out(func, "flattening lost an instruction it branches to");
+				}
+				else if (!fits_field(inst.displacement_to(*destination), inst.relative.size)) {
+					if (inst.widen())
+						settled = false;
+					else
+						this->leave_out(func, inst.relative.size == 8
+							? "it holds a loop or jrcxz to an address outside it, and those have no long form"
+							: "it is more than 2 GB from something it refers to");
+				}
+			}
 		}
+		if (this->drop_left_out())
+			settled = false;
 	}
-	return true;
 }
 
-// Perform relocation, update relative operands 
-bool obfuscatecff::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
+int64_t obfuscatecff::instruction_t::displacement_to(uint64_t destination) const {
+	return static_cast<int64_t>(destination) - static_cast<int64_t>(this->relocated_address)
+		- static_cast<int64_t>(this->zyinstr.info.length);
+}
 
-	this->relocate(new_section);
-
-	for (auto func = functions.begin(); func != functions.end(); ++func) {
-
-		if (func->has_jumptables)
-			continue;
-
-		for (auto instruction_ptr = func->instructions.begin(); instruction_ptr != func->instructions.end(); ++instruction_ptr) {
-
-			if (instruction_ptr->has_relative) {
-
-				if (instruction_ptr->isjmpcall) {
-
-					if (instruction_ptr->relative.target_inst_id == -1) {
-
-						switch (instruction_ptr->relative.size) {
-						case 8: {
-							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::as_offset(ObfuGuard::load_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset])) + instruction_ptr->zyinstr.info.length;
-							const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(instruction_ptr->relocated_address) - instruction_ptr->zyinstr.info.length;
-							if (!fits_int8(delta)) {
-								std::cerr << "Error [CFF]: rel8 branch displacement " << delta
-									<< " does not fit after relocation.\n";
-								return false;
-							}
-							ObfuGuard::store_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int8_t>(delta));
-							break;
-						}
-						case 16: {
-							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::as_offset(ObfuGuard::load_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset])) + instruction_ptr->zyinstr.info.length;
-							ObfuGuard::store_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int16_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
-							break;
-						}
-						case 32: {
-							uint64_t dst = instruction_ptr->runtime_address + ObfuGuard::as_offset(ObfuGuard::load_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset])) + instruction_ptr->zyinstr.info.length;
-							ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
-							break;
-						}
-						default:
-							return false;
-						}
-
-						if (!write_relocated_bytes(*instruction_ptr))
-							return false;
-					}
-					else {
-
-						instruction_t inst;
-						if (!this->find_instruction_by_id(instruction_ptr->relative.target_func_id, instruction_ptr->relative.target_inst_id, &inst)) {
-							return false;
-						}
-
-						switch (instruction_ptr->relative.size) {
-						case 8: {
-							const int64_t delta = static_cast<int64_t>(inst.relocated_address) - static_cast<int64_t>(instruction_ptr->relocated_address) - instruction_ptr->zyinstr.info.length;
-							if (!fits_int8(delta)) {
-								std::cerr << "Error [CFF]: rel8 branch to instruction " << instruction_ptr->relative.target_inst_id
-									<< " needs displacement " << delta << "; short form cannot encode it.\n";
-								return false;
-							}
-							ObfuGuard::store_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int8_t>(delta));
-							break;
-						}
-						case 16: {
-							const int64_t delta = static_cast<int64_t>(inst.relocated_address) - static_cast<int64_t>(instruction_ptr->relocated_address) - instruction_ptr->zyinstr.info.length;
-							if (!fits_int16(delta)) {
-								std::cerr << "Error [CFF]: rel16 branch displacement " << delta << " does not fit.\n";
-								return false;
-							}
-							ObfuGuard::store_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int16_t>(delta));
-							break;
-						}
-						case 32: {
-							if (inst.is_first_instruction)
-								ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(inst.runtime_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
-							else
-								ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(inst.relocated_address - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
-							break;
-						}
-						default:
-							return false;
-						}
-
-						if (!write_relocated_bytes(*instruction_ptr))
-							return false;
-					}
-
-				}
-				else {
-
-					uint64_t dst = instruction_ptr->location_of_data;
-					switch (instruction_ptr->relative.size) {
-					case 8: {
-						ObfuGuard::store_le<int8_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int8_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
-						break;
-					}
-					case 16: {
-						ObfuGuard::store_le<int16_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int16_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
-						break;
-					}
-					case 32: {
-						ObfuGuard::store_le<int32_t>(&instruction_ptr->raw_bytes.data()[instruction_ptr->relative.offset], static_cast<int32_t>(dst - instruction_ptr->relocated_address - instruction_ptr->zyinstr.info.length));
-						break;
-					}
-					default:
-						return false;
-					}
-
-					if (!write_relocated_bytes(*instruction_ptr))
-						return false;
-				}
-
+// Encode every relative operand for the settled layout and write the bodies into the new section.
+void obfuscatecff::write_bodies() {
+	for (auto& func : this->functions) {
+		for (auto& inst : func.instructions) {
+			if (inst.has_relative) {
+				const std::optional<uint64_t> destination = this->destination_of(inst);
+				const int64_t delta = destination ? inst.displacement_to(*destination) : INT64_MAX;
+				if (!fits_field(delta, inst.relative.size))
+					throw std::logic_error("CFF: a displacement in '" + func.name + "' changed after the layout was settled");
+				uint8_t* field = inst.raw_bytes.data() + inst.relative.offset;
+				if (inst.relative.size == 8)
+					ObfuGuard::store_le<int8_t>(field, static_cast<int8_t>(delta));
+				else
+					ObfuGuard::store_le<int32_t>(field, static_cast<int32_t>(delta));
 			}
-			else {
-				if (!write_relocated_bytes(*instruction_ptr))
-					return false;
-			}
-
+			if (!this->write_relocated_bytes(inst))
+				throw std::logic_error("CFF: '" + func.name + "' was laid out past the end of the image");
 		}
 	}
-
-	return true;
 }
 
 // Bounds-checked write of one instruction into the VA-mapped PE image
@@ -691,66 +416,48 @@ void obfuscatecff::compile(PIMAGE_SECTION_HEADER new_section) {
 
 	static ObfuGuard::Rng pad_rng(ObfuGuard::RNG_SITE_CFF_PAD);
 
-	// Built once: the exception directory still describes the ORIGINAL bodies at this point, which is exactly what a replacement block is derived from.
-	ObfuGuard::UnwindIndex unwind_for_pdata(*this->pe);
-
 	for (auto func = functions.begin(); func != functions.end(); ++func) {
-
-		if (func->has_jumptables)
-			continue;
-		if (func->instructions.empty())
-			continue;
 
 		auto first_instruction = func->instructions.begin();
 
 		uint8_t jmp_shell[] = { 0xE9, 0x00, 0x00, 0x00, 0x00 };
 
-		if (func->offset != static_cast<uint32_t>(-1) && func->size >= 5) {
-			uint32_t src = text_section->VirtualAddress + func->offset;
-			uint32_t dst = static_cast<uint32_t>(
-				first_instruction->relocated_address - reinterpret_cast<uint64_t>(base));
+		uint32_t src = text_section->VirtualAddress + func->offset;
+		uint32_t dst = static_cast<uint32_t>(
+			first_instruction->relocated_address - reinterpret_cast<uint64_t>(base));
 
-			if (static_cast<size_t>(src) + func->size > image_size)
-				throw std::runtime_error("compile: trampoline pad out of image bounds");
+		if (static_cast<size_t>(src) + func->size > image_size)
+			throw std::runtime_error("compile: trampoline pad out of image bounds");
 
-			ObfuGuard::store_le<int32_t>(&jmp_shell[1], static_cast<int32_t>(static_cast<int64_t>(dst) - static_cast<int64_t>(src) - sizeof(jmp_shell)));
+		ObfuGuard::store_le<int32_t>(&jmp_shell[1], static_cast<int32_t>(static_cast<int64_t>(dst) - static_cast<int64_t>(src) - sizeof(jmp_shell)));
 
-			for (uint32_t i = 5; i < func->size; ++i) {
-				base[src + i] = static_cast<uint8_t>(pad_rng.uniform(1, 255));
-			}
-
-			memcpy(base + src, jmp_shell, sizeof(jmp_shell));
-
-			// Record the move. The relocated body's LENGTH is the sum of what was emitted, not func->size: flattening grows a function, and an entry sized from the original would describe a range that stops in the middle of the copy.
-			std::size_t emitted = 0;
-			for (const auto& inst : func->instructions)
-				emitted += inst.raw_bytes.size();
-
-			ObfuGuard::MovedFunction record;
-			record.old_rva = src;
-			record.new_rva = dst;
-			record.size = static_cast<uint32_t>(emitted);
-			record.name = func->name;
-
-			// A widened frame needs a widened description. Without this the copy points at the ORIGINAL UNWIND_INFO, which still says the prologue allocated 16 bytes less than it now does -- and the unwinder rebuilds every frame in the function 16 bytes off. Verified clean by every structural check there was; found by one program out of 74 hanging on Windows.
-			if (func->frame_slot_alloc != 0 && func->was_flattened) {
-				const ObfuGuard::UnwindIndex::Entry* e = unwind_for_pdata.find(src);
-				record.unwind_override = e
-					? ObfuGuard::widen_unwind_alloc(*this->pe, e->unwind_rva, 16u)
-					: std::vector<uint8_t>{};
-				if (record.unwind_override.empty())
-					throw std::runtime_error("compile: could not widen the unwind info for "
-						+ func->name + "; refusing to emit a frame the unwinder cannot describe");
-			}
-
-			moved_.push_back(std::move(record));
+		for (uint32_t i = 5; i < func->size; ++i) {
+			base[src + i] = static_cast<uint8_t>(pad_rng.uniform(1, 255));
 		}
-	}
 
+		memcpy(base + src, jmp_shell, sizeof(jmp_shell));
+
+		// Record the move. The relocated body's LENGTH is the sum of what was emitted, not func->size: flattening grows a function, and an entry sized from the original would describe a range that stops in the middle of the copy.
+		std::size_t emitted = 0;
+		for (const auto& inst : func->instructions)
+			emitted += inst.raw_bytes.size();
+
+		ObfuGuard::MovedFunction record;
+		record.old_rva = src;
+		record.new_rva = dst;
+		record.size = static_cast<uint32_t>(emitted);
+		record.name = func->name;
+
+		// A widened frame needs a widened description. Without this the copy points at the ORIGINAL UNWIND_INFO, which still says the prologue allocated 16 bytes less than it now does -- and the unwinder rebuilds every frame in the function 16 bytes off. Verified clean by every structural check there was; found by one program out of 74 hanging on Windows.
+		if (func->frame)
+			record.unwind_override = func->frame->unwind_info;
+
+		moved_.push_back(std::move(record));
+	}
 }
 
 uint32_t obfuscatecff::get_flattened_function_count() const {
-	// Counts functions that were actually flattened. The old version counted everything that was merely relocated (!has_jumptables && !instructions.empty()), so main.cpp's "no functions were flattened" guard passed, and the success line reported a number, for a run in which nothing was flattened at all.
+	// Counts functions that were actually flattened, not everything that was merely relocated: main.cpp's "no functions were flattened" guard and its success line are both about the first.
 	uint32_t n = 0;
 	for (const auto& f : functions) {
 		if (f.was_flattened)
@@ -761,8 +468,7 @@ uint32_t obfuscatecff::get_flattened_function_count() const {
 
 void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point) { // processing flow for code obfuscation on Control Flow Flattening (CFF)
 
-	if (!this->analyze_functions())
-		throw std::runtime_error("Error when analyzing function");
+	this->analyze_functions();
 
 	// Optionally encode original AddressOfEntryPoint into the new section for custom_main decoding
 	if (obfuscate_entry_point) {
@@ -776,54 +482,40 @@ void obfuscatecff::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_p
 	code.init(rt.environment());
 	code.attach(&this->assm);
 
+	const ObfuGuard::UnwindIndex unwind(*this->pe);
 	for (auto func = functions.begin(); func != functions.end(); func++) {
-		if (func->has_jumptables)
+		if (!func->cff_flattening)
 			continue;
-
-		if (func->cff_flattening) {
-			// The return value used to be discarded. apply_control_flow_flattening returns false for an empty instruction list and for an empty block list, so a function could silently fall through to verbatim relocation while still being counted as flattened.
-			func->was_flattened = this->apply_control_flow_flattening(func);
-			if (!func->was_flattened && func->frame_slot_alloc == 0) {
-				// Not warned for frame-slot functions: declining those is the current design, not a failure, and 161 identical warnings would bury the ones that mean something.
-				std::cerr << "Warning: could not flatten '" << func->name
-					<< "'; it was relocated unchanged.\n";
+		// The gate drew up a plan to decide whether to admit this function. This is the same plan, drawn up from the image that is about to be written, and it is the one that is carried out.
+		if (func->needs_frame_slot) {
+			const uint32_t rva = static_cast<uint32_t>(
+				func->instructions.front().runtime_address - reinterpret_cast<uint64_t>(this->pe->get_buffer()->data()));
+			ObfuGuard::FrameSlotPlan plan = ObfuGuard::plan_frame_slot(*this->pe, unwind, rva, func->size);
+			if (!plan.usable) {
+				this->leave_out(*func, "no room can be made in its frame: " + plan.reason);
+				continue;
 			}
-			// Inserts shift instruction indices — rebuild map before jump fixups
-			rebuild_inst_id_index(*func);
+			func->frame = std::move(plan);
 		}
+		func->was_flattened = this->apply_control_flow_flattening(func);
+		if (!func->was_flattened) {
+			// Nothing that did not come through whole is moved. Relocating it "unchanged" was a promise nobody could keep: by then some of its instructions may have been rewritten, and it is still where it was.
+			this->leave_out(*func, "it could not be flattened");
+			continue;
+		}
+		// Inserts shift instruction indices — rebuild map before jump fixups
+		rebuild_inst_id_index(*func);
 	}
+	this->drop_left_out();
 
-	this->relocate(new_section);
-
-	if (!this->convert_relative_jmps())
-		throw std::runtime_error("couldn't convert relative jmps");
-
-	if (!this->apply_relocations(new_section))
-		throw std::runtime_error("couldn't apply relocs");
-
+	this->settle_layout(new_section);
+	this->write_bodies();
 	this->compile(new_section);
 
 }
 
 uint32_t obfuscatecff::get_added_size() const {
 	return this->total_size_used;
-}
-
-std::vector<obfuscatecff::instruction_t>obfuscatecff::instructions_from_jit(uint8_t* jit_code, uint32_t jit_size) { // translate assembly instructions from just-in-time (jit) compilation
-
-	std::vector<instruction_t>instr;
-
-	uint32_t offset = 0;
-	ZydisDisassembledInstruction zyinstruction{};
-	while (ZYAN_SUCCESS(ZydisDisassembleIntel(ZYDIS_MACHINE_MODE_LONG_64, reinterpret_cast<ZyanU64>(jit_code + offset), reinterpret_cast<const void*>(jit_code + offset), jit_size - offset, &zyinstruction))) {
-
-		instruction_t new_instruction{};
-		new_instruction.load(-1, zyinstruction, reinterpret_cast<uint64_t>(jit_code + offset));
-		instr.push_back(new_instruction);
-		offset += new_instruction.zyinstr.info.length;
-	}
-
-	return instr;
 }
 
 bool is_jmpcall(const ZydisDecodedInstruction& instr) { // check if instruction is a jump/call instruction
@@ -913,18 +605,18 @@ void obfuscatecff::instruction_t::load(int funcid, ZydisDisassembledInstruction 
 	this->func_id = funcid;
 	this->raw_bytes.resize(this->zyinstr.info.length); memcpy(this->raw_bytes.data(), reinterpret_cast<void*>(address), this->zyinstr.info.length);
 	this->load_relative_info();
+
+	if (this->has_relative && this->relative.offset != 0) {
+		const uint8_t* field = this->raw_bytes.data() + this->relative.offset;
+		const int64_t displacement = this->relative.size == 8 ? ObfuGuard::load_le<int8_t>(field)
+			: this->relative.size == 32 ? ObfuGuard::load_le<int32_t>(field) : 0;
+		this->original_destination = address + this->zyinstr.info.length + ObfuGuard::as_offset(displacement);
+	}
 }
 
 void obfuscatecff::instruction_t::reload() { // reload instruction from raw_bytes, used when modifying raw_bytes
 	ZydisDisassembleIntel(ZYDIS_MACHINE_MODE_LONG_64, reinterpret_cast<ZyanU64>(this->raw_bytes.data()), reinterpret_cast<const void*>(this->raw_bytes.data()), this->raw_bytes.size(), &this->zyinstr);
 	this->load_relative_info();
-}
-
-void obfuscatecff::instruction_t::print() { // print information of the instruction
-	char buffer[ObfuGuard::INSTRUCTION_FORMAT_BUFFER_SIZE];
-	ZydisFormatterFormatInstruction(&formatter, &this->zyinstr.info, this->zyinstr.operands, this->zyinstr.info.operand_count,
-		buffer, sizeof(buffer), runtime_address, ZYAN_NULL);
-	puts(buffer);
 }
 
 std::unordered_map<ZydisRegister_, asmjit::x86::Gp> obfuscatecff::lookupmap = {

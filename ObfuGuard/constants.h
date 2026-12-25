@@ -37,7 +37,4 @@ constexpr uint64_t CFF_EXPANSION_FACTOR = 20ull;
     // PDB constants
     constexpr uint64_t SYM_LOAD_BASE_ADDRESS = 0x10000000;
 
-    // Instruction format buffer
-    constexpr size_t INSTRUCTION_FORMAT_BUFFER_SIZE = 256;
-
 }
