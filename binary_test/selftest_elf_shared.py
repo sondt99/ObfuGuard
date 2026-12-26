@@ -219,6 +219,12 @@ def load_segments(path: Path) -> tuple[int, list[tuple[int, int, int, int]]]:
     return entry, out
 
 
+def phoff(path: Path) -> int:
+    """Where the program header table is, which the engine moves only when it must."""
+    b = path.read_bytes()
+    return struct.unpack_from("<Q" if b[4] == 2 else "<I", b, 0x20 if b[4] == 2 else 0x1C)[0]
+
+
 def mapping_fault(before: Path, after: Path) -> str:
     """Why the loader would refuse the output, or "" if it would not.
 
@@ -275,7 +281,11 @@ def main() -> int:
         ("O2-16k", ["-O2", "-Wl,-z,max-page-size=16384"]),
         # Without the stack-protector load a call lands directly after the frame setup, which is different code for the junk engine to relocate: ten bodies here rather than six.
         ("O1-nossp", ["-O1", "-fno-stack-protector"]),
+        # No PT_NOTE, which is what musl's toolchain and the BSD ones emit and what 17 runs over the measured corpus were refused for. With no note segment to spend, the engine has to move the program header table into the appended region to have somewhere to write the new PT_LOAD, and a library whose table has moved is one every loader has to still find. That is what dlopen is being asked here.
+        ("O2-nonote", ["-O2", "-Wl,--build-id=none", "-fcf-protection=none"]),
     ]
+    # The shapes above that only prove something if the compiler really left the segment out.
+    needs_no_note = {"O2-nonote"}
 
     failures = checked = 0
     moved_any = False
@@ -298,7 +308,12 @@ def main() -> int:
                 print(f"  {label:<16} skip  this compiler would not build it")
                 continue
 
-            entry, _ = load_segments(lib)
+            entry, segments = load_segments(lib)
+            if label in needs_no_note and any(t == 4 for t, _, _, _ in segments):
+                # Said rather than skipped quietly: this shape passing while the note segment is still there would mean the ordinary path had been run twice under two names.
+                print(f"  {label:<16} skip  this compiler keeps a PT_NOTE, so the shape "
+                      f"this is for cannot be built here")
+                continue
             if entry != 0:
                 print(f"  {label:<16} FAIL  a shared library with an entry point "
                       f"({entry:#x}) - this test is not testing what it claims")
@@ -337,6 +352,13 @@ def main() -> int:
                 fault = mapping_fault(lib, obf)
                 if fault:
                     print(f"  {name:<16} FAIL  {fault}")
+                    failures += 1
+                    continue
+
+                # With no PT_NOTE to rewrite there is only one way the output can describe the memory it added, and this is the shape that was built to take it.
+                if label in needs_no_note and moved and phoff(obf) == phoff(lib):
+                    print(f"  {name:<16} FAIL  the program header table did not move, so "
+                          f"the output has no segment mapping what the engine appended")
                     failures += 1
                     continue
 

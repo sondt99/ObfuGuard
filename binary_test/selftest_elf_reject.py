@@ -29,6 +29,7 @@ from pathlib import Path
 PT_LOAD, PT_DYNAMIC, PT_NOTE = 1, 2, 4
 PT_GNU_EH_FRAME, PT_ARM_EXIDX = 0x6474E550, 0x70000001
 SHT_PROGBITS, SHT_STRTAB, SHT_RELA, SHT_NOTE, SHT_NOBITS, SHT_REL, SHT_DYNSYM, SHT_RELR = 1, 3, 4, 7, 8, 9, 11, 19
+SHT_DYNAMIC = 6
 SHT_ANDROID_RELA, SHT_ARM_EXIDX = 0x60000002, 0x70000001
 ALLOC, EXEC = 2, 4
 CANTUNWIND = 1
@@ -428,7 +429,21 @@ def cases(m: Machine):
     yield case("load_size_huge", Refuse("address space"), lambda: Image(m).ph(0, memsz=top - 1))
     yield case("load_alignment_not_a_power_of_two", SURVIVE, lambda: Image(m).ph(0, align=0x1234))
     yield case("dynamic_segment_wraps", SURVIVE, lambda: Image(m).ph(3, offset=far, filesz=64))
-    yield case("no_note_to_convert", Refuse("no PT_NOTE to convert"), lambda: Image(m, note=False))
+    # A library with no note segment to spend used to be refused here. It is taken now, by moving the program header table into the appended region and writing the new entries there. A program is still refused, because the kernel finds that table by file offset and no entry can tell it otherwise.
+    yield case("no_note_to_convert", TAKE, lambda: Image(m, note=False))
+    yield case("no_note_in_a_program", Refuse("program rather than a library"),
+               lambda: Image(m, note=False).eh(type=2))
+
+    def static_pie():
+        # The case the type alone does not catch: ET_DYN, no interpreter, and mapped by the kernel all the same, which DT_FLAGS_1 is the only thing in the image to say.
+        word = 8 if wide else 4
+        blob = b"".join(v.to_bytes(word, "little") for v in (0x6FFFFFFB, 0x08000000, 0, 0))
+        img = Image(m, note=False, extra=[(".dynamic", SHT_DYNAMIC, 2 * word, blob)])
+        at, size = img.where[".dynamic"]
+        return img.ph(3, offset=at, filesz=size, memsz=size)
+    # Four of the six machines refuse this where the table would have moved; the two ARM engines never get that far, because a statically linked image finds .ARM.exidx through linker symbols and a rebuilt one would be read by nothing. Both are the right answer, and neither is "taken".
+    yield case("no_note_in_a_static_pie",
+               Refuse("program rather than a library|statically linked"), static_pie)
 
     # --- relocations: which words hold addresses -----------------------------
     word = 8 if wide else 4
