@@ -785,6 +785,55 @@ So symbols do not replace unwind data anywhere the unwind data says anything. Th
 
 Flattening refuses 50 of the 91 mobile runs, and 61 of the 128 refusals across the whole sweep come from one fact: **there is no 32-bit flattening engine**, so every `armeabi-v7a` and `x86` library is refused by it. Those libraries are not uncovered -- junk injection takes them -- but they get one engine rather than two. What it would take to change that is in [control-flow-flattening.md](control-flow-flattening.md).
 
+## How much bigger, and how much more tangled
+
+"More obfuscated" is a claim, and size and complexity are things a claim can be measured against, so `measure_growth.py` measures them. It decodes every executable section of an image -- every `SHF_EXECINSTR` section that is not `SHT_NOBITS`, which is where both engines put what they add, `.0junk` and `.0cff` included -- and counts the same five things before and after:
+
+| What | How it is counted |
+|---|---|
+| file bytes | the size of the file |
+| executable bytes | the bytes of those sections |
+| instructions | every instruction capstone decodes in them |
+| basic blocks | distinct addresses that begin one: a branch target, and whatever follows a branch or a return |
+| cyclomatic | decision points plus the number of functions, which is McCabe's number summed over the image |
+
+Neither engine adds or removes a symbol, so the function count is the same in both images and all of the difference in the last row is decisions.
+
+Nothing here follows an entry point and nothing reads a symbol's size. Both are deliberate. A flattened function's blocks are reached through a switch on a state variable, so a measurement that walked the call graph would see the dispatcher and none of the blocks it dispatches to; and neither engine updates `st_size`, so a measurement that trusted it would read the new code as part of whatever function it was written after.
+
+The instruction count is not trusted but checked, against a second implementation: over the three sample images `objdump -d` finds **447, 680 and 578** instructions and this finds 447, 680 and 578.
+
+```sh
+# one engine over a corpus, eight images at a time
+python3 measure_growth.py --tool ./ObfuGuard --engine junk --jobs 8 <libraries...>
+```
+
+The corpus is the 133 original libraries of the pinned set -- original because the first attempt was pointed at the directory the sweeps write into and measured 189 `_junk.so` and `_cff.so` files from earlier runs, which is measuring what obfuscation does to something already obfuscated. Each image is compared against itself, so nothing here depends on two libraries being alike. The median and the quartiles are reported rather than the mean, because one 83 MB library would otherwise speak for all of them, and the p-value is a two-sided sign test: how often a coin would land the same way this many times running.
+
+Junk injection, over the **110** of the 133 it takes:
+
+| | median | quartiles | range | |
+|---|---|---|---|---|
+| file bytes | **+60.3%** | +31.5% to +75.9% | +0.5% to +157.2% | p < 0.001 |
+| executable bytes | **+85.4%** | +25.8% to +94.7% | +0.0% to +100.9% | p < 0.001 |
+| instructions | **+86.9%** | +25.9% to +96.9% | +0.0% to +100.9% | p < 0.001 |
+| basic blocks | **+88.4%** | +28.3% to +99.6% | +0.1% to +111.3% | p < 0.001 |
+| cyclomatic | **+76.6%** | +23.4% to +87.5% | +0.0% to +99.8% | p < 0.001 |
+
+Flattening, over the **77** it takes:
+
+| | median | quartiles | range | |
+|---|---|---|---|---|
+| file bytes | **+5.7%** | +3.1% to +13.0% | +0.6% to +281.2% | p < 0.001 |
+| executable bytes | **+4.6%** | +1.5% to +12.3% | +0.0% to +371.7% | p < 0.001 |
+| instructions | **+4.5%** | +1.6% to +12.3% | +0.0% to +344.5% | p < 0.001 |
+| basic blocks | **+5.7%** | +2.2% to +11.9% | +0.0% to +280.2% | p < 0.001 |
+| cyclomatic | **+4.5%** | +2.0% to +9.5% | +0.0% to +238.1% | p < 0.001 |
+
+These are whole-image figures and should be read as such: the denominator is the entire library, everything the engine left alone included. That is why the two engines look so unlike each other. Junk injection asks almost nothing of a body -- an unwind entry and somewhere to put a jump -- so it reaches most of an image and roughly doubles the instructions in it, with an upper end near +100% because what it writes is about the size of what it copies. Flattening asks a great deal of a body and refuses the ones it cannot rewrite, so across a megabyte of SQLite a handful of flattened functions move the whole-image number by a few per cent; where it does take most of an image the same measurement reads **+371.7% of executable bytes and +344.5% instructions**. The median says what to expect of an arbitrary library, not what the transform does to a function it accepts.
+
+The floor is real too. No image in either table came out smaller or simpler on any of the five measurements: the lowest figure anywhere is +0.0%, an image whose engine moved one body or two out of hundreds of thousands. The sign test drops exact ties and asks only of the rest how surprising the direction is, which is why a table whose range starts at +0.0% still reports p < 0.001.
+
 ## Structural verification (PE)
 
 ```powershell
