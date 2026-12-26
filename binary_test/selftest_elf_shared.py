@@ -359,8 +359,8 @@ def main() -> int:
                            if l.strip().startswith("X ")]
                     print(f"  {name:<16} FAIL  structure: "
                           f"{why[0][2:] if why else verify.stdout.strip()[-200:]}")
-                    for extra in why[1:3]:
-                        print(f"  {'':<16}       {extra[2:]}")
+                    for more in why[1:3]:
+                        print(f"  {'':<16}       {more[2:]}")
                     failures += 1
                     continue
                 print(f"  {name:<16} ok    {moved or 'nothing eligible'}")
