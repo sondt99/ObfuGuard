@@ -179,7 +179,7 @@ void append_shdr(std::vector<uint8_t>& out, bool is64, const Shdr& s) {
 }
 
 constexpr uint32_t PT_LOAD = 1, PT_DYNAMIC = 2, PT_INTERP = 3;
-constexpr uint32_t PT_NOTE = 4;
+constexpr uint32_t PT_NOTE = 4, PT_PHDR = 6;
 constexpr uint32_t PT_GNU_EH_FRAME = 0x6474E550;
 // ARM keeps its unwind index in a segment of its own rather than behind PT_GNU_EH_FRAME, because the table it points at is not an .eh_frame_hdr.
 constexpr uint32_t PT_ARM_EXIDX = 0x70000001;
@@ -264,6 +264,73 @@ bool collect_android_packed(const uint8_t* p, std::size_t size, uint64_t most, c
     return good;
 }
 
+// Gives the appended region its PT_LOAD by moving the program header table into that region and adding the entry there, for an image with no PT_NOTE to spare. The reason, or "" when it worked.
+//
+// musl's toolchain and the BSD ones emit no PT_NOTE at all, and 17 runs over the measured corpus got as far as "Flattened 1755 function(s)" before finding they had nowhere to record where the result was mapped. Growing the table where it sits is not an option either: of 38 libraries checked, every one puts the first section's bytes at the byte after the table ends, so the slack is zero in all of them.
+//
+// The old table stays exactly where it was, byte for byte, and only e_phoff moves. Every address the image already mapped still holds what it held, which is the bargain the rest of this file keeps.
+//
+// Two entries go into the copy rather than one. The second is the PT_LOAD. The first is a PT_PHDR, added when the image has none, and it is what makes the move safe rather than a nicety: a loader given no PT_PHDR works the table's address out instead, and Android's takes the first PT_LOAD whose file offset is zero, reads e_phoff out of the ELF header mapped at its start, and adds the two -- an answer that is right only while the table's file offset equals its distance from that segment's address. Moving the table ends that equality. Android then checks the address it computed against the segments and rejects the library, which is better than reading the wrong bytes and no use to anyone either way. Every loader that finds a PT_PHDR takes it over the arithmetic: glibc reads p_vaddr and biases it, Android reads it and checks it falls in a segment, which the new one does. musl ignores PT_PHDR entirely and looks for e_phoff inside some PT_LOAD's file range, which the new segment covers.
+//
+// A shared library only. A program is mapped by the kernel, which builds AT_PHDR with the same arithmetic Android uses and, before 5.17, consults no PT_PHDR while doing it, so no entry written here could correct it.
+std::string move_phdrs(std::vector<uint8_t>& out, Ehdr& eh, bool elf64, uint64_t append_offset,
+                       uint64_t append_vaddr, uint64_t load_align, uint64_t top) {
+    bool stated = false;
+    for (uint16_t i = 0; i < eh.phnum && !stated; ++i)
+        stated = read_phdr(out.data() + eh.phoff + static_cast<uint64_t>(i) * eh.phentsize,
+                           elf64).type == PT_PHDR;
+
+    const uint16_t added = stated ? 1 : 2;
+    if (eh.phnum > 0xFFFFu - added)
+        return "the image has as many program headers as the header can count, so none can be added";
+
+    const uint16_t phnum = static_cast<uint16_t>(eh.phnum + added);
+    const uint64_t table_off = align_up(out.size(), 16);
+    const uint64_t table_bytes = static_cast<uint64_t>(phnum) * eh.phentsize;
+    // The whole region, the copy of the table at the top of it included: that is what the new segment has to map.
+    const uint64_t region = table_off + table_bytes - append_offset;
+    if (!span_fits(append_vaddr, region, top)) return kNoRoomAbove;
+
+    const uint64_t old_at = eh.phoff;
+    const uint64_t old_bytes = static_cast<uint64_t>(eh.phnum) * eh.phentsize;
+    // An entry going in front of the ones already there, when there was no PT_PHDR: the specification has it precede every loadable segment, and a loader that reads the table in order finds it before it needs it.
+    const uint64_t lead = stated ? 0 : eh.phentsize;
+    out.resize(static_cast<std::size_t>(table_off + table_bytes), 0);
+    std::memcpy(out.data() + table_off + lead, out.data() + old_at,
+                static_cast<std::size_t>(old_bytes));
+
+    // Both bases are rounded to the image's own page size and are therefore congruent modulo it; the same distance added to each keeps them congruent, which is what mmap asks.
+    const uint64_t table_vaddr = append_vaddr + (table_off - append_offset);
+    Phdr self{};
+    self.type = PT_PHDR;
+    self.flags = PF_R;
+    self.offset = table_off;
+    self.vaddr = self.paddr = table_vaddr;
+    self.filesz = self.memsz = table_bytes;
+    self.align = elf64 ? 8 : 4;
+    uint64_t self_at = table_off;                  // index 0, where a newly added one goes
+    if (stated)
+        for (uint16_t i = 0; i < phnum; ++i) {
+            const uint64_t at = table_off + static_cast<uint64_t>(i) * eh.phentsize;
+            if (read_phdr(out.data() + at, elf64).type == PT_PHDR) { self_at = at; break; }
+        }
+    write_phdr(out.data() + self_at, elf64, self);
+
+    Phdr load{};
+    load.type = PT_LOAD;
+    load.flags = PF_R | PF_X;
+    load.offset = append_offset;
+    load.vaddr = load.paddr = append_vaddr;
+    load.filesz = load.memsz = region;
+    load.align = load_align;
+    // Last, so the loadable segments are still in ascending address order: this one is above everything the image maps.
+    write_phdr(out.data() + table_off + static_cast<uint64_t>(phnum - 1) * eh.phentsize, elf64, load);
+
+    eh.phoff = table_off;
+    eh.phnum = phnum;
+    return "";
+}
+
 } // namespace
 
 ElfWriter::ElfWriter(const std::string& path) {
@@ -299,7 +366,7 @@ bool ElfWriter::parse() {
     }
     phoff_ = eh.phoff;
     ph_bytes_ = static_cast<uint64_t>(eh.phnum) * eh.phentsize;
-    bool dynamic = false, interpreter = false, says_pie = false;
+    bool says_pie = false;
     for (uint16_t i = 0; i < eh.phnum; ++i) {
         const Phdr ph = read_phdr(
             data_.data() + eh.phoff + static_cast<uint64_t>(i) * eh.phentsize, elf64_);
@@ -307,9 +374,9 @@ bool ElfWriter::parse() {
             has_eh_frame_hdr_ = true;
             eh_frame_hdr_vaddr_ = ph.vaddr;
         }
-        if (ph.type == PT_INTERP) interpreter = true;
+        if (ph.type == PT_INTERP) interpreter_ = true;
         if (ph.type == PT_DYNAMIC) {
-            dynamic = true;
+            dynamic_ = true;
             says_pie = dynamic_flags_1(data_, ph.offset, ph.filesz, elf64_) & DF_1_PIE;
         }
         if (ph.type == PT_ARM_EXIDX) {
@@ -329,7 +396,7 @@ bool ElfWriter::parse() {
     // New code goes above everything the image maps, on the next boundary but one. How much of it there is comes later, and save() asks again.
     if (!span_fits(max_vaddr_, 3 * load_align_, top_address())) { error_ = kNoRoomAbove; return false; }
     constexpr uint16_t ET_EXEC = 2;
-    static_ = !interpreter && (dynamic ? says_pie : type_ == ET_EXEC);
+    static_ = !interpreter_ && (dynamic_ ? says_pie : type_ == ET_EXEC);
 
     if (eh.shoff == 0 || eh.shnum == 0) { error_ = "no section headers"; return false; }
     if (!table_fits(eh.shoff, eh.shnum, eh.shentsize, data_.size()) || eh.shentsize < shdr_size(elf64_)) {
@@ -522,9 +589,17 @@ bool ElfWriter::save(const std::string& path) {
             converted = true;
         }
         if (!converted) {
-            error_ = "no PT_NOTE to convert: this image has no spare program header, "
-                     "and growing the table would move mapped bytes";
-            return false;
+            // No note segment to spend, so the table itself moves and grows. Only for a library the dynamic loader maps, which is all four of these together: ET_DYN, a dynamic table to be mapped through, no interpreter of its own, and not a static PIE -- that last one is also an ET_DYN with no PT_INTERP, and the kernel maps it directly. See move_phdrs for why nothing the kernel maps can be told where its table went.
+            if (!relocatable() || !dynamic_ || interpreter_ || static_) {
+                error_ = "no PT_NOTE to convert, and this is a program rather than a library: "
+                         "the kernel works out where the program header table is from its file "
+                         "offset alone, so a table moved anywhere else would be read at the "
+                         "wrong address";
+                return false;
+            }
+            const std::string why = move_phdrs(out, eh, elf64_, append_offset_, append_vaddr_,
+                                               load_align_, top_address());
+            if (!why.empty()) { error_ = why; return false; }
         }
     }
 

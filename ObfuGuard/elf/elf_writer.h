@@ -17,6 +17,8 @@ namespace ObfuGuard {
 //
 // How the room is found, given that the program header table sits immediately after the ELF header with mapped bytes behind it and cannot simply grow: PT_NOTE describes build-id and ABI-tag data that nothing reads at run time, and the kernel does not require it. One PT_NOTE entry is rewritten in place into the PT_LOAD that maps the appended bytes. Nothing moves; one program header changes meaning. The note SECTIONS are left untouched, so the data is still there for anything reading the file rather than the image.
 //
+// A library built by musl's toolchain or by a BSD one has no PT_NOTE to spend, and there is no slack after the table either -- every linker measured starts the first section at the byte the table ends on. For those, save() copies the whole table into the appended region and adds its entries there, which costs one more thing moving: e_phoff. The bytes of the old table are left where they were. move_phdrs says what that takes.
+//
 // The section header table and .shstrtab are not allocated at run time, so they are rewritten at the end of the file to name the new section. That changes no address either.
 class ElfWriter {
 public:
@@ -147,6 +149,9 @@ private:
     bool has_eh_frame_hdr_ = false;
     uint64_t eh_frame_hdr_vaddr_ = 0;
     bool static_ = false;
+    // PT_INTERP, which is what separates a program the kernel maps from a library the dynamic loader does, and PT_DYNAMIC, without which nothing maps the image as a library at all. save() needs both when it has to move the program header table.
+    bool interpreter_ = false;
+    bool dynamic_ = false;
     bool little_endian_ = true;
     uint16_t type_ = 0;
     bool elf64_ = true;
