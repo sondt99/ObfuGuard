@@ -61,7 +61,7 @@ ELF path
   → ObfuGuard::ElfIndex      (program headers, symbol table, and the bounds:
                               .eh_frame FDEs everywhere except 32-bit ARM,
                               which reads .ARM.exidx through PT_ARM_EXIDX)
-  → ObfuGuard::ElfWriter     (append-only: new sections, PT_NOTE → PT_LOAD)
+  → ObfuGuard::ElfWriter     (append-only: new sections, PT_NOTE → PT_LOAD, or a moved table)
   → elf_cff / elf_junk         (x86-64, and junk only on i386)   or
     elf_arm64_cff / _junk      (aarch64, through the elf_arm64 instruction layer)   or
     elf_arm32_cff / _junk      (32-bit ARM, through elf_arm32 and elf_arm_exidx)   or

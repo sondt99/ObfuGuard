@@ -262,7 +262,7 @@ The reader already split a long `EXIDX_CANTUNWIND` span on `.dynsym`'s sized fun
 
 Adding entries below the first one cannot make unwinding worse. A search for an address in that region found nothing before and finds a span that says it cannot be unwound now, and both answers refuse. What changes is that the engine can see the functions.
 
-Measured: the 32-bit ARM corpus goes from **28 verified, 0 failing, 5 refused** to **31 verified, 0 failing, 2 refused**, and the two that remain are a library whose `.text` is zero bytes and one with no `PT_NOTE` to convert. `selftest_arm32_run.py` builds the shape and runs it: an image whose index names only `_start`, with the speakers reachable through the symbol table alone, moves all seven bodies and prints the same six lines under qemu. Remove the split and it moves one of seven.
+Measured: the 32-bit ARM corpus goes from **28 verified, 0 failing, 5 refused** to **31 verified, 0 failing, 2 refused**, and the two that remain are a library whose `.text` is zero bytes and one with no `PT_NOTE` to convert. Since the program header table learned to move, the second of those is taken as well: the 33 32-bit ARM libraries now stand at **32 verified, 0 failing, 1 refused**, and the one refusal is the library with no code in it. `selftest_arm32_run.py` builds the shape and runs it: an image whose index names only `_start`, with the speakers reachable through the symbol table alone, moves all seven bodies and prints the same six lines under qemu. Remove the split and it moves one of seven.
 
 ### The index is rebuilt, not patched
 
@@ -371,19 +371,20 @@ The index rebuild already recomputes a `prel31` to the same `.ARM.extab` from th
 
 ### What it manages on real libraries
 
-Over the 32-bit ARM images in the downloaded corpus -- 76 of them -- 36 are obfuscated and all 36 pass `verify_arm32.py`, with 23,286 bodies relocated out of 43,803 eligible and no verification failures.
+Over the 32-bit ARM libraries in the pinned corpus -- 33 of them -- 32 are obfuscated and all 32 pass `verify_arm32.py`, with 67,066 bodies relocated out of 239,778 eligible and no verification failures.
 
 | Library | Relocated | Eligible |
 |---|---:|---:|
-| `libjingle_peerconnection_so.so` | 5,674 | 7,553 |
-| `libtensorflowlite_flex_jni.so` | 4,073 | 7,038 |
-| `librealm-jni.so` | 1,543 | 2,277 |
-| `libpytorch_jni_lite.so` | 1,276 | 5,489 |
-| `libopencv_java490.so` (ARMv7) | 1,228 | 1,399 |
-| `libLiteCoreJNI.so` | 982 | 1,418 |
-| `libonnxruntime.so` | 908 | 2,105 |
+| `libtensorflowlite_flex_jni.so` | 18,167 | 55,396 |
+| `libopencv_java5.so` | 7,357 | 14,852 |
+| `libtorrent4j.so` | 6,525 | 14,265 |
+| `libopencv_java490.so` | 6,147 | 16,401 |
+| `libpytorch_jni_lite.so` | 6,131 | 46,811 |
+| `libc++_shared.so` | 1,076 | 1,512 |
 
-The 40 refusals are not 40 separate problems, and they are no longer the problem they used to be. Thirty-nine of them never reach the engine's own gates at all: the image has no `PT_NOTE` to convert and no spare program header, so there is nowhere to put the junk section and the run stops before a single body is examined. Several of those images have thousands of eligible bodies waiting behind that one structural fact -- one reports 23,769 left alone with 11,446 of them merely entered below the top. Only one refusal is about the index itself: `libshadowhook_nothing.so`, which has no `.ARM.exidx` because it has no code.
+Two artifacts ship the same `libopencv_java5.so` for `armeabi-v7a`, under `jni/` and under `prefab/`, and both are counted; the figures for the pair are identical, as they should be.
+
+There is one refusal left, and it is about the index: `libshadowhook_nothing.so`, which has no `.ARM.exidx` because it has no code. Until the program header table learned to move there was a second, `libsnappyjava.so` for armv7, which had no `PT_NOTE` to convert and so stopped before a single body was examined -- the shape that used to account for most of the refusals here, several of those images having thousands of eligible bodies waiting behind that one structural fact.
 
 ### Verifying the result
 

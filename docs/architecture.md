@@ -27,7 +27,7 @@ ObfuGuard/
 │   ├── pe/                         # pe64: VA-mapped PE, create_section, save
 │   ├── elf/                        # The ELF half: seven engines, five architectures
 │   │   ├── elf_index.*             # ELF64 sniff, e_machine, .eh_frame/FDE index
-│   │   ├── elf_writer.*            # append-only sections, PT_NOTE -> PT_LOAD
+│   │   ├── elf_writer.*            # append-only sections, PT_NOTE -> PT_LOAD, or a moved table
 │   │   ├── elf_unwind.*            # rebuilds .eh_frame/.eh_frame_hdr for moved bodies
 │   │   ├── elf_jumptable.*         # recovers a switch table from the code around it
 │   │   ├── elf_scan.h              # is this a branch, does it leave the body, does the body run on
@@ -108,7 +108,7 @@ ELF input
       │   ObfuGuard::ElfIndex      program headers, symbols, .eh_frame FDEs
       │         │                  (refuses anything with no PT_GNU_EH_FRAME)
       │         ▼
-      │   ObfuGuard::ElfWriter     append-only: new sections, PT_NOTE -> PT_LOAD
+      │   ObfuGuard::ElfWriter     append-only: new sections, PT_NOTE -> PT_LOAD, or a moved table
       │         │
       │         ├── x86-64 ──► elf_cff / elf_junk        (+ elf_jumptable)
       │         ├── i386 ────► elf_junk                  (the same engine, in its ELF32 width)

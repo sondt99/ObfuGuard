@@ -59,6 +59,7 @@ The entry point is **not** currently modified: the encoding path exists but the 
 - A new section holding the relocated or flattened code (`.0cff` or `.0junk`), appended past every existing one — nothing is moved and no existing offset is rewritten
 - A rebuilt unwind pair, `.0ehfrm` and `.0ehhdr`, with the image's `PT_GNU_EH_FRAME` repointed at the new header. The original `.eh_frame` is left in place and simply stops being the one the unwinder reads
 - One added `PT_LOAD` segment, converted from a spare `PT_NOTE` entry so the program header table need not grow. Its alignment is taken from the image's own headers rather than assumed, so a device with 16 KB pages can still map the result
+- In a shared library with no `PT_NOTE` to spend — what musl's toolchain and the BSD ones emit — the program header table is copied into the appended region instead and given its new entries there, plus a `PT_PHDR` when the image had none. `e_phoff` is then the one thing in the original headers that changes; the old table's bytes are left where they were, so no address the image mapped holds anything different. A program is refused rather than rewritten this way, because the kernel locates the table by file offset and cannot be told it moved
 - A jump written over the start of each moved body, in the machine's own form: five bytes of `jmp rel32` on x86, four of `b` on aarch64 and on 32-bit ARM, and on MIPS four instructions that build the address in `$at` and jump through it. The rest of the original bytes are left untouched
 
 ### PDB File Handling

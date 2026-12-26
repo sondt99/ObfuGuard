@@ -198,8 +198,8 @@ The pinned mobile corpus is 21 artifacts, 141 libraries, 282 engine runs, from r
 
 | | |
 |---|---|
-| Obfuscated and structurally verified | **186** |
-| Refused with a stated reason | **96** |
+| Obfuscated and structurally verified | **203** |
+| Refused with a stated reason | **79** |
 | Verification failures | **0** |
 
 Of the 141, **79 are built for an Android ABI: 77 are obfuscated by at least one engine, 52 by both.** The two that no engine takes are the same file for two ABIs, and its `.text` is zero bytes.
