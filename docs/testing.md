@@ -662,11 +662,44 @@ What it deliberately does not assert is which libraries succeed. A refusal with 
 
 The numbers, measured on the pinned set: 64 runs over 32 libraries, **18 produced an output and all 18 passed `verify_elf.py`**, and the other 46 refused with a stated reason. By ABI, every real arm64-v8a and x86_64 library in the set was obfuscated by both engines and verified -- `libconscrypt_jni.so`, `libsqlcipher.so`, `libshadowhook.so` and `libsqlitejdbc.so`. The 32-bit images (armeabi-v7a, x86, armv6, armv7) are refused by name, as are ppc64 and riscv64.
 
-Structure is not behaviour, so the aarch64 results were also loaded. `dlopen` with `RTLD_NOW` under `qemu-aarch64` maps the image, resolves every relocation eagerly rather than lazily, and runs `DT_INIT_ARRAY`; the original and both obfuscated variants of the glibc aarch64 `libsqlitejdbc.so` all load and resolve an exported symbol. The Android builds cannot be loaded on a glibc host at all -- the unmodified originals fail the same way, against `/lib/x86_64-linux-gnu/libm.so` -- so that is a limit of the host, not a result about the tool.
+Structure is not behaviour, so the aarch64 results were also loaded. `dlopen` with `RTLD_NOW` under `qemu-aarch64` maps the image, resolves every relocation eagerly rather than lazily, and runs `DT_INIT_ARRAY`; the original and both obfuscated variants of the glibc aarch64 `libsqlitejdbc.so` all load and resolve an exported symbol. The Android builds cannot be loaded against glibc -- the unmodified originals fail the same way, against `/lib/x86_64-linux-gnu/libm.so` -- which for a long time was written down here as a limit of the host. It is not one, and `selftest_android_bionic.py` below loads them with Android's own linker instead.
 
 The gate was checked against the bug it was written for before it was trusted. Pointed at the tool built from the commit before the fix, it exits 1 and names four failures, every one of them `exited 0 and wrote nothing`; pointed at the fixed tool over the same corpus on disk, it exits 0. A gate that cannot fail proves nothing, and this one was made to fail on demand first.
 
 This is not wired into CI. It needs the network, and a job that fails when Maven Central is slow would make a red tick mean two different things. Run it by hand after a change to either ELF engine.
+
+## The loader the moved table was written for
+
+Every other ELF gate loads with glibc or musl, and neither of them is the loader an Android library meets. Bionic is, and bionic is the one that had to be reasoned about rather than tested when the program header table learned to move: given no `PT_PHDR`, it works the table's address out itself, from the first `PT_LOAD` whose file offset is zero plus `e_phoff`, then checks the answer lands inside a loaded segment and **refuses the library when it does not** -- which a moved table makes certain. The `PT_PHDR` the engine writes is what it reads instead. That was an argument from reading bionic's source, and the project's standard is a measurement.
+
+`selftest_android_bionic.py` is the measurement. It needs no device, no emulator and no KVM: unpack an Android system image, point `qemu-aarch64` at the directory, and run the linker out of it on a program the NDK built.
+
+```sh
+sdkmanager "system-images;android-34;default;arm64-v8a"
+IMG=$ANDROID_HOME/system-images/android-34/default/arm64-v8a/system.img
+7z x -o/tmp/a "$IMG" 1.super.img && 7z x -o/tmp/a /tmp/a/1.super.img system.img
+mkdir -p /tmp/root/system/bin /tmp/root/system/lib64
+debugfs -R "dump /system/bin/bootstrap/linker64 /tmp/root/system/bin/linker64" /tmp/a/system.img
+for f in libc.so libdl.so libm.so libdl_android.so; do
+  debugfs -R "dump /system/lib64/bootstrap/$f /tmp/root/system/lib64/$f" /tmp/a/system.img
+done
+chmod +x /tmp/root/system/bin/linker64
+python3 binary_test/selftest_android_bionic.py --tool ./ObfuGuard --root /tmp/root
+```
+
+Android 34's image is a GPT holding a `super.img` holding the filesystem, which is why it is unpacked twice; the real `linker64` is in `bootstrap`, because the one in `/system/bin` is a symlink into an APEX. Nothing is mounted and nothing needs root.
+
+Five shapes are built, among them the two Android has that other toolchains do not -- a 16 KB maximum page size and RELR-packed relocations. Each is then made into three libraries: as the NDK wrote it, with its `PT_NOTE` blanked to `PT_NULL`, and with both its `PT_NOTE` and its `PT_PHDR` blanked. The blanking is there because the NDK always writes a `.note.android.ident` and a `PT_NOTE` over it, so the shape that forces the table to move cannot be asked for with a compiler flag; `--build-id=none` does not produce it, which is worth knowing because it looks as though it would.
+
+Both engines run over all fifteen, and each output must do three things: `dlopen` under bionic and print the same bytes as the input across every export's whole input range, move its `e_phoff` when the input had no note segment, and -- the half that makes the rest mean something -- **be refused by bionic once its `PT_PHDR` is blanked**, with bionic's own words:
+
+```
+dlopen failed: "...nophdr.so" loaded phdr 0x7bf03e4477f0 not in loadable segment
+```
+
+Measured: **27 library and engine pairs loaded by Android's own linker, 0 failing**, and every one of the twenty with a moved table refused when its `PT_PHDR` was taken away. The three that did not run are `O0` with the flattening engine, which states its reason. Without that second direction the gate would only show that nothing broke; with it, the entry is shown to be the thing that carried the library.
+
+What it does not cover: `armeabi-v7a`. Google's `arm64-v8a` images ship no 32-bit bionic, and the newest `armeabi-v7a` image is API 24, whose linker hangs under `qemu-arm` -- on a `futex` after bionic's old allocator reads `/sys/devices/system/cpu/online` and sees this machine's 44 cores. A plain `hello world` built by the NDK hangs there too, so it is the pair of them and not the tool. The loader code that matters here, `linker_phdr.cpp`, is the same for both word sizes.
 
 ## A check with nothing to catch is not a check that passes
 

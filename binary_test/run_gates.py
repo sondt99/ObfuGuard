@@ -26,6 +26,12 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
     cross: list[str] = []
     if args.arm32_compiler:
         cross = ["--compiler", args.arm32_compiler, "--sysroot", args.arm32_sysroot]
+    # An unpacked Android system and the NDK's clang, neither of which a gate can download for itself: without them the bionic gate says so and does not run. docs/testing.md has the steps.
+    android: list[str] = []
+    if args.android_root:
+        android = ["--root", args.android_root]
+        if args.android_cc:
+            android += ["--cc", args.android_cc]
     a64: list[str] = []
     if args.arm64_sysroot:
         a64 = ["--sysroot", args.arm64_sysroot]
@@ -59,6 +65,7 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
                                          "--verifier-python", args.python] + cross,
         "selftest_arm64_sdata8.py": ["--tool", str(tool),
                                      "--verifier-python", args.python] + a64,
+        "selftest_android_bionic.py": ["--tool", str(tool)] + android,
         "selftest_elf_aarch64.py": ["--tool", str(tool)],
         "selftest_elf_chained.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_jumptable.py": ["--tool", str(tool)],
@@ -96,6 +103,10 @@ def main() -> int:
                     help="the aarch64 g++ that links what clang compiles")
     ap.add_argument("--arm64-cxx-include", default=os.environ.get("OBFUGUARD_ARM64_INC", ""),
                     help="libstdc++ headers for that sysroot, if clang cannot find them")
+    ap.add_argument("--android-root", default=os.environ.get("OBFUGUARD_ANDROID_ROOT", ""),
+                    help="an unpacked Android system, for loading with bionic itself")
+    ap.add_argument("--android-cc", default=os.environ.get("OBFUGUARD_ANDROID_CC", ""),
+                    help="the NDK's aarch64 clang, if it is not on PATH")
     ap.add_argument("--elf-corpus", nargs="*", default=None,
                     help="ELF binaries for sweep_elf.py (default: a few from /usr/bin)")
     ap.add_argument("--seed-inputs", nargs="*", default=None,
