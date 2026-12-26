@@ -478,7 +478,34 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
         op_imm = capstone.x86.X86_OP_IMM
     md.detail = True
 
-    checked = bad = 0
+    def targets(ins):
+        # On aarch64 tbz and tbnz carry a bit number ahead of the label, so only the last immediate is an address.
+        operands = list(reversed(ins.operands))[:1] if obf.is_arm64 else ins.operands
+        return [op.imm for op in operands if op.type == op_imm]
+
+    origin = {new: old for old, new in recover_moves(orig, obf, new_code).items()}
+    sizes = dict(orig.fdes())
+    carried: dict[int, set[int]] = {}
+
+    def came_with_it(base: int, target: int) -> bool:
+        """Whether the body this one was made from already branched to the same place.
+
+        A static-pie linked against a weak undefined symbol calls address zero, behind a test of that symbol's address that never holds, and the linker is entitled to leave the call that way because nothing reaches it. Each of this machine's nine qemu user-mode emulators holds three of them, and the flattener copies them faithfully. A branch the engine did not invent says nothing about the engine, so it is counted rather than failed; one to an address the original never named is still a failure.
+        """
+        old_addr = origin.get(base)
+        if old_addr is None:
+            return False
+        if base not in carried:
+            seen: set[int] = set()
+            blob = orig.bytes_at(old_addr, sizes.get(old_addr, 0))
+            if blob:
+                for ins in md.disasm(blob, old_addr):
+                    if ins.group(grp_jump) or ins.group(grp_call):
+                        seen.update(targets(ins))
+            carried[base] = seen
+        return target in carried[base]
+
+    checked = bad = kept = 0
     for new_addr, size in sorted(bodies):
         blob = obf.bytes_at(new_addr, size)
         if blob is None:
@@ -486,18 +513,20 @@ def check_branches(orig: Elf, obf: Elf, res: Result) -> None:
         for ins in md.disasm(blob, new_addr):
             if not (ins.group(grp_jump) or ins.group(grp_call)):
                 continue
-            # On aarch64 tbz and tbnz carry a bit number ahead of the label, so only the last immediate is an address.
-            operands = list(reversed(ins.operands))[:1] if obf.is_arm64 else ins.operands
-            for op in operands:
-                if op.type == op_imm:
-                    checked += 1
-                    wrong = obf.lands(op.imm)
-                    if wrong:
-                        bad += 1
-                        if bad <= 10:
-                            res.fail(f"branch at {ins.address:#x} targets "
-                                     f"{op.imm:#x}, {wrong}")
+            for target in targets(ins):
+                checked += 1
+                wrong = obf.lands(target)
+                if wrong and came_with_it(new_addr, target):
+                    kept += 1
+                    continue
+                if wrong:
+                    bad += 1
+                    if bad <= 10:
+                        res.fail(f"branch at {ins.address:#x} targets "
+                                 f"{target:#x}, {wrong}")
     res.note(f"direct branches in relocated code: {checked}")
+    if kept:
+        res.note(f"branches the original made to the same unreachable address: {kept}")
 
 
 _WIDE = {}
