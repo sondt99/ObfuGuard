@@ -175,6 +175,7 @@
     <ClCompile Include="elf\elf_arm32_cff.cpp" />
     <ClCompile Include="elf\elf_arm32_junk.cpp" />
     <ClCompile Include="elf\elf_mips.cpp" />
+    <ClCompile Include="elf\elf_mips_cff.cpp" />
     <ClCompile Include="elf\elf_mips_junk.cpp" />
     <ClCompile Include="elf\elf_arm64.cpp" />
     <ClCompile Include="elf\elf_arm64_junk.cpp" />
@@ -215,6 +216,7 @@
     <ClInclude Include="elf\elf_arm32_cff.h" />
     <ClInclude Include="elf\elf_arm32_junk.h" />
     <ClInclude Include="elf\elf_mips.h" />
+    <ClInclude Include="elf\elf_mips_cff.h" />
     <ClInclude Include="elf\elf_mips_junk.h" />
     <ClInclude Include="elf\elf_arm64.h" />
     <ClInclude Include="elf\elf_arm64_junk.h" />

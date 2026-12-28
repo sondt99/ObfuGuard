@@ -28,6 +28,7 @@
 #include "elf/elf_index.h"
 #include "elf/elf_junk.h"
 #include "elf/elf_mips_junk.h"
+#include "elf/elf_mips_cff.h"
 #include "elf/elf_cff.h"
 #include "common/pdata_builder.h"
 #include "junkcode/junkcode.h"
@@ -208,10 +209,43 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
                      "little-endian images only.\n";
     std::cerr << "  Junk injection reads 32-bit ARM, i386 and MIPS, so armeabi-v7a, "
                  "x86 and mips all go through it.\n"
-                 "  Control flow flattening reads 32-bit ARM and no other 32-bit "
-                 "machine, so armeabi-v7a has both transforms and this image has "
-                 "junk injection only.\n";
+                 "  Control flow flattening reads 32-bit ARM and MIPS and no other "
+                 "32-bit machine, so x86 has junk injection only.\n";
     return true;
+}
+
+[[nodiscard]] int run_mips_cff(const std::string& path) {
+    const std::string out = build_output_path(path, "_cff");
+    const ObfuGuard::ElfMipsCffReport r = ObfuGuard::elf_mips_flatten(path, out, {});
+    const auto why = [&](std::ostream& o) {
+        o << "  left alone: " << r.rejected_handler << " with an exception handler, "
+          << r.rejected_scratch_live << " keeping a value in $at across an edge, "
+          << r.rejected_indirect << " reached through an indirect jump, "
+          << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+          << r.rejected_prologue_branch << " branching out of the prologue, "
+          << r.rejected_delay_slot << " with a delay slot this does not move, "
+          << r.rejected_pc_relative << " reading the program counter, "
+          << r.rejected_blocks << " with too few blocks, "
+          << r.rejected_interior_entry << " entered below the top, "
+          << r.rejected_reach << " with a branch that would not reach, "
+          << r.rejected_unreachable << " at an address the jump left behind cannot carry, "
+          << r.rejected_encoding + r.rejected_size + r.rejected_shape
+          << " of a shape this does not emit.\n";
+    };
+    if (r.flattened == 0) {
+        std::cerr << "No function could be flattened"
+                  << (r.error.empty() ? "" : ": " + r.error) << "\n";
+        why(std::cerr);
+        return 1;
+    }
+    std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    why(std::cout);
+    if (!r.error.empty()) {
+        std::cerr << "Flattened " << r.flattened
+                  << " function(s), then could not write the result: " << r.error << "\n";
+        return 1;
+    }
+    return announce_written(path, out) ? 0 : 1;
 }
 
 [[nodiscard]] int run_elf_cff(const std::string& path) {
@@ -469,11 +503,15 @@ int mode_control_flow_flattening() {
             ObfuGuard::ElfIndex probe_idx(probe);
             if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_AARCH64)
                 return run_arm64_cff(probe);
+            if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_MIPS)
+                return run_mips_cff(probe);
             return run_elf_cff(probe);
         }
-        // The 32-bit ARM flattener, which has to be asked for before the blanket refusal below.
+        // The three 32-bit flatteners, which have to be asked for before the blanket refusal below.
         if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_ARM)
             return run_arm32_cff(probe);
+        if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_MIPS)
+            return run_mips_cff(probe);
         if (refuse_elf32(probe)) return 1;
         binary_path = probe;
         if (!detect_pe_architecture(binary_path, is_64_bit)) {

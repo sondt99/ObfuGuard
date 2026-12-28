@@ -54,6 +54,7 @@ set(OBFUGUARD_SOURCES
     ObfuGuard/elf/elf_arm32_cff.cpp
     ObfuGuard/elf/elf_arm32_junk.cpp
     ObfuGuard/elf/elf_mips.cpp
+    ObfuGuard/elf/elf_mips_cff.cpp
     ObfuGuard/elf/elf_mips_junk.cpp
     ObfuGuard/elf/elf_arm64.cpp
     ObfuGuard/elf/elf_arm64_junk.cpp
