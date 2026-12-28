@@ -53,6 +53,11 @@ binary_test/
 ├── verify_arm32.py             # structural verifier, 32-bit ARM (.ARM.exidx)
 ├── verify_arm32_cff.py         # the same for flattened 32-bit ARM output
 ├── verify_mips.py              # structural verifier, MIPS at both widths
+├── verify_mips_cff.py          # the same for flattened MIPS output
+├── verify_i386_cff.py          # the same for flattened i386 output
+├── selftest_mips_cff.py        # a hand-built MIPS image, flattened and run under qemu
+├── selftest_i386_cff.py        # a hand-built i386 image, flattened and run
+├── ghidra/measure_difficulty.py # how much harder Ghidra finds the output, measured rather than claimed
 ├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
 ├── selftest_arm32_neighbours.py # a second function beginning inside the jump over the first
 ├── selftest_arm32_cold_entry.py # a described range entered below its top, which then unwinds
@@ -768,7 +773,7 @@ Neither is a limitation: a library whose `.text` is zero bytes has nothing to ob
 
 This table used to have five rows. The other three came out one at a time and what moved each is recorded below, because none of the reasons generalises.
 
-One correction belongs here rather than in a commit message, because it was written into this file and was wrong: the two MIPS `libjnidispatch.so` were described as a gap with no engine behind them. There has been a MIPS junk engine since `elf_mips_junk.cpp` was written, and the sweep takes both -- mips64 at 150,256 bytes of code and mips at 130,556, each obfuscated and each passing `verify_mips.py`. (Until the sweep was corrected, mips64 was in fact handed to `verify_elf.py`, which read it as x86 and passed it without checking anything.) The row saying otherwise predated the engine and was carried forward without being checked against the sweep that was sitting next to it. Only the flattener refuses them, because it has no MIPS engine at either width.
+One correction belongs here rather than in a commit message, because it was written into this file and was wrong: the two MIPS `libjnidispatch.so` were described as a gap with no engine behind them. There has been a MIPS junk engine since `elf_mips_junk.cpp` was written, and the sweep takes both -- mips64 at 150,256 bytes of code and mips at 130,556, each obfuscated and each passing `verify_mips.py`. (Until the sweep was corrected, mips64 was in fact handed to `verify_elf.py`, which read it as x86 and passed it without checking anything.) The row saying otherwise predated the engine and was carried forward without being checked against the sweep that was sitting next to it. The flattener refused them too until `elf_mips_cff.cpp` was written; it now takes them.
 
 `libimagepipeline.so` is obfuscated now and was not. It is 5,448 bytes of code in eighteen described bodies, and the thing that had refused four of them was the branch scan reading Thumb bytes as ARM: with each body read in its own instruction set, **not one of its eighteen is refused for being entered below the top**, and the junk engine moves two. What stops the rest is unrelated and real -- 6 with an indirect branch or a label table, 6 whose instruction set cannot be established at all, 3 not four-byte aligned, 1 branching outside its own body.
 
@@ -1088,3 +1093,49 @@ Each moved body against the body it came from: that the sixteen bytes left behin
 
 Two of its own first readings were wrong and the engine was right: a branch into the body's own interior is supposed to move with the body, and the rebuilt header's table is `DW_EH_PE_datarel`, measured from the section rather than from the entry. Read as `pcrel` the addresses are plausible and sorted and every one of them is 12 to 24 bytes past the function it names.
 
+
+## How hard the output is to read, measured with a decompiler rather than asserted
+
+Everything else here asks whether the output still works. This asks the other question, the one the transform exists for: is it harder to read afterwards? `binary_test/ghidra/measure_difficulty.py` answers it with Ghidra's headless analyser standing in for a reverse engineer. It imports each binary, lets auto-analysis run, then decompiles every function and records how many functions were found, how many decompiled and how many failed, how many lines of C came out, the cyclomatic complexity of each, and how long the decompiler spent. It runs original and obfuscated through the same pipeline and prints the ratio.
+
+It needs Ghidra, which this repository does not ship and CI does not install, so it is not a gate: `--ghidra`, `--limited` and `--jdk` are required and the run stops with a readable message when one is missing. `--pair LABEL ORIGINAL OBFUSCATED` can be given more than once, and `--reaggregate` recomputes the table from the cached dumps without starting Ghidra again.
+
+Three things had to be got right before the numbers meant anything, and each was found by a number that was obviously wrong.
+
+Cyclomatic complexity first. Ghidra's p-code control flow graph has no virtual exit node, so the textbook `E - N + 2` reports 1 for a seven-armed switch. The script counts decision points instead, `1 + Σ max(0, out_degree - 1)` over the decompiled function's basic blocks.
+
+Then the jump left behind. Both transforms leave a five-byte jump where the body was; Ghidra calls that a thunk on MIPS and does not on x86-64, where it decompiles the relocated body a second time under the old symbol. Counted, that inflated one pair to 2.45x the lines and reported six dispatchers for three flattened functions. A body of five instructions or fewer that is one unconditional jump with no call and no conditional is now counted separately and left out of the content metrics.
+
+Then what counts as a dispatcher at all. The detector reads the decompiled C and asks for a loop -- an infinite-loop header or a backward `goto`, which is how Ghidra renders many flattened MIPS bodies -- together with one variable compared against three or more distinct constants and assigned three or more distinct constants. Against ground truth it finds 2 of 2 and 3 of 3, none in either unobfuscated original, none in the junk-injected build, and one pre-existing state machine in libffi's code which it flags identically in both halves.
+
+### What it measured
+
+| pair | decompiled lines | summed complexity | decompiler time | dispatchers found |
+|---|---|---|---|---|
+| mipsel, purpose-built library | 226 → 296 (1.31x) | 35 → 46 (1.31x) | 0.13s → 0.19s | 0 → 2 |
+| mipsel, real library, 3 bodies taken | 7206 → 7580 (1.05x) | 1153 → 1223 (1.06x) | 2.90s → 5.98s | 1 → 5 |
+| x86-64 flattening | 223 → 344 (1.54x) | 39 → 62 (1.59x) | 0.16s → 0.27s | 0 → 3 |
+| x86-64 junk injection | 223 → 213 (0.96x) | 39 → 39 (1.00x) | 0.16s → 0.19s | 0 → 0 |
+| i386, purpose-built library, 1 body taken | 263 → 300 (1.14x) | 43 → 50 (1.16x) | — | 0 → 1 |
+| i386, `libsqlcipher.so`, 18 bodies taken | 570399 → 571241 (1.00x) | 89931 → 90085 (1.00x) | — | 37 → 55 |
+
+Whole-binary figures are flat because flattening takes two to four functions out of eleven to a hundred and forty-four. Per function actually transformed, measured in the same run:
+
+| function | lines | complexity |
+|---|---|---|
+| `collatz`, mipsel | 24 → 69 (2.88x) | 5 → 11 (2.20x) |
+| `fnv`, mipsel | 17 → 42 (2.47x) | 2 → 7 (3.50x) |
+| `collatz`, x86-64 | 26 → 69 (2.65x) | 5 → 13 (2.60x) |
+| `classify`, x86-64 | 24 → 75 (3.12x) | 7 → 16 (2.29x) |
+| `fnv`, x86-64 | 24 → 51 (2.12x) | 3 → 9 (3.00x) |
+| three bodies in the real library | 151 → 481 (3.19x) | 30 → 88 (2.93x) |
+| `collatz`, i386 | 24 → 61 (2.54x) | 5 → 12 (2.40x) |
+| seventeen bodies in `libsqlcipher.so` | 2691 → 3404 (1.26x) | 311 → 441 (1.42x) |
+
+So flattening costs a reader **two to three and a half times the decompiled lines and the branching complexity, on the functions it takes, and nothing at all on the rest** -- except on i386, where it costs about half that.
+
+That exception is the same thing that costs i386 most of its coverage, measured from the other end. The bytes up to the last unwind rule are kept verbatim, and on i386 that rule sits a median of 98 per cent of the way through the body, so what the dispatcher gets to shuffle is a short tail of a function whose beginning the reader can still read straight down. The seventeen bodies above come out at 1.26x the lines where three MIPS bodies come out at 3.19x, and the dispatcher count is the sharper signal on i386: 18 bodies flattened, 18 new dispatcher loops, 37 to 55. Junk injection costs a reader nothing by these measures, which is the honest reading of 0.96x lines and 1.00x complexity: it moves bodies and breaks static cross-references, which is a different thing from making the code that is found harder to follow.
+
+Two results worth not overselling. **The decompiler failed on nothing**, in any of the six binaries: flattening makes Ghidra's output longer and more tangled, not absent. And wall-clock time is dominated by JVM startup and auto-analysis, so it is roughly flat and occasionally lower for the obfuscated file; the decompiler-only time in the table is the sharper number.
+
+One result the metrics point at without capturing: on both flattened MIPS bodies Ghidra emits `void` functions that drop the return value. The flattened `fnv` walks the string and contains no hash arithmetic at all. The decompiled C there is not merely harder to read, it is quietly wrong -- and the same library, swapped in for the original and run under `qemu-mipsel`, prints the same bytes as before.
