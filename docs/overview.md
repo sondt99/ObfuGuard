@@ -62,10 +62,10 @@ ELF path
                               .eh_frame FDEs everywhere except 32-bit ARM,
                               which reads .ARM.exidx through PT_ARM_EXIDX)
   → ObfuGuard::ElfWriter     (append-only: new sections, PT_NOTE → PT_LOAD, or a moved table)
-  → elf_cff / elf_junk         (x86-64, and junk only on i386)   or
+  → elf_cff / elf_junk         (x86-64, and elf_i386_cff / elf_junk on i386)   or
     elf_arm64_cff / _junk      (aarch64, through the elf_arm64 instruction layer)   or
     elf_arm32_cff / _junk      (32-bit ARM, through elf_arm32 and elf_arm_exidx)   or
-    elf_mips_junk              (MIPS at both widths, junk only)
+    elf_mips_cff / elf_mips_junk  (MIPS at both widths)
   → ObfuGuard::rebuild_unwind  (.eh_frame + .eh_frame_hdr beside the new code,
                               or .ARM.exidx on 32-bit ARM)
   → output ELF
@@ -89,7 +89,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 
 | Feature | PE32 (x86) | PE32+ (x86-64) | ELF x86-64 | ELF aarch64 | ELF 32-bit ARM | ELF i386 | ELF MIPS |
 |---|---|---|---|---|---|---|---|
-| CFF | No | Yes | Yes | Yes | Yes | No, named and refused | No, named and refused |
+| CFF | No | Yes | Yes | Yes | Yes | Yes | Yes |
 | Junk + trampoline | No (blocked; needs PE32 discovery) | Yes | Yes | Yes | Yes | Yes | Yes |
 | Shared libraries (`.so`) | — | — | Yes | Yes | Yes | Yes | Yes |
 | Manual PE map (`pe64`) | No | Yes | — | — | — | — | — |
@@ -101,7 +101,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 |---------|---------|
 | [Zydis](https://github.com/zyantific/zydis) | PE CFF disassembly |
 | [AsmJit](https://github.com/asmjit/asmjit) | CFF-related codegen support |
-| [Capstone](https://github.com/capstone-engine/capstone) | PE junk disasm / reloc, and all seven ELF engines (x86-64 and i386, aarch64, 32-bit ARM, MIPS) |
+| [Capstone](https://github.com/capstone-engine/capstone) | PE junk disasm / reloc, and all nine ELF engines (x86-64 and i386, aarch64, 32-bit ARM, MIPS) |
 | [Keystone](https://github.com/keystone-engine/keystone) | Junk assembly |
 | [LIEF](https://github.com/lief-project/LIEF) | Junk PE rewrite |
 | DbgHelp (Windows SDK) | PDB enumeration |
@@ -110,7 +110,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 
 - Not a packer or crypter  
 - Not a virtualization / VM-protect engine  
-- Not an any-architecture tool. PE is x86-64 only. ELF is x86-64, aarch64 and 32-bit ARM with both engines, and i386 and MIPS with junk injection alone. Flattening reads no 32-bit machine but ARM  
+- Not an any-architecture tool. PE is x86-64 only; ELF is x86-64, aarch64, 32-bit ARM, i386 and MIPS, with both transforms on each  
 - Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a rebuilt unwind table would be read by nothing, so such an image is refused rather than written without a usable description  
 - Not a whole-program transform. A body is moved or flattened only when every reference in it can be shown to still mean the same thing afterwards. On aarch64 the question that decides most of the remainder is where an indirect branch gets its address: proven to come from memory, or from a label inside the same body, it moves; unproven, it is left alone  
 - Not a Mach-O tool  

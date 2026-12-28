@@ -44,7 +44,7 @@ What separates it from a plain code mover is that it refuses to produce an image
 
 ## Supported targets
 
-Two transforms, nine engines. An engine reads one container and one instruction set, because what is sound on one is wrong on another.
+Two transforms, eleven engines. An engine reads one container and one instruction set, because what is sound on one is wrong on another.
 
 | Container | Machine | Control flow flattening | Junk + trampoline |
 |---|---|:---:|:---:|
@@ -53,12 +53,12 @@ Two transforms, nine engines. An engine reads one container and one instruction 
 | ELF64 | x86-64 | yes | yes |
 | ELF64 | aarch64 | yes | yes |
 | ELF32 | ARM (`armeabi-v7a`) | yes | yes |
-| ELF32 | i386 | no, named and refused | yes |
-| ELF32/64 | MIPS, both widths | no, named and refused | yes |
+| ELF32 | i386 | yes | yes |
+| ELF32/64 | MIPS, both widths | yes | yes |
 
 Executables and shared libraries both, on either host. Between them the engines cover every ABI Android has shipped: `arm64-v8a`, `armeabi-v7a`, `armeabi`, `x86`, `x86_64`, and the `mips` and `mips64` the NDK dropped in r17.
 
-Flattening on 32-bit ARM reads `.ARM.exidx` rather than `.eh_frame`, and is the only 32-bit flattener here.
+Flattening on 32-bit ARM reads `.ARM.exidx` rather than `.eh_frame`; the i386 and MIPS flatteners read `.eh_frame` like the 64-bit ones.
 
 **Not supported, deliberately:** Mach-O; statically linked images, which have no `PT_GNU_EH_FRAME` for a rebuilt unwind table to be found through, and are named and refused rather than written without a usable description.
 
@@ -149,9 +149,11 @@ A seed that can be pinned is a seed that can be swept, and `binary_test/sweep_se
 
 The basic blocks of a function are cut apart, shuffled, and put back behind a dispatcher that decides at run time which one comes next, so the order they sit in no longer says anything about the order they run in.
 
-The dispatcher needs somewhere to keep its state and the flags without disturbing what the unwind data promises about the frame. Each machine answers that differently: on ELF x86-64 it uses sixteen bytes below `rsp`, in a slot the body itself is shown not to use; on aarch64 it borrows `x16` and `x17`, which the ABI reserves, and refuses a body that uses them; on 32-bit ARM it uses `r12` where the body leaves it free, and refuses when there is nowhere to keep the state without moving `sp`; on PE it widens the function's own stack allocation and takes a slot from the top of it, rewriting `UWOP_ALLOC_SMALL` to match.
+The dispatcher needs somewhere to keep its state and the flags without disturbing what the unwind data promises about the frame. Each machine answers that differently: on ELF x86-64 it uses sixteen bytes below `rsp`, in a slot the body itself is shown not to use; on aarch64 it borrows `x16` and `x17`, which the ABI reserves, and refuses a body that uses them; on 32-bit ARM it uses `r12` where the body leaves it free, and refuses when there is nowhere to keep the state without moving `sp`; on MIPS it uses `$at`, which the ABI reserves for the assembler, so nothing is saved and no frame grows, and refuses a block that carries a value in it across an edge; on i386, where there is no red zone, no reserved register and nothing unused -- measured over 2,548 bodies, not one leaves a general register untouched from end to end -- it walks liveness backwards over the block graph and takes a register that is dead wherever a block begins, along with the flags; on PE it widens the function's own stack allocation and takes a slot from the top of it, rewriting `UWOP_ALLOC_SMALL` to match.
 
-Whatever the machine, the bytes up to and including the last unwind rule stay verbatim at the front, so those rules keep meaning what they meant.
+Whatever the machine, the bytes up to and including the last unwind rule stay verbatim at the front, so those rules keep meaning what they meant. That front is grown further when something in it branches into the part about to be reordered, until the target is inside it: the copy is contiguous and in order, so a branch within it still reaches what it reached. Over the 31 Android x86 libraries in the corpus, 110,432 of the 211,976 bodies that are otherwise the right shape have such a branch, and without this every one of them would be refused.
+
+What this front costs is the measured ceiling on every engine here, and it costs i386 the most. System V on i386 passes arguments on the stack, so the compiler emits a `DW_CFA_def_cfa_offset` for every `push` before every call. Over 540,777 bodies in that corpus the last rule sits a median of 168 bytes in, which is a median of 98 per cent of the way through the body, and 533,524 of them have a rule past their first byte. It leaves 364,750 i386 bodies alone for that one reason, more than every other reason put together, and it shortens what the dispatcher gets to shuffle in the ones it does take. Lifting it means generating a fresh unwind program for the new layout rather than preserving the old one, which would lift it for all four flatteners that read `.eh_frame` at once; it is not done here.
 
 ### Junk + trampoline
 

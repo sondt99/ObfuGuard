@@ -25,7 +25,7 @@ ObfuGuard/
 │   │   ├── rng.*                   # one seeded stream per decision (OBFUGUARD_SEED)
 │   │   └── byte_access.h           # unaligned load/store + signed-displacement arithmetic
 │   ├── pe/                         # pe64: VA-mapped PE, create_section, save
-│   ├── elf/                        # The ELF half: seven engines, five architectures
+│   ├── elf/                        # The ELF half: nine engines, five architectures
 │   │   ├── elf_index.*             # ELF64 sniff, e_machine, .eh_frame/FDE index
 │   │   ├── elf_writer.*            # append-only sections, PT_NOTE -> PT_LOAD, or a moved table
 │   │   ├── elf_unwind.*            # rebuilds .eh_frame/.eh_frame_hdr for moved bodies
@@ -33,6 +33,8 @@ ObfuGuard/
 │   │   ├── elf_scan.h              # is this a branch, does it leave the body, does the body run on
 │   │   ├── elf_cff.*               # x86-64 flattening (state in a free slot below rsp)
 │   │   ├── elf_junk.*              # x86-64 and i386 relocation + trampoline
+│   │   ├── elf_i386.*              # i386 instruction layer: the get_pc_thunk idiom both engines read
+│   │   ├── elf_i386_cff.*          # i386 flattening (state in a register dead wherever a block begins)
 │   │   ├── elf_arm64.*             # aarch64 instruction layer: branches, adrp, BTI
 │   │   ├── elf_arm64_cff.*         # aarch64 flattening (state in x16, NZCV in x17)
 │   │   ├── elf_arm64_junk.*        # aarch64 relocation + trampoline
@@ -40,6 +42,8 @@ ObfuGuard/
 │   │   ├── elf_arm32.*             # 32-bit ARM instruction layer: mode, fixups, shared head
 │   │   ├── elf_arm32_cff.*         # 32-bit ARM flattening (state in r12, or a pushed callee-saved register)
 │   │   ├── elf_arm32_junk.*        # 32-bit ARM relocation + trampoline
+│   │   ├── elf_mips.*              # MIPS instruction layer: widths, delay slots, what capstone's groups miss
+│   │   ├── elf_mips_cff.*          # MIPS flattening (state in $at, which the ABI reserves)
 │   │   └── elf_mips_junk.*         # MIPS at both widths, relocation + trampoline
 │   ├── pdbparser/                  # DbgHelp Sym* API (Windows only)
 │   ├── obfuscatecff/               # CFF engine
@@ -111,9 +115,9 @@ ELF input
       │   ObfuGuard::ElfWriter     append-only: new sections, PT_NOTE -> PT_LOAD, or a moved table
       │         │
       │         ├── x86-64 ──► elf_cff / elf_junk        (+ elf_jumptable)
-      │         ├── i386 ────► elf_junk                  (the same engine, in its ELF32 width)
+      │         ├── i386 ────► elf_i386_cff / elf_junk   (junk is the same engine, in its ELF32 width)
       │         ├── aarch64 ─► elf_arm64_cff / _junk     (through elf_arm64)
-      │         └── MIPS ────► elf_mips_junk             (either width)
+      │         └── MIPS ────► elf_mips_cff / elf_mips_junk  (either width)
       │         │
       │         ▼
       │   ObfuGuard::rebuild_unwind   .0ehfrm + .0ehhdr, PT_GNU_EH_FRAME repointed
@@ -144,8 +148,8 @@ Each ELF engine carries its own gates and reports a count per refusal reason, so
 
 - Banner and menu (`0` / `1` / `2`)  
 - File existence checks; strip quotes from paths  
-- ELF64 sniff and `e_machine` check first, then ELF32 and its `e_machine`, then PE magic / machine detection; a 32-bit ARM image is routed to the two engines written for it, an i386 one to the same junk engine that reads x86-64, a MIPS one of either width to the MIPS junk engine, and anything else 32-bit is refused by name rather than reported as a missing MZ signature  
-- **ELF path:** `ElfIndex` → `ElfWriter` → one of the five engines that read `.eh_frame` → `rebuild_unwind`; or `ArmExidxIndex` → `ElfWriter` → `elf_arm32_cff` / `elf_arm32_junk` → `rebuild_exidx` for 32-bit ARM  
+- ELF64 sniff and `e_machine` check first, then ELF32 and its `e_machine`, then PE magic / machine detection; a 32-bit ARM image is routed to the two engines written for it, an i386 one to its own flattener and to the same junk engine that reads x86-64, a MIPS one of either width to the two MIPS engines, and anything else 32-bit is refused by name rather than reported as a missing MZ signature  
+- **ELF path:** `ElfIndex` → `ElfWriter` → one of the seven engines that read `.eh_frame` → `rebuild_unwind`; or `ArmExidxIndex` → `ElfWriter` → `elf_arm32_cff` / `elf_arm32_junk` → `rebuild_exidx` for 32-bit ARM  
 - **CFF path:** discovery → filter → `pe64` → `obfuscatecff` → save  
 - **Junk path:** discovery → auto/manual → `JunkCodeManager`  
 
