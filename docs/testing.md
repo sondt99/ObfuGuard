@@ -895,6 +895,26 @@ No check on this repository is required to merge, and that is a decision rather 
 
 Neither job can run a Windows PE that Linux produced. That is the one question CI does not answer, and `match_check.ps1` on Windows is how it gets answered by hand; doing so once already found a defect every automated gate had passed.
 
+It has now been answered over the whole corpus rather than one binary. The 77 programs were built inside a Windows guest that has no Visual Studio at all -- `x86_64-w64-mingw32-g++ 16.2.0` out of w64devkit, so **not one of them ships a PDB** and every function boundary the tool used came from the exception directory. They were obfuscated on Linux, both engines, **154 outputs and nothing refused**; `verify_pe.py` read all 154 pairs on Linux and passed every one, having recovered **345,613 relocated bodies from their trampolines, every one with a matching `RUNTIME_FUNCTION`**, compared **5,405,141 instructions** of relocated code, re-checked **3,658,098 direct branches** and **167,318 RIP-relative operands**, looked up **989,614 addresses in the old exception table and the new**, and found **0 bytes changed that belong to no jump**. Then all three variants went back into the guest and `match_check.ps1` ran them: **156 comparisons, 0 mismatches**, the three programs whose output varies by design skipped and nothing else. The three windowed games are in that 156 -- no original timed out, so none of them was quietly skipped, and a variant that hung would have been a failure rather than a skip.
+
+To repeat it, on a Windows machine with w64devkit and nothing else, and a Linux machine with the tool built:
+
+```sh
+# on Windows: build the corpus, no PDB and no MSVC needed
+for /d %d in (binary_test\*) do x86_64-w64-mingw32-g++ -std=c++20 -O2 -o %d\%~nd.exe %d\%~nd.cpp
+# the three games need -lgdi32 -luser32 as well
+
+# on Linux: both engines over every one of them, then read what came out
+printf '1\n%s\n' <path>.exe | ./ObfuGuard      # flattening
+printf '2\n%s\n1\n' <path>.exe | ./ObfuGuard  # junk injection, auto mode
+python3 binary_test/verify_pe.py --suite --corpus <dir>
+
+# back on Windows: does it still behave
+powershell -ExecutionPolicy Bypass -File match_check.ps1 -Root <dir> -SharedInput <dir>\input.txt
+```
+
+What that does not cover is MSVC. These are mingw images, with mingw's prologues and mingw's idea of a chained unwind entry, and the Windows CI job is what reads the MSVC corpus. The two answer different halves: CI builds with MSVC and runs what MSVC built, and this answers whether the *Linux* build's output behaves, which is the half no runner can reach.
+
 The split between the last two is deliberate. Linux can build the tool and check the *structure* of what it emits, but it cannot run a Windows PE, so it cannot answer whether the output still behaves like the original. Windows answers that. Neither job alone is sufficient and together they cover both questions.
 
 The two fast Linux jobs exist because a 15-minute feedback loop is the wrong tool for a type error. Four of the five compile blockers found while this branch was developed would have been caught by `portable-compile` in seconds.

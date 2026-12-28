@@ -38,6 +38,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 - **Junk mode followed by flattening regressed and was fixed in the same batch.** Leaving the tail of a moved body alone (#56) meant the flattener read on past the jump, and one unresolved `loop` or `jrcxz` ended its run: "couldn't apply relocs" for **34 of 59** images instead of 17. That is #62, above.
 
+### Measured (a PE built on Windows, obfuscated on Linux, and run back on Windows)
+
+- **The one question CI cannot answer has been answered over the whole corpus.** Linux can build the tool and read the structure of the PE it emits, and cannot run it; Windows can run it and, on a machine with no Visual Studio, cannot build the tool. So the 77 corpus programs were built inside a Windows guest with `x86_64-w64-mingw32-g++ 16.2.0` -- **not one of them ships a PDB**, so every function boundary came from the exception directory -- obfuscated on Linux by both engines, and run back on Windows against their originals.
+
+- **154 outputs, nothing refused. `verify_pe.py` passed all 154 pairs**, having recovered **345,613 relocated bodies from their trampolines, every one with a matching `RUNTIME_FUNCTION`**, compared **5,405,141 instructions** of relocated code, re-checked **3,658,098 direct branches** and **167,318 RIP-relative operands**, looked up **989,614 addresses in the old exception table and the new**, and found **0 bytes changed that belong to no jump**.
+
+- **`match_check.ps1` in the guest: 156 comparisons, 0 mismatches**, over exit code, stdout and stderr byte for byte. The three skipped are the three whose output varies between runs by design. The three windowed games are in the 156 rather than among the skips: no original timed out, and a variant that hung would have counted as a failure, not a skip.
+
+- This does not cover MSVC, and is not meant to. These are mingw images, with mingw's prologues and its idea of a chained unwind entry; the Windows CI job is what reads the MSVC corpus. The two answer different halves of the same question.
+
 ### Documented (two pages that had stopped describing the code, and one decision that needed a number) (#55, #58)
 
 - **`docs/overview.md` described two ELF engines and `docs/junk-code-injection.md` drew junk in two places no engine writes any.** There are seven engines; the overview names each of them and the machines it reads, its architecture table has a column for i386 and for MIPS, and the concept diagram shows what is actually written at the old entry -- a jump and nothing else -- because the entry has to stay flag-safe and the range an unwind entry describes is no promise that one function lives in it.
