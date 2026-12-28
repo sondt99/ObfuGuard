@@ -231,6 +231,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
           << r.rejected_tail_branch << " ending in a conditional branch that leaves the body, "
           << r.rejected_size << " too small to be worth it, "
           << r.rejected_encoding << " that did not decode whole, "
+          << r.rejected_interior_call << " calling a byte of itself that moves, "
           << r.rejected_reach << " with a reference that would not reach, "
           << r.rejected_shape << " of a shape this does not emit.\n";
     };

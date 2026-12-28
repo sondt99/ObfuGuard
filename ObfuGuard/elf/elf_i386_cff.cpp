@@ -517,8 +517,8 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
         std::vector<uint8_t> f;
         f.reserve(total);
 
-        // Which of the two ways re-encoding can fail happened, so the report names the one that did: a displacement already too wide for the field it has, or one that is the right width and still does not reach.
-        bool short_branch = false;
+        // Which of the three ways re-encoding can fail happened, so the report names the one that did: a displacement already too wide for the field it has, one that is the right width and still does not reach, or a target inside the part that is being reordered.
+        bool short_branch = false, interior_call = false;
 
         // One instruction copied to a new address. i386 has no counterpart to a RIP-relative operand, so the only fields that move are the displacement of a direct branch or call, and the immediate of the add that completes a global offset table pointer.
         auto emit_insn = [&](const cs_insn& in) {
@@ -538,7 +538,14 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
                 const bool into_head = target >= e.start && target < body_start;
                 // A branch from the head into the head needs nothing done to it. The head is copied whole and in order, so the branch and its target moved by the same amount and the distance between them is the one already encoded -- which is the only way a two-byte branch survives at all, since there is nowhere to put a wider one.
                 if (into_head && at < prefix_len) return true;
-                if (into_head) target = new_va + (target - e.start);
+                if (into_head) {
+                    target = new_va + (target - e.start);
+                } else if (target >= body_start && target < body_end) {
+                    // A target inside the part being reordered, which every jump between blocks has already had taken away from it and replaced by a transition. What is left is a call, and the only one of those this emits is the idiom that reads the program counter: `call .+0` names the instruction behind it, that instruction is still behind it here, and the displacement of zero it already carries is the right one. Anything else names a byte that moved, and no fixed distance from here reaches where it went.
+                    if (target == in.address + in.size) return true;
+                    interior_call = true;
+                    return false;
+                }
                 if (x.encoding.imm_size != 4) { short_branch = true; return false; }
                 const int64_t rel = static_cast<int64_t>(target) -
                                     static_cast<int64_t>(new_va + at + in.size);
@@ -551,7 +558,8 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
         bool ok = true;
         for (std::size_t i = 0; i < split && ok; ++i) ok = emit_insn(insn[i]);
         if (!ok || f.size() != prefix_len) {
-            drop(short_branch ? rep.rejected_rel8 : rep.rejected_reach);
+            drop(interior_call ? rep.rejected_interior_call
+                               : short_branch ? rep.rejected_rel8 : rep.rejected_reach);
             continue;
         }
 
@@ -621,8 +629,12 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
                 push32(f, static_cast<int32_t>(rel));
             }
         }
-        if (ok && f.size() != total) { ok = false; short_branch = false; }
-        if (!ok) { drop(short_branch ? rep.rejected_rel8 : rep.rejected_reach); continue; }
+        if (ok && f.size() != total) { ok = false; short_branch = false; interior_call = false; }
+        if (!ok) {
+            drop(interior_call ? rep.rejected_interior_call
+                               : short_branch ? rep.rejected_rel8 : rep.rejected_reach);
+            continue;
+        }
 
         {
             std::size_t at = arms_at;

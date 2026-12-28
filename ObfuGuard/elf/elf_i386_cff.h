@@ -31,6 +31,7 @@ struct ElfI386CffReport {
     std::size_t rejected_flags = 0;            // one block tests what another one compared
     std::size_t rejected_rel8 = 0;             // a short branch that would have to be widened
     std::size_t rejected_got_setup = 0;        // the two instructions that learn the body's own address are not together
+    std::size_t rejected_interior_call = 0;    // a call to a byte of the body that is about to move
     std::size_t rejected_reach = 0;
     std::string error;
     std::vector<std::pair<uint64_t, uint64_t>> moves;
