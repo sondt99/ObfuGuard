@@ -163,6 +163,10 @@ def main() -> int:
                 print(f"skipped  {out.splitlines()[-1][:60]}")
             else:
                 print(f"ok       {took:5.1f}s")
+        elif got.returncode == 2:
+            # The other way a gate says it could not run. Several say it this way rather than with the word, and counting that as a failure turns a missing keystone or a missing qemu into a red suite that reports nothing about the code.
+            skipped.append(name)
+            print(f"skipped  {(out.splitlines() or [''])[-1][:60]}")
         else:
             failed.append(name)
             print(f"FAILED   {took:5.1f}s")
