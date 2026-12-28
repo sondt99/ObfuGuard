@@ -2,12 +2,11 @@
 
 #pragma once
 #include "elf_junk.h"
+#include "elf_mips.h"
 
 #include <string>
 
 namespace ObfuGuard {
-
-inline constexpr uint16_t EM_MIPS = 8;
 
 // Moves 32- and 64-bit MIPS function bodies into appended executable memory, leaves a jump behind, and describes each body at its new address.
 //

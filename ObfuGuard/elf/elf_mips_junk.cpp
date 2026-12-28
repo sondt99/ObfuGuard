@@ -3,6 +3,7 @@
 #include "elf_mips_junk.h"
 
 #include "elf_index.h"
+#include "elf_mips.h"
 #include "elf_unwind.h"
 #include "elf_scan.h"
 #include "elf_writer.h"
@@ -19,50 +20,7 @@ namespace {
 constexpr uint8_t DW_EH_PE_pcrel_sdata4 = 0x1B;
 constexpr uint8_t DW_EH_PE_pcrel_sdata8 = 0x1C;
 
-constexpr std::size_t kInsn = 4;              // every MIPS instruction is a word
-// Two trampolines, because there are two right answers and which one applies is a property of the image.
-//
-// In an ET_EXEC the addresses in the file are the addresses at run time, so the jump can name its destination outright: build it in $at, jr, delay slot. How many instructions that takes depends on the address. Two carry 32 bits, and on a 64-bit processor the result is sign-extended, so two are right only below 0x80000000; the GNU linker puts an n64 program at 0x120000000 unless it is told otherwise. load_at below picks the shortest form that is right.
-//
-// In an ET_DYN -- every shared library, which is what this engine is for -- the loader adds a bias to everything, and a jump naming a link-time address lands in whatever happens to be mapped there. It has to compute the destination instead, and the one thing it can compute from is $t9: position-independent MIPS requires the caller to put the callee's address there, which after the move is still the original address, so adding the distance to it gives the right answer wherever the library was loaded.
-//
-// $t9 itself is left alone by both, because the body's first three instructions build $gp out of it.
-
-[[nodiscard]] uint32_t rd32le(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-
-void wr32le(uint8_t* p, uint32_t v) {
-    p[0] = static_cast<uint8_t>(v & 0xFF);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
-    p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
-    p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
-}
-
 enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged };
-
-// The top four bits the hardware takes from the program counter when it expands a 26-bit jump. Measured from the delay slot, because that is the instruction whose address the expansion uses.
-[[nodiscard]] uint64_t jump_region(uint64_t delay_slot_addr) {
-    return delay_slot_addr & ~uint64_t{0x0FFFFFFF};
-}
-
-[[nodiscard]] bool is_absolute_jump(unsigned id) {
-    return id == MIPS_INS_J || id == MIPS_INS_JAL;
-}
-
-[[nodiscard]] bool is_indirect_jump(unsigned id) {
-    return id == MIPS_INS_JR || id == MIPS_INS_JALR || id == MIPS_INS_JALRS ||
-           id == MIPS_INS_JRADDIUSP || id == MIPS_INS_JR16 || id == MIPS_INS_JALRC;
-}
-
-// $ra returns, $t9 is how position-independent code calls and tail-calls through the GOT. Both name an address that does not depend on where this body sits. Anything else is a dispatch whose table this engine cannot see.
-[[nodiscard]] bool indirect_is_safe(const cs_insn& in) {
-    const cs_mips& m = in.detail->mips;
-    if (m.op_count < 1 || m.operands[0].type != MIPS_OP_REG) return false;
-    const unsigned r = m.operands[0].reg;
-    return r == MIPS_REG_RA || r == MIPS_REG_T9;
-}
 
 [[nodiscard]] FixResult fix_body(csh cs, std::vector<uint8_t>& body,
                                  uint64_t old_va, uint64_t new_va) {
@@ -78,13 +36,11 @@ enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged 
     FixResult out = FixResult::Ok;
     for (std::size_t i = 0; i < n && out == FixResult::Ok; ++i) {
         const cs_insn& in = insn[i];
-        if (is_indirect_jump(in.id)) {
-            if (!indirect_is_safe(in)) out = FixResult::IndirectJump;
+        if (mips_is_indirect_jump(in.id)) {
+            if (!mips_indirect_is_safe(in)) out = FixResult::IndirectJump;
             continue;
         }
-        if (!cs_insn_group(cs, &in, MIPS_GRP_JUMP) &&
-            !cs_insn_group(cs, &in, MIPS_GRP_CALL))
-            continue;
+        if (!mips_transfers(cs, in)) continue;
 
         const cs_mips& m = in.detail->mips;
         if (m.op_count < 1) continue;
@@ -93,9 +49,9 @@ enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged 
         const uint64_t target = static_cast<uint64_t>(last.imm);
         const std::size_t at = in.address - old_va;
 
-        if (is_absolute_jump(in.id)) {
+        if (mips_is_absolute_jump(in.id)) {
             // Not relative, so the encoded word still names the same place -- as long as the four bits it does not carry are the same four bits.
-            if (jump_region(new_va + at + kInsn) != jump_region(in.address + kInsn))
+            if (mips_jump_region(new_va + at + kMipsInsn) != mips_jump_region(in.address + kMipsInsn))
                 out = FixResult::RegionChanged;
             continue;
         }
@@ -104,7 +60,7 @@ enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged 
         if (target >= old_va && target < body_end) continue;
 
         const int64_t rel = static_cast<int64_t>(target) -
-                            (static_cast<int64_t>(new_va + at) + static_cast<int64_t>(kInsn));
+                            (static_cast<int64_t>(new_va + at) + static_cast<int64_t>(kMipsInsn));
         if (rel % 4 != 0) { out = FixResult::OutOfRange; continue; }
         const int64_t words = rel / 4;
         if (words < std::numeric_limits<int16_t>::min() ||
@@ -112,45 +68,13 @@ enum class FixResult { Ok, Undecodable, IndirectJump, OutOfRange, RegionChanged 
             out = FixResult::OutOfRange;
             continue;
         }
-        if (at + kInsn > body.size()) { out = FixResult::Undecodable; continue; }
-        uint32_t word = rd32le(body.data() + at);
+        if (at + kMipsInsn > body.size()) { out = FixResult::Undecodable; continue; }
+        uint32_t word = mips_read_word(body.data() + at);
         word = (word & 0xFFFF0000u) | (static_cast<uint32_t>(words) & 0xFFFFu);
-        wr32le(body.data() + at, word);
+        mips_write_word(body.data() + at, word);
     }
     cs_free(insn, n);
     return out;
-}
-
-// The instructions that leave `value` in $at, or nothing when no form here can. $at is the assembler's scratch and is dead at a function entry.
-//
-// lui sign-extends what it loads and ori does not. A value that is its own low half sign-extended takes the two of them. Any other starts sixteen bits higher and is shifted up, so that the bits lui fills in are the ones above bit 47, which are the same for every address a MIPS64 program can be given.
-[[nodiscard]] std::vector<uint32_t> load_at(uint64_t value, bool wide) {
-    constexpr uint32_t kAt = 1;
-    const auto piece = [value](unsigned shift) { return static_cast<uint32_t>((value >> shift) & 0xFFFF); };
-    const auto lui = [&](unsigned shift) { return (0x0Fu << 26) | (kAt << 16) | piece(shift); };
-    const auto ori = [&](unsigned shift) { return (0x0Du << 26) | (kAt << 21) | (kAt << 16) | piece(shift); };
-    const uint32_t shift_up = (kAt << 16) | (kAt << 11) | (16u << 6) | 0x38u;     // dsll $at, $at, 16
-
-    const int64_t number = static_cast<int64_t>(value);
-    if (!wide || (number >= INT32_MIN && number <= INT32_MAX)) return {lui(16), ori(0)};
-    if (number >= -(int64_t{1} << 47) && number < (int64_t{1} << 47)) return {lui(32), ori(16), shift_up, ori(0)};
-    return {};
-}
-
-// The jump left where a body was, or nothing when the destination is out of its reach.
-[[nodiscard]] std::vector<uint8_t> trampoline(uint64_t from, uint64_t to, bool relocatable, bool wide) {
-    constexpr uint32_t kAt = 1, kT9 = 25;
-    // In the relocatable form this is a distance, taken modulo the width of a register so a body placed below the original still comes out right.
-    std::vector<uint32_t> code = load_at(relocatable ? to - from : to, wide);
-    if (code.empty()) return {};
-    // addu, or daddu where the registers are 64 bits wide: addu would add the low 32 bits and sign-extend the result, which is the right answer only while every address fits in 32 bits and silently the wrong one when it does not.
-    if (relocatable) code.push_back((kAt << 21) | (kT9 << 16) | (kAt << 11) | (wide ? 0x2Du : 0x21u));
-    code.push_back((kAt << 21) | 0x08u);                                          // jr   $at
-    code.push_back(0u);                                                           // nop
-
-    std::vector<uint8_t> bytes(code.size() * kInsn);
-    for (std::size_t i = 0; i < code.size(); ++i) wr32le(bytes.data() + i * kInsn, code[i]);
-    return bytes;
 }
 
 } // namespace
@@ -199,9 +123,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
         std::vector<uint8_t> code;
         if (w.primary_code(code_addr, code)) {
             const bool searched = for_each_instruction(cs, code, code_addr, 4, [&](const cs_insn& in) {
-                if (!cs_insn_group(cs, &in, MIPS_GRP_JUMP) &&
-                    !cs_insn_group(cs, &in, MIPS_GRP_CALL))
-                    return;
+                if (!mips_transfers(cs, in)) return;
                 const cs_mips& m = in.detail->mips;
                 if (m.op_count < 1) return;
                 const cs_mips_op& last = m.operands[m.op_count - 1];
@@ -260,7 +182,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
             continue;
         }
         if (e.size < opts.min_size) { ++rep.rejected_size; continue; }
-        if (e.start % kInsn || e.size % kInsn) { ++rep.rejected_encoding; continue; }
+        if (e.start % kMipsInsn || e.size % kMipsInsn) { ++rep.rejected_encoding; continue; }
         if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_size; continue; }
         if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_not_code; continue; }
         if (entered_below_the_top(e.start, e.size)) { ++rep.rejected_interior_entry; continue; }
@@ -274,7 +196,7 @@ ElfJunkReport elf_mips_inject_junk(const std::string& in_path, const std::string
             continue;
         }
         const uint64_t new_va = code_va + region.size();
-        std::vector<uint8_t> jump = trampoline(e.start, new_va, w.relocatable(), wide);
+        std::vector<uint8_t> jump = mips_trampoline(e.start, new_va, w.relocatable(), wide);
         if (jump.empty()) { ++rep.rejected_unreachable; continue; }
         if (e.size < jump.size()) { ++rep.rejected_size; continue; }
         std::vector<uint8_t> body = w.read(e.start, e.size);
