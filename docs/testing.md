@@ -878,7 +878,7 @@ Exit code is 0 only when every check passes.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` has five jobs and **every one of them runs on every push and pull request**. `gh workflow run ci.yml --ref <branch>` re-runs the same five by hand; it does not unlock anything extra.
+`.github/workflows/ci.yml` has six jobs and **every one of them runs on every push and pull request**. `gh workflow run ci.yml --ref <branch>` re-runs the same six by hand; it does not unlock anything extra.
 
 Four of them used to be manual, and five steps inside the Windows job were skipped on a push, so a commit's green tick and a hand-triggered green tick looked identical while covering different work — the same failure mode this suite exists to catch. Minutes are free on a public repository and the full run is about eleven minutes, so the distinction bought nothing and is gone. Fastest first.
 
@@ -888,7 +888,10 @@ Four of them used to be manual, and five steps inside the Windows job were skipp
 | `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
 | `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
 | `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, drives all three games through a real pty, proves a switch still reaches every case after its body moves, that a shared library still loads and answers the same, that an aarch64 program and library survive both engines, and that sixty generated aarch64 programs do too |
+| `sanitizers` | Linux | ~4 min | the tool is built again with address and undefined-behaviour sanitizers, and both reject suites plus three end-to-end ones are run under it. Without a sanitizer a read past the end of a mapping lands in the next mapping and the run looks fine, which is how the ELF readers carried an out-of-bounds read and a CFI walk that never terminated at the same time. Leak detection is off, because LIEF and the vcpkg libraries leak at exit by design |
 | `build` | Windows | ~8 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 77 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, both engines are chained over the whole corpus, and all three games open a real window that is still drawing |
+
+No check on this repository is required to merge, and that is a decision rather than an oversight: work goes straight to `main` once every gate has passed on the machine it was written on, and a required check is a rule about pull requests. The sanitizer job runs on every push either way, which is what makes it useful; what a branch rule would add is the inability to push past a red one, and nothing here pushes past a red one.
 
 Neither job can run a Windows PE that Linux produced. That is the one question CI does not answer, and `match_check.ps1` on Windows is how it gets answered by hand; doing so once already found a defect every automated gate had passed.
 

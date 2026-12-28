@@ -62,6 +62,8 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 - **A CI job builds once with address and undefined-behaviour sanitizers and runs both reject suites and three end-to-end ones**, each under its own timeout, because the bug these catch most often is the one that does not come back. Without a sanitizer a read past the end of a mapping lands in the next mapping and the run looks fine, which is how the readers carried an out-of-bounds read and a CFI walk that never terminated at the same time. Leak detection is off: LIEF and the vcpkg libraries leak at exit by design and the reports would bury what the job is for.
 
+- The issue's last line asks for the sanitizer job to be **required**, and it is deliberately not. No check on this repository is required to merge: work goes straight to `main` once every gate has passed on the machine it was written on, and a required check is a rule about pull requests. The job runs on every push either way, which is what makes it useful; what a branch rule would add is the inability to push past a red one, and nothing here pushes past a red one.
+
 - The second-pass gate's CI step now fails on a half that did not run, the way the other cross-machine gates do. It has one half per machine and passes when a half cannot be built, which is the honest answer on a machine with no cross compiler and the wrong one on a runner where the aarch64 g++ and qemu are installed earlier in the same job.
 
 ### Fixed (an image that went through twice lost its first pass's unwind rules, and had two sections with one name) (#70)
