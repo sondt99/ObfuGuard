@@ -29,6 +29,7 @@
 #include "elf/elf_junk.h"
 #include "elf/elf_mips_junk.h"
 #include "elf/elf_mips_cff.h"
+#include "elf/elf_i386_cff.h"
 #include "elf/elf_cff.h"
 #include "common/pdata_builder.h"
 #include "junkcode/junkcode.h"
@@ -207,11 +208,46 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     if (!id.little_endian)
         std::cerr << "  It is also big-endian, and every engine here reads "
                      "little-endian images only.\n";
-    std::cerr << "  Junk injection reads 32-bit ARM, i386 and MIPS, so armeabi-v7a, "
-                 "x86 and mips all go through it.\n"
-                 "  Control flow flattening reads 32-bit ARM and MIPS and no other "
-                 "32-bit machine, so x86 has junk injection only.\n";
+    std::cerr << "  Both transforms read 32-bit ARM, i386 and MIPS, so armeabi-v7a, "
+                 "x86 and mips all go through them, and this image is none of the "
+                 "three.\n";
     return true;
+}
+
+[[nodiscard]] int run_i386_cff(const std::string& path) {
+    const std::string out = build_output_path(path, "_cff");
+    const ObfuGuard::ElfI386CffReport r = ObfuGuard::elf_i386_flatten(path, out, {});
+    const auto why = [&](std::ostream& o) {
+        o << "  left alone: " << r.rejected_handler << " with an exception handler, "
+          << r.rejected_state_register << " with no register dead wherever a block begins, "
+          << r.rejected_flags << " carrying a condition from one block into the next, "
+          << r.rejected_indirect << " reached through an indirect jump, "
+          << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+          << r.rejected_prologue_branch << " branching out of the prologue, "
+          << r.rejected_got_setup << " whose global offset table setup is not in one piece, "
+          << r.rejected_rel8 << " with a short branch that would have to be widened, "
+          << r.rejected_blocks << " with too few blocks, "
+          << r.rejected_interior_entry << " entered below the top, "
+          << r.rejected_tail_branch << " ending in a conditional branch that leaves the body, "
+          << r.rejected_size << " too small to be worth it, "
+          << r.rejected_encoding << " that did not decode whole, "
+          << r.rejected_reach << " with a reference that would not reach, "
+          << r.rejected_shape << " of a shape this does not emit.\n";
+    };
+    if (r.flattened == 0) {
+        std::cerr << "No function could be flattened"
+                  << (r.error.empty() ? "" : ": " + r.error) << "\n";
+        why(std::cerr);
+        return 1;
+    }
+    std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    why(std::cout);
+    if (!r.error.empty()) {
+        std::cerr << "Flattened " << r.flattened
+                  << " function(s), then could not write the result: " << r.error << "\n";
+        return 1;
+    }
+    return announce_written(path, out) ? 0 : 1;
 }
 
 [[nodiscard]] int run_mips_cff(const std::string& path) {
@@ -512,6 +548,8 @@ int mode_control_flow_flattening() {
             return run_arm32_cff(probe);
         if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_MIPS)
             return run_mips_cff(probe);
+        if (ObfuGuard::elf32_machine(probe) == ObfuGuard::EM_386)
+            return run_i386_cff(probe);
         if (refuse_elf32(probe)) return 1;
         binary_path = probe;
         if (!detect_pe_architecture(binary_path, is_64_bit)) {

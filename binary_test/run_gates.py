@@ -47,6 +47,7 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_cff_prologue_call.py": [str(tool)],
         "selftest_determinism.py": [str(tool)],
         "selftest_elf_reject.py": [str(tool)],
+        "selftest_i386_cff.py": [str(tool)],
         "selftest_i386_pic.py": [str(tool)],
         "selftest_mips_cff.py": [str(tool)],
         "selftest_mips_synthetic.py": [str(tool)],
