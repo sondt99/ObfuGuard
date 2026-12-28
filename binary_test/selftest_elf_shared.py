@@ -289,6 +289,9 @@ def main() -> int:
 
     failures = checked = 0
     moved_any = False
+    # Per engine, so a pass cannot rest on the other one having done the work.
+    moved_by = {"junk": False, "cff": False}
+    refused = {"junk": 0, "cff": 0}
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         (d / "lib.c").write_text(LIBRARY)
@@ -331,14 +334,18 @@ def main() -> int:
                 name = f"{label}/{engine}"
                 obf, log = obfuscate(args.tool, lib, engine)
                 if obf is None:
-                    # Flattening reads 32-bit ARM and no other 32-bit machine, so refusing an i386 library is the right answer and not a failure. Which is not the same as letting any refusal pass: the tool has to say so in the file's own terms, naming the width and the engine. A refusal with nothing behind it, or one that blamed a missing MZ signature, still fails here.
-                    said = log.strip().splitlines()[-1].strip() if log.strip() else ""
-                    if engine == "cff" and "-m32" in extra and "no other 32-bit machine" in log:
-                        print(f"  {name:<16} ok    refused, as it should be: {said[:60]}")
+                    said = next((l.strip() for l in log.splitlines()
+                                 if "No function could be flattened" in l), "")
+                    # Finding nothing eligible is an answer rather than a failure, and at 32 bits it is the true one for every shape here: System V on i386 writes an unwind rule for each argument pushed before each call, so gcc leaves the last rule near the end of these bodies, and the engine keeps the bytes up to it verbatim. Which is not the same as letting any silence pass -- the tool has to say so itself, and at 64 bits, where these same shapes do flatten, it is still a failure.
+                    if engine == "cff" and "-m32" in extra and "no body was eligible" in log:
+                        print(f"  {name:<16} ok    nothing eligible: "
+                              f"{said.split(': ', 1)[-1][:60]}")
                         checked += 1
+                        refused[engine] += 1
                         continue
+                    last = log.strip().splitlines()[-1].strip() if log.strip() else ""
                     print(f"  {name:<16} FAIL  the tool wrote nothing: "
-                          f"{said if said else 'no output'}")
+                          f"{said or last or 'no output'}")
                     failures += 1
                     continue
                 checked += 1
@@ -348,6 +355,7 @@ def main() -> int:
                 moved = m.group(0).strip() if m else ""
                 if moved:
                     moved_any = True
+                    moved_by[engine] = True
 
                 fault = mapping_fault(lib, obf)
                 if fault:
@@ -392,6 +400,12 @@ def main() -> int:
         return 2
     if not moved_any:
         print("\nno library had a single body moved - this proves nothing")
+        return 1
+    for engine in ("junk", "cff"):
+        if moved_by[engine] or refused[engine]:
+            continue
+        print(f"\nthe {engine} engine moved nothing in any shape and never said "
+              f"why - this proves nothing about it")
         return 1
     print(f"\n{checked} library/engine pair(s) checked, {failures} failing.")
     return 1 if failures else 0

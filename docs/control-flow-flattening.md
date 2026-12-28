@@ -10,7 +10,7 @@ Three further flattening engines exist, and none of them is a port of this one: 
 
 ## Where the dispatcher keeps its state
 
-The dispatcher needs sixteen bytes for a state value and the flags between blocks, and it has to take them without disturbing what the unwind data promises about the frame. Each machine answers differently, and the answer is the engine:
+The dispatcher needs somewhere to keep a state value, and on the machines that have condition flags it needs the flags between blocks too, and it has to take them without disturbing what the unwind data promises about the frame. Each machine answers differently, and the answer is the engine:
 
 | Machine | The sixteen bytes | What it costs |
 |---|---|---|
@@ -18,6 +18,8 @@ The dispatcher needs sixteen bytes for a state value and the flags between block
 | ELF x86-64 | a slot below `rsp` that the body is shown not to use | `[rsp-24, rsp-8)` where the body leaves it alone, else each slot down to the end of the red zone. `RSP` never moves, so every CFI rule stays true. A body whose use of those bytes cannot be pinned down is refused |
 | ELF aarch64 | `x16` and `x17` | AAPCS64 has no red zone — the bytes below SP belong to nobody and a signal handler may land on them — but it reserves these two for a linker's veneers. A body that uses either is refused |
 | ELF 32-bit ARM | `r12`, or a callee-saved register the prologue already pushes | AAPCS32 reserves nothing and has no red zone, and ARM EHABI gives a function one unwind recipe with no PC dependence, so the frame cannot grow part-way through a body. A body with nowhere to keep the state is refused |
+| ELF MIPS, both widths | `$at` | The ABI reserves it for the assembler, so no compiler keeps a value in it across an instruction it did not itself expand. Nothing is saved, no frame grows, no rule changes. That it is *usually* dead is still checked per block, because an assembler macro such as `lui $at, %hi(x)` followed by `lw $v0, %lo(x)($at)` does carry a value across a boundary |
+| ELF i386 | a general register that liveness shows is dead wherever any block begins, and the flags with it | There is no red zone and the ABI reserves nothing, and over 2,548 bodies of the right shape not one leaves a register untouched end to end. So the engine proves the weaker property it actually needs rather than looking for a free register. A body where no register and the flags are dead at every block entry is refused: 4,502 of them over the measured corpus |
 
 The ELF x86-64 engine used to write `[rsp-24, rsp-8)` unconditionally. Those are red-zone bytes, which System V keeps signal delivery out of — and that is exactly why a frameless leaf puts its own locals there, and why the engine prefers such leaves. Nothing about the output looked wrong: every address was mapped, every branch landed, the verifier passed, and the program returned a different number.
 
@@ -181,20 +183,35 @@ The first emitter checked that each encoding came out the length the layout was 
 
 A conditional Thumb instruction also has to be assembled together with the `it` that covers it. On its own, keystone answers `moveq.w r12, #5` with no bytes at all rather than an error, which is what five of the six speakers were refused for before the two lines were sent as one.
 
-## What an i386 engine would need
+## The MIPS engine
 
-There is no i386 flattening engine. The obstacle is specific: the x86-64 ELF engine keeps the dispatcher's state and the saved flags in the **System V red zone**, and i386 System V has no red zone.
+MIPS is the one machine where the dispatcher costs nothing, and the one where the *shape* of the dispatcher had to change. It has no condition flags, so there is nothing to compare a state against and nothing for a block to carry into the next -- the whole class of refusal the x86 and ARM engines need does not exist here. What it has instead is one scratch register and a `beqz`, so the chain is a chain of subtractions: `addiu $at, $at, -delta` then `beqz $at, block`, which tests one state and leaves `$at` holding the distance to the next. No second register, no constant pool. A state that matches no arm reaches a `break` and traps, rather than falling into whichever block the shuffle happened to put first.
 
-Two ways around it, and one of them is already ruled out by measurement:
+The delay slot is the other difference, and it is treated as one unit with the branch it follows throughout: a block may not end between the two, no block may begin on a delay slot, and a branch that is replaced leaves its slot still running. Branch-likely forms, which nullify the slot when not taken, are refused rather than reasoned about, and so is anything that reads the program counter.
+
+Over 75 MIPS test programs the engine flattens 111 bodies in 15 of them, and a purpose-built `mipsel` shared library swapped in for the original prints the same bytes under `qemu-mipsel`.
+
+## What the i386 engine needed
+
+i386 System V has no red zone, which is where the x86-64 ELF engine keeps the dispatcher's state and the saved flags. Two ways around that were measured before anything was built, and both came back too small to be worth it:
 
 | Approach | What it needs | Measured reach |
 |---|---|---|
 | Scavenge free registers | `eax` free for `lahf`/`seto`, plus one more to hold the block id | **9,123 of 397,454 i386 bodies, 2.30%** -- `eax` is in use in 388,269 of them |
 | Widen the function's own frame | a `sub esp, N` in the prologue, a matching `add esp, N` on every way out, and the FDE's `DW_CFA_def_cfa_offset` rewritten to match | **19,902 of 397,454 i386 bodies, 5.01%** -- 306,171 have no `sub esp` in the prologue at all |
 
-Both are dead, and the second is the surprise. `common/frame_slot.*` does exactly this for PE and qualified 28,020 of 56,244 `.pdata` ranges there, 49.8%, when the Python prototype behind it was measured at commit `9d5280b`; on i386 the same shape is 5%. That PE figure has not been remeasured since, and the planner it describes was rewritten in `ca23631` to read a body along its paths rather than from top to bottom and to accept only the one `sub rsp` encoding there is a rewrite for, so take it as the order of magnitude it was measured for and not as today's count. The reason is that x86-64 functions allocate their frame with `sub rsp, N` as a matter of course, while i386 ones mostly do not: 77% of these bodies never touch `esp` with a `sub` in the prologue, because they keep a frame pointer, allocate by pushing callee-saved registers, or are leaves that allocate nothing.
+The second is the surprising one. `common/frame_slot.*` does exactly this for PE and qualified 28,020 of 56,244 `.pdata` ranges there, 49.8%, when the Python prototype behind it was measured at commit `9d5280b`; on i386 the same shape is 5%. That PE figure has not been remeasured since, and the planner it describes was rewritten in `ca23631` to read a body along its paths rather than from top to bottom and to accept only the one `sub rsp` encoding there is a rewrite for, so take it as the order of magnitude it was measured for and not as today's count. The reason for the gap is that x86-64 functions allocate their frame with `sub rsp, N` as a matter of course, while i386 ones mostly do not: 77% of these bodies never touch `esp` with a `sub` in the prologue, because they keep a frame pointer, allocate by pushing callee-saved registers, or are leaves that allocate nothing.
 
-So an i386 flattening engine is buildable and would reach something under one body in twenty, against the one in five the x86-64 engine reaches. It would also change no library's verdict: every `x86` library in the corpus is already obfuscated by junk injection, so this is a second engine on covered libraries rather than coverage. Measured, written down, not built.
+What was wrong with both was the question. Each asks for a register that is free through the *whole* body, and the dispatcher does not need that. It writes the state register at one kind of place only -- the end of a block, on the way back to the arms -- and reads it at one other. So the register has to be dead **wherever a block begins**, which is a far weaker demand than being unused throughout, and the flags have to be dead there too rather than saved, which removes the `lahf` the first row was paying `eax` for.
+
+`elf/elf_i386_cff.cpp` answers that question instead. It builds the block graph, runs liveness backwards over it to a fixed point, and takes the first general register that no block needs on arrival. Nothing is saved, nothing is restored, no frame grows and not one unwind rule changes. Over 31 shipping Android x86 libraries it flattens **1,288 bodies in 18 of the 31**, and only 4,502 bodies are refused for having no register dead where the dispatcher would write -- against the 388,269 the top-of-function model would have lost on `eax` alone.
+
+Two things the liveness may not assume, both of which cost coverage and were kept anyway:
+
+- **A call does not destroy `eax`, `ecx` and `edx`.** gcc has had `-fipa-ra` on at `-O2` for a decade and keeps values in caller-saved registers across a call to a function it can see. Compiled with the i686 toolchain this was measured on, `int driver(int n) { int keep = n * 7; return helper(n) + keep; }` carries `n` through the call in `edx`. A block that begins at that call would otherwise report `edx` dead on arrival, which is exactly where the dispatcher writes. Being honest about it costs 167 bodies of the 1,455 the unsound model took.
+- **A jump out of the body hands over every general register**, because the dispatcher never puts the old value back.
+
+What limits this engine is not the register. It is the same preserved head every flattener here keeps -- the bytes up to the last unwind rule, held verbatim so those rules keep meaning what they meant. On i386 System V the compiler writes a rule for every argument pushed before every call, and over 540,777 bodies of 48 bytes or more in that corpus the last rule sits a median of 168 bytes in, a median of **98 per cent of the way through the body**. 364,750 bodies are left alone for that one reason, more than every other reason put together, and the ones that are taken give the decompiler a short tail to shuffle: 17 flattened bodies in `libsqlcipher.so` come out at 1.26x the decompiled lines where three MIPS bodies come out at 3.19x. Generating a fresh unwind program for the new layout, rather than preserving the old one, is the single change that would lift this for all four flatteners that read `.eh_frame` at once.
 
 ## Safety and limits
 
@@ -227,6 +244,9 @@ So an i386 flattening engine is buildable and would reach something under one bo
 | `ObfuGuard/elf/elf_cff.*` | ELF x86-64 flattening — state in a slot below `rsp` the body is shown not to use, `RSP` never moves |
 | `ObfuGuard/elf/elf_arm64_cff.*` | aarch64 flattening — state in `x16`, saved NZCV in `x17`, SP never moves |
 | `ObfuGuard/elf/elf_arm32_cff.*` | 32-bit ARM flattening — state in `r12`, or in a callee-saved register the prologue already pushes |
+| `ObfuGuard/elf/elf_mips_cff.*` | MIPS flattening at both widths — state in `$at`, which the ABI reserves, and a dispatcher of subtractions because MIPS has no flags |
+| `ObfuGuard/elf/elf_i386_cff.*` | i386 flattening — state in a general register backward liveness shows is dead wherever any block begins |
+| `ObfuGuard/elf/elf_mips.*`, `ObfuGuard/elf/elf_i386.*` | What each machine's two engines both need: MIPS instruction classification, and the i386 idiom that reads the program counter |
 
 ## See also
 

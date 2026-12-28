@@ -208,7 +208,7 @@ def text_section(project):
 
 # archinfo's name for each architecture the tool can emit, mapped to the capstone that reads it and to the short label the CSVs carry. Decoding one machine's bytes as another's silently produces nonsense rather than an error, so the mapping is explicit and anything absent from it raises.
 #
-# The list is the engines' list: x86-64 and aarch64 have both transforms, i386, 32-bit ARM and MIPS at both widths have junk injection only. A corpus can hold a machine with no engine at all -- ppc64, riscv64, s390x all ship in the artifacts the mobile corpus pins -- and for those there is no variant to pair an original with, so they never reach a disassembler. Raising is still right: it means a pair was built for a machine nobody taught this suite to read.
+# The list is the engines' list: x86-64, aarch64, i386, 32-bit ARM and MIPS at both widths all have both transforms. A corpus can hold a machine with no engine at all -- ppc64, riscv64, s390x all ship in the artifacts the mobile corpus pins -- and for those there is no variant to pair an original with, so they never reach a disassembler. Raising is still right: it means a pair was built for a machine nobody taught this suite to read.
 _ARCH_TABLE = {
     "AMD64":   (capstone.CS_ARCH_X86,   capstone.CS_MODE_64,                          "x86-64"),
     "X86":     (capstone.CS_ARCH_X86,   capstone.CS_MODE_32,                          "i386"),
