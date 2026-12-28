@@ -213,9 +213,12 @@ jobs:
       - name: A second pass must not leave two sections with one name
         # An image that went through the tool twice lost the first pass's unwind rules and ended up with two sections sharing a name, which the verifier then reported four different ways.
         run: |
-          set -euo pipefail
+          set -uo pipefail
           python3 -m pip install --quiet capstone pyelftools
-          python3 binary_test/selftest_elf_chained.py --tool ./build/ObfuGuard
+          out=$(python3 binary_test/selftest_elf_chained.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
+          echo "$out"
+          # This gate has one half per machine and passes when a half cannot be built, which is the honest answer on a machine with no cross compiler and the wrong one here: the aarch64 g++ and qemu are installed earlier in this job. Without this, reordering the job would halve the gate and nothing would say so.
+          case "$out" in skipped:*|*"did not run"*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
         shell: bash
 
       - name: A call inside a flattened 32-bit ARM body must come back to the right block
@@ -724,7 +727,6 @@ jobs:
             binary_test/**/*.pdb
           retention-days: 2
 
-  # Opt-in: the .exe files committed to the repo were produced by an older build and are known to fail the structural checks. Kept behind a manual switch so it documents the gap without permanently reddening CI.
   sanitizers:
     name: Address and undefined behaviour sanitizers (Linux)
     needs: harness
