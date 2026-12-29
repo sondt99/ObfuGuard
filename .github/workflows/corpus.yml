@@ -37,18 +37,34 @@ jobs:
         id: vcpkg-cache
         uses: actions/cache/restore@v4
         with:
+          # Keyed on this file, because this file is where the dependency list lives. Keying it on CMakeLists.txt, which is what the MSBuild path here does not read, meant a change to the list could not miss the cache.
           path: ~/AppData/Local/vcpkg/archives
-          key: vcpkg-windows-${{ hashFiles('CMakeLists.txt') }}
+          key: vcpkg-windows-${{ hashFiles('.github/workflows/corpus.yml') }}
           restore-keys: vcpkg-windows-
 
       - name: Set up vcpkg
         run: |
-          if (-not (Test-Path vcpkg)) { git clone --depth 1 https://github.com/microsoft/vcpkg.git }
-          if (-not (Test-Path vcpkg\vcpkg.exe)) { .\vcpkg\bootstrap-vcpkg.bat -disableMetrics }
+          # Gate on the bootstrap product rather than the directory, the same way CI does: whatever the cache restores must never be mistaken for a bootstrapped checkout.
+          if (-not (Test-Path vcpkg/vcpkg.exe)) {
+            if (-not (Test-Path vcpkg)) {
+              git clone --depth 1 https://github.com/microsoft/vcpkg.git
+            }
+            ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          }
         shell: pwsh
 
       - name: Install dependencies
-        run: .\vcpkg\vcpkg.exe install --triplet x64-windows 'capstone[core,x86,arm,arm64]' keystone lief asmjit zydis
+        # `integrate install` is what this job was missing, and why it had never once built: it writes the user-wide props file that tells every MSBuild project where vcpkg put the headers. Without it msbuild cannot find capstone/capstone.h or Zydis/Zydis.h and the build dies with twenty-one C1083 errors before a single corpus program is touched.
+        #
+        # The feature list is CI's list. capstone's vcpkg port declares no default features, so every architecture is opt-in and `core` is not one of them; mips was absent here, which is how a MIPS body gets refused with "capstone would not open for 32-bit MIPS".
+        run: |
+          ./vcpkg/vcpkg.exe install `
+            capstone[x86,arm,arm64,mips]:x64-windows `
+            keystone:x64-windows `
+            lief:x64-windows `
+            asmjit:x64-windows `
+            zydis:x64-windows
+          ./vcpkg/vcpkg.exe integrate install
         shell: pwsh
 
       - name: Build ObfuGuard
