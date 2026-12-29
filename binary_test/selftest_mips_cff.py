@@ -30,7 +30,10 @@ except ImportError:
     print("keystone is not installed - the test did not run")
     sys.exit(2)
 
-BASE = 0x00400000
+IMAGE_BASE = 0x00400000
+BASE = IMAGE_BASE
+# The n64 text base. An image here puts every address above 2^32, which is what makes the trampoline take its four-instruction form -- `lui`/`ori`/`dsll`/`ori` -- instead of the two-instruction one that is only right while the value equals its own low half sign-extended. Without an image up here the wide path was reachable from the junk engine's gate and from no gate of this engine's own.
+HIGH_BASE = 0x120000000
 PT_LOAD, PT_NOTE, PT_GNU_EH_FRAME = 1, 4, 0x6474E550
 EM_MIPS = 8
 
@@ -216,16 +219,19 @@ def cfi_for(head_bytes: int, abi: Abi) -> bytes:
     return bytes(out)
 
 
-def build(path: Path, pie: bool = False, bits: int = 32) -> int:
+def build(path: Path, pie: bool = False, bits: int = 32, base: int = BASE) -> int:
     """One PT_LOAD holding the speakers, _start, the messages, .eh_frame and .eh_frame_hdr. Returns how many bodies the engine should take."""
     abi = Abi(bits)
+    BASE = base
     code_at = BASE + 0x1000
+    # Every address the program itself uses is two sixteen-bit halves plus $s0, the way selftest_mips_synthetic.py writes them. Where the image sits higher than two halves reach, $s0 holds the part they leave out; below that it is zero and the halves are the whole address.
+    high = base - IMAGE_BASE if not pie else 0
 
     def pieces(i: int, msg_at: int, at: int) -> tuple[bytes, bytes]:
         _name, head_src, tail_src, msg = SPEAKERS[i]
         fill = dict(addi=abi.addi, add=abi.add, st=abi.st, ld=abi.ld, write=abi.write,
-                    msg_hi=(msg_at >> 16) & 0xFFFF,
-                    msg_lo=msg_at & 0xFFFF, length=len(msg))
+                    msg_hi=((msg_at - high) >> 16) & 0xFFFF,
+                    msg_lo=(msg_at - high) & 0xFFFF, length=len(msg))
         head = assemble(head_src.format(**fill), at, abi)
         whole = assemble((head_src + tail_src + SEND).format(**fill), at, abi)
         if whole[:len(head)] != head:
@@ -236,7 +242,7 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
     cursor, starts, heads, sizes = code_at, [], [], []
     for i in range(len(SPEAKERS)):
         starts.append(cursor)
-        head, whole = pieces(i, 0x40000000, cursor)
+        head, whole = pieces(i, high + 0x40000000, cursor)
         heads.append(len(head))
         sizes.append(len(whole))
         cursor += len(whole)
@@ -248,12 +254,17 @@ def build(path: Path, pie: bool = False, bits: int = 32) -> int:
         prologue = (f"bal pc_here\npc_here:\nlui $s0, {(after_bal >> 16) & 0xFFFF}\n"
                     f"ori $s0, $s0, {after_bal & 0xFFFF}\n{abi.sub} $s0, $ra, $s0\n")
         call = f"{abi.add} $t9, $t9, $s0\njalr $t9\n"
+    elif high:
+        # Four halves, because an address above 2^32 is not two. This is the program loading its own addresses; what the engine has to get right at this height is the trampoline it leaves behind, which is the point of building here at all.
+        prologue = (f"lui $s0, {(high >> 32) & 0xFFFF}\nori $s0, $s0, {(high >> 16) & 0xFFFF}\n"
+                    f"dsll $s0, $s0, 16\nori $s0, $s0, {high & 0xFFFF}\n")
+        call = f"{abi.add} $t9, $t9, $s0\njalr $t9\n"
     else:
         prologue = "li $s0, 0\n"
         call = "jalr $t9\n"
     # Every speaker is entered through $t9 and never through a direct branch. Both matter: $t9 is what the trampoline the engine leaves behind computes from in a relocatable image, and a body a direct branch names is one the engine will not touch there.
     start_src = prologue + "".join(
-        f"lui $t9, {(a >> 16) & 0xFFFF}\nori $t9, $t9, {a & 0xFFFF}\n{call}"
+        f"lui $t9, {((a - high) >> 16) & 0xFFFF}\nori $t9, $t9, {(a - high) & 0xFFFF}\n{call}"
         for a in starts) + f"li $a0, 0\nli $v0, {abi.exit}\nsyscall\n"
     start_body = assemble(start_src, start_at, abi)
 
@@ -393,10 +404,12 @@ def main() -> int:
 
     want = "".join(MESSAGES)
     # Both widths and both kinds of image. ET_EXEC against ET_DYN is not cosmetic here: it decides whether the trampoline left at the old entry may name an address or has to compute one from $t9, and it decides whether a body a direct branch names may be flattened at all.
-    images = [(bits, pie) for bits in (32, 64) for pie in (False, True)]
+    images = [(bits, pie, BASE) for bits in (32, 64) for pie in (False, True)]
+    # And one more at the n64 text base, where every address is above 2^32. That is the only shape in which the trampoline's wide form is wrong if the engine writes the narrow one, and until this was added no gate of this engine's own built an image there.
+    images.append((64, False, HIGH_BASE))
     ran = 0
     missing = set()
-    for bits, pie in images:
+    for bits, pie, base in images:
         abi = Abi(bits)
         qemu = shutil.which(abi.qemu)
         if not qemu:
@@ -405,10 +418,11 @@ def main() -> int:
             missing.add(bits)
             continue
         kind = (f"{bits}-bit "
-                + ("ET_DYN (the loader may put it anywhere)" if pie else "ET_EXEC (fixed address)"))
+                + ("ET_DYN (the loader may put it anywhere)" if pie else "ET_EXEC (fixed address)")
+                + (f" at {base:#x}" if base != BASE else ""))
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "mips"
-            expected = build(exe, pie=pie, bits=bits)
+            expected = build(exe, pie=pie, bits=bits, base=base)
 
             before = run([qemu, str(exe)])
             if before.returncode != 0 or before.stdout != want:

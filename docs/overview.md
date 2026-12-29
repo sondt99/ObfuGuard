@@ -23,8 +23,8 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 
 ### 1. Control Flow Flattening (CFF)
 
-- PE x86-64, ELF x86-64, ELF aarch64, and ELF 32-bit ARM  
-- Builds basic blocks, shuffles them, routes execution through a **dispatcher** driven by a state in `rax`/`eax`  
+- PE x86-64, and ELF on all five machines: x86-64, aarch64, 32-bit ARM, i386 and MIPS  
+- Builds basic blocks, shuffles them, routes execution through a **dispatcher** driven by a state the engine has to find somewhere the unwind data does not describe -- a slot below `rsp` on x86-64, `x16` on aarch64, a register the prologue already pushed on 32-bit ARM, the ABI-reserved `$at` on MIPS, and on i386 a general register that liveness shows is dead wherever any block begins  
 - Preserves CPU flags around blocks with `pushfq` / `popfq` (full 64-bit RFLAGS)  
 - Relocates flattened code into a new section **`.0Cff`**  
 - Leaves trampoline-style `jmp` stubs at original function starts  
@@ -54,7 +54,7 @@ PE path
   → output PE
 ```
 
-The seven ELF engines have their own, and share none of the above — no PDB, no `pe64`, no `apply_safety_gates`:
+The nine ELF engines have their own, and share none of the above — no PDB, no `pe64`, no `apply_safety_gates`:
 
 ```
 ELF path

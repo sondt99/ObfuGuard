@@ -102,7 +102,7 @@ ObfuGuard/
 
 Both PE engines end in a `.pdata` stage. Flattening cannot carry prolog unwind codes over verbatim, so a function with a frame is admitted only when the dispatcher's state fits inside the frame it already allocates (`common/frame_slot.*`); the rebuild then emits a widened `UNWIND_INFO` for it through `MovedFunction::unwind_override`. `OBFUGUARD_CFF_FRAME=0` restores the stricter rule, where only functions needing no unwind data are flattened.
 
-The seven ELF engines share none of that path — no PDB, no `pe64`, no `apply_safety_gates`:
+The nine ELF engines share none of that path — no PDB, no `pe64`, no `apply_safety_gates`:
 
 ```
 ELF input

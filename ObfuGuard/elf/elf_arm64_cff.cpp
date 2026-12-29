@@ -333,10 +333,11 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         bool could_not_write = false;
         auto fail = [&] { shape_ok = false; could_not_write = true; };
 
-        // The prologue, verbatim but for the references that have moved.
+        // The prologue, verbatim but for the references that have moved. An admitted indirect branch is skipped here for the same reason it is skipped in the body below: it encodes no address, so there is nothing to retarget, and `retarget` refuses the form on sight. The preserved head can hold one, because the last unwind rule is allowed to sit anywhere up to within `min_size` of the end of the function, so asking anyway refused bodies this engine had already decided to take.
         for (std::size_t i = 0; i < head; ++i) {
             uint32_t word = arm64::word_of(body, i * kInsn);
-            if (arm64::retarget(insn[i], new_va + i * kInsn, word) != arm64::FixResult::Ok) {
+            if (!indirect_ok.count(i) &&
+                arm64::retarget(insn[i], new_va + i * kInsn, word) != arm64::FixResult::Ok) {
                 fail();
                 break;
             }
@@ -344,7 +345,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
             out.resize(at + kInsn);
             arm64::set_word(out, at, word);
         }
-        if (!shape_ok) { give_up(rep.rejected_reach); continue; }
+        if (!shape_ok) { give_up(could_not_write ? rep.rejected_emit : rep.rejected_reach); continue; }
 
         std::vector<uint8_t> piece;
         auto add = [&](const std::vector<uint8_t>& p) {

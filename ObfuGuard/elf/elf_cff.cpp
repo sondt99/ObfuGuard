@@ -130,11 +130,13 @@ std::optional<int> state_slot(const cs_insn* insn, std::size_t n, std::size_t sp
                 continue;
             }
             if (op.mem.disp >= 0) continue;
-            // The widest operand, because the size given for the memory side of some vector instructions is that of one element. The state-saving instructions write more than any operand says.
+            // The widest operand, because the size given for the memory side of some vector instructions is that of one element. The state-saving instructions write more than any operand says: capstone reports eight bytes for the memory side of every one of them and each writes hundreds, so a width read off the operand would leave the rest of the area looking free. They are refused rather than measured. The compacted and supervisor forms are here for completeness -- a leaf that saves processor state below RSP has already overrun the 128 bytes the ABI protects, so this is a guard against hand-written assembly and not against a compiler.
             int64_t len = 0;
             for (uint8_t j = 0; j < x.op_count; ++j) len = std::max<int64_t>(len, x.operands[j].size);
             const bool block = in.id == X86_INS_FXSAVE || in.id == X86_INS_FXSAVE64 || in.id == X86_INS_FXRSTOR || in.id == X86_INS_FXRSTOR64 || in.id == X86_INS_XSAVE || in.id == X86_INS_XSAVE64 ||
-                               in.id == X86_INS_XSAVEOPT || in.id == X86_INS_XSAVEOPT64 || in.id == X86_INS_XRSTOR || in.id == X86_INS_XRSTOR64 || in.id == X86_INS_FNSTENV || in.id == X86_INS_FLDENV || in.id == X86_INS_FNSAVE || in.id == X86_INS_FRSTOR;
+                               in.id == X86_INS_XSAVEOPT || in.id == X86_INS_XSAVEOPT64 || in.id == X86_INS_XRSTOR || in.id == X86_INS_XRSTOR64 ||
+                               in.id == X86_INS_XSAVEC || in.id == X86_INS_XSAVEC64 || in.id == X86_INS_XSAVES || in.id == X86_INS_XSAVES64 || in.id == X86_INS_XRSTORS || in.id == X86_INS_XRSTORS64 ||
+                               in.id == X86_INS_FNSTENV || in.id == X86_INS_FLDENV || in.id == X86_INS_FNSAVE || in.id == X86_INS_FRSTOR;
             if (!leaf || stack || block || op.size == 0) return std::nullopt;
             if (i < split) in_prologue.emplace_back(below.size(), moved);
             below.push_back({op.mem.disp, len});
