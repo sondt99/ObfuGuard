@@ -679,6 +679,15 @@ Every other ELF gate loads with glibc or musl, and neither of them is the loader
 
 `selftest_android_bionic.py` is the measurement. It needs no device, no emulator and no KVM: unpack an Android system image, point `qemu-aarch64` at the directory, and run the linker out of it on a program the NDK built.
 
+`sdkmanager` is one way to get the image and is not the only one, nor the reproducible one: it always serves the newest revision, so a run a month later is a run against a different linker. Google's package index names the exact archive and its SHA-1, and fetching that directly needs no Android SDK, no JDK and no `sdkmanager` at all. What the measurements below were taken against:
+
+| What | Archive | SHA-1 |
+|---|---|---|
+| NDK r30 | `https://dl.google.com/android/repository/android-ndk-r30-linux.zip` | `5107f898313790e449e87eee2183d9a20602dee9` |
+| `system-images;android-34;default;arm64-v8a` | `https://dl.google.com/android/repository/sys-img/android/arm64-v8a-34_r04.zip` | `d9f2011131919abe952814e041f16f317242c3fa` |
+
+Both are listed, with those checksums, in `repository2-3.xml` and `sys-img/android/sys-img2-3.xml` under the same host, which is where to look when these go stale.
+
 ```sh
 sdkmanager "system-images;android-34;default;arm64-v8a"
 IMG=$ANDROID_HOME/system-images/android-34/default/arm64-v8a/system.img
@@ -689,8 +698,11 @@ for f in libc.so libdl.so libm.so libdl_android.so; do
   debugfs -R "dump /system/lib64/bootstrap/$f /tmp/root/system/lib64/$f" /tmp/a/system.img
 done
 chmod +x /tmp/root/system/bin/linker64
-python3 binary_test/selftest_android_bionic.py --tool ./ObfuGuard --root /tmp/root
+python3 binary_test/selftest_android_bionic.py --tool ./ObfuGuard --root /tmp/root \
+    --cc <ndk>/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang
 ```
+
+`run_gates.py` takes the same two through `OBFUGUARD_ANDROID_ROOT` and `OBFUGUARD_ANDROID_CC`, alongside `OBFUGUARD_ARM32_CXX`, `OBFUGUARD_ARM32_SYSROOT`, `OBFUGUARD_ARM64_SYSROOT`, `OBFUGUARD_ARM64_LD` and `OBFUGUARD_ARM64_CLANG` for the five cross-compiled gates beside it. None of the six needs a compiler installed under the name its own default expects -- a toolchain unpacked anywhere will do -- and a host that sets all seven runs the whole suite rather than six-sevenths of it.
 
 Android 34's image is a GPT holding a `super.img` holding the filesystem, which is why it is unpacked twice; the real `linker64` is in `bootstrap`, because the one in `/system/bin` is a symlink into an APEX. Nothing is mounted and nothing needs root.
 

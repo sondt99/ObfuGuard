@@ -39,6 +39,9 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
             a64 += ["--linker", args.arm64_linker]
         if args.arm64_cxx_include:
             a64 += ["--cxx-include", args.arm64_cxx_include]
+        # The one compiler in this map that was not configurable. Its gate needs clang because gcc cannot emit an sdata8 handler pointer at any optimisation level, and a host with clang only under a version suffix, or unpacked somewhere rather than installed, was a host where this gate skipped while the other five ran.
+        if args.arm64_clang:
+            a64 += ["--clang", args.arm64_clang]
     return {
         # The tool as a positional argument.
         "selftest_arm32_constants.py": [str(tool)],
@@ -103,6 +106,8 @@ def main() -> int:
                     help="aarch64 sysroot, for the clang-built unwinding gate")
     ap.add_argument("--arm64-linker", default=os.environ.get("OBFUGUARD_ARM64_LD", ""),
                     help="the aarch64 g++ that links what clang compiles")
+    ap.add_argument("--arm64-clang", default=os.environ.get("OBFUGUARD_ARM64_CLANG", ""),
+                    help="the clang++ that compiles the sdata8 gate's program")
     ap.add_argument("--arm64-cxx-include", default=os.environ.get("OBFUGUARD_ARM64_INC", ""),
                     help="libstdc++ headers for that sysroot, if clang cannot find them")
     ap.add_argument("--android-root", default=os.environ.get("OBFUGUARD_ANDROID_ROOT", ""),
