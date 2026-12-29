@@ -274,16 +274,13 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
         // The preserved prefix runs to the first instruction boundary at or past the last rule. Its bytes keep their original offsets, so the rules keep meaning what they meant.
         std::size_t split = 0;
-        uint64_t covered = 0;
         bool shape_ok = true;
         for (std::size_t i = 0; i < n; ++i) {
-            covered += insn[i].size;
             if (insn[i].address + insn[i].size - e.start > last_rule) {
                 split = i + 1;
                 break;
             }
         }
-        for (std::size_t i = 0; i < n; ++i) covered += 0;
         if (split == 0 || split >= n) shape_ok = false;
         {
             uint64_t total = 0;
