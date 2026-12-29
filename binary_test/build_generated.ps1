@@ -13,6 +13,11 @@
     Each build is independent -- separate directory, separate .obj, separate
     .pdb -- so the only thing to get right is not letting two of them share an
     intermediate file, which is why each runs with its own working directory.
+
+    Run this with pwsh, not powershell. ForEach-Object -Parallel is PowerShell
+    7; under Windows PowerShell 5.1 the call cannot be bound and the script
+    dies with "parameter set cannot be resolved using the specified named
+    parameters" after announcing how many programs it is about to build.
 #>
 [CmdletBinding()]
 param(

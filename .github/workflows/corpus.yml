@@ -73,7 +73,9 @@ jobs:
 
       - name: Build the generated corpus
         # In parallel: two hundred programs at three to five seconds each is a quarter of an hour one at a time.
-        run: powershell -ExecutionPolicy Bypass -File binary_test/build_generated.ps1
+        #
+        # `pwsh`, not `powershell`. The second name is Windows PowerShell 5.1, which has no `-Parallel` on ForEach-Object and refuses the call with "parameter set cannot be resolved" after printing that it is about to build two hundred programs. The two scripts CI invokes this way are serial and do not care; this one is the only script here that needs 7.
+        run: pwsh -ExecutionPolicy Bypass -File binary_test/build_generated.ps1
         shell: pwsh
 
       - name: Obfuscate all of it, both engines
