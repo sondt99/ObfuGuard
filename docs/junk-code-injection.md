@@ -139,7 +139,21 @@ What this leaves at the old address is the point of [#55](https://github.com/son
 
 **What it would cost per machine.** Three of the four have a register the ABI already treats as destroyed across a veneer: `x16`/`x17` on aarch64, `r12` on 32-bit ARM, `$at` on MIPS -- and this engine's MIPS trampoline already spends `$at`. x86-64 has none at a function entry: every general register is live or callee-saved, the flags are live, and the 128 bytes below `rsp` belong to the function, which is exactly what [#64](https://github.com/sondt99/ObfuGuard/issues/64) was. So the shape could not be the same on all four, and on the machine with the most users it could not be built at all without a gate that refuses bodies it cannot find room in -- another coverage loss, measured in bodies, for a benefit measured in one-off analyst effort.
 
-**The decision: the jump keeps naming its destination.** Obscuring it buys a pattern-matcher's worth of delay, costs coverage on x86-64, and costs the verifier the one check that proves a moved body is still reachable. What would change the decision is evidence that an obscured target is not resolvable by a fixed script -- which, by the first constraint, is the same as evidence that the verifier cannot check it. Anyone revisiting this should start by measuring function-recovery rate and `time_cfg` with `benchmark/benchmark_time_pro.py` against a crafted image, not by building the feature first.
+**What it buys, measured rather than argued.** Three mipsel images were built from one program: the junk engine's own output, with the direct `lui`/`ori`/`jr $at` trampoline; a copy where each target is computed, `lui`/`ori`/`addiu`/`jr`, with a per-body offset so no immediate in the instruction stream holds the address; and a third where the target exists only as a data word in the leftovers, reached through a load. All three print the same bytes under `qemu-mipsel` and exit 0, so they are the same program three ways. Ghidra 12.2 was then run on each, four times:
+
+| | direct | computed | behind a load |
+|---|---|---|---|
+| relocated bodies recovered | 4 of 4 | **4 of 4** | **4 of 4** |
+| decompile failures | 0 | 0 | 0 |
+| decompiled C lines | 72 | 72 | 72 |
+| summed complexity | 8 | 8 | 8 |
+| headless wall, mean of 4 | 6.49s | 6.89s | 6.53s |
+
+Ghidra's value propagation folds all three forms. It named every trampoline `thunk_FUN_...` in each variant, and the decompiled trampoline is character for character the same in all three. The 0.40s between the first two columns is inside the noise: those four runs span 1.0s and 1.6s respectively, and on decompiler time proper the computed form is the faster of the two.
+
+`verify_mips.py`, meanwhile, fails outright on both obscured variants -- `the trampoline at 0x401000 is not one this knows`, then 0 of 4 bodies recovered, and then its whole second half runs over nothing and reports success for that part, which is worse than failing.
+
+**The decision: the jump keeps naming its destination.** Obscuring it costs the verifier its one check that a moved body is still reachable, costs coverage on x86-64, and buys nothing an automated reader notices. The same pass leaves 82% of the relocated body byte-identical at the old address either way, which is the larger leak and is untouched by any of this. What would change the decision is a target derived from runtime state a static analyser cannot pin -- not a different arrangement of constants -- and that is a much larger change than this shape allows, needing a verifier that executes the computation rather than matching it.
 
 ### 7. Save
 
