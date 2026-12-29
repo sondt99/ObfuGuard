@@ -242,7 +242,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
     std::vector<uint8_t> region;
     const uint64_t code_va = w.next_section_vaddr(16);
-    struct Flat { const FdeEntry* fde; uint64_t new_va; uint64_t new_size; };
+    struct Flat { const FdeEntry* fde; uint64_t new_va; uint64_t new_size; std::vector<uint8_t> cfi; };
     std::vector<Flat> done;
 
     for (const FdeEntry& e : idx.entries()) {
@@ -260,7 +260,23 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             ++rep.rejected_shape;
             continue;
         }
-        if (last_rule + opts.min_size > e.size) { ++rep.rejected_cfi_depth; continue; }
+        // A body whose rules stop early keeps them and needs none of what follows. One whose rules reach too far in would be refused outright, and is given the other chance first: read the rules into the states they describe, keep only as much head as it takes to reach the state the body spends most of itself in, and write the rules again for wherever the blocks land. Whether that is describable at all is a question about the blocks, asked once they exist.
+        std::vector<CfiRow> rows;
+        bool regen = false;
+        if (last_rule + opts.min_size > e.size) {
+            const std::vector<uint8_t> cie_bytes = w.read(e.cie_vaddr, e.cie_bytes);
+            uint64_t shallow = 0;
+            if (cie_bytes.size() != e.cie_bytes ||
+                !cfi_read_rows(cie_bytes, e.cie_cfi_at, fde_bytes, e.cfi_at,
+                               e.cie_code_align, e.cie_data_align, rows) ||
+                !cfi_settled_from(rows, e.size, shallow) ||
+                shallow + opts.min_size > e.size) {
+                ++rep.rejected_cfi_depth;
+                continue;
+            }
+            last_rule = shallow;
+            regen = true;
+        }
 
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_shape; continue; }
@@ -421,6 +437,19 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         }
         if (!usable) { give_up(rep.rejected_shape); continue; }
 
+        // Whether a shuffled layout can be described at all. Every block leaves through the same arms and a rule program is read by address, so the arms need one frame that every block reaching them agrees on. Where a block begins is not asked, because a block is written out with its own frame stated in full; nor is a block that ends the function, which arrives nowhere -- and that exclusion is what lets an epilogue put the frame back on its way out, which is the rule whose depth refused this body.
+        CfiState shared;
+        if (regen) {
+            std::vector<uint64_t> points{body_start - e.start};
+            points.reserve(blocks.size() + 1);
+            for (const Block& b : blocks) {
+                if (b.exit == Block::Exit::Terminal) continue;
+                const bool drops = b.exit == Block::Exit::Jump || b.exit == Block::Exit::Conditional;
+                points.push_back(drops ? b.terminator_at : b.end - e.start);
+            }
+            if (!cfi_uniform_at(rows, points, shared)) { give_up(rep.rejected_cfi_shape); continue; }
+        }
+
         std::vector<std::size_t> order(blocks.size());
         for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
         std::shuffle(order.begin(), order.end(), rng);
@@ -531,6 +560,11 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             }
         }
 
+        // Which bytes of the copy came from which bytes of the original. The engine's own -- the dispatcher, its arms, every transition, every jump-table stub -- came from no instruction and are given a block's offset instead, because they run in the frame every block agreed on.
+        std::vector<CfiPiece> pieces;
+        const uint64_t shared_from = blocks.front().start - e.start;
+        if (regen && prefix_len) pieces.push_back({0, 0, prefix_len});
+
         const std::size_t dispatcher_at = f.size();
         emit_save(f, *slot);
         f.push_back(0xB8);
@@ -558,10 +592,13 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         };
 
         bool emitted_ok = true;
+        if (regen) pieces.push_back({dispatcher_at, shared_from, f.size() - dispatcher_at});
+
         for (std::size_t oi : order) {
             const Block& b = blocks[oi];
             const bool drop_terminator = b.exit == Block::Exit::Jump ||
                                          b.exit == Block::Exit::Conditional;
+            const std::size_t block_at = f.size();
             for (std::size_t i = split; i < n && emitted_ok; ++i) {
                 if (insn[i].address < b.start || insn[i].address >= b.end) continue;
                 if (drop_terminator &&
@@ -569,6 +606,11 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 if (!emit_insn(insn[i])) emitted_ok = false;
             }
             if (!emitted_ok) break;
+            if (regen) {
+                // An instruction is never re-encoded to a different width here, so a block's kept instructions are as long as the bytes they came from and any rule inside them still lands where it did.
+                if (f.size() > block_at) pieces.push_back({block_at, b.start - e.start, f.size() - block_at});
+                pieces.push_back({f.size(), shared_from, 0});     // closed once the way out is written
+            }
             if (b.exit == Block::Exit::Conditional) {
                 // jcc over the fall-through transition, into the taken one.
                 f.push_back(0x0F);
@@ -588,7 +630,13 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 f.push_back(0xE9);
                 push32(f, static_cast<int32_t>(rel));
             }
+            if (regen) {
+                // A block that ends the function writes no way out, and then there is no piece to close.
+                if (f.size() > pieces.back().at) pieces.back().bytes = f.size() - pieces.back().at;
+                else pieces.pop_back();
+            }
         }
+        const std::size_t stubs_at = f.size();
         for (const auto& st : stubs) {
             // Both of these are invariants, not expectations. A stub that lands anywhere but where the layout put it would leave the table pointing into the middle of an instruction, and an id of zero matches no arm, so the dispatcher would spin forever on the case nobody tested.
             const auto it = id_of.find(st.first);
@@ -597,6 +645,15 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         }
         if (emitted_ok && f.size() != total) emitted_ok = false;
         if (!emitted_ok) { give_up(rep.rejected_rel8); continue; }
+        if (regen && f.size() > stubs_at) pieces.push_back({stubs_at, shared_from, f.size() - stubs_at});
+
+        // The rules for the layout just written. A body that got this far and cannot be described is dropped rather than moved: code that has moved, described by rules written for where it used to be, unwinds into whatever is at that address now.
+        std::vector<uint8_t> new_cfi;
+        if (regen && !cfi_for_layout(rows, pieces, e.cie_code_align, e.cie_data_align, new_cfi)) {
+            give_up(rep.rejected_cfi_shape);
+            continue;
+        }
+        if (regen) ++rep.regenerated;
 
         // Patch the arms now that every block has an offset.
         {
@@ -663,7 +720,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             rep.table_entries += tbytes.size() / 4;
         }
         region.resize((region.size() + 15) & ~std::size_t{15}, 0xCC);
-        done.push_back({&e, new_va, static_cast<uint64_t>(f.size())});
+        done.push_back({&e, new_va, static_cast<uint64_t>(f.size()), std::move(new_cfi)});
         cs_free(insn, n);
     }
     cs_close(&cs);
@@ -674,7 +731,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
     // The same rebuilding the junk engine needs, with one difference: a flattened body is longer than the one it replaces, so its FDE has to be told the new range or the unwinder stops describing it part-way.
     std::vector<MovedBody> described;
     described.reserve(done.size());
-    for (const Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size});
+    for (Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size, std::move(m.cfi)});
     if (!rebuild_unwind(w, idx, described)) {
         rep.error = "the unwind description could not be rebuilt";
         return rep;

@@ -23,6 +23,10 @@ struct ElfI386CffReport {
     std::size_t rejected_tail_branch = 0;      // a conditional branch that leaves the body
     std::size_t rejected_shape = 0;
     std::size_t rejected_cfi_depth = 0;
+    // A body whose rules reach too far in to copy, and whose blocks then turned out not to agree about the frame, so a rule program could not be written for the shuffled layout either. Separate from rejected_cfi_depth because the two say different things: that one is a body nobody tried to describe, this one is a body that was tried and could not be.
+    std::size_t rejected_cfi_shape = 0;
+    // And how many were taken only because their rules were written again for the new layout, which is the measure of what regenerating them buys.
+    std::size_t regenerated = 0;
     std::size_t rejected_prologue_branch = 0;
     std::size_t rejected_blocks = 0;
     std::size_t rejected_indirect = 0;

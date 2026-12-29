@@ -293,6 +293,7 @@ ElfIndex::ElfIndex(const std::string& path) {
                      bool has_lsda = false;
                      bool has_personality = false; uint64_t bytes = 0;
                      uint64_t code_align = 1;
+                     int64_t data_align = 0; uint32_t cfi_at = 0;
                      uint32_t personality_at = 0; uint8_t personality_enc = 0;
                      uint64_t personality_addr = 0; };
     std::vector<CieInfo> cies;                       // in the order they appear, so sorted by `at`
@@ -315,6 +316,8 @@ ElfIndex::ElfIndex(const std::string& path) {
         if (!r.uleb(code_align) || !r.sleb(data_align)) return false;
         if (!(version == 1 ? r.byte(ra_byte) : r.uleb(ra))) return false;
         if (code_align) info.code_align = code_align;
+        info.data_align = data_align;
+        info.cfi_at = static_cast<uint32_t>(r.at() - entry_at);
         if (aug.empty()) return true;
         // Without the z there is no length to say how much the letters after it carry.
         if (aug[0] != 'z') return false;
@@ -341,7 +344,10 @@ ElfIndex::ElfIndex(const std::string& path) {
                 return false;
             }
         }
-        return r.at() <= aug_end;
+        if (r.at() > aug_end) return false;
+        // Past the augmentation data is where the initial instructions start, whatever the letters in between turned out to say.
+        info.cfi_at = static_cast<uint32_t>(aug_end - entry_at);
+        return true;
     };
 
     for (std::size_t entry_at = 0; frames_size - entry_at >= 4;) {
@@ -389,6 +395,8 @@ ElfIndex::ElfIndex(const std::string& path) {
             e.cie_pointer_at = static_cast<uint32_t>(body_at - entry_at);
             e.cie_has_personality = info.has_personality;
             e.cie_code_align = info.code_align;
+            e.cie_data_align = info.data_align;
+            e.cie_cfi_at = info.cfi_at;
             e.fde_enc = info.fde_enc;
             e.personality_at = info.personality_at;
             e.personality_enc = info.personality_enc;

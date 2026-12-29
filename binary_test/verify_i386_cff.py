@@ -494,8 +494,13 @@ def main() -> int:
 
     pairs, landed, tramps = [], {}, []
     for old_addr, old_len in sorted(was_described.items()):
-        before, now = orig.read(old_addr, TRAMPOLINE), obf.read(old_addr, TRAMPOLINE)
+        # Only as far as the body itself reaches. A body shorter than a trampoline can never be holding one, and reading five bytes from its start reads into whatever comes next -- which in a library whose .text is dense with one- and three-byte thunks is the trampoline of the body after it, and that is not this body changing.
+        window = min(TRAMPOLINE, old_len)
+        before, now = orig.read(old_addr, window), obf.read(old_addr, window)
         if before is None or now is None or before == now:
+            continue
+        if window < TRAMPOLINE:
+            bad.append(("trampolines", f"the {window} byte(s) at {old_addr:#x} changed, and a body that short cannot be holding a trampoline"))
             continue
         tramps.append(old_addr)
         if now[0] != 0xE9:

@@ -253,7 +253,8 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
 
     std::vector<uint8_t> region;
     const uint64_t code_va = w.next_section_vaddr(16);
-    struct Flat { const FdeEntry* fde; uint64_t new_va; uint64_t new_size; std::vector<uint8_t> jump; };
+    struct Flat { const FdeEntry* fde; uint64_t new_va; uint64_t new_size; std::vector<uint8_t> jump;
+                  std::vector<uint8_t> cfi; };
     std::vector<Flat> done;
 
     for (const FdeEntry& e : idx.entries()) {
@@ -283,7 +284,23 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
             ++rep.rejected_shape;
             continue;
         }
-        if (last_rule + opts.min_size > e.size) { ++rep.rejected_cfi_depth; continue; }
+        // A body whose rules stop early keeps them. One whose rules reach too far in would be refused outright, and is given the other chance first: read the rules into the states they describe, keep only as much head as it takes to reach the state the body spends most of itself in, and write them again for wherever the blocks land. Whether that is describable at all is a question about the blocks, asked once they exist.
+        std::vector<CfiRow> rows;
+        bool regen = false;
+        if (last_rule + opts.min_size > e.size) {
+            const std::vector<uint8_t> cie_bytes = w.read(e.cie_vaddr, e.cie_bytes);
+            uint64_t shallow = 0;
+            if (cie_bytes.size() != e.cie_bytes ||
+                !cfi_read_rows(cie_bytes, e.cie_cfi_at, fde_bytes, e.cfi_at,
+                               e.cie_code_align, e.cie_data_align, rows) ||
+                !cfi_settled_from(rows, e.size, shallow) || shallow % kMipsInsn ||
+                shallow + opts.min_size > e.size) {
+                ++rep.rejected_cfi_depth;
+                continue;
+            }
+            last_rule = shallow;
+            regen = true;
+        }
 
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_size; continue; }
@@ -462,6 +479,18 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
         if (scratch_live) { drop(rep.rejected_scratch_live); continue; }
 
         // States, and the order the blocks are written in. The states climb so the chain can step through them; which block gets which, and which block is written where, are both the shuffle's business.
+        // Whether a shuffled layout can be described at all. Every block leaves through the same arms and a rule program is read by address, so the arms need one frame that every block reaching them agrees on. Where a block begins is not asked, because a block is written out with its own frame stated in full; nor is a block that ends the function, which arrives nowhere -- and that exclusion is what lets an epilogue put the frame back on its way out, which is the rule whose depth refused this body. A block's last original instruction is its delay slot either way, so every one of these points sits at the end of the block's own words.
+        CfiState shared;
+        if (regen) {
+            std::vector<uint64_t> points{static_cast<uint64_t>(head) * kMipsInsn};
+            points.reserve(blocks.size() + 1);
+            for (const Block& b : blocks) {
+                if (b.end == End::Terminal) continue;
+                points.push_back(b.start - e.start + b.count * kMipsInsn);
+            }
+            if (!cfi_uniform_at(rows, points, shared)) { drop(rep.rejected_cfi_shape); continue; }
+        }
+
         std::vector<std::size_t> order(blocks.size());
         for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
         std::shuffle(order.begin(), order.end(), rng);
@@ -486,6 +515,31 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
             cursor += blk.words;
         }
         const std::size_t total_words = cursor;
+
+        // Which bytes of the copy came from which bytes of the original. The engine's own -- the ori that enters the chain, the arms, the break they end on, every transition -- came from no instruction and are given the offset where the head ends, which is one of the points just shown to carry the shared frame. An unconditional branch is the one case where a block's words are not one run: the branch goes and its delay slot stays, so the slot is a piece of its own naming the instruction it really was.
+        std::vector<CfiPiece> pieces;
+        const uint64_t shared_from = static_cast<uint64_t>(head) * kMipsInsn;
+        if (regen) {
+            pieces.reserve(blocks.size() * 3 + 2);
+            if (head) pieces.push_back({0, 0, shared_from});
+            pieces.push_back({shared_from, shared_from,
+                              static_cast<uint64_t>(1 + arms_words) * kMipsInsn});
+            for (std::size_t oi : order) {
+                const Block& b = blocks[oi];
+                const uint64_t at = static_cast<uint64_t>(b.at) * kMipsInsn;
+                const uint64_t from = b.start - e.start;
+                if (b.end == End::Uncond) {
+                    if (b.count > 2) pieces.push_back({at, from, (b.count - 2) * kMipsInsn});
+                    pieces.push_back({at + (b.count - 2) * kMipsInsn,
+                                      from + (b.count - 1) * kMipsInsn, kMipsInsn});
+                } else {
+                    pieces.push_back({at, from, b.count * kMipsInsn});
+                }
+                const uint64_t own = (b.end == End::Uncond ? b.count - 1 : b.count) * kMipsInsn;
+                if (b.words * kMipsInsn > own)
+                    pieces.push_back({at + own, shared_from, b.words * kMipsInsn - own});
+            }
+        }
 
         const uint64_t new_va = code_va + region.size();
         std::vector<uint32_t> out(total_words, kNop);
@@ -580,7 +634,16 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
         for (std::size_t i = 0; i < total_words; ++i) mips_write_word(bytes.data() + i * kMipsInsn, out[i]);
         region.insert(region.end(), bytes.begin(), bytes.end());
         region.resize((region.size() + 15) & ~std::size_t{15}, 0x00);
-        done.push_back({&e, new_va, static_cast<uint64_t>(bytes.size()), std::move(jump)});
+        // The rules for the layout just written. A body that got this far and cannot be described is dropped rather than moved: code that has moved, described by rules written for where it used to be, unwinds into whatever is at that address now.
+        std::vector<uint8_t> new_cfi;
+        if (regen && !cfi_for_layout(rows, pieces, e.cie_code_align, e.cie_data_align, new_cfi)) {
+            drop(rep.rejected_cfi_shape);
+            continue;
+        }
+        if (regen) ++rep.regenerated;
+
+        done.push_back({&e, new_va, static_cast<uint64_t>(bytes.size()), std::move(jump),
+                        std::move(new_cfi)});
         cs_free(insn, n);
     }
     cs_close(&cs);
@@ -590,7 +653,7 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
 
     std::vector<MovedBody> described;
     described.reserve(done.size());
-    for (const Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size});
+    for (Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size, std::move(m.cfi)});
     if (!rebuild_unwind(w, idx, described)) {
         rep.error = "the unwind description could not be rebuilt";
         return rep;

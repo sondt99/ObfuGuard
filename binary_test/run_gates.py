@@ -42,6 +42,16 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         # The one compiler in this map that was not configurable. Its gate needs clang because gcc cannot emit an sdata8 handler pointer at any optimisation level, and a host with clang only under a version suffix, or unpacked somewhere rather than installed, was a host where this gate skipped while the other five ran.
         if args.arm64_clang:
             a64 += ["--clang", args.arm64_clang]
+    # A 32-bit C++ toolchain with exceptions, which is a different thing from the 32-bit assembler the other two i386 gates need and which far fewer hosts have. The gate reads them out of the environment itself, so these only have to be put there.
+    if args.i686_cxx:
+        os.environ["OBFUGUARD_I686_CXX"] = args.i686_cxx
+    if args.i686_sysroot:
+        os.environ["OBFUGUARD_I686_SYSROOT"] = args.i686_sysroot
+    if args.mipsel_cxx:
+        os.environ["OBFUGUARD_MIPSEL_CXX"] = args.mipsel_cxx
+    if args.mipsel_sysroot:
+        os.environ["OBFUGUARD_MIPSEL_SYSROOT"] = args.mipsel_sysroot
+
     return {
         # The tool as a positional argument.
         "selftest_arm32_constants.py": [str(tool)],
@@ -50,6 +60,7 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_cff_prologue_call.py": [str(tool)],
         "selftest_determinism.py": [str(tool)],
         "selftest_elf_reject.py": [str(tool)],
+        "selftest_elf_unwind.py": [str(tool)],
         "selftest_i386_cff.py": [str(tool)],
         "selftest_i386_pic.py": [str(tool)],
         "selftest_mips_cff.py": [str(tool)],
@@ -106,6 +117,16 @@ def main() -> int:
                     help="aarch64 sysroot, for the clang-built unwinding gate")
     ap.add_argument("--arm64-linker", default=os.environ.get("OBFUGUARD_ARM64_LD", ""),
                     help="the aarch64 g++ that links what clang compiles")
+    ap.add_argument("--i686-cxx", default=os.environ.get("OBFUGUARD_I686_CXX", ""),
+                    help="a C++ compiler that can build a 32-bit image with exceptions, for the "
+                         "gate that throws one through a flattened body")
+    ap.add_argument("--i686-sysroot", default=os.environ.get("OBFUGUARD_I686_SYSROOT", ""),
+                    help="the sysroot that compiler's output needs to run")
+    ap.add_argument("--mipsel-cxx", default=os.environ.get("OBFUGUARD_MIPSEL_CXX", ""),
+                    help="a C++ compiler for little-endian MIPS, for the same gate; its output "
+                         "runs under qemu-mipsel")
+    ap.add_argument("--mipsel-sysroot", default=os.environ.get("OBFUGUARD_MIPSEL_SYSROOT", ""),
+                    help="the sysroot that compiler's output needs to run")
     ap.add_argument("--arm64-clang", default=os.environ.get("OBFUGUARD_ARM64_CLANG", ""),
                     help="the clang++ that compiles the sdata8 gate's program")
     ap.add_argument("--arm64-cxx-include", default=os.environ.get("OBFUGUARD_ARM64_INC", ""),

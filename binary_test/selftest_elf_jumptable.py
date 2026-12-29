@@ -203,7 +203,8 @@ def main() -> int:
                 rebuilt = next((l for l in log.splitlines() if "switch table" in l), "")
                 # Not every shape compiles a switch to a table this reads. The non-PIE form indexes eight-byte absolute addresses instead of four-byte deltas, and is not recovered. That is a result worth testing too: what cannot be rebuilt has to be refused, never moved and left pointing at the old bytes.
                 refused = 0
-                m = re.search(r"(\d+) with an indirect jump", log)
+                # Two wordings, because two families of engine print this. The PE side says "with an indirect jump"; every ELF flattener says "reached through an indirect jump". Matching only the first made this branch unreachable for the engines this gate is pointed at, and the shapes it was meant to cover passed instead through the early-out above, which only says nothing was written at all.
+                m = re.search(r"(\d+) (?:reached through an|with an) indirect jump", log)
                 if m:
                     refused = int(m.group(1))
                 if not rebuilt and not refused:

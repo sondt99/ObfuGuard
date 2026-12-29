@@ -223,6 +223,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
           << r.rejected_flags << " carrying a condition from one block into the next, "
           << r.rejected_indirect << " reached through an indirect jump, "
           << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+          << r.rejected_cfi_shape << " whose blocks do not agree about the frame, "
           << r.rejected_prologue_branch << " branching out of the prologue, "
           << r.rejected_got_setup << " whose global offset table setup is not in one piece, "
           << r.rejected_rel8 << " with a short branch that would have to be widened, "
@@ -242,6 +243,9 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
         return 1;
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    if (r.regenerated)
+        std::cout << "  " << r.regenerated
+                  << " of them only because their unwind rules were written again for the new layout.\n";
     why(std::cout);
     if (!r.error.empty()) {
         std::cerr << "Flattened " << r.flattened
@@ -259,6 +263,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
           << r.rejected_scratch_live << " keeping a value in $at across an edge, "
           << r.rejected_indirect << " reached through an indirect jump, "
           << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+          << r.rejected_cfi_shape << " whose blocks do not agree about the frame, "
           << r.rejected_prologue_branch << " branching out of the prologue, "
           << r.rejected_delay_slot << " with a delay slot this does not move, "
           << r.rejected_pc_relative << " reading the program counter, "
@@ -276,6 +281,9 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
         return 1;
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    if (r.regenerated)
+        std::cout << "  " << r.regenerated
+                  << " of them only because their unwind rules were written again for the new layout.\n";
     why(std::cout);
     if (!r.error.empty()) {
         std::cerr << "Flattened " << r.flattened
@@ -292,6 +300,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
         o << "  left alone: " << r.rejected_handler << " with an exception handler, "
           << r.rejected_indirect << " reached through an indirect jump, "
           << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+          << r.rejected_cfi_shape << " whose blocks do not agree about the frame, "
           << r.rejected_prologue_branch << " branching out of the prologue, "
           << r.rejected_blocks << " with too few blocks, "
           << r.rejected_interior_entry << " entered below the top, "
@@ -305,6 +314,9 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
         return 1;
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    if (r.regenerated)
+        std::cout << "  " << r.regenerated
+                  << " of them only because their unwind rules were written again for the new layout.\n";
     why(std::cout);
     if (r.tables_rebuilt)
         std::cout << "Rebuilt " << r.tables_rebuilt << " switch table(s), "
@@ -327,6 +339,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
           << r.rejected_scratch << " using x16 or x17 themselves, "
           << r.rejected_indirect << " reached through an indirect jump, "
           << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
+          << r.rejected_cfi_shape << " whose blocks do not agree about the frame, "
           << r.rejected_prologue_branch << " branching out of the prologue, "
           << r.rejected_blocks << " with too few blocks, "
           << r.rejected_interior_entry << " entered below the top, "
@@ -343,6 +356,9 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
         return 1;
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
+    if (r.regenerated)
+        std::cout << "  " << r.regenerated
+                  << " of them only because their unwind rules were written again for the new layout.\n";
     if (r.eligible > r.flattened || r.rejected_scratch || r.rejected_handler) why(std::cout);
     if (!r.error.empty()) {
         std::cerr << "Flattened " << r.flattened

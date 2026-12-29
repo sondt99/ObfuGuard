@@ -194,7 +194,7 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
 
     std::vector<uint8_t> region;
     const uint64_t code_va = w.next_section_vaddr(16);
-    struct Flat { const FdeEntry* fde; uint64_t new_va; uint64_t new_size; };
+    struct Flat { const FdeEntry* fde; uint64_t new_va; uint64_t new_size; std::vector<uint8_t> cfi; };
     std::vector<Flat> done;
 
     for (const FdeEntry& e : idx.entries()) {
@@ -213,7 +213,25 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
             ++rep.rejected_encoding;
             continue;
         }
-        if (last_rule + opts.min_size > e.size) { ++rep.rejected_cfi_depth; continue; }
+        // A body whose rules stop early is copied with the rules it has: its head is short, the reordered part is described by the same offsets it always was, and nothing below needs to run.
+        //
+        // One whose rules reach too far in would be refused outright. Before refusing it, the rules are read into the states they describe and a shorter head is looked for: on a frame-pointer function the depth comes from a single epilogue rule at the very last byte, while everything from the end of the prologue to there is one unchanging state. Keeping only the prologue and writing the rules again for the shuffled layout describes that correctly -- as long as the blocks agree about the frame, which is checked once the blocks exist, below.
+        std::vector<CfiRow> rows;
+        bool regen = false;
+        if (last_rule + opts.min_size > e.size) {
+            const std::vector<uint8_t> cie_bytes = w.read(e.cie_vaddr, e.cie_bytes);
+            uint64_t shallow = 0;
+            if (cie_bytes.size() != e.cie_bytes ||
+                !cfi_read_rows(cie_bytes, e.cie_cfi_at, fde_bytes, e.cfi_at,
+                               e.cie_code_align, e.cie_data_align, rows) ||
+                !cfi_settled_from(rows, e.size, shallow) ||
+                shallow + opts.min_size > e.size) {
+                ++rep.rejected_cfi_depth;
+                continue;
+            }
+            last_rule = shallow;
+            regen = true;
+        }
 
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_size; continue; }
@@ -492,6 +510,22 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
         const std::size_t kCmpLen = state_bit == kEax ? 5 : 6;      // 3D id for eax, 81 /7 id otherwise
         const std::size_t kArmLen = kCmpLen + kJneLen + kJmpLen;
 
+        // Where a shuffled body's rules can be written at all. Every block leaves through the same arms, and a rule program is read by address, so the arms can only be described if the blocks reaching them agree about the frame. A block that ends the function does not reach them and is not asked: that is what lets an epilogue change the frame on its way out, and the epilogue is exactly where the depth that refused this body came from.
+        CfiState shared;
+        if (regen) {
+            // Where a block begins is not one of these. A block is written out with its own state stated in full, so it may begin in any frame it likes; it is only the stretch they share that has to be one frame. Nor is a block that ends the function, which leaves through its own return and arrives nowhere -- and that is what lets an epilogue put the frame back on its way out, which is the very rule whose depth refused this body.
+            std::vector<uint64_t> points{body_start - e.start};
+            points.reserve(blocks.size() + 1);
+            for (const Block& b : blocks) {
+                if (b.exit == Block::Exit::Terminal) continue;
+                const bool drops = b.exit == Block::Exit::Jump ||
+                                   b.exit == Block::Exit::Conditional ||
+                                   b.exit == Block::Exit::CondOut;
+                points.push_back(drops ? b.terminator_at : b.end - e.start);
+            }
+            if (!cfi_uniform_at(rows, points, shared)) { drop(rep.rejected_cfi_shape); continue; }
+        }
+
         std::vector<std::size_t> order(blocks.size());
         for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
         std::shuffle(order.begin(), order.end(), rng);
@@ -563,6 +597,12 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
             continue;
         }
 
+        // Which bytes of the copy came from which bytes of the original, so the rules can be written again against where they ended up. The engine's own bytes -- the state register's first write, the arms, every transition -- came from no instruction, and are given the offset of a block start instead: they run in the frame every block agreed on, which is what was just checked.
+        std::vector<CfiPiece> pieces;
+        const uint64_t shared_from = blocks.front().start - e.start;
+        if (regen && prefix_len) pieces.push_back({0, 0, prefix_len});
+        const std::size_t engine_at = f.size();
+
         f.push_back(static_cast<uint8_t>(0xB8 + state_reg));
         push32(f, static_cast<int32_t>(blocks.front().id));
         const std::size_t arms_at = f.size();
@@ -575,6 +615,8 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
             f.push_back(0xE9);
             push32(f, 0);
         }
+
+        if (regen) pieces.push_back({engine_at, shared_from, f.size() - engine_at});
 
         auto transition = [&](uint32_t to_id) {
             f.push_back(static_cast<uint8_t>(0xB8 + state_reg));
@@ -591,6 +633,7 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
             const bool drop_terminator = b.exit == Block::Exit::Jump ||
                                          b.exit == Block::Exit::Conditional ||
                                          b.exit == Block::Exit::CondOut;
+            const std::size_t block_at = f.size();
             for (std::size_t i = split; i < n && ok; ++i) {
                 if (insn[i].address < b.start || insn[i].address >= b.end) continue;
                 if (drop_terminator &&
@@ -598,6 +641,12 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
                 ok = emit_insn(insn[i]);
             }
             if (!ok) break;
+            if (regen) {
+                // The kept instructions of a block are a run that held its contents and changed its address, which is what a piece is. An instruction is never re-encoded to a different width here -- a displacement that would have to grow is a refusal, not a rewrite -- so the run is as long as the bytes it came from and the rules inside it still land where they did.
+                if (f.size() > block_at)
+                    pieces.push_back({block_at, b.start - e.start, f.size() - block_at});
+                pieces.push_back({f.size(), shared_from, 0});     // filled in once the block's way out has been written
+            }
             if (b.exit == Block::Exit::CondOut) {
                 // The condition keeps its own target, which is either another function or the head's new copy; the other way out is an ordinary transition.
                 const uint64_t to = b.into_head ? new_va + (b.out_target - e.start) : b.out_target;
@@ -628,6 +677,11 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
                 f.push_back(0xE9);
                 push32(f, static_cast<int32_t>(rel));
             }
+            if (regen) {
+                // A block that ends the function writes no way out, and then there is no piece to close.
+                if (f.size() > pieces.back().at) pieces.back().bytes = f.size() - pieces.back().at;
+                else pieces.pop_back();
+            }
         }
         if (ok && f.size() != total) { ok = false; short_branch = false; interior_call = false; }
         if (!ok) {
@@ -651,9 +705,17 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
             }
         }
 
+        // The rules for the layout that was just written. A body that got this far and cannot be described is dropped rather than moved: code that has moved and is described by rules written for where it used to be unwinds into whatever is at that address now.
+        std::vector<uint8_t> new_cfi;
+        if (regen && !cfi_for_layout(rows, pieces, e.cie_code_align, e.cie_data_align, new_cfi)) {
+            drop(rep.rejected_cfi_shape);
+            continue;
+        }
+        if (regen) ++rep.regenerated;
+
         region.insert(region.end(), f.begin(), f.end());
         region.resize((region.size() + 15) & ~std::size_t{15}, 0xCC);
-        done.push_back({&e, new_va, static_cast<uint64_t>(f.size())});
+        done.push_back({&e, new_va, static_cast<uint64_t>(f.size()), std::move(new_cfi)});
         cs_free(insn, n);
     }
     cs_close(&cs);
@@ -663,7 +725,7 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
 
     std::vector<MovedBody> described;
     described.reserve(done.size());
-    for (const Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size});
+    for (Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size, std::move(m.cfi)});
     if (!rebuild_unwind(w, idx, described)) {
         rep.error = "the unwind description could not be rebuilt";
         return rep;

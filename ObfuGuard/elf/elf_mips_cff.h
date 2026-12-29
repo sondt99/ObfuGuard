@@ -22,6 +22,10 @@ struct ElfMipsCffReport {
     std::size_t rejected_size = 0;
     std::size_t rejected_shape = 0;
     std::size_t rejected_cfi_depth = 0;
+    // A body whose rules reach too far in to copy, and whose blocks then turned out not to agree about the frame, so a rule program could not be written for the shuffled layout either.
+    std::size_t rejected_cfi_shape = 0;
+    // And how many were taken only because their rules were written again for the new layout.
+    std::size_t regenerated = 0;
     std::size_t rejected_prologue_branch = 0;
     std::size_t rejected_blocks = 0;
     std::size_t rejected_indirect = 0;

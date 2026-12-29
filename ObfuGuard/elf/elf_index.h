@@ -49,6 +49,9 @@ struct FdeEntry {
     bool cie_has_personality = false;
     // The CIE's code alignment factor. Every advance_loc in the rules is in units of this, not of bytes: it is 1 on x86-64 and 4 on aarch64, so reading an offset into the body without it is wrong by a factor of four on every aarch64 image.
     uint64_t cie_code_align = 1;
+    // The CIE's data alignment factor, and where its own initial instructions begin inside it. Reading a body's rules tells you what changed from the state the CIE set up, so a reader that wants the whole state at some offset has to start from those. Both are needed only by the code that rewrites a rule program for a new layout; everything else reads rules as deltas and never asks what they are deltas from.
+    int64_t cie_data_align = 0;
+    uint32_t cie_cfi_at = 0;
     CfiClass cls = CfiClass::Malformed;
 };
 

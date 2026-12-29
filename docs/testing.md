@@ -57,6 +57,7 @@ binary_test/
 ├── verify_i386_cff.py          # the same for flattened i386 output
 ├── selftest_mips_cff.py        # a hand-built MIPS image, flattened and run under qemu
 ├── selftest_i386_cff.py        # a hand-built i386 image, flattened and run
+├── selftest_elf_unwind.py      # an exception raised in a flattened library, caught outside it, four machines
 ├── ghidra/measure_difficulty.py # how much harder Ghidra finds the output, measured rather than claimed
 ├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
 ├── selftest_arm32_neighbours.py # a second function beginning inside the jump over the first
@@ -703,6 +704,8 @@ python3 binary_test/selftest_android_bionic.py --tool ./ObfuGuard --root /tmp/ro
 ```
 
 `run_gates.py` takes the same two through `OBFUGUARD_ANDROID_ROOT` and `OBFUGUARD_ANDROID_CC`, alongside `OBFUGUARD_ARM32_CXX`, `OBFUGUARD_ARM32_SYSROOT`, `OBFUGUARD_ARM64_SYSROOT`, `OBFUGUARD_ARM64_LD` and `OBFUGUARD_ARM64_CLANG` for the five cross-compiled gates beside it. None of the six needs a compiler installed under the name its own default expects -- a toolchain unpacked anywhere will do -- and a host that sets all seven runs the whole suite rather than six-sevenths of it.
+
+`OBFUGUARD_I686_CXX` and `OBFUGUARD_I686_SYSROOT` are a ninth and tenth, and `OBFUGUARD_MIPSEL_CXX` and `OBFUGUARD_MIPSEL_SYSROOT` an eleventh and twelfth, for `selftest_elf_unwind.py`. That gate wants a C++ toolchain with exceptions on each of four machines, which is a different and much rarer thing from the 32-bit assembler `selftest_i386_cff.py` and `selftest_i386_pic.py` get by with; for aarch64 it reuses `OBFUGUARD_ARM64_LD` and `OBFUGUARD_ARM64_SYSROOT`, and the two cross machines also want `qemu-aarch64` and `qemu-mipsel` on the path. Its x86-64 machine needs nothing but a working compiler and runs everywhere, so an unset pair costs a quarter of a gate rather than a whole one.
 
 Android 34's image is a GPT holding a `super.img` holding the filesystem, which is why it is unpacked twice; the real `linker64` is in `bootstrap`, because the one in `/system/bin` is a symlink into an APEX. Nothing is mounted and nothing needs root.
 

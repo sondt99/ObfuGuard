@@ -117,7 +117,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
 
     std::vector<uint8_t> region;
     const uint64_t code_va = w.next_section_vaddr(16);
-    struct Flat { const FdeEntry* fde; uint64_t new_va; uint64_t new_size; };
+    struct Flat { const FdeEntry* fde; uint64_t new_va; uint64_t new_size; std::vector<uint8_t> cfi; };
     std::vector<Flat> done;
 
     for (const FdeEntry& e : idx.entries()) {
@@ -142,7 +142,23 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
             continue;
         }
         if (last_rule % kInsn) { ++rep.rejected_shape; continue; }
-        if (last_rule + opts.min_size > e.size) { ++rep.rejected_cfi_depth; continue; }
+        // A body whose rules stop early keeps them. One whose rules reach too far in would be refused outright, and is given the other chance first: read the rules into the states they describe, keep only as much head as it takes to reach the state the body spends most of itself in, and write them again for wherever the blocks land. Whether that is describable at all is a question about the blocks, asked once they exist.
+        std::vector<CfiRow> rows;
+        bool regen = false;
+        if (last_rule + opts.min_size > e.size) {
+            const std::vector<uint8_t> cie_bytes = w.read(e.cie_vaddr, e.cie_bytes);
+            uint64_t shallow = 0;
+            if (cie_bytes.size() != e.cie_bytes ||
+                !cfi_read_rows(cie_bytes, e.cie_cfi_at, fde_bytes, e.cfi_at,
+                               e.cie_code_align, e.cie_data_align, rows) ||
+                !cfi_settled_from(rows, e.size, shallow) || shallow % kInsn ||
+                shallow + opts.min_size > e.size) {
+                ++rep.rejected_cfi_depth;
+                continue;
+            }
+            last_rule = shallow;
+            regen = true;
+        }
 
         std::vector<uint8_t> body = w.read(e.start, e.size);
         if (body.size() != e.size) { ++rep.rejected_shape; continue; }
@@ -314,6 +330,23 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         std::shuffle(states.begin(), states.end(), rng);
         for (std::size_t i = 0; i < blocks.size(); ++i) blocks[i].state = states[i];
 
+        // How many of a block's own instructions survive into the copy. A branch that becomes a transition is the one that does not.
+        const auto kept_of = [&](const Block& b) {
+            return b.end == End::Uncond ? b.count - 1 : b.count;
+        };
+
+        // Whether a shuffled layout can be described at all. Every block leaves through the same arms and a rule program is read by address, so the arms need one frame that every block reaching them agrees on. Where a block begins is not asked, because a block is written out with its own frame stated in full; nor is a block that ends the function or tails out of it, which arrives nowhere -- and that exclusion is what lets an epilogue put the frame back on its way out, which is the rule whose depth refused this body.
+        CfiState shared;
+        if (regen) {
+            std::vector<uint64_t> points{keep};
+            points.reserve(blocks.size() + 1);
+            for (const Block& b : blocks) {
+                if (b.end == End::Return || b.end == End::Tail) continue;
+                points.push_back(b.start - e.start + kept_of(b) * kInsn);
+            }
+            if (!cfi_uniform_at(rows, points, shared)) { ++rep.rejected_cfi_shape; continue; }
+        }
+
         std::vector<std::size_t> order(blocks.size());
         for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
         std::shuffle(order.begin(), order.end(), rng);
@@ -324,6 +357,20 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         uint64_t cursor = trap_at + kInsn;
         for (std::size_t i : order) { blocks[i].at = cursor; cursor += blocks[i].bytes; }
         const uint64_t total = cursor;
+
+        // Which bytes of the copy came from which bytes of the original. The engine's own -- the entry transition, the arms, the trap, every transition appended to a block -- came from no instruction and are given the offset where the head ends, which is one of the points just shown to carry the shared frame.
+        std::vector<CfiPiece> pieces;
+        if (regen) {
+            pieces.reserve(blocks.size() * 2 + 2);
+            if (keep) pieces.push_back({0, 0, keep});
+            pieces.push_back({entry_at, keep, trap_at + kInsn - entry_at});
+            for (std::size_t i : order) {
+                const Block& b = blocks[i];
+                const uint64_t kept = kept_of(b) * kInsn;
+                if (kept) pieces.push_back({b.at, b.start - e.start, kept});
+                if (b.bytes > kept) pieces.push_back({b.at + kept, keep, b.bytes - kept});
+            }
+        }
 
         region.resize((region.size() + 15) & ~std::size_t{15}, 0);
         const uint64_t new_va = code_va + region.size();
@@ -428,8 +475,16 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
         if (!shape_ok) { give_up(could_not_write ? rep.rejected_emit : rep.rejected_reach); continue; }
         if (out.size() != total) { give_up(rep.rejected_shape); continue; }
 
+        // The rules for the layout just written. A body that got this far and cannot be described is dropped rather than moved: code that has moved, described by rules written for where it used to be, unwinds into whatever is at that address now.
+        std::vector<uint8_t> new_cfi;
+        if (regen && !cfi_for_layout(rows, pieces, e.cie_code_align, e.cie_data_align, new_cfi)) {
+            give_up(rep.rejected_cfi_shape);
+            continue;
+        }
+        if (regen) ++rep.regenerated;
+
         region.insert(region.end(), out.begin(), out.end());
-        done.push_back({&e, new_va, total});
+        done.push_back({&e, new_va, total, std::move(new_cfi)});
         cs_free(insn, n);
     }
     cs_close(&cs);
@@ -439,7 +494,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
 
     std::vector<MovedBody> described;
     described.reserve(done.size());
-    for (const Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size});
+    for (Flat& m : done) described.push_back({m.fde, m.new_va, m.new_size, std::move(m.cfi)});
     if (!rebuild_unwind(w, idx, described)) {
         rep.error = "the unwind description could not be rebuilt";
         return rep;
