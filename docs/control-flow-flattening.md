@@ -235,23 +235,29 @@ Reading rules written for a machine the author did not have turned up one thing 
 
 ### What a decompiler makes of it, measured
 
-Flattening more bodies is worth nothing on its own, so the question is what one of them costs a decompiler. `libzstd-jni` for arm64 -- a real Android native library, not a fixture -- was flattened whole, 228 bodies of 632 eligible, and Ghidra 12.2 was run over the original and the output under its default analysis. 107 of the moved bodies carry a symbol, so each could be measured against itself rather than against the library's average, which the untouched 1,800-odd functions would otherwise drown.
+Flattening more bodies is worth nothing on its own, so the question is what one of them costs a decompiler. `libzstd-jni` for arm64 -- a real Android native library, not a fixture -- was flattened whole, 228 bodies of 632 eligible, and Ghidra 12.2 was run over both images under its default analysis. Each moved body was measured against itself rather than against the library's average, which the eighteen hundred untouched functions would otherwise drown. The 228 split 107 exported, named in `.dynsym` because a shared library has to export what its callers call, and 121 with no name at all. Measuring only the named ones would have been measuring the easiest case.
 
-| | original | flattened | change |
-|---|---|---|---|
-| bodies Ghidra found, through the trampoline | -- | **107 of 107** | all of them |
-| decompile failures | 0 | 0 | +0 |
-| C lines, summed | 4,211 | 14,260 | **3.39x** |
-| C lines, median per body | 28 | 81 | 2.89x |
-| cyclomatic complexity, summed | 1,080 | 1,951 | 1.81x |
-| basic blocks | 1,031 | 4,191 | **4.06x** |
-| decompiler seconds | 0.4 | 2.7 | 7.35x |
+| | exported (107) | unnamed (121) |
+|---|---|---|
+| Ghidra located it, original | 107 | 120 |
+| Ghidra located it, flattened | **107** | **116** |
+| decompile failures, either image | 0 | 0 |
+| C lines, summed | 4,211 -> 14,260 (**3.39x**) | 4,503 -> 14,543 (**3.23x**) |
+| C lines, median per body | 28 -> 81 | 29 -> 87.5 |
+| cyclomatic complexity, summed | 1,080 -> 1,951 (1.81x) | 791 -> 1,674 (2.12x) |
+| basic blocks | 1,031 -> 4,191 (**4.06x**) | 1,043 -> 4,255 (**4.08x**) |
 
-106 of the 107 came out longer; one came out shorter.
+**Flattening hides nothing, and stripping the name hides nothing either.** Ghidra followed 222 of the 223 trampolines it landed on through its own thunk relation, unaided, and decompiled every body with no failures. Having no symbol cost it four bodies out of 121; across all 228 that is 1.8% concealed. What the transform buys is reading cost, and it buys it evenly whether a body is named or not: three and a half times the C, four times the control-flow graph.
 
-The honest reading of that table is in its first two rows. **Flattening hides nothing.** Ghidra resolved every one of the 107 trampolines through its own thunk relation, with no help, and decompiled every body it landed on without a single failure. What the transform buys is reading cost: three and a half times the C, four times the control-flow graph. Someone who wants a particular function still finds it in one step; what they then have to read is several times longer. That is a real result and it is a limited one, and the limit is worth stating here rather than discovering later -- a claim that this conceals a function would not survive the first person who checked.
+Two guesses about where that recovery comes from turned out to be wrong, which is worth recording because both are the kind of thing one would otherwise build against.
 
-The structural counts come from one run and are properties of Ghidra's analysis of a fixed image, so repeating it repeats them. The seconds are wall-clock on one machine and were not repeated; treat them as indicative.
+The first was the unwind table. These engines write an FDE per moved body naming its new address and length, which looks exactly like handing a decompiler a function list. It is not. Renaming `.eh_frame` and `.eh_frame_hdr` in place to names no loader matches, and clearing `PT_GNU_EH_FRAME` so a runtime cannot find the index either, leaves Ghidra's result **identical to the byte**: 223 bodies located, 222 followed, 223 decompiled, 28,803 lines of C both times. Nothing here is paid for in recoverability, and nothing would be bought by making the table harder to read -- which is as well, because an unwinder has to read it.
+
+The second was the symbol table, and the 107-against-121 column above is the answer: four bodies.
+
+What locates them is the call edge. Every one of these functions is reached by a `bl` from somewhere Ghidra already analysed, and the trampoline is what that call now points at, so following it is one step. Breaking that would mean call sites whose targets are not statically resolvable -- and the junk engine's measurement of exactly that, in `docs/junk-code-injection.md`, is a null result: Ghidra's value propagation folds a computed target as readily as a literal one and produces character-identical C. The honest position is that this transform raises the cost of reading a function, not of finding one, and saying so here is cheaper than having it found.
+
+The counts come from one run each and are properties of Ghidra's analysis of a fixed image, so repeating it repeats them.
 
 ## Safety and limits
 
