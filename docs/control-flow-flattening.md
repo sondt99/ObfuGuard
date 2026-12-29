@@ -233,6 +233,26 @@ Reading rules written for a machine the author did not have turned up one thing 
 
 `binary_test/selftest_elf_unwind.py` is what says those rules are right, on all four machines, because it is the only check that makes anything read them. It flattens a shared library whole and catches outside it, which is where a native library on a phone lives: the unwinder that has to walk out through the moved bodies belongs to a program built separately from them. A structural check cannot see any of this. Shifting one emitted CFA by four bytes leaves `verify_i386_cff.py` reporting *every check passed* on a binary that dies with SIGSEGV.
 
+### What a decompiler makes of it, measured
+
+Flattening more bodies is worth nothing on its own, so the question is what one of them costs a decompiler. `libzstd-jni` for arm64 -- a real Android native library, not a fixture -- was flattened whole, 228 bodies of 632 eligible, and Ghidra 12.2 was run over the original and the output under its default analysis. 107 of the moved bodies carry a symbol, so each could be measured against itself rather than against the library's average, which the untouched 1,800-odd functions would otherwise drown.
+
+| | original | flattened | change |
+|---|---|---|---|
+| bodies Ghidra found, through the trampoline | -- | **107 of 107** | all of them |
+| decompile failures | 0 | 0 | +0 |
+| C lines, summed | 4,211 | 14,260 | **3.39x** |
+| C lines, median per body | 28 | 81 | 2.89x |
+| cyclomatic complexity, summed | 1,080 | 1,951 | 1.81x |
+| basic blocks | 1,031 | 4,191 | **4.06x** |
+| decompiler seconds | 0.4 | 2.7 | 7.35x |
+
+106 of the 107 came out longer; one came out shorter.
+
+The honest reading of that table is in its first two rows. **Flattening hides nothing.** Ghidra resolved every one of the 107 trampolines through its own thunk relation, with no help, and decompiled every body it landed on without a single failure. What the transform buys is reading cost: three and a half times the C, four times the control-flow graph. Someone who wants a particular function still finds it in one step; what they then have to read is several times longer. That is a real result and it is a limited one, and the limit is worth stating here rather than discovering later -- a claim that this conceals a function would not survive the first person who checked.
+
+The structural counts come from one run and are properties of Ghidra's analysis of a fixed image, so repeating it repeats them. The seconds are wall-clock on one machine and were not repeated; treat them as indicative.
+
 ## Safety and limits
 
 | Topic | Behavior |
