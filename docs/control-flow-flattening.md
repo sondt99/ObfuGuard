@@ -297,6 +297,20 @@ The second is the one to take seriously. Capibara records, for each conditional 
 
 Three things it reports are not defects here, and each was checked rather than assumed. Its `anti-disassembly` counts rise with flattening, but that tracks instructions it decodes outside any executable section, 0.1% of them before and 0.6% after; it decodes from address zero in the untouched file too, so the ELF header is being read as code either way. The bodies left behind under a trampoline are not the cause: of 121,693 instructions it decoded, **none** fell in those 9,679 bytes -- the same refusal Ghidra makes. And the sample's operating system changes from `android` to `unknown`, which is the writer converting a `PT_NOTE` into the `PT_LOAD` that maps the appended bytes; clearing `PT_NOTE` alone reproduces the label change and nothing else. All 1,008 FDEs stay inside an executable segment, and `.eh_frame_hdr` stays sorted, with every entry in range.
 
+### What the dispatcher costs an attacker, measured by attacking it
+
+The analysers above score the shape. The question they do not answer is the only one that decides whether this transform is worth anything: can the original control flow be put back. `binary_test/attack_elf_cff.py` answers it by doing the putting back, against the x86-64 engine's own output.
+
+It needs nothing clever. Each edge writes its next state as `mov eax, imm32` and the dispatcher reads it back through a chain of `cmp eax, imm32` / `jne`, so both halves of the mapping are literal immediates lying in the instruction stream. The script scans bytes for them: no emulation, no solver, no dataflow, and it does not even need the body to decode cleanly.
+
+Over this tool's own binary, 2,380 moved bodies holding 31,502 original blocks and 36,437 original edges: a dispatcher was found in **every one**, 48,579 arms were read, and **48,615 of 48,615 state writes resolved to a named block. 100.0%.**
+
+So the honest statement about the engines as they stand is that flattening costs a reader three to four times the text, and costs a writer of eighty lines of Python nothing at all. The reading cost measured further up is real and is what the transform sells; against anyone willing to write the script, the structure is not hidden, it is encoded, and the key is printed beside it.
+
+What would change that is not more shuffling, and the obvious repairs are already known to fail. Permuting the state values leaves them literals. Encrypting them with a key in the binary is constant folding's easiest case, which `docs/junk-code-injection.md` measured for a trampoline and found folded. Deriving each state from the last by arithmetic leaves a chain that unfolds from the entry. All of them share one property: the value is determined by the program text, and constant propagation is precisely the business of computing what the text determines.
+
+The state would have to be determined by something the text does not settle. One shape of that was probed before proposing it: a predicate that is always false but not cheaply provable so -- `(v * (v + 1)) & 1`, the parity of two consecutive integers -- choosing between the real next state and a decoy, so that both constants are present and reading them no longer says which wins. GCC at `-O2` does not fold it: asked to compile the branch it emits `lea`, `imul` and `and` and keeps the arithmetic, where it folds `v & 0` and `(v * 2) & 1` to a constant on sight. Capibara's simplifier makes no progress on it either, reporting a simplification ratio of 1.00 over 36 operations. The honest ceiling is still a ceiling: a known-bits analysis narrows such an edge to **two** candidates rather than one, so this would buy a bit an edge against a reader and nothing at all against a debugger. It is the difference between reading and deciding, not between possible and impossible.
+
 ## Safety and limits
 
 | Topic | Behavior |
