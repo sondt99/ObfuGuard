@@ -360,7 +360,11 @@ The predicate is a bitvector tautology, and that is its ceiling. Asked whether `
 | Ghidra's decompiler | keeps the arithmetic: `-(in_EAX * in_EAX + in_EAX & 1) & 3 ^ 1` |
 | an SMT solver | the predicate in 0.02 s, and with it the edge |
 
-So the honest claim is narrow. This raises the floor from reading to proving, and the proof is cheap. Making it dear would mean a predicate that is not a tautology over a free variable but one whose truth rests on a value no local reasoning determines -- a word the program writes at startup and that neither `.data` nor a single function shows, so that a solver handed the function alone must leave both candidates standing. That is a different piece of work, and it needs storage and an initialiser in the target, so it is written down here rather than built.
+So the honest claim is narrow. This raises the floor from reading to proving, and the proof is cheap.
+
+The obvious next move was costed before being built, and it is not worth building. Make the predicate rest not on arithmetic but on a word the program writes at startup, and a solver handed one function genuinely cannot settle it: asked whether such a word can be odd, z3 answers `sat`, where the parity question is `unsat`. Ghidra agrees, having already declined to assume anything about a `.bss` word. But give the same solver the one extra fact that every whole-program tool starts from -- that an uninitialised section loads as zeroes -- and the answer is `unsat` again, zero being as even as it gets. The predicate would therefore have to be written at run time by an initialiser of the engine's own, and a tool that emulates `.init_array`, which the serious ones do, runs that initialiser and is back where it started.
+
+What that buys, then, is the step from a solver pointed at one function to a loader and an emulator pointed at the whole image. It is a real step. It is not worth a writable section, a relocation, an `.init_array` entry and the loader risk of all three across four architectures, for a predicate the same emulator then walks through. Written down, measured, and left unbuilt.
 
 What this is not is secrecy. The right answer is still in the bytes; a reader simply cannot say which of two it is without proving the predicate or running the program, and one bit an edge falls to a debugger in a moment. What it buys is that the cheap pass no longer suffices, which is the only thing any of this was ever able to buy.
 
