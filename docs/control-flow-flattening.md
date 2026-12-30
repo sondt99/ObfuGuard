@@ -279,6 +279,24 @@ The last row is the honest caveat. **Nothing is concealed and no code is added**
 
 What it would cost to build is now a number rather than an argument. Merging means rewriting every call site to pass a selector, so a body qualifies only if it is not exported, has its address taken nowhere, and is reached solely by direct calls this tool can see -- an exported function's address is the library's contract with programs that have already been built against it. Over the 227 bodies the aarch64 engine moved in `libzstd-jni`, classifying every reference Ghidra recorded: 108 are reached through the PLT or are externally visible, 5 have their address taken in code, and **114, slightly over half, would qualify** -- between them 510 call sites to rewrite, a median of 3 each and one with 69. Against that stands a correctness cliff the rest of this engine does not have: a call site missed is a library that calls into the wrong arm, where a flattening mistake at worst refuses a body.
 
+### What an analyser written by someone else makes of it
+
+Everything above is this project measuring itself. [Capibara](https://github.com/namberino/capibara) is not: an independent tool that reads PE and ELF for x86 and x86-64, lifts them with Ghidra's Sleigh, and scores obfuscation, with control-flow flattening among the things it scores. Its flattening score is, over a function's loops, the share of the blocks in a loop that jump back to its header; after flattening every block jumps back to the dispatcher, where an ordinary loop has only a few that do.
+
+| | original | flattened |
+|---|---|---|
+| a 32-bit program, one body moved | 0.22 | 0.60 |
+| `libzstd-jni` i386, 70 of 641 moved | **0.50** | 0.62 |
+| this tool's own binary, 2,380 of 5,186 moved | 0.47 | 0.66 |
+
+It detects the transform, and the headline number is nearly useless for deciding anything. The untouched i386 library already scores 0.50, so the whole separation is 0.12 wide. What separates cleanly is the score read together with the size of the function it came from: in the untouched library the functions scoring 0.6 have **five or six blocks** -- small natural loops that reach the ratio by accident -- while in the flattened one they have **thirty-one to eighty-four**, and nothing in that library is naturally both.
+
+Two things in its report are worth keeping. The first is that these engines score around 0.6 rather than near 1.0, and the reason is the dispatcher's shape: a comparison chain is itself a run of blocks that do not jump back to the header, and they dilute the ratio. A jump-table dispatcher, which is the obvious thing to reach for, would push every engine's score toward 1.0 and be the more conspicuous of the two.
+
+The second is the one to take seriously. Capibara records, for each conditional branch, the cheapest analysis that proves it always goes one way. Over this tool's own binary that rises from 2,963 of 171,329 branches to 8,200 of 225,329 -- **1.73% to 3.64%** -- and the part that grows is the cheapest kind: branches decided by known bits go from 120 to 3,601. Deciding a dispatcher's comparisons is how flattening is undone, so a number that doubles is worth watching even at 3.6%.
+
+Three things it reports are not defects here, and each was checked rather than assumed. Its `anti-disassembly` counts rise with flattening, but that tracks instructions it decodes outside any executable section, 0.1% of them before and 0.6% after; it decodes from address zero in the untouched file too, so the ELF header is being read as code either way. The bodies left behind under a trampoline are not the cause: of 121,693 instructions it decoded, **none** fell in those 9,679 bytes -- the same refusal Ghidra makes. And the sample's operating system changes from `android` to `unknown`, which is the writer converting a `PT_NOTE` into the `PT_LOAD` that maps the appended bytes; clearing `PT_NOTE` alone reproduces the label change and nothing else. All 1,008 FDEs stay inside an executable segment, and `.eh_frame_hdr` stays sorted, with every entry in range.
+
 ## Safety and limits
 
 | Topic | Behavior |
