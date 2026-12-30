@@ -309,7 +309,36 @@ So the honest statement about the engines as they stand is that flattening costs
 
 What would change that is not more shuffling, and the obvious repairs are already known to fail. Permuting the state values leaves them literals. Encrypting them with a key in the binary is constant folding's easiest case, which `docs/junk-code-injection.md` measured for a trampoline and found folded. Deriving each state from the last by arithmetic leaves a chain that unfolds from the entry. All of them share one property: the value is determined by the program text, and constant propagation is precisely the business of computing what the text determines.
 
-The state would have to be determined by something the text does not settle. One shape of that was probed before proposing it: a predicate that is always false but not cheaply provable so -- `(v * (v + 1)) & 1`, the parity of two consecutive integers -- choosing between the real next state and a decoy, so that both constants are present and reading them no longer says which wins. GCC at `-O2` does not fold it: asked to compile the branch it emits `lea`, `imul` and `and` and keeps the arithmetic, where it folds `v & 0` and `(v * 2) & 1` to a constant on sight. Capibara's simplifier makes no progress on it either, reporting a simplification ratio of 1.00 over 36 operations. The honest ceiling is still a ceiling: a known-bits analysis narrows such an edge to **two** candidates rather than one, so this would buy a bit an edge against a reader and nothing at all against a debugger. It is the difference between reading and deciding, not between possible and impossible.
+### Making the reader decide instead of read
+
+The state has to be determined by something the program text does not settle. One shape of that was probed before proposing it: a predicate that is always false but not cheaply provable so -- `(v * (v + 1)) & 1`, the parity of two consecutive integers -- choosing between the real next state and a decoy, so that both constants are present and reading them no longer says which wins. GCC at `-O2` does not fold it: asked to compile the branch it emits `lea`, `imul` and `and` and keeps the arithmetic, where it folds `v & 0` and `(v * 2) & 1` to a constant on sight. Capibara's simplifier makes no progress on it either, reporting a simplification ratio of 1.00 over 36 operations. The honest ceiling is still a ceiling: a known-bits analysis narrows such an edge to **two** candidates rather than one, so this would buy a bit an edge against a reader and nothing at all against a debugger. It is the difference between reading and deciding, not between possible and impossible.
+
+That shape is what `OBFUGUARD_OPAQUE_STATE=1` builds, on the x86-64 engine only, off unless asked for. Where the plain form writes `mov eax, id`, this writes seventeen bytes more:
+
+```
+89 E0        mov  eax, esp         ; a value no static analysis knows
+0F AF C0     imul eax, eax         ; v squared
+01 E0        add  eax, esp         ; v squared plus v, so v(v+1), always even
+83 E0 01     and  eax, 1           ; always zero, and not cheaply provable so
+F7 D8        neg  eax              ; zero, or every bit set
+25 imm32     and  eax, id ^ decoy
+35 imm32     xor  eax, id          ; yields id; yields the decoy if the predicate ever held
+```
+
+Nothing but eax is touched, and the flags are already saved by the time it runs, so it needs no register the dispatcher did not already have. The decoy is another of the same body's states, so the pair a reader is left with are both states that very dispatcher matches on and neither can be dismissed by shape.
+
+`attack_elf_cff.py` was taught this shape before the shape was measured, so that a defence could not score well merely by being unrecognised. Over the same 2,380 bodies of this tool's own binary, it finds the same **60,275** state writes in both builds:
+
+| | writes found | resolved to one block | left holding two |
+|---|---|---|---|
+| plain | 60,275 | **60,275 (100.0%)** | 0 |
+| `OBFUGUARD_OPAQUE_STATE=1` | 60,275 | **0 (0.0%)** | 60,275 |
+
+The binary goes from 24.50 MB to 25.59 MB, **4.5%** over the flattened build and seventeen bytes an edge, and the defended build of the tool runs: asked to flatten a library, those 2,380 protected bodies produced output matching the undefended build's number for number.
+
+It costs nothing in how conspicuous the result is, which was worth checking rather than assuming: pointed at the same library flattened both ways from the same seed, Capibara reports the same highest cyclomatic complexity of 37, the same highest flattening score of 0.60, the same 4 of 71 branches decided, and the same simplification ratio. The extra arithmetic is invisible to every shape metric it has while being the whole of what defeats the reader.
+
+What this is not is secrecy. The right answer is still in the bytes; the reader simply cannot say which of two it is without deciding the predicate or running the program, and one bit an edge falls to a debugger in a moment. What it buys is that the cheap pass no longer suffices, which is the only thing any of this was ever able to buy.
 
 ## Safety and limits
 

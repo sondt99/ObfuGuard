@@ -39,11 +39,33 @@ bool fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 constexpr std::size_t kSaveLen = 14;
 constexpr std::size_t kRestoreLen = 13;
 constexpr std::size_t kMovEaxLen = 5;              // B8 imm32
+constexpr std::size_t kOpaqueLen = 22;             // the computed form of the same thing, below
 constexpr std::size_t kJmpLen = 5;                 // E9 rel32
 constexpr std::size_t kCmpLen = 5;                 // 3D imm32
 constexpr std::size_t kJneLen = 6;                 // 0F 85 rel32
 constexpr std::size_t kArmLen = kCmpLen + kJneLen + kRestoreLen + kJmpLen;
 constexpr std::size_t kTransitionLen = kSaveLen + kMovEaxLen + kJmpLen;
+constexpr std::size_t kOpaqueTransitionLen = kSaveLen + kOpaqueLen + kJmpLen;
+
+// Puts the next state in eax, either by naming it or by working it out.
+//
+// Naming it is five bytes and is what an attacker reads: `attack_elf_cff.py` recovers every edge of every body this engine produces, because the state is an immediate in the instruction stream and so is the arm that matches it. Working it out does not hide the state -- the value still has to be produced, so it is still in the bytes -- but it stops the bytes from saying WHICH of two values an edge yields.
+//
+// The predicate is the parity of two consecutive integers, which is always even, over the stack pointer, which no static analysis knows. Nothing but eax is touched and the flags are already saved by the time this runs. GCC at -O2 folds `v & 0` and `(v * 2) & 1` on sight and keeps this one as arithmetic, and Capibara's simplifier makes no progress on it either, so the mask reads as unknown to both: a known-bits analysis gets eax in {0, -1} and the edge in {id, decoy}, and has to decide the predicate or run the program to say which.
+void emit_state(std::vector<uint8_t>& f, uint32_t id, uint32_t decoy, bool opaque) {
+    if (!opaque) {
+        f.push_back(0xB8);                                   // mov eax, id
+        push32(f, static_cast<int32_t>(id));
+        return;
+    }
+    f.push_back(0x89); f.push_back(0xE0);                    // mov eax, esp
+    f.push_back(0x0F); f.push_back(0xAF); f.push_back(0xC0); // imul eax, eax
+    f.push_back(0x01); f.push_back(0xE0);                    // add eax, esp   -- v*(v+1)
+    f.push_back(0x83); f.push_back(0xE0); f.push_back(0x01); // and eax, 1     -- always zero
+    f.push_back(0xF7); f.push_back(0xD8);                    // neg eax        -- zero, or all ones
+    f.push_back(0x25); push32(f, static_cast<int32_t>(id ^ decoy));
+    f.push_back(0x35); push32(f, static_cast<int32_t>(id));
+}
 
 // Sixteen bytes at [rsp+slot]: the flags in the lower eight and rax in the upper.
 void emit_save(std::vector<uint8_t>& v, int slot) {
@@ -459,7 +481,9 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         std::map<uint64_t, uint32_t> id_of;
         for (const Block& b : blocks) id_of[b.start] = b.id;
 
-        std::size_t cursor = prefix_len + kSaveLen + kMovEaxLen + blocks.size() * kArmLen;
+        const std::size_t state_len = opts.opaque_state ? kOpaqueLen : kMovEaxLen;
+        const std::size_t trans_len = opts.opaque_state ? kOpaqueTransitionLen : kTransitionLen;
+        std::size_t cursor = prefix_len + kSaveLen + state_len + blocks.size() * kArmLen;
         for (std::size_t oi : order) {
             Block& b = blocks[oi];
             b.offset = cursor;
@@ -468,9 +492,9 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 keep -= (b.exit == Block::Exit::Jump) ? b.terminator_len : 0;
             cursor += keep;
             if (b.exit == Block::Exit::Jump || b.exit == Block::Exit::Fallthrough)
-                cursor += kTransitionLen;
+                cursor += trans_len;
             else if (b.exit == Block::Exit::Conditional)
-                cursor += kTransitionLen * 2 - b.terminator_len + 6;
+                cursor += trans_len * 2 - b.terminator_len + 6;
             else if (b.exit == Block::Exit::RunsOff)
                 cursor += kJmpLen;
         }
@@ -482,7 +506,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
                 if (!stub_of.count(t)) {
                     stub_of[t] = cursor;
                     stubs.emplace_back(t, cursor);
-                    cursor += kTransitionLen;
+                    cursor += trans_len;
                 }
 
         const std::size_t total = cursor;
@@ -565,10 +589,19 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         const uint64_t shared_from = blocks.front().start - e.start;
         if (regen && prefix_len) pieces.push_back({0, 0, prefix_len});
 
+        // A decoy is another of this body's own states, so that the pair an attacker is left holding are both states this very dispatcher matches on and neither can be ruled out by shape alone.
+        const auto decoy_for = [&](uint32_t id) {
+            // Drawn only when it will be used, so that turning the option off leaves the generator where it was and a seed still reproduces exactly what it reproduced before this existed.
+            if (!opts.opaque_state || blocks.size() < 2) return id;
+            uint32_t d = id;
+            for (int tries = 0; tries < 8 && d == id; ++tries)
+                d = blocks[std::uniform_int_distribution<std::size_t>(0, blocks.size() - 1)(rng)].id;
+            return d;
+        };
+
         const std::size_t dispatcher_at = f.size();
         emit_save(f, *slot);
-        f.push_back(0xB8);
-        push32(f, static_cast<int32_t>(blocks.front().id));   // first block after the prefix
+        emit_state(f, blocks.front().id, decoy_for(blocks.front().id), opts.opaque_state);
         const std::size_t arms_at = f.size();
         for (std::size_t k = 0; k < blocks.size(); ++k) {
             f.push_back(0x3D);
@@ -582,8 +615,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
         auto transition = [&](uint32_t to_id) {
             emit_save(f, *slot);
-            f.push_back(0xB8);
-            push32(f, static_cast<int32_t>(to_id));
+            emit_state(f, to_id, decoy_for(to_id), opts.opaque_state);
             f.push_back(0xE9);
             const std::size_t at = f.size();
             push32(f, 0);

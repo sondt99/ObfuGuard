@@ -295,7 +295,11 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
 
 [[nodiscard]] int run_elf_cff(const std::string& path) {
     const std::string out = build_output_path(path, "_cff");
-    const ObfuGuard::ElfCffReport r = ObfuGuard::elf_flatten(path, out, {});
+    ObfuGuard::ElfCffOptions opts;
+    // Whether each edge works its next state out instead of naming it. Off unless asked for, because it costs seventeen bytes and a multiply on every transition and buys one bit an edge: see docs/control-flow-flattening.md, where attacking the plain form recovers every edge and attacking this one is what the number quoted there measures.
+    if (const char* on = std::getenv("OBFUGUARD_OPAQUE_STATE"))
+        opts.opaque_state = on[0] && std::string(on) != "0";
+    const ObfuGuard::ElfCffReport r = ObfuGuard::elf_flatten(path, out, opts);
     const auto why = [&](std::ostream& o) {
         o << "  left alone: " << r.rejected_handler << " with an exception handler, "
           << r.rejected_indirect << " reached through an indirect jump, "

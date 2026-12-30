@@ -13,6 +13,9 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from elftools.elf.elffile import ELFFile
 
 MOV_EAX, CMP_EAX, JMP = 0xB8, 0x3D, 0xE9
+# The computed form the engine writes under OBFUGUARD_OPAQUE_STATE, byte for byte: mov eax, esp / imul eax, eax / add eax, esp / and eax, 1 / neg eax, then `and eax, imm32` and `xor eax, imm32`.
+OPAQUE_HEAD = bytes((0x89, 0xE0, 0x0F, 0xAF, 0xC0, 0x01, 0xE0, 0x83, 0xE0, 0x01, 0xF7, 0xD8))
+AND_EAX, XOR_EAX = 0x25, 0x35
 JNE = 0x850F
 ARM = 29                                   # cmp 5 + jne 6 + restore 13 + jmp 5
 
@@ -88,8 +91,8 @@ md = Cs(CS_ARCH_X86, CS_MODE_64); md.detail = True
 moved = [(pc, r) for pc, r in fdes(sys.argv[1])
          if (a := rd(og, pc, 5)) and (b := rd(fg, pc, 5)) and a != b]
 
-TA = TW = TR = TB = TE = 0
-print(f"{'body':<12}{'blocks':>9}{'edges':>8}{'arms':>7}{'writes':>8}{'resolved':>10}")
+# Each moved body, by the dispatcher its trampoline leads to, with the chain that dispatcher spells out.
+bodies = []
 for pc, rng in moved:
     t = rd(fg, pc, 5)
     new = pc + 5 + struct.unpack_from('<i', t, 1)[0]
@@ -101,21 +104,39 @@ for pc, rng in moved:
             disp = new + off; break
     if disp is None:
         print(f"  {pc:<#10x}   no dispatcher found"); continue
-    ch = chain(fg, disp)
-    end = max(ch.values()) if ch else new + rng
-    span = end - new + 4096
-    body = rd_upto(fg, new, span)
-    # Every `mov eax, imm32` immediately followed by a jump that lands on the dispatcher. Scanning bytes rather than following the flow is the point: this is the cheapest pass there is, and it does not need the body to decode cleanly.
-    writes = []
-    for k in range(len(body) - 10):
-        if body[k] != MOV_EAX or body[k + 5] != JMP: continue
-        a = new + k
-        if a + 10 + struct.unpack_from('<i', body, k + 6)[0] == disp:
-            writes.append((a, struct.unpack_from('<i', body, k + 1)[0]))
-    ok = sum(1 for _, s in writes if s in ch)
+    bodies.append((pc, rng, disp, chain(fg, disp)))
+
+# One sweep of every loadable byte, attributing each state write to whichever dispatcher it jumps to. Scanning the image rather than walking each body is the point: this is the cheapest pass there is, it needs no bound on where a body ends, and it does not need the bytes to decode cleanly.
+by_disp = {d: [] for _, _, d, _ in bodies}
+for va, sz, data in fg:
+    for k in range(max(len(data) - 10, 0)):
+        here = va + k
+        if data[k] == MOV_EAX and data[k + 5] == JMP:
+            tgt = here + 10 + struct.unpack_from('<i', data, k + 6)[0]
+            if tgt in by_disp: by_disp[tgt].append([struct.unpack_from('<i', data, k + 1)[0]])
+            continue
+        # The computed form. The mask is zero at run time, so the state is the xor's immediate; a reader who cannot decide the predicate has to carry the other arm too, and is left with the pair.
+        if data[k:k + len(OPAQUE_HEAD)] != OPAQUE_HEAD: continue
+        j = k + len(OPAQUE_HEAD)
+        if j + 15 > len(data): continue
+        if data[j] != AND_EAX or data[j + 5] != XOR_EAX or data[j + 10] != JMP: continue
+        tgt = va + j + 15 + struct.unpack_from('<i', data, j + 11)[0]
+        if tgt not in by_disp: continue
+        mask = struct.unpack_from('<i', data, j + 1)[0]
+        base = struct.unpack_from('<i', data, j + 6)[0]
+        by_disp[tgt].append(sorted({base, base ^ mask}))
+
+TA = TW = TR = TB = TE = TM = 0
+print(f"{'body':<12}{'blocks':>9}{'edges':>8}{'arms':>7}{'writes':>8}{'resolved':>10}")
+for pc, rng, disp, ch in bodies:
+    writes = by_disp[disp]
+    # A write is recovered only when exactly one of the values it can leave in eax is a state this dispatcher matches on. Two live candidates is not a recovery: the reader holds the right answer with no way to say which it is.
+    ok = sum(1 for cs in writes if len([c for c in cs if c in ch]) == 1)
+    amb = sum(1 for cs in writes if len([c for c in cs if c in ch]) > 1)
     oe, ob = edges_of(og, md, pc, rng)
-    TA += len(ch); TW += len(writes); TR += ok; TB += len(ob); TE += len(oe)
+    TA += len(ch); TW += len(writes); TR += ok; TB += len(ob); TE += len(oe); TM += amb
     print(f"  {pc:<#10x}{len(ob):>9}{len(oe):>8}{len(ch):>7}{len(writes):>8}{ok:>10}")
-print(f"\n{len(moved)} moved bod(ies): {TB} original blocks across {TE} original edges. "
+print(f"\n{len(bodies)} moved bod(ies): {TB} original blocks across {TE} original edges. "
       f"{TA} dispatcher arms read, {TW} state writes found, {TR} of them resolved to a named "
-      f"block: {100*TR/max(TW,1):.1f}% of the control flow recovered by reading.")
+      f"block: {100*TR/max(TW,1):.1f}% of the control flow recovered by reading, "
+      f"{TM} left holding more than one candidate.")

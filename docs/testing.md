@@ -59,6 +59,7 @@ binary_test/
 ├── selftest_i386_cff.py        # a hand-built i386 image, flattened and run
 ├── selftest_elf_unwind.py      # an exception raised in a flattened library, caught outside it, four machines
 ├── attack_elf_cff.py           # puts a flattened body's original control flow back, and says how much came
+├── selftest_elf_opaque_state.py # the attack against both builds: all of the plain one, none of the defended one
 ├── ghidra/measure_difficulty.py # how much harder Ghidra finds the output, measured rather than claimed
 ├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
 ├── selftest_arm32_neighbours.py # a second function beginning inside the jump over the first

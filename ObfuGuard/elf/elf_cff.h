@@ -12,6 +12,8 @@ struct ElfCffOptions {
     std::size_t max_functions = 0;   // 0 means every eligible body
     uint64_t min_size = 48;
     std::size_t min_blocks = 3;      // below this there is nothing to flatten
+    // Whether each edge computes its next state instead of naming it. Off by default: it costs seventeen bytes and a multiply on every transition, and what it buys is one bit an edge, not secrecy. See emit_state for the shape and docs/control-flow-flattening.md for what reading the plain form gives an attacker.
+    bool opaque_state = false;
 };
 
 struct ElfCffReport {

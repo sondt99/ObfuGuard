@@ -85,6 +85,7 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_elf_aarch64.py": ["--tool", str(tool)],
         "selftest_elf_chained.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_jumptable.py": ["--tool", str(tool)],
+        "selftest_elf_opaque_state.py": ["--tool", str(tool)],
         "selftest_elf_scan.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_redzone.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_shared.py": ["--tool", str(tool)],
