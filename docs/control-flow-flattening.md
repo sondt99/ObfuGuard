@@ -350,7 +350,19 @@ Flattening first and injecting junk afterwards works: on a three-body library th
 
 It buys nothing against this attack. A scan for the arm pattern alone, with no original file, no symbols and no FDEs, finds the same **45** dispatcher arms in the junked build as in the plain one. What junk did do was drop the attack's own body count from 3 to 1, and that is a blind spot in the reader rather than a protection: it finds bodies by comparing bytes at each original FDE, and relocating a body moves it out of that comparison's way. An attacker who scans for dispatchers instead of consulting the FDEs loses nothing.
 
-What this is not is secrecy. The right answer is still in the bytes; the reader simply cannot say which of two it is without deciding the predicate or running the program, and one bit an edge falls to a debugger in a moment. What it buys is that the cheap pass no longer suffices, which is the only thing any of this was ever able to buy.
+### What this does not survive
+
+The predicate is a bitvector tautology, and that is its ceiling. Asked whether `(v * (v + 1)) & 1` can ever be one, z3 answers `unsat` in **0.02 seconds**. Anything with a solver behind it therefore reads the state straight off; what this defeats is a reader that propagates constants, not one that proves things. Measured against three readers of rising strength, the same build gives three different answers:
+
+| | what it gets |
+|---|---|
+| byte scan over the immediates | **0 of 60,275 edges**, two candidates each |
+| Ghidra's decompiler | keeps the arithmetic: `-(in_EAX * in_EAX + in_EAX & 1) & 3 ^ 1` |
+| an SMT solver | the predicate in 0.02 s, and with it the edge |
+
+So the honest claim is narrow. This raises the floor from reading to proving, and the proof is cheap. Making it dear would mean a predicate that is not a tautology over a free variable but one whose truth rests on a value no local reasoning determines -- a word the program writes at startup and that neither `.data` nor a single function shows, so that a solver handed the function alone must leave both candidates standing. That is a different piece of work, and it needs storage and an initialiser in the target, so it is written down here rather than built.
+
+What this is not is secrecy. The right answer is still in the bytes; a reader simply cannot say which of two it is without proving the predicate or running the program, and one bit an edge falls to a debugger in a moment. What it buys is that the cheap pass no longer suffices, which is the only thing any of this was ever able to buy.
 
 ## Safety and limits
 
