@@ -31,12 +31,6 @@ def rd(sg, a, n):
         if va <= a and a + n <= va + sz: return d[a - va:a - va + n]
     return None
 
-def rd_upto(sg, a, n):
-    """As much of n bytes from a as the segment holding a actually has."""
-    for va, sz, d in sg:
-        if va <= a < va + sz: return d[a - va:min(a - va + n, sz)]
-    return b''
-
 def fdes(p):
     e = ELFFile(open(p, 'rb')); s = e.get_section_by_name('.eh_frame')
     base, data, out, i = s['sh_addr'], s.data(), [], 0
