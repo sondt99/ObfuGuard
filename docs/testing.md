@@ -75,6 +75,7 @@ binary_test/
 ├── survey_aarch64.py           # the engines' arithmetic, before any image is read
 ├── sweep_elf.py                # the ELF engines over a generated corpus
 ├── sweep_aarch64.py            # sixty generated aarch64 programs, eight shapes
+├── sweep_libraries.py          # real shared libraries, flattened and then actually called into
 ├── mobile_corpus.py            # real Android libraries off Maven Central
 ├── generate_corpus.py          # build the generated ELF corpus
 ├── match_check.ps1             # the behavioural oracle with no Python installed

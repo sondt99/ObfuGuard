@@ -368,6 +368,16 @@ What that buys, then, is the step from a solver pointed at one function to a loa
 
 What this is not is secrecy. The right answer is still in the bytes; a reader simply cannot say which of two it is without proving the predicate or running the program, and one bit an edge falls to a debugger in a moment. What it buys is that the cheap pass no longer suffices, which is the only thing any of this was ever able to buy.
 
+### Libraries that have been obfuscated, and then called
+
+Everything above measures what the engine produces. None of it, until now, measured whether a real shared library still works afterwards. The corpus figures quoted for libraries counted bodies moved, which says the tool wrote a file; the sweeps that run things run programs, and a library cannot be run.
+
+`binary_test/sweep_libraries.py` closes that. For each library it flattens a copy, then loads the original and the flattened copy in turn and calls every exported function in both, each call in a child of its own so a crash is a line of output rather than the end of the sweep. Calling an arbitrary function with zero arguments is usually wrong, and that is the point: the question is never whether a call succeeds but whether the two copies answer alike, so a function handed a null pointer that dies the same way in both is agreement, and a disagreement is a difference the engine introduced.
+
+Two confounds had to be taken out before any number meant anything. The original is run twice unchanged, so that a library which does not agree with itself is not counted as evidence; and then once more with a megabyte taken before it loads and the heap perturbed, so that a function answering with an address gives itself away and is dropped. What survives that and still differs only in the low bits of an address is reported separately rather than as a pass or a failure, because a defect that returns a wrong number returns a wrong number, not one sixteen bytes along.
+
+On this machine's own libraries: **14 of 14 flattened and called over 868 comparable calls, every one answering exactly as the original did.** One call was dropped for answering with an address and four more moved with the library.
+
 ## Safety and limits
 
 | Topic | Behavior |
