@@ -39,7 +39,7 @@ bool fits_i32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 constexpr std::size_t kSaveLen = 14;
 constexpr std::size_t kRestoreLen = 13;
 constexpr std::size_t kMovEaxLen = 5;              // B8 imm32
-constexpr std::size_t kOpaqueLen = 22;             // the computed form of the same thing, below
+constexpr std::size_t kOpaqueLen = 26;             // the computed form of the same thing, below
 constexpr std::size_t kJmpLen = 5;                 // E9 rel32
 constexpr std::size_t kCmpLen = 5;                 // 3D imm32
 constexpr std::size_t kJneLen = 6;                 // 0F 85 rel32
@@ -51,17 +51,22 @@ constexpr std::size_t kOpaqueTransitionLen = kSaveLen + kOpaqueLen + kJmpLen;
 //
 // Naming it is five bytes and is what an attacker reads: `attack_elf_cff.py` recovers every edge of every body this engine produces, because the state is an immediate in the instruction stream and so is the arm that matches it. Working it out does not hide the state -- the value still has to be produced, so it is still in the bytes -- but it stops the bytes from saying WHICH of two values an edge yields.
 //
-// The predicate is the parity of two consecutive integers, which is always even, over the stack pointer, which no static analysis knows. Nothing but eax is touched and the flags are already saved by the time this runs. GCC at -O2 folds `v & 0` and `(v * 2) & 1` on sight and keeps this one as arithmetic, and Capibara's simplifier makes no progress on it either, so the mask reads as unknown to both: a known-bits analysis gets eax in {0, -1} and the edge in {id, decoy}, and has to decide the predicate or run the program to say which.
-void emit_state(std::vector<uint8_t>& f, uint32_t id, uint32_t decoy, bool opaque) {
+// The predicate is the parity of two consecutive integers, which is always even, over a value the reader has to find for itself. Nothing but eax is touched and the flags are already saved by the time this runs, so the dispatcher needs no register it did not already have.
+//
+// Where the value comes from is the whole of whether this works, and the first choice was wrong. The stack pointer looked unknowable and is not: the ABI fixes its low bits, so an analysis that tracks alignment knows the parity, and Ghidra duly decompiled the whole of such an edge down to `return param_1` -- the real state, folded, as though none of this were here. Three other sources were put to the same decompiler and all three survived it: an untouched red-zone slot, a `.bss` global, and a word read out of the program's own text. The slot is taken here because the engine has already proved nothing else writes it, so it costs no storage, no relocation and no assumption.
+//
+// GCC at -O2 folds `v & 0` and `(v * 2) & 1` on sight and keeps this one as arithmetic, and Capibara's simplifier makes no progress on it either. A known-bits analysis is left with eax in {0, -1} and so with the edge in {id, decoy}, and has to decide the predicate or run the program to say which.
+void emit_state(std::vector<uint8_t>& f, uint32_t id, uint32_t decoy, bool opaque, int slot) {
     if (!opaque) {
         f.push_back(0xB8);                                   // mov eax, id
         push32(f, static_cast<int32_t>(id));
         return;
     }
-    f.push_back(0x89); f.push_back(0xE0);                    // mov eax, esp
+    const uint8_t rax = static_cast<uint8_t>(slot + 8);      // where emit_save has just put it
+    f.push_back(0x8B); f.push_back(0x44); f.push_back(0x24); f.push_back(rax);  // mov eax, [rsp+slot+8]
     f.push_back(0x0F); f.push_back(0xAF); f.push_back(0xC0); // imul eax, eax
-    f.push_back(0x01); f.push_back(0xE0);                    // add eax, esp   -- v*(v+1)
-    f.push_back(0x83); f.push_back(0xE0); f.push_back(0x01); // and eax, 1     -- always zero
+    f.push_back(0x03); f.push_back(0x44); f.push_back(0x24); f.push_back(rax);  // add eax, [rsp+slot+8]
+    f.push_back(0x83); f.push_back(0xE0); f.push_back(0x01); // and eax, 1     -- always zero, v*(v+1) being even
     f.push_back(0xF7); f.push_back(0xD8);                    // neg eax        -- zero, or all ones
     f.push_back(0x25); push32(f, static_cast<int32_t>(id ^ decoy));
     f.push_back(0x35); push32(f, static_cast<int32_t>(id));
@@ -601,7 +606,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
         const std::size_t dispatcher_at = f.size();
         emit_save(f, *slot);
-        emit_state(f, blocks.front().id, decoy_for(blocks.front().id), opts.opaque_state);
+        emit_state(f, blocks.front().id, decoy_for(blocks.front().id), opts.opaque_state, *slot);
         const std::size_t arms_at = f.size();
         for (std::size_t k = 0; k < blocks.size(); ++k) {
             f.push_back(0x3D);
@@ -615,7 +620,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
 
         auto transition = [&](uint32_t to_id) {
             emit_save(f, *slot);
-            emit_state(f, to_id, decoy_for(to_id), opts.opaque_state);
+            emit_state(f, to_id, decoy_for(to_id), opts.opaque_state, *slot);
             f.push_back(0xE9);
             const std::size_t at = f.size();
             push32(f, 0);

@@ -67,8 +67,8 @@ int main(int argc, char** argv) {
 """
 
 
-# What the defended form opens with, byte for byte: mov eax, esp / imul eax, eax / add eax, esp / and eax, 1 / neg eax. Its presence is what says the switch was honoured, so that a tool which ignored it fails here and not later as an unexplained number.
-OPAQUE_HEAD = bytes((0x89, 0xE0, 0x0F, 0xAF, 0xC0, 0x01, 0xE0, 0x83, 0xE0, 0x01, 0xF7, 0xD8))
+# The middle of the defended form, past the red-zone displacement that varies by body: imul eax, eax followed by the same slot added back. Its presence is what says the switch was honoured, so that a tool which ignored it fails here and not later as an unexplained number.
+OPAQUE_MID = bytes((0x0F, 0xAF, 0xC0, 0x03, 0x44, 0x24))
 
 
 def flatten(tool: Path, target: Path, opaque: bool) -> tuple[Path | None, str]:
@@ -151,12 +151,12 @@ def main() -> int:
 
         failed = 0
         # Before any number is believed, check the switch was honoured at all. Without this a tool that ignored it reports a defended build that reads exactly like an undefended one, which is a true measurement of the wrong thing.
-        if OPAQUE_HEAD not in opaque_out.read_bytes():
+        if OPAQUE_MID not in opaque_out.read_bytes():
             print("  switch   FAIL  OBFUGUARD_OPAQUE_STATE=1 left no computed state in the "
                   f"output, so the flag did not reach the tool\n           it said: "
                   f"{' '.join(opaque_said.split())[:160]}")
             failed += 1
-        elif OPAQUE_HEAD in plain_out.read_bytes():
+        elif OPAQUE_MID in plain_out.read_bytes():
             print("  switch   FAIL  the undefended build carries the computed state anyway")
             failed += 1
         else:

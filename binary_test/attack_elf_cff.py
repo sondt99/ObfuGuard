@@ -13,8 +13,10 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from elftools.elf.elffile import ELFFile
 
 MOV_EAX, CMP_EAX, JMP = 0xB8, 0x3D, 0xE9
-# The computed form the engine writes under OBFUGUARD_OPAQUE_STATE, byte for byte: mov eax, esp / imul eax, eax / add eax, esp / and eax, 1 / neg eax, then `and eax, imm32` and `xor eax, imm32`.
-OPAQUE_HEAD = bytes((0x89, 0xE0, 0x0F, 0xAF, 0xC0, 0x01, 0xE0, 0x83, 0xE0, 0x01, 0xF7, 0xD8))
+# The computed form the engine writes under OBFUGUARD_OPAQUE_STATE, byte for byte: a red-zone load, imul eax, eax, the same slot added back, and eax, 1 / neg eax, then `and eax, imm32` and `xor eax, imm32`. The slot's displacement varies by body, so the shape is matched around it.
+OPAQUE_PRE = bytes((0x8B, 0x44, 0x24))      # mov eax, [rsp+disp8]
+OPAQUE_MID = bytes((0x0F, 0xAF, 0xC0, 0x03, 0x44, 0x24))
+OPAQUE_POST = bytes((0x83, 0xE0, 0x01, 0xF7, 0xD8))
 AND_EAX, XOR_EAX = 0x25, 0x35
 JNE = 0x850F
 ARM = 29                                   # cmp 5 + jne 6 + restore 13 + jmp 5
@@ -116,8 +118,11 @@ for va, sz, data in fg:
             if tgt in by_disp: by_disp[tgt].append([struct.unpack_from('<i', data, k + 1)[0]])
             continue
         # The computed form. The mask is zero at run time, so the state is the xor's immediate; a reader who cannot decide the predicate has to carry the other arm too, and is left with the pair.
-        if data[k:k + len(OPAQUE_HEAD)] != OPAQUE_HEAD: continue
-        j = k + len(OPAQUE_HEAD)
+        if data[k:k + 3] != OPAQUE_PRE: continue
+        if data[k + 4:k + 10] != OPAQUE_MID: continue
+        if data[k + 10] != data[k + 3]: continue                 # the same slot, read twice
+        if data[k + 11:k + 16] != OPAQUE_POST: continue
+        j = k + 16
         if j + 15 > len(data): continue
         if data[j] != AND_EAX or data[j + 5] != XOR_EAX or data[j + 10] != JMP: continue
         tgt = va + j + 15 + struct.unpack_from('<i', data, j + 11)[0]

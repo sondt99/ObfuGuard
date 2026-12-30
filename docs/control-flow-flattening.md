@@ -316,16 +316,20 @@ The state has to be determined by something the program text does not settle. On
 That shape is what `OBFUGUARD_OPAQUE_STATE=1` builds, on the x86-64 engine only, off unless asked for. Where the plain form writes `mov eax, id`, this writes seventeen bytes more:
 
 ```
-89 E0        mov  eax, esp         ; a value no static analysis knows
-0F AF C0     imul eax, eax         ; v squared
-01 E0        add  eax, esp         ; v squared plus v, so v(v+1), always even
-83 E0 01     and  eax, 1           ; always zero, and not cheaply provable so
-F7 D8        neg  eax              ; zero, or every bit set
+8B 44 24 d   mov  eax, [rsp+slot+8]  ; the rax the save has just put there
+0F AF C0     imul eax, eax           ; v squared
+03 44 24 d   add  eax, [rsp+slot+8]  ; v squared plus v, so v(v+1), always even
+83 E0 01     and  eax, 1             ; always zero, and not cheaply provable so
+F7 D8        neg  eax                ; zero, or every bit set
 25 imm32     and  eax, id ^ decoy
-35 imm32     xor  eax, id          ; yields id; yields the decoy if the predicate ever held
+35 imm32     xor  eax, id            ; yields id; yields the decoy if the predicate ever held
 ```
 
 Nothing but eax is touched, and the flags are already saved by the time it runs, so it needs no register the dispatcher did not already have. The decoy is another of the same body's states, so the pair a reader is left with are both states that very dispatcher matches on and neither can be dismissed by shape.
+
+Where the value comes from is the whole of whether any of this works, and the first choice was wrong in a way worth recording. The stack pointer looked unknowable and is not: the ABI fixes its low bits, so an analysis that tracks alignment knows the parity for nothing. Ghidra does. Handed a body built that way it produced C **character-identical** to the undefended build's, with the real state sitting there as `iVar1 = 0xb` -- the predicate folded away as though none of it were there, while the eighty-line reader was still reporting 0% recovered. Measuring only against one's own attack is how a defence comes to be believed that does not work.
+
+Three other sources were put to the same decompiler. An untouched red-zone slot, a `.bss` global and a word read out of the program's own text all survived it, left standing as `if (((v + 1) * v & 1U) != 0)`. The red-zone slot is the one taken, because the engine has already proved nothing else writes it, so it costs no storage, no relocation and no assumption. Rebuilt on it, the same body decompiles to `uVar1 = -(in_EAX * in_EAX + in_EAX & 1) & 3 ^ 1`, which is the two candidates and no way to choose.
 
 `attack_elf_cff.py` was taught this shape before the shape was measured, so that a defence could not score well merely by being unrecognised. Over the same 2,380 bodies of this tool's own binary, it finds the same **60,275** state writes in both builds:
 
@@ -334,9 +338,17 @@ Nothing but eax is touched, and the flags are already saved by the time it runs,
 | plain | 60,275 | **60,275 (100.0%)** | 0 |
 | `OBFUGUARD_OPAQUE_STATE=1` | 60,275 | **0 (0.0%)** | 60,275 |
 
-The binary goes from 24.50 MB to 25.59 MB, **4.5%** over the flattened build and seventeen bytes an edge, and the defended build of the tool runs: asked to flatten a library, those 2,380 protected bodies produced output matching the undefended build's number for number.
+The binary goes from 24.50 MB to 25.85 MB, **5.5%** over the flattened build and twenty-one bytes an edge, and the defended build of the tool runs: asked to flatten a library, those 2,380 protected bodies produced output matching the undefended build's number for number.
 
 It costs nothing in how conspicuous the result is, which was worth checking rather than assuming: pointed at the same library flattened both ways from the same seed, Capibara reports the same highest cyclomatic complexity of 37, the same highest flattening score of 0.60, the same 4 of 71 branches decided, and the same simplification ratio. The extra arithmetic is invisible to every shape metric it has while being the whole of what defeats the reader.
+
+### Putting the two engines together, measured
+
+The junk engine relocates bodies and leaves a trampoline; the flattener moves them and leaves a trampoline of its own. Whether they stack was worth asking rather than assuming, and the answer is one-directional.
+
+Flattening first and injecting junk afterwards works: on a three-body library the junk pass relocated 4 of 5 bodies on top of the flattened image and the result ran identically. What it did not do is touch anything flattening had moved -- three bodies were left alone as `outside the program's own code section`, which is exactly where the flattener had put them. Junk in the other order refuses everything: the flattener rejected all eight bodies of a junked image, three `branching out of the prologue` and five `of a shape this does not emit`, the trampolines the junk pass leaves being precisely a prologue that branches out.
+
+It buys nothing against this attack. A scan for the arm pattern alone, with no original file, no symbols and no FDEs, finds the same **45** dispatcher arms in the junked build as in the plain one. What junk did do was drop the attack's own body count from 3 to 1, and that is a blind spot in the reader rather than a protection: it finds bodies by comparing bytes at each original FDE, and relocating a body moves it out of that comparison's way. An attacker who scans for dispatchers instead of consulting the FDEs loses nothing.
 
 What this is not is secrecy. The right answer is still in the bytes; the reader simply cannot say which of two it is without deciding the predicate or running the program, and one bit an edge falls to a debugger in a moment. What it buys is that the cheap pass no longer suffices, which is the only thing any of this was ever able to buy.
 
