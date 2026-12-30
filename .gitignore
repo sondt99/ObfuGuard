@@ -63,3 +63,9 @@ benchmark/*.csv
 binary_test/app.log
 *.tmp
 *.bak
+
+# The demo kit: prepared binaries, a copy of the tool that made them, and Ghidra output,
+# built by hand for a talk and weighing twenty megabytes. Ignored rather than committed,
+# which means it cannot be checked out again: demo/RUNBOOK.md carries the steps to build
+# it from scratch, and goes with it if the directory is deleted.
+demo/
