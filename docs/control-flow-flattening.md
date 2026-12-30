@@ -259,6 +259,26 @@ What locates them is the call edge. Every one of these functions is reached by a
 
 The counts come from one run each and are properties of Ghidra's analysis of a fixed image, so repeating it repeats them.
 
+### Merging functions, measured before building rather than after
+
+Every lever tried against recoverability so far came back null, and they have one thing in common: they leave the body a function, at an address, that something calls. The lever that does not is merging -- several functions compiled into one body with one entry and a selector the caller passes, so the originals have no address to find. Nothing here implements it; this is what it would buy, measured on hand-written aarch64 so the answer arrives before the work does.
+
+Three functions with distinctive constants were built two ways from one set of macros, so the variants cannot drift: separate, and merged into a single body under a `switch` on a selector. Both libraries print identical output before and after flattening. Separate is 124 + 108 + 248 bytes; merged is 488.
+
+| what a reader has to read to get one original | separate | merged |
+|---|---|---|
+| alpha | 95 lines | **401** |
+| beta | 100 lines | **401** |
+| gamma | 213 lines | **401** |
+| whose constants appear in that text | only its own | **all three** |
+| the whole library's bodies, summed | 411 lines | 402 lines |
+
+That is the first non-null result in five attempts, and the row that carries it is the fourth. Flattening alone never blurs which function is which: each flattened body's C holds its own constants and nobody else's. Merged, one body of 401 lines holds all three, and flattening then interleaves them -- in the merged build before flattening the three arms sit in contiguous runs of the decompiled text, lines 24-30, 42-50 and 61-117; after flattening alpha's constants land at lines 71-72, beta's at 37-39 and gamma's spread across 245 of the 401.
+
+The last row is the honest caveat. **Nothing is concealed and no code is added**: 411 lines become 402. The cost is redistributed. A reader who wants all three pays what they paid before; only one who wants exactly one pays four times over. And the call site still holds the selector as a literal -- `mov w0, #0`, `#1`, `#2` before the branch -- so how many originals there were, and which one each caller wanted, stay in plain sight.
+
+What it would cost to build is now a number rather than an argument. Merging means rewriting every call site to pass a selector, so a body qualifies only if it is not exported, has its address taken nowhere, and is reached solely by direct calls this tool can see -- an exported function's address is the library's contract with programs that have already been built against it. Over the 227 bodies the aarch64 engine moved in `libzstd-jni`, classifying every reference Ghidra recorded: 108 are reached through the PLT or are externally visible, 5 have their address taken in code, and **114, slightly over half, would qualify** -- between them 510 call sites to rewrite, a median of 3 each and one with 69. Against that stands a correctness cliff the rest of this engine does not have: a call site missed is a library that calls into the wrong arm, where a flattening mistake at worst refuses a body.
+
 ## Safety and limits
 
 | Topic | Behavior |
