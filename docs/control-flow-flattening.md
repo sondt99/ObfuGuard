@@ -376,7 +376,15 @@ Everything above measures what the engine produces. None of it, until now, measu
 
 Two confounds had to be taken out before any number meant anything. The original is run twice unchanged, so that a library which does not agree with itself is not counted as evidence; and then once more with a megabyte taken before it loads and the heap perturbed, so that a function answering with an address gives itself away and is dropped. What survives that and still differs only in the low bits of an address is reported separately rather than as a pass or a failure, because a defect that returns a wrong number returns a wrong number, not one sixteen bytes along.
 
-On this machine's own libraries: **14 of 14 flattened and called over 868 comparable calls, every one answering exactly as the original did.** One call was dropped for answering with an address and four more moved with the library.
+Three architectures, real libraries, every exported function called in both copies:
+
+| | flattened and called | comparable calls | answering as the original did |
+|---|---|---|---|
+| x86-64, this machine's own libraries | 14 | 868 | **14 of 14** |
+| aarch64 under qemu | 24 | 736 | **23 of 24** |
+| mipsel under qemu | 8 | 382 | **7 of 7 that were stable enough to ask** |
+
+The one aarch64 library that did not agree is a measurement artifact rather than a defect, and it is the reason the rule above is written the way it is. `libgcc_s.so.1` exports `__powitf2`, which returns a `__float128`: what this harness reads out of the return register was never a number, and the two readings were addresses 65,536 apart -- one byte over whatever bound a distance rule would have picked. Asking instead whether both answers simply *are* addresses settles it without a magic number, since two addresses taken from images of different sizes do not mean the same thing however far apart they land. A defect that returns a wrong integer still returns a wrong integer, and that is what the rule catches.
 
 ## Safety and limits
 

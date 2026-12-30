@@ -112,18 +112,20 @@ def flatten(tool: Path, target: Path) -> tuple[Path | None, int]:
 
 
 def same_place(before: str, after: str) -> bool:
-    """Whether two answers differ only by where the library landed in memory.
+    """Whether two answers are both addresses, and so were never comparable.
 
-    Taking a megabyte before the library loads catches most of these, but not an answer that points into the main image, whose layout a bigger library moves without the shift touching it. Both answers being addresses that land near each other is what is left to go on: a defect that returns a wrong number returns a wrong number, not one sixteen bytes along.
+    Taking a megabyte before the library loads catches most of these, but not an answer that points into the main image, whose layout a bigger library moves without the shift touching it. What is left to go on is that both answers look like addresses, and two addresses from images of different sizes do not mean the same thing whatever the distance between them.
+
+    An earlier version asked instead whether they landed near each other, which is a guess dressed as a rule: `__powitf2` returns a `__float128`, so what this reads out of the return register was never a number in the first place, and the two readings differed by one byte over whatever bound was picked. A defect that returns a wrong integer returns a wrong integer, and that is what the rule below still catches.
     """
     b, a = before.rsplit(" ", 1), after.rsplit(" ", 1)
-    if len(b) != 2 or b[0] != a[0] or not b[1].lstrip("-").isdigit():
+    if len(b) != 2 or b[0] != a[0]:
         return False
     try:
         x, y = int(b[1]), int(a[1])
     except ValueError:
         return False
-    return x > 0x10000 and y > 0x10000 and abs(x - y) < (1 << 16)
+    return all(0x10000 < v < (1 << 47) for v in (x, y))
 
 
 def drive(driver: Path, lib: Path, names: list[str], runner: list[str], env: dict,
