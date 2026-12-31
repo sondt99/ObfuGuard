@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """What a Mach-O engine would face, counted before one is written.
 
-Every engine in this tree finds the bodies it may move through the FDEs of a DWARF unwind table. On ELF that table describes everything. On Mach-O it describes almost nothing, and the reason is structural rather than accidental: Apple's linker writes __TEXT,__unwind_info, a compact table with roughly thirty-two bits a function, and emits an FDE in __TEXT,__eh_frame only for the bodies that compact table cannot describe. Measured over twenty-seven real arm64 images holding 24,070 functions, __eh_frame carries 339 FDEs. Ported by swapping the writer alone, the tool would report that it could flatten nothing on most images it was given.
+Every engine in this tree finds the bodies it may move through the FDEs of a DWARF unwind table. On ELF that table describes everything. On Mach-O it describes almost nothing, and the reason is structural rather than accidental: Apple's linker writes __TEXT,__unwind_info, a compact table with roughly thirty-two bits a function, and emits an FDE in __TEXT,__eh_frame only for the bodies that compact table cannot describe. Measured over 288 real arm64 images holding 495,087 functions, __eh_frame carries 7,043 FDEs, which is 1.4% of them. That figure was 1.4% over the first twenty-seven images too, and it did not move when the corpus grew twentyfold. Ported by swapping the writer alone, the tool would report that it could flatten nothing on most images it was given.
 
 So this reads __unwind_info the way the system's unwinder does, decodes each compact encoding, and counts what could be translated into the CFI the engines already know how to write. It writes nothing and builds nothing. The point is to put the decision to write a Mach-O engine on numbers.
 
@@ -26,6 +26,10 @@ import sys
 from collections import Counter
 
 MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"
+# A fat image starts with one of these instead and holds a slice per architecture. Nothing here reads one: it is named and skipped rather than read as though the header were a Mach-O header.
+FAT_MAGIC = (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+# Every magic above is shared by every 64-bit architecture Apple ships, so the magic alone does not say what the encodings in __unwind_info mean. x86_64 uses the same four mode bits for entirely different modes -- its 0x02000000 is RBP_FRAME where arm64's is FRAMELESS -- so an x86_64 image read as arm64 does not fail, it answers. Measured before this check existed, a real x86_64 extension module came back as 76 functions and nothing translatable, which reads exactly like an honest no.
+CPU_TYPE_ARM64 = 0x0100000C
 LC_SEGMENT_64, LC_SYMTAB, LC_FUNCTION_STARTS = 0x19, 0x02, 0x26
 
 # compact_unwind_encoding.h. The mode occupies four bits; the rest of the word means something different in each mode.
@@ -289,8 +293,15 @@ def header_room(data: bytes) -> int:
 def survey(path: str, check: bool) -> Counter:
     data = open(path, "rb").read()
     tally = Counter()
+    if data[:4] in FAT_MAGIC:
+        tally["a fat image, whose slices are not read here"] += 1
+        return tally
     if data[:4] != MH_MAGIC_64:
         tally["not a 64-bit little-endian Mach-O"] += 1
+        return tally
+    cputype = struct.unpack_from("<i", data, 4)[0]
+    if cputype != CPU_TYPE_ARM64:
+        tally[f"not arm64 (cputype {cputype:#x})"] += 1
         return tally
     secs, text_vmaddr = sections(data)
     starts = function_starts(data, text_vmaddr)
@@ -411,6 +422,8 @@ def main() -> int:
             total["unreadable"] += 1
     functions = total["functions"] or 1
     print(f"  {'functions':34} {total['functions']}")
+    for key in sorted(k for k in total if k.startswith("not ") or k.startswith("a fat ")):
+        print(f"  {key:34} {total[key]:6}")
     for key in ("FRAME", "FRAMELESS", "DWARF", "NONE", "no __unwind_info at all", "before the first entry"):
         if total[key]:
             print(f"  {key:34} {total[key]:6}  {100.0 * total[key] / functions:5.1f}%")
@@ -427,9 +440,12 @@ def main() -> int:
     print(f"  {'dwarf entries == fdes, both':34} {total['fdes']}")
     for key in sorted(k for k in total if k.startswith("check: ")):
         print(f"  {key:34} {total[key]}")
-    if args.least and (total["functions"] < args.least or total["unreadable"]):
+    wrong = total["unreadable"] + total["not a 64-bit little-endian Mach-O"] \
+        + total["a fat image, whose slices are not read here"] \
+        + sum(v for k, v in total.items() if k.startswith("not arm64"))
+    if args.least and (total["functions"] < args.least or wrong):
         print(f"\n  --least {args.least}: {total['functions']} function(s) counted in "
-              f"{len(args.images)} image(s), {total['unreadable']} of them unreadable")
+              f"{len(args.images)} image(s), {wrong} of which this reader could not read")
         return 1
     return 1 if total["check: DISPLACEMENTS DISAGREE"] else 0
 
