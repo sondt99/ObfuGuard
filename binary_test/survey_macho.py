@@ -260,6 +260,32 @@ def measure_prologue(data: bytes, text_addr: int, text_off: int, func: int, wind
     return {reg: where - cfa for reg, where in saves.items()}
 
 
+# An LC_SEGMENT_64 is 72 bytes and the one section_64 inside it another 80. A new segment past __LINKEDIT is the only place to put flattened code that moves nothing else: the segments of every image measured here are contiguous in memory, so growing one shifts the address of everything after it, and the slack left inside __TEXT is four to fifteen kilobytes against a flattened body that roughly doubles.
+SEGMENT_COMMAND_BYTES = 72 + 80
+
+
+def header_room(data: bytes) -> int:
+    """How many bytes the load commands could grow by before they reached the first section's content.
+
+    This is the number behind install_name_tool's "no room for new load commands". It is decided when the image is linked -- ld reserves the padding, and -headerpad_max_install_names asks for more -- so an image that has none cannot be given any afterwards, and a tool that needs a load command can only say so.
+    """
+    ncmds, sizeofcmds = struct.unpack_from("<2I", data, 16)
+    off, first = 32, None
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<2I", data, off)
+        if cmd == LC_SEGMENT_64:
+            nsects = struct.unpack_from("<I", data, off + 64)[0]
+            at = off + 72
+            for _s in range(nsects):
+                where = struct.unpack_from("<I", data, at + 48)[0]
+                # Zero means the section has no content in the file, which is what a zero-fill section looks like.
+                if where and (first is None or where < first):
+                    first = where
+                at += 80
+        off += size
+    return (first - (32 + sizeofcmds)) if first is not None else 0
+
+
 def survey(path: str, check: bool) -> Counter:
     data = open(path, "rb").read()
     tally = Counter()
@@ -269,6 +295,9 @@ def survey(path: str, check: bool) -> Counter:
     secs, text_vmaddr = sections(data)
     starts = function_starts(data, text_vmaddr)
     tally["functions"] += len(starts)
+    room = header_room(data) >= SEGMENT_COMMAND_BYTES
+    if room:
+        tally["in an image with room for a segment"] += len(starts)
     hit = secs.get(("__TEXT", "__unwind_info"))
     if not hit:
         tally["no __unwind_info at all"] += len(starts)
@@ -283,7 +312,10 @@ def survey(path: str, check: bool) -> Counter:
     addrs = [a for a, _e in entries]
     for func in starts:
         i = bisect.bisect_right(addrs, func) - 1
-        tally[describe(entries[i][1])[0] if i >= 0 else "before the first entry"] += 1
+        kind = describe(entries[i][1])[0] if i >= 0 else "before the first entry"
+        tally[kind] += 1
+        if room and kind in ("FRAME", "FRAMELESS"):
+            tally["translatable and the image has room"] += 1
 
     if check and ("__TEXT", "__text") in secs:
         text_addr, text_size, text_off = secs[("__TEXT", "__text")]
@@ -381,6 +413,9 @@ def main() -> int:
     translatable = total["FRAME"] + total["FRAMELESS"]
     print(f"\n  {'translatable into DWARF CFI':34} {translatable:6}  {100.0 * translatable / functions:5.1f}%")
     print(f"  {'an .eh_frame reader would find':34} {total['DWARF']:6}  {100.0 * total['DWARF'] / functions:5.1f}%")
+    # The engine needs both: a description it can translate, and somewhere to put what it writes.
+    for key in ("in an image with room for a segment", "translatable and the image has room"):
+        print(f"  {key:34} {total[key]:6}  {100.0 * total[key] / functions:5.1f}%")
     if total["dwarf mode entries"] != total["fdes"]:
         print(f"\n  {total['dwarf mode entries']} entries say DWARF but __eh_frame holds {total['fdes']} FDEs; "
               "the two must agree, so one of them is being read wrongly")

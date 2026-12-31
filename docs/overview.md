@@ -113,7 +113,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 - Not an any-architecture tool. PE is x86-64 only; ELF is x86-64, aarch64, 32-bit ARM, i386 and MIPS, with both transforms on each  
 - Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a rebuilt unwind table would be read by nothing, so such an image is refused rather than written without a usable description  
 - Not a whole-program transform. A body is moved or flattened only when every reference in it can be shown to still mean the same thing afterwards. On aarch64 the question that decides most of the remainder is where an indirect branch gets its address: proven to come from memory, or from a label inside the same body, it moves; unproven, it is left alone  
-- Not a Mach-O tool  
+- Not a Mach-O tool. What one would face is counted rather than guessed at: `binary_test/survey_macho.py` reads `__unwind_info`, and 82.8% of the functions in a real arm64 image carry a compact description that could be translated into the CFI the engines already write, against the 1.4% an `.eh_frame` reader sees. Of those, the ones in an image still holding room for a load command -- the rest cannot be given any after linking -- come to 71.0%.  
 - Not a guarantee against skilled reverse engineers  
 
 Always validate outputs with your own functional tests (see [testing.md](testing.md)).
