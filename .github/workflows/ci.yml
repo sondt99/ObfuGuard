@@ -618,6 +618,53 @@ jobs:
           test "$before" = "$after"
         shell: bash
 
+      - name: Whether dyld owns an address in the added segment, which decides where unwind info for it could come from
+        # Not allowed to fail the job, for one run. The C below uses headers no machine here has, so unlike every other step it could not be compiled before being pushed, and a typo in it would redden a job whose other nine steps are sound. What is wanted from it is its answer; once that answer has been seen the flag comes off and it becomes a gate like the rest.
+        continue-on-error: true
+        # The one question that decides whether a body may be moved at all, asked of the libunwind that actually ships rather than of the one on github. A moved body sits outside the range __TEXT,__unwind_info covers -- 258 images out of 258 -- so something else has to describe it, and the only mechanism for that is the dynamic callback a JIT registers. Upstream libunwind reaches that callback only when _dyld_find_unwind_sections has already said no. If dyld claims an address inside the new segment, it says yes, returns the image's own table, and the callback is never consulted; a body moved there would then be undescribed with no way to describe it. Printing the answer is the point: either reading settles the design, and guessing settles nothing.
+        run: |
+          set -euo pipefail
+          cat > build-macho/owns.c <<'C'
+          #include <dlfcn.h>
+          #include <mach-o/dyld.h>
+          #include <mach-o/getsect.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          struct dyld_unwind_sections {
+              const struct mach_header *mh;
+              const void *dwarf_section;      uintptr_t dwarf_section_length;
+              const void *compact_unwind_section; uintptr_t compact_unwind_section_length;
+          };
+          extern int _dyld_find_unwind_sections(void *, struct dyld_unwind_sections *);
+          int main(int argc, char **argv) {
+              if (!dlopen(argv[1], RTLD_NOW)) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+              for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+                  if (!strstr(_dyld_get_image_name(i), argv[2])) continue;
+                  const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(i);
+                  intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+                  const struct segment_command_64 *seg = getsegbynamefromheader_64(mh, "__OBFU");
+                  if (!seg) { fprintf(stderr, "no __OBFU segment in the loaded image\n"); return 1; }
+                  void *addr = (void *)(seg->vmaddr + slide);
+                  struct dyld_unwind_sections s; memset(&s, 0, sizeof s);
+                  int owns = _dyld_find_unwind_sections(addr, &s);
+                  printf("segment at %p, dyld claims it: %s\n", addr, owns ? "yes" : "no");
+                  if (owns)
+                      printf("  and hands back compact_unwind %p length %lu\n",
+                             s.compact_unwind_section, (unsigned long)s.compact_unwind_section_length);
+                  printf("%s\n", owns
+                      ? "so the dynamic callback is never reached for it: a body moved here cannot be described"
+                      : "so the dynamic callback is reachable: a body moved here can be described by registering it");
+                  return 0;
+              }
+              fprintf(stderr, "the image never appeared in the loaded list\n");
+              return 1;
+          }
+          C
+          clang -o build-macho/owns build-macho/owns.c
+          build-macho/owns "$PWD/build-macho/grown.dylib" grown.dylib
+        shell: bash
+
       - name: What Apple's own tools make of the same bytes
         # A probe, not yet a gate. llvm-objdump decodes __unwind_info independently of anything written here, so the two decodings can be compared -- but the shape of its output is not something that can be checked from a Linux machine, so this run prints it and the comparison is written against what it actually says rather than against a guess.
         run: |
