@@ -104,6 +104,10 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_macho_cfi.py": [],
         # Builds the Mach-O it works on, so like the one above it needs no image and no corpus.
         "selftest_macho_segment.py": [],
+        # Builds an aarch64 program and runs it under qemu, so it says so and skips where there is no cross compiler.
+        "selftest_macho_dynamic.py": [],
+        # Needs llvm-objdump and a Mach-O, so it skips everywhere but the macOS job, which passes it images.
+        "selftest_macho_objdump.py": [],
         "selftest_verify_pe.py": [],
         "selftest_terminal_games.py": ["--build"],
     }

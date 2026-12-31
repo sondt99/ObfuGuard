@@ -134,13 +134,13 @@ jobs:
 
       - name: Every gate in binary_test
         # One call rather than thirty steps that each named a gate. run_gates.py discovers them, so a gate added to binary_test runs here without anyone remembering this file -- which is what had already gone wrong: selftest_elf_unwind.py, selftest_elf_opaque_state.py, selftest_i386_cff.py, selftest_mips_cff.py, sweep_elf.py and sweep_libraries.py were in the tree and none of them ran here.
-        # --require-all is the guard those steps carried one at a time. This runner is given every toolchain above, so a gate that reports it cannot run is not answering, it is missing, and that is a failure. selftest_android_bionic.py is the exception: it needs an unpacked Android system and an NDK, about five gigabytes, and runs on a developer machine instead.
+        # --require-all is the guard those steps carried one at a time. This runner is given every toolchain above, so a gate that reports it cannot run is not answering, it is missing, and that is a failure. Two gates are exempt. selftest_android_bionic.py needs an unpacked Android system and an NDK, about five gigabytes, and runs on a developer machine instead. selftest_macho_objdump.py decodes a Mach-O table a second time with llvm-objdump and there is neither on a Linux runner; the macOS job calls it directly with images, which is the only place it can say anything.
         # The counts are the ones the replaced steps passed: sixty shapes a sweep, twenty-four seeds.
         run: |
           set -euo pipefail
           python3 binary_test/run_gates.py ./build/ObfuGuard \
             --sweep-count 60 --seed-count 24 \
-            --require-all --may-skip selftest_android_bionic.py
+            --require-all --may-skip selftest_android_bionic.py selftest_macho_objdump.py
         shell: bash
 
       - name: Hostile paths, directories, stdin, limits and races
@@ -575,6 +575,10 @@ jobs:
             clang++ -std=c++17 -$o -g -fexceptions -dynamiclib \
               -arch arm64 -o "build-macho/shapes-$o.dylib" build-macho/shapes.cpp
           done
+          # And one more with the padding a segment needs. ld reserves 32 bytes by default, against the 152 an LC_SEGMENT_64 and its section take, so a plainly linked dylib is one of the images that cannot be given another load command -- which is worth having both of here, since a writer that refuses the first and writes the second is the behaviour being checked.
+          clang++ -std=c++17 -O2 -g -fexceptions -dynamiclib -arch arm64 \
+            -Wl,-headerpad_max_install_names \
+            -o build-macho/padded.dylib build-macho/shapes.cpp
           ls -l build-macho/*.dylib
         shell: bash
 
@@ -592,7 +596,12 @@ jobs:
         # Everything else about the Mach-O work is read, measured or checked against another decoding of the same bytes. This is the only step anywhere that writes a Mach-O and then finds out whether it is one, which no amount of reading can establish. codesign is what makes it possible at all: every image measured is signed, any byte changed invalidates that, and an arm64 image without a valid signature is refused by the kernel rather than by dyld.
         run: |
           set -euo pipefail
-          python binary_test/macho_segment.py build-macho/shapes-O2.dylib build-macho/grown.dylib
+          # The plainly linked one has to be refused, and saying so here is what keeps that refusal honest rather than theoretical.
+          if python binary_test/macho_segment.py build-macho/shapes-O2.dylib build-macho/no.dylib; then
+            echo "a dylib with ld's default header padding was written anyway"
+            exit 1
+          fi
+          python binary_test/macho_segment.py build-macho/padded.dylib build-macho/grown.dylib
           codesign -f -s - build-macho/grown.dylib
           codesign -v build-macho/grown.dylib
           cat > build-macho/load.c <<'C'
@@ -611,7 +620,7 @@ jobs:
           }
           C
           clang -o build-macho/load build-macho/load.c
-          before=$(build-macho/load build-macho/shapes-O2.dylib)
+          before=$(build-macho/load build-macho/padded.dylib)
           after=$(build-macho/load build-macho/grown.dylib)
           echo "before the segment: $before"
           echo "after  the segment: $after"
@@ -665,23 +674,17 @@ jobs:
           build-macho/owns "$PWD/build-macho/grown.dylib" grown.dylib
         shell: bash
 
-      - name: What Apple's own tools make of the same bytes
-        # A probe, not yet a gate. llvm-objdump decodes __unwind_info independently of anything written here, so the two decodings can be compared -- but the shape of its output is not something that can be checked from a Linux machine, so this run prints it and the comparison is written against what it actually says rather than against a guess.
+      - name: This reader's decoding against llvm-objdump's, over the same bytes
+        # Was a probe one run ago, printing llvm-objdump's output because its shape could not be checked from here. It has been seen now, so it is a gate. What that output calls a function offset appears in the top level index, in the LSDA descriptors and in each second level page entry, and only the last is a function's encoding, which is why a plain count of those lines said seven where this reader said three and both were right about different things.
+        run: python binary_test/selftest_macho_objdump.py --least 3 build-macho/shapes-O0.dylib build-macho/shapes-O2.dylib build-macho/shapes-Os.dylib
+
+      - name: Throw through code in a fresh mapping, described only by the CFI this tree emits
+        # The same test the Linux job runs against libgcc, put here to the unwinder that matters. The generated program takes whichever registration interface it finds, so on macOS it goes through the callback a JIT registers and on Linux through __register_frame, and the description handed over is identical.
         run: |
           set -euo pipefail
-          xcrun llvm-objdump --macho --unwind-info build-macho/shapes-O2.dylib | head -80
-          echo "--- entries that llvm-objdump names:"
-          xcrun llvm-objdump --macho --unwind-info build-macho/shapes-O2.dylib | grep -c "function offset=" || true
-          echo "--- entries this repo's reader finds:"
-          python - <<'PY'
-          import sys
-          sys.path.insert(0, "binary_test")
-          import survey_macho as M
-          data = open("build-macho/shapes-O2.dylib", "rb").read()
-          secs, tv = M.sections(data)
-          hit = secs.get(("__TEXT", "__unwind_info"))
-          print(len(M.unwind_entries(data, hit[2], tv)) if hit else "no __unwind_info")
-          PY
+          python binary_test/macho_dynamic_unwind.py build-macho/dynamic.cpp
+          clang++ -std=c++17 -O1 -o build-macho/dynamic build-macho/dynamic.cpp
+          build-macho/dynamic
         shell: bash
 
   fingerprint-match:
