@@ -68,6 +68,64 @@ def cfi_frame(enc: int) -> dict[str, int]:
     return out
 
 
+def cfi_frameless(enc: int) -> dict[str, int]:
+    """The same, for a FRAMELESS body. There is no frame record, so the CFA is the stack pointer plus the size the encoding carries, and the saved pairs start sixteen bytes higher than they do under a frame pointer -- which is exactly the record that is not there.
+
+    Read off real bodies rather than off a description of them. libgit2 at 0xc8378 keeps two pairs in thirty-two bytes with `stp x22, x21, [sp, #-0x20]!` then `stp x20, x19, [sp, #0x10]`, which puts x19 eight below the CFA and x22 thirty-two below it.
+    """
+    out: dict[str, int] = {}
+    taken = 0
+    for bit, (first, second) in zip(PAIR_BITS, PAIRS):
+        if enc & bit:
+            out[first] = -8 - 16 * taken
+            out[second] = -16 - 16 * taken
+            taken += 1
+    return out
+
+
+# DWARF register numbers for aarch64: x0..x30 are 0..30, sp is 31, and the vector registers start at 64, so d8 is 72. Checked against pyelftools' own table rather than remembered.
+DWARF_REG = {f"x{n}": n for n in range(31)} | {"sp": 31} | {f"d{n}": 64 + n for n in range(32)}
+DW_CFA_offset_extended, DW_CFA_def_cfa, DW_CFA_same_value = 0x05, 0x0C, 0x08
+# Every displacement here is a whole number of eight-byte slots, so a data alignment factor of -8 lets each one be a single ULEB rather than a signed one.
+DATA_ALIGNMENT = -8
+
+
+def uleb(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def cfi_program(enc: int) -> bytes:
+    """A DWARF CFI instruction stream for one compact encoding, or b"" when the mode carries no description to translate.
+
+    One rule for the whole body and no DW_CFA_advance_loc, because that is what the source says: a compact encoding is a single description of a function, valid once the prologue has run. Translating it into something that claims to be valid at every instruction would be inventing precision the input never had.
+    """
+    mode = enc & MODE_MASK
+    if mode == MODE_FRAME:
+        where = cfi_frame(enc)
+        out = bytearray([DW_CFA_def_cfa]) + uleb(DWARF_REG["x29"]) + uleb(16)
+    elif mode == MODE_FRAMELESS:
+        where = cfi_frameless(enc)
+        out = bytearray([DW_CFA_def_cfa]) + uleb(DWARF_REG["sp"]) + uleb(describe(enc)[1])
+        # Nothing saved the return address, so it is still where the caller left it.
+        out += bytes([DW_CFA_same_value]) + uleb(DWARF_REG["x30"])
+    else:
+        return b""
+    for name, displacement in sorted(where.items(), key=lambda kv: DWARF_REG[kv[0]]):
+        reg = DWARF_REG[name]
+        factored = displacement // DATA_ALIGNMENT
+        if reg < 64:
+            out += bytes([0x80 | reg]) + uleb(factored)
+        else:
+            out += bytes([DW_CFA_offset_extended]) + uleb(reg) + uleb(factored)
+    return bytes(out)
+
+
 def sections(data: bytes):
     """{(segment, section): (vmaddr, size, file offset)}, and __TEXT's vmaddr."""
     ncmds = struct.unpack_from("<I", data, 16)[0]

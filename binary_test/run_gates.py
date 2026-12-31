@@ -100,6 +100,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         # No tool: these read the repository, or build what they need themselves.
         "selftest_build_parity.py": [str(ROOT)],
         "selftest_workflow_yaml.py": [],
+        # Reads no image and builds nothing: it emits DWARF CFI for compact unwind encodings and has pyelftools read it back, so it needs neither the tool nor a Mach-O corpus.
+        "selftest_macho_cfi.py": [],
         "selftest_verify_pe.py": [],
         "selftest_terminal_games.py": ["--build"],
     }
