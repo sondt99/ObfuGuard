@@ -636,7 +636,8 @@ jobs:
           cat > build-macho/owns.c <<'C'
           #include <dlfcn.h>
           #include <mach-o/dyld.h>
-          #include <mach-o/getsect.h>
+          #include <mach-o/loader.h>
+          #include <string.h>
           #include <stdint.h>
           #include <stdio.h>
           #include <string.h>
@@ -652,9 +653,18 @@ jobs:
                   if (!strstr(_dyld_get_image_name(i), argv[2])) continue;
                   const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(i);
                   intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-                  const struct segment_command_64 *seg = getsegbynamefromheader_64(mh, "__OBFU");
-                  if (!seg) { fprintf(stderr, "no __OBFU segment in the loaded image\n"); return 1; }
-                  void *addr = (void *)(seg->vmaddr + slide);
+                  // There is a getsectbynamefromheader_64 but no segment equivalent, so walk the commands.
+                  const struct load_command *lc = (const void *)(mh + 1);
+                  uint64_t vmaddr = 0;
+                  for (uint32_t j = 0; j < mh->ncmds; ++j) {
+                      if (lc->cmd == LC_SEGMENT_64) {
+                          const struct segment_command_64 *sg = (const void *)lc;
+                          if (!strncmp(sg->segname, "__OBFU", 16)) { vmaddr = sg->vmaddr; break; }
+                      }
+                      lc = (const void *)((const char *)lc + lc->cmdsize);
+                  }
+                  if (!vmaddr) { fprintf(stderr, "no __OBFU segment in the loaded image\n"); return 1; }
+                  void *addr = (void *)(uintptr_t)(vmaddr + slide);
                   struct dyld_unwind_sections s; memset(&s, 0, sizeof s);
                   int owns = _dyld_find_unwind_sections(addr, &s);
                   printf("segment at %p, dyld claims it: %s\n", addr, owns ? "yes" : "no");
