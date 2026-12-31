@@ -129,29 +129,28 @@ def add_segment(data: bytes, payload: bytes, name: bytes = b"__OBFU") -> bytes:
     out[le_off:le_off + SEGMENT_COMMAND_BYTES] = command
     struct.pack_into("<2I", out, 16, ncmds + 1, sizeofcmds + SEGMENT_COMMAND_BYTES)
 
-    fix_chained(out, seg_index)
+    check_chained(out, seg_index)
     return bytes(out)
 
 
-def fix_chained(out: bytearray, seg_index: int) -> None:
-    """dyld indexes the chained-fixups starts array by segment, so inserting a segment inserts an entry.
+def check_chained(out: bytearray, seg_index: int) -> None:
+    """Refuse unless leaving the chained-fixups starts array exactly as it is remains correct.
 
-    The array is followed by padding before the imports table in both images measured that carry one, so the entry goes into that padding and nothing after it moves. When it would not fit, say so rather than write an array that runs into the imports.
+    dyld indexes that array by segment, so inserting a segment at index k makes every entry from k onwards describe the wrong segment. The first instinct is to insert an entry to match, and it is wrong in a way that is invisible until dyld walks a chain: the array is followed immediately by the dyld_chained_starts_in_segment structures it points at, not by padding, so growing it by four bytes overwrites the first of them. libquadmath has its array at base+36 running to base+48 and its first structure at base+48 exactly. The symptom is an out of range bind ordinal and a segmentation fault, which says nothing about where it came from.
+
+    Leaving the array alone is correct, and not by luck. The segment goes immediately below __LINKEDIT, so k is __LINKEDIT's index and the only entry from k onwards is __LINKEDIT's own. __LINKEDIT holds no fixups and that entry is zero, so after the shift it describes the new segment, which holds none either, and __LINKEDIT falls off the end of an array dyld only reads seg_count entries of. Both are true, and both are checked below rather than assumed.
     """
     for cmd, size, off in commands(bytes(out)):
         if cmd != LC_DYLD_CHAINED_FIXUPS:
             continue
-        base, datasize = struct.unpack_from("<2I", out, off + 8)
-        starts_off, imports_off = struct.unpack_from("<I", out, base + 4)[0], \
-            struct.unpack_from("<I", out, base + 8)[0]
+        base = struct.unpack_from("<I", out, off + 8)[0]
+        starts_off = struct.unpack_from("<I", out, base + 4)[0]
         count = struct.unpack_from("<I", out, base + starts_off)[0]
-        array = base + starts_off + 4
-        if array + 4 * (count + 1) > base + imports_off:
-            raise Refused("the chained-fixups starts array has no room for another segment")
-        entries = list(struct.unpack_from(f"<{count}I", out, array))
-        entries.insert(seg_index, 0)        # the new segment holds no fixups
-        struct.pack_into("<I", out, base + starts_off, count + 1)
-        struct.pack_into(f"<{count + 1}I", out, array, *entries)
+        entries = struct.unpack_from(f"<{count}I", out, base + starts_off + 4)
+        if any(entries[seg_index:]):
+            raise Refused(f"the chained-fixups array describes fixups in segment "
+                          f"{seg_index + entries[seg_index:].index(next(e for e in entries[seg_index:] if e))}"
+                          f" or above, which a segment inserted at {seg_index} would displace")
 
 
 def main() -> int:

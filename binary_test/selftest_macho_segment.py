@@ -25,7 +25,8 @@ CHAINED_FILE, CHAINED_SIZE = 0x1A0, 0x60
 MH_DYLIB = 6
 TEXT_VM, TEXT_SIZE = 0x100000000, 0x8000
 TEXT_CONTENT = 0x4000                   # where __text's bytes start, and so how much header padding there is
-LINKEDIT_FILE, LINKEDIT_SIZE = 0x8000, 0x200
+DATA_FILE, DATA_SIZE = 0x8000, 0x4000
+LINKEDIT_FILE, LINKEDIT_SIZE = 0xC000, 0x200
 NSYMS = 3
 
 
@@ -44,7 +45,9 @@ def build(content: int = TEXT_CONTENT) -> bytes:
                        TEXT_VM + content, 0x100, content, 4, 0, 0, 0x80000400, 0, 0, 0)
     cmds = [
         segment(b"__TEXT", TEXT_VM, TEXT_SIZE, 0, TEXT_SIZE, 5, sect, 1),
-        segment(b"__LINKEDIT", TEXT_VM + TEXT_SIZE, 0x4000, LINKEDIT_FILE, LINKEDIT_SIZE, 1),
+        # A data segment, so the one entry in the chained-fixups array that is not zero belongs to a segment that could plausibly hold fixups. With only __TEXT and __LINKEDIT the only entry above the insertion point would be __LINKEDIT's, and a library whose __LINKEDIT holds fixups does not exist.
+        segment(b"__DATA", TEXT_VM + TEXT_SIZE, DATA_SIZE, DATA_FILE, DATA_SIZE, 3),
+        segment(b"__LINKEDIT", TEXT_VM + TEXT_SIZE + DATA_SIZE, 0x4000, LINKEDIT_FILE, LINKEDIT_SIZE, 1),
         struct.pack("<6I", LC_SYMTAB, 24, LINKEDIT_FILE, NSYMS, LINKEDIT_FILE + 0x100, 0x40),
         struct.pack("<4I", LC_FUNCTION_STARTS, 16, LINKEDIT_FILE + 0x180, 0x20),
         struct.pack("<4I", LC_DYLD_CHAINED_FIXUPS, 16, LINKEDIT_FILE + CHAINED_FILE, CHAINED_SIZE),
@@ -60,11 +63,14 @@ def build(content: int = TEXT_CONTENT) -> bytes:
     if content < len(image):
         raise AssertionError(f"__text cannot start at {content}, the commands end at {len(image)}")
     image += bytes(TEXT_SIZE - len(image))
+    image += bytes(DATA_SIZE)
     image += bytes(LINKEDIT_SIZE)
     # A chained-fixups payload with one entry per segment and room after it. dyld indexes that array by segment, so an inserted segment is an inserted entry, not an appended one: two of the 287 arm64 images measured carry one of these, and in both the array has padding before the imports table, which is where the new entry goes.
     at = LINKEDIT_FILE + CHAINED_FILE
     struct.pack_into("<7I", image, at, 0, 32, 64, 64, 0, 1, 0)
-    struct.pack_into("<3I", image, at + 32, 2, 0, 0)
+    struct.pack_into("<4I", image, at + 32, 3, 0, 16, 0)
+    # The structure that second entry points at, immediately after the array rather than beyond any padding, which is where libquadmath keeps its first one. A writer that grows the array by four bytes overwrites this, and that is the fault this fixture exists to catch.
+    struct.pack_into("<IHHQ", image, at + 32 + 16, 24, 0x4000, 2, DATA_FILE)
     return bytes(image)
 
 
@@ -100,7 +106,7 @@ def main() -> int:
         bad.append(f"file went from {len(before)} to {len(after)}, should have grown by {grow}")
 
     names = [s[0] for s in segments(after)]
-    if names != [b"__TEXT", b"__OBFU", b"__LINKEDIT"]:
+    if names != [b"__TEXT", b"__DATA", b"__OBFU", b"__LINKEDIT"]:
         bad.append(f"segments came out as {names}")
 
     by = {s[0]: s[1:] for s in segments(after)}
@@ -108,11 +114,12 @@ def main() -> int:
     if by.get(b"__TEXT") != (TEXT_VM, TEXT_SIZE, 0, TEXT_SIZE):
         bad.append(f"__TEXT became {by.get(b'__TEXT')}")
     # The new segment takes the page above __TEXT, and the file bytes __LINKEDIT used to start at.
-    if by.get(b"__OBFU") != (TEXT_VM + TEXT_SIZE, grow, LINKEDIT_FILE, grow):
-        bad.append(f"__OBFU became {by.get(b'__OBFU')}, should be "
-                   f"{(TEXT_VM + TEXT_SIZE, grow, LINKEDIT_FILE, grow)}")
+    want_obfu = (TEXT_VM + TEXT_SIZE + DATA_SIZE, grow, LINKEDIT_FILE, grow)
+    if by.get(b"__OBFU") != want_obfu:
+        bad.append(f"__OBFU became {by.get(b'__OBFU')}, should be {want_obfu}")
     # __LINKEDIT moves by exactly that page, in the file and in memory.
-    if by.get(b"__LINKEDIT") != (TEXT_VM + TEXT_SIZE + grow, 0x4000, LINKEDIT_FILE + grow, LINKEDIT_SIZE):
+    if by.get(b"__LINKEDIT") != (TEXT_VM + TEXT_SIZE + DATA_SIZE + grow, 0x4000,
+                                 LINKEDIT_FILE + grow, LINKEDIT_SIZE):
         bad.append(f"__LINKEDIT became {by.get(b'__LINKEDIT')}")
 
     # Everything that named a place inside __LINKEDIT moves with it. Every one of these is a separate field, and a writer that bumps the first and forgets the second leaves a symbol table whose names come from the wrong bytes.
@@ -151,18 +158,31 @@ def main() -> int:
         if got != want:
             bad.append(f"dyld info {what} came out {got:#x}, should be {want:#x}")
 
-    # dyld reads seg_info_offset[i] for segment i, so inserting a segment before __LINKEDIT must insert an entry rather than append one, or __LINKEDIT is handed the entry meant for the segment below it.
+    # The array dyld indexes by segment is followed by the structures it points at, not by padding, so growing it overwrites the first of them. It has to come through byte for byte.
     at = field(after, LC_DYLD_CHAINED_FIXUPS, 8)
     count = struct.unpack_from("<I", after, at + 32)[0]
     entries = struct.unpack_from(f"<{count}I", after, at + 36)
-    if count != 3 or entries != (0, 0, 0):
-        bad.append(f"chained fixups says {count} segment(s) {entries}, should be 3 and (0, 0, 0)")
+    if count != 3 or entries != (0, 16, 0):
+        bad.append(f"chained fixups says {count} segment(s) {entries}, should still be 3 and (0, 16, 0)")
+    was = before[LINKEDIT_FILE + CHAINED_FILE:LINKEDIT_FILE + CHAINED_FILE + CHAINED_SIZE]
+    if bytes(after[at:at + CHAINED_SIZE]) != was:
+        bad.append("the chained-fixups payload was modified, and none of it should have been")
     if at != LINKEDIT_FILE + CHAINED_FILE + grow:
         bad.append(f"the chained-fixups payload is at {at:#x}, should have moved with __LINKEDIT")
 
+    # An image whose chained-fixups array describes fixups in a segment at or above where the new one goes cannot have that array left alone, and nothing here knows how to grow it without overwriting the structures it points at. That is a refusal, not a silent write.
+    displaced = bytearray(build())
+    at = LINKEDIT_FILE + CHAINED_FILE
+    struct.pack_into("<4I", displaced, at + 32, 3, 0, 16, 28)
+    try:
+        M.add_segment(bytes(displaced), payload)
+        bad.append("an image whose array describes fixups above the insertion point was written anyway")
+    except M.Refused:
+        pass
+
     # An image with no padding cannot be given a load command, and must be told so rather than written wrongly.
     try:
-        M.add_segment(build(content=32 + 328 + 8), payload)
+        M.add_segment(build(content=32 + 400 + 8), payload)
         bad.append("an image with no header padding was written anyway")
     except M.Refused:
         pass
