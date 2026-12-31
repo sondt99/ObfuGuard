@@ -628,8 +628,7 @@ jobs:
         shell: bash
 
       - name: Whether dyld owns an address in the added segment, which decides where unwind info for it could come from
-        # Not allowed to fail the job, for one run. The C below uses headers no machine here has, so unlike every other step it could not be compiled before being pushed, and a typo in it would redden a job whose other nine steps are sound. What is wanted from it is its answer; once that answer has been seen the flag comes off and it becomes a gate like the rest.
-        continue-on-error: true
+        # The answer came back on 2027-01-01 and the flag that allowed this step to fail is gone: dyld claims it, the callback is never reached, and a body moved there cannot be described. It stays a gate because that answer is a fact about a shipping loader rather than about this tree, and a future macOS could change it. If this step ever prints "no", the route it closed has reopened and somebody should be told.
         # The one question that decides whether a body may be moved at all, asked of the libunwind that actually ships rather than of the one on github. A moved body sits outside the range __TEXT,__unwind_info covers -- 258 images out of 258 -- so something else has to describe it, and the only mechanism for that is the dynamic callback a JIT registers. Upstream libunwind reaches that callback only when _dyld_find_unwind_sections has already said no. If dyld claims an address inside the new segment, it says yes, returns the image's own table, and the callback is never consulted; a body moved there would then be undescribed with no way to describe it. Printing the answer is the point: either reading settles the design, and guessing settles nothing.
         run: |
           set -euo pipefail
