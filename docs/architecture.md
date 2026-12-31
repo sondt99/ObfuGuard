@@ -120,7 +120,7 @@ ELF input
       │         └── MIPS ────► elf_mips_cff / elf_mips_junk  (either width)
       │         │
       │         ▼
-      │   ObfuGuard::rebuild_unwind   .0ehfrm + .0ehhdr, PT_GNU_EH_FRAME repointed
+      │   ObfuGuard::rebuild_unwind   .eh_frame.1 + .eh_frame_hdr.1, PT_GNU_EH_FRAME repointed
       │
       └── 32-bit ARM ─────────────────────────────────────────────┐
                                                                   │

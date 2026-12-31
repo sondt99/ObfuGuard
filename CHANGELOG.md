@@ -6,6 +6,20 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Changed (the sections an engine adds no longer name the engine)
+
+- **An obfuscated image said what had been done to it, from `readelf -S` and nothing else.** The appended sections were called `.0cff`, `.0junk`, `.0ehfrm` and `.0ehhdr`, so one command named the pass that wrote them, and running both engines left both names behind rather than hiding either. They are now `.text.unlikely` for a flattened body, `.text.cold` for a relocated one, and the rebuilt unwind pair takes the names of the sections it duplicates, which `free_name` suffixes to `.eh_frame.1` and `.eh_frame_hdr.1`. All four live in `elf_writer.h` as constants, because ten call sites across eight engines had each spelled their own.
+
+- **What this is worth, stated so it is not mistaken for more.** It defeats a detector matching known obfuscator names. It does not defeat one asking whether an image carries an executable section appended past everything else, because it still does. The names were chosen against a count of 4,933 ELF files on one Linux system: not one carries a section name containing a digit `0`, which is what the old scheme put in every name it wrote.
+
+- **`free_name` counted on the name holding a `0` to put its collision number in.** It replaced the first `0` in the name, so `.0junk` became `.1junk` on a second pass, and a name without a `0` would have silently produced duplicates -- the very bug `selftest_elf_chained.py` exists to catch. It now appends `.1`, `.2` and so on, which works whatever the name is. Verified on a real image: flattening then injecting junk gives `.text.unlikely`, `.eh_frame.1`, `.eh_frame_hdr.1`, `.text.cold`, `.eh_frame.2`, `.eh_frame_hdr.2`, all six distinct.
+
+- Renaming moves no address. The section header table and `.shstrtab` are not allocated at run time, and `sqlite3_step`'s trampoline still reads `jmp 227b20` byte for byte after the change.
+
+### Added (the library sweep is a gate, not just a script)
+
+- **`sweep_libraries.py` was in `binary_test` and in no suite**, so it ran only when someone remembered it. It is in `run_gates.py` now, with a default corpus of three system libraries picked for being small and present anywhere -- zlib, bzip2 and expat. The glob resolves symlinks first, because `libz.so.1` and `libz.so.1.3.1` are one file and sweeping it twice measures nothing twice.
+
 ### Fixed (a MIPS call that moved kept the distance it had where it used to be)
 
 - **Capstone's instruction groups do not answer "is this a control transfer" on MIPS, and both MIPS engines asked them.** Measured on capstone 5.0.7: `bal`, `jal`, `bgezal` and `bltzal` are in neither `CS_GRP_JUMP` nor `CS_GRP_CALL`, and of the five only `j` is in a group at all. An engine that asks the groups therefore copies a `bal` to a new address and leaves its sixteen-bit displacement alone, so the call goes to wherever that distance now points. In one corpus program the new flattener moved a `bal` whose target had been 0x3890 and the copy named 0x3f930 instead -- 245,920 bytes out, at an address the image does not map -- and `verify_mips_cff.py` caught it on its first run against real output.

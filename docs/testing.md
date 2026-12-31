@@ -810,7 +810,7 @@ Flattening refuses 50 of the 91 mobile runs, and 61 of the 128 refusals across t
 
 ## How much bigger, and how much more tangled
 
-"More obfuscated" is a claim, and size and complexity are things a claim can be measured against, so `measure_growth.py` measures them. It decodes every executable section of an image -- every `SHF_EXECINSTR` section that is not `SHT_NOBITS`, which is where both engines put what they add, `.0junk` and `.0cff` included -- and counts the same five things before and after:
+"More obfuscated" is a claim, and size and complexity are things a claim can be measured against, so `measure_growth.py` measures them. It decodes every executable section of an image -- every `SHF_EXECINSTR` section that is not `SHT_NOBITS`, which is where both engines put what they add, `.text.cold` and `.text.unlikely` included -- and counts the same five things before and after:
 
 | What | How it is counted |
 |---|---|

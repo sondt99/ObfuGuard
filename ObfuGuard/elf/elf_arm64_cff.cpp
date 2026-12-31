@@ -490,7 +490,7 @@ ElfArm64CffReport elf_arm64_flatten(const std::string& in_path, const std::strin
     cs_close(&cs);
 
     if (done.empty()) { rep.error = "no function could be flattened"; return rep; }
-    w.add_section(".0cff", region, /*executable=*/true);
+    w.add_section(kSectionFlattened, region, /*executable=*/true);
 
     std::vector<MovedBody> described;
     described.reserve(done.size());

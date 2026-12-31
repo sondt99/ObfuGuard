@@ -4,7 +4,7 @@
 
 verify_mips.py asks whether a body that moved still means what it meant, and that question is still the right one here: a flattened body is a moved body with its middle taken apart, and every branch in it was re-encoded at a new address. What it cannot ask is whether the loop built around those pieces holds together, and running the library answers only for the blocks the run happened to reach. A state nothing tests is a `break` on a path that may not be taken until a customer takes it, and a state the dispatcher tests but nothing assigns is a block that is simply gone.
 
-So this reads the shape elf_mips_cff.cpp emits and checks it holds together, for every body at once and without running any of it. The shape, as words in .0cff: the head copied verbatim, one `ori $at, $zero, state` entering the chain, the chain itself -- `addiu $at, $at, -delta`, `beqz $at, block`, `nop` per arm, and a `break` where the arms run out -- and behind that the blocks, in whatever order the shuffle put them.
+So this reads the shape elf_mips_cff.cpp emits and checks it holds together, for every body at once and without running any of it. The shape, as words in .text.unlikely: the head copied verbatim, one `ori $at, $zero, state` entering the chain, the chain itself -- `addiu $at, $at, -delta`, `beqz $at, block`, `nop` per arm, and a `break` where the arms run out -- and behind that the blocks, in whatever order the shuffle put them.
 
 What it checks, for each body named by an FDE inside the flattened section:
 
@@ -76,10 +76,10 @@ class Image:
         return None
 
     def fdes(self):
-        """(start, length) for every FDE. The engine cannot grow the original .eh_frame without moving everything behind it, so what it moved is described in a section of its own -- .0ehfrm for the first pass over an image, .1ehfrm for the next -- and all of them are read here."""
+        """(start, length) for every FDE. The engine cannot grow the original .eh_frame without moving everything behind it, so what it moved is described in a section of its own -- .eh_frame.1 for the first pass over an image, .1ehfrm for the next -- and all of them are read here."""
         out = []
         for s in self.elf.iter_sections():
-            if s.name != ".eh_frame" and not re.fullmatch(r"\.\d+ehfrm", s.name):
+            if s.name != ".eh_frame" and not re.fullmatch(r"\.eh_frame\.\d+", s.name):
                 continue
             d, base, off = s.data(), s.header.sh_addr, 0
             while off + 16 <= len(d):
@@ -470,7 +470,7 @@ def main() -> int:
     relocatable = orig.elf.header.e_type == "ET_DYN"
 
     # The section this pass added. An image flattened before has that pass's as well, under a lower number.
-    flat = next((s for s in obf.elf.iter_sections() if re.fullmatch(r"\.\d+cff", s.name)
+    flat = next((s for s in obf.elf.iter_sections() if re.fullmatch(r"\.text\.unlikely(\.\d+)?", s.name)
                  and orig.elf.get_section_by_name(s.name) is None), None)
     if flat is None:
         print("the obfuscated image has no flattened section")

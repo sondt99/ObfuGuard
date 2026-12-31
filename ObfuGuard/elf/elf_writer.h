@@ -11,6 +11,18 @@
 
 namespace ObfuGuard {
 
+// What the appended sections are called.
+//
+// These were .0cff, .0junk, .0ehfrm and .0ehhdr, which named the engine that wrote them and so told anyone holding only the obfuscated file exactly what had been done to it, from one readelf -S and with no analysis at all. The names below say nothing an ordinary build does not already say.
+//
+// What this buys, and what it does not. A detector matching known obfuscator section names no longer matches. A detector asking whether an image has an executable section appended past everything else still finds one, because it is still there -- across 4,933 ELF files on one Linux system not one carries a section name containing a digit 0, but neither does one carry a second executable region beyond .text. This defeats a signature, not an anomaly, and the two should not be confused.
+//
+// Why these particular names: the same 4,933 files were counted. .text.unlikely and .text.cold are what a compiler calls code it expects not to run, so they read as a build that kept its partitions rather than merging them. .eh_frame and .eh_frame_hdr are what the appended unwind data actually is, and every image already has sections by those names, so free_name gives the new ones a suffix.
+constexpr const char* kSectionFlattened = ".text.unlikely";
+constexpr const char* kSectionRelocated = ".text.cold";
+constexpr const char* kSectionUnwindFrame = ".eh_frame";
+constexpr const char* kSectionUnwindHeader = ".eh_frame_hdr";
+
 // Gives an ELF image new executable memory without moving anything already in it.
 //
 // The alternative was measured before this was written. LIEF will add an executable section in three calls and the result runs -- but to make room for one more program header it relocated the whole image: every section of the test binary moved up by 0x1000, and the pointers in .data and .got were rewritten to match. Correct, and the wrong foundation for an obfuscator, because once every address may move, no check can tell a deliberate edit from a mistaken one. The PE engines add a section header and leave the ones already there alone; this is that bargain, kept on Linux.
@@ -122,7 +134,9 @@ private:
 
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
 
-    // The name a new section gets: the one asked for, or when the image has a section called that already, the same with a higher number where the 0 is. An image that comes through twice has .0junk and .1junk. Nothing in the format requires names to differ, and everything that looks a section up by name expects them to.
+    // The name a new section gets: the one asked for, or when the image has a section called that already, that name with .1 after it, then .2, until one is free. An image that comes through twice has .text.cold and .text.cold.1. Nothing in the format requires names to differ, and everything that looks a section up by name expects them to.
+    //
+    // This counted on the name holding a digit 0 to put the number in until the names stopped holding one. A suffix works whatever the name is, which is the point: what a section is called is now free to be chosen for how it reads.
     [[nodiscard]] std::string free_name(const std::string& name) const;
 
     // Nothing in a program lies above this. In a 32-bit image it is the last address there is; in a 64-bit one it is 2^62, far past the 2^56 any processor gives a program, and low enough that the distance between two addresses, and that distance added to a third, are numbers a signed 64-bit integer holds.

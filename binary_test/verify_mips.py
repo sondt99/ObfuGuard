@@ -57,10 +57,10 @@ class Image:
         return None
 
     def fdes(self):
-        """(start, length) for every FDE. The engine does not grow the original .eh_frame -- it cannot, without moving everything after it -- so it describes what it moved in a section of its own, .0ehfrm for the first pass over an image and .1ehfrm for the next, and repoints PT_GNU_EH_FRAME at a rebuilt header. All of them are read here, because the header has to index all of them."""
+        """(start, length) for every FDE. The engine does not grow the original .eh_frame -- it cannot, without moving everything after it -- so it describes what it moved in a section of its own, .eh_frame.1 for the first pass over an image and .1ehfrm for the next, and repoints PT_GNU_EH_FRAME at a rebuilt header. All of them are read here, because the header has to index all of them."""
         out = []
         for s in self.elf.iter_sections():
-            if s.name != ".eh_frame" and not re.fullmatch(r"\.\d+ehfrm", s.name):
+            if s.name != ".eh_frame" and not re.fullmatch(r"\.eh_frame\.\d+", s.name):
                 continue
             d, base, off = s.data(), s.header.sh_addr, 0
             while off + 16 <= len(d):
@@ -300,7 +300,7 @@ def main() -> int:
             if orig.read(target, n) != obf.read(target, n):
                 bad.append(f"the branch at {start + off:#x} enters {target:#x}, {target - into} byte(s) into the function at {into:#x}, and what was there has been overwritten")
 
-    # The header is what the unwinder binary-searches, so an FDE it does not index describes nothing at run time. The engine appends its new FDEs in .0ehfrm and leaves the original .eh_frame alone, which only works because the rebuilt header indexes both.
+    # The header is what the unwinder binary-searches, so an FDE it does not index describes nothing at run time. The engine appends its new FDEs in .eh_frame.1 and leaves the original .eh_frame alone, which only works because the rebuilt header indexes both.
     indexed = obf.eh_frame_hdr_entries()
     if indexed is None:
         bad.append("the output has no readable .eh_frame_hdr, so nothing can find its "

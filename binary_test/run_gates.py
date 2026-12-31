@@ -93,6 +93,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "sweep_arm32.py": ["--tool", str(tool), "--count", str(args.sweep_count)] + cross,
         # These two take binaries rather than a count. sweep_seeds.py gets the same PE sample CI gives it: it re-runs the obfuscator under many seeds, and the point is the seed space, not the breadth of the corpus.
         "sweep_elf.py": ["--tool", str(tool)] + args.elf_corpus,
+        # Libraries rather than programs, because a library is loaded and called instead of run, and until this gate existed nothing checked that an obfuscated one still answers.
+        "sweep_libraries.py": ["--tool", str(tool)] + args.library_corpus,
         "sweep_seeds.py": ["--tool", str(tool), "--seeds", str(args.seed_count),
                            "--inputs"] + args.seed_inputs,
         # No tool: these read the repository, or build what they need themselves.
@@ -138,6 +140,8 @@ def main() -> int:
                     help="the NDK's aarch64 clang, if it is not on PATH")
     ap.add_argument("--elf-corpus", nargs="*", default=None,
                     help="ELF binaries for sweep_elf.py (default: a few from /usr/bin)")
+    ap.add_argument("--library-corpus", nargs="*", default=None,
+                    help="shared libraries for sweep_libraries.py (default: a few from the system)")
     ap.add_argument("--seed-inputs", nargs="*", default=None,
                     help="binaries for sweep_seeds.py (default: the PE sample CI uses)")
     ap.add_argument("--only", default="", help="substring: run just the gates matching it")
@@ -147,6 +151,14 @@ def main() -> int:
         args.elf_corpus = [p for p in ("/usr/bin/true", "/usr/bin/echo", "/usr/bin/head",
                                        "/usr/bin/wc", "/usr/bin/sort")
                            if pathlib.Path(p).is_file()]
+    if args.library_corpus is None:
+        # Small, present on any Linux, and between them a compressor, another compressor and a parser. Globbed because the soname carries a version, and resolved because the versioned name and the one beside it are usually the same file, which would otherwise be swept twice.
+        seen: dict[str, str] = {}
+        for pattern in ("libz.so.1*", "libbz2.so.1*", "libexpat.so.1*"):
+            for q in sorted(pathlib.Path("/usr/lib/x86_64-linux-gnu").glob(pattern)):
+                if q.is_file():
+                    seen.setdefault(str(q.resolve()), str(q))
+        args.library_corpus = list(seen.values())
     if args.seed_inputs is None:
         args.seed_inputs = [str(ROOT / "binary_exeption" / "test_no_pdb.exe")]
 

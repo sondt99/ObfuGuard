@@ -137,7 +137,7 @@ struct instruction_t {
 
 `elf/elf_cff.cpp` used to keep the bytes up to the last rule in the function's FDE at their original offsets and reorder only what came after, because those offsets are what the unwinder reads: move the frame setup and the rules stop describing it. All four ELF engines now write the rules again for the layout they produced instead, and the section below says how -- on this engine that is **2,373 bodies flattened against 624** over the tool's own binary, with `rejected_cfi_depth` falling from 2,886 to 187.
 
-Keeping the offsets is not the same as keeping the bytes. The function as a whole moves to the appended `.0cff` section, so anything in that prefix that names an address is now wrong by the distance moved -- a RIP-relative operand and a direct `call` both do. The engine therefore runs the prefix through the same instruction-by-instruction repair as every other block rather than copying it. The repair never changes an instruction's length, so the offsets the prefix is preserved for are untouched.
+Keeping the offsets is not the same as keeping the bytes. The function as a whole moves to the appended `.text.unlikely` section, so anything in that prefix that names an address is now wrong by the distance moved -- a RIP-relative operand and a direct `call` both do. The engine therefore runs the prefix through the same instruction-by-instruction repair as every other block rather than copying it. The repair never changes an instruction's length, so the offsets the prefix is preserved for are untouched.
 
 How much lands in that prefix is a question about the compiler rather than the program:
 

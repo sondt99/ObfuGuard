@@ -471,10 +471,9 @@ std::string ElfWriter::free_name(const std::string& name) const {
     const auto taken = [this](const std::string& want) {
         return std::any_of(sections_.begin(), sections_.end(), [&](const SectionRec& s) { return s.name == want; });
     };
-    const std::size_t digit = name.find('0');
     std::string candidate = name;
-    for (unsigned n = 1; digit != std::string::npos && taken(candidate); ++n)
-        candidate = name.substr(0, digit) + std::to_string(n) + name.substr(digit + 1);
+    for (unsigned n = 1; taken(candidate); ++n)
+        candidate = name + "." + std::to_string(n);
     return candidate;
 }
 

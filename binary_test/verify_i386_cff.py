@@ -4,18 +4,18 @@
 
 Running the obfuscated library answers for the blocks the run reached. It cannot answer for the rest, and the rest is where a flattening defect lives: an arm whose `jne` misses the arm behind it leaves every state past it testing nothing, and the program that finds out is the one that takes that path, which may be a path no test takes. So this reads the shape elf_i386_cff.cpp emits and asks whether it holds together, for every body at once and without running any of it.
 
-The shape, as bytes in .0cff: the body's first instructions copied verbatim at the offsets they had, one `mov R, 1` entering the loop, then one arm per block in block-id order -- `cmp R, id` (`3D id` when R is eax, `81 F8+r id` otherwise), `jne` to the next arm with the last one going back to the first, and `jmp` to that block's offset -- and behind the arms the blocks themselves, shuffled, each ending in the transitions the engine appended: `mov R, id` and `jmp` to the first arm.
+The shape, as bytes in .text.unlikely: the body's first instructions copied verbatim at the offsets they had, one `mov R, 1` entering the loop, then one arm per block in block-id order -- `cmp R, id` (`3D id` when R is eax, `81 F8+r id` otherwise), `jne` to the next arm with the last one going back to the first, and `jmp` to that block's offset -- and behind the arms the blocks themselves, shuffled, each ending in the transitions the engine appended: `mov R, id` and `jmp` to the first arm.
 
 What it checks, for an original and a flattened copy of the same image:
 
   * Every section the engine does not claim to touch is byte-identical, and the one holding the trampolines differs only inside the five bytes of a trampoline this script found. A byte written anywhere else is a byte the engine did not mean to write.
-  * .0cff exists, is allocated and executable, and a PT_LOAD maps every byte of it. A section header alone makes no page.
+  * .text.unlikely exists, is allocated and executable, and a PT_LOAD maps every byte of it. A section header alone makes no page.
   * The five bytes at the old entry are `E9` and a displacement that lands on the start of a new body, each new body behind exactly one trampoline and each trampoline on a body of its own.
   * An FDE names the new body at its new address with the size the layout actually came to, and the FDE the engine rebuilt does not still describe the body where it used to be. The original .eh_frame entry is a different matter and is meant to stay: the trampoline sits at that address now, and an exception crossing it needs those rules.
   * The arms are a complete cycle: one register and one compare encoding throughout, every `jne` on the arm behind it and the last on the first, the ids they test all different, every id a transition writes tested by one of them, and every `jmp` of theirs on the first instruction of a block of its own body.
   * The blocks tile the body from the end of the arms to the end of the FDE's range with nothing over and nothing left out, each one decoding end to end and ending in one of the five shapes the engine emits. A block that merely runs out falls into whatever the shuffle laid behind it, which is not the block that followed it before.
   * Every `jmp` that belongs to a transition lands exactly on the first arm. One byte off and the state is set for a dispatcher that never reads it.
-  * Every direct branch and call computed anywhere in .0cff lands inside the mapped image, none of them back inside the body it was copied from, and one into the copy of the head names a byte the original body also branched to. The distance is in the instruction, and copied as it was it leads somewhere else from the new place.
+  * Every direct branch and call computed anywhere in .text.unlikely lands inside the mapped image, none of them back inside the body it was copied from, and one into the copy of the head names a byte the original body also branched to. The distance is in the instruction, and copied as it was it leads somewhere else from the new place.
   * The head is the original body's own first instructions, byte for byte, with two exceptions that are both about addresses: a direct branch out of the body, which is re-encoded and must still name what it named, and the `add` that completes a global offset table pointer, which must still name what it named.
 
 Usage:
@@ -92,11 +92,11 @@ class Image:
     def fdes(self):
         """(section name, initial_location, address_range) for every FDE in the image.
 
-        Read as pcrel sdata4, which is what the engine itself reads: a body whose FDE is encoded any other way is refused before anything is emitted for it, so an entry this misreads is an entry no body here came from. The table the engine rebuilds lives in a section of its own -- .0ehfrm for the first pass over an image, .1ehfrm for the next -- and the original .eh_frame stays exactly as it was, so both are read.
+        Read as pcrel sdata4, which is what the engine itself reads: a body whose FDE is encoded any other way is refused before anything is emitted for it, so an entry this misreads is an entry no body here came from. The table the engine rebuilds lives in a section of its own -- .eh_frame.1 for the first pass over an image, .eh_frame.2 for the next -- and the original .eh_frame stays exactly as it was, so both are read.
         """
         out = []
         for s in self.sections:
-            if s.name != ".eh_frame" and not re.fullmatch(r"\.\d+ehfrm", s.name):
+            if s.name != ".eh_frame" and not re.fullmatch(r"\.eh_frame\.\d+", s.name):
                 continue
             d, base, off = s.data(), s.header.sh_addr, 0
             while off + 16 <= len(d):
@@ -447,7 +447,7 @@ def check_sections(orig: Image, obf: Image, tramps: list, bad: list, tally: dict
         else:
             tally["section"] += 1
     for name in obf.by_name:
-        if name not in orig.by_name and not re.fullmatch(r"\.\d+(cff|ehfrm|ehhdr)", name):
+        if name not in orig.by_name and not re.fullmatch(r"\.text\.(unlikely|cold)(\.\d+)?|\.eh_frame(_hdr)?\.\d+", name):
             bad.append(("sections", f"the output has a section {name} that the original did not, and the engine adds none by that name"))
 
 
@@ -465,7 +465,7 @@ def main() -> int:
             return 2
 
     # The section this pass added. An image flattened before has that pass's as well, under a lower number.
-    flat = next((s for s in obf.sections if re.fullmatch(r"\.\d+cff", s.name)
+    flat = next((s for s in obf.sections if re.fullmatch(r"\.text\.unlikely(\.\d+)?", s.name)
                  and s.name not in orig.by_name), None)
     if flat is None:
         print("the obfuscated image has no flattened section")

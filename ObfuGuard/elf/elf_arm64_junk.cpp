@@ -149,7 +149,7 @@ ElfArm64JunkReport elf_arm64_inject_junk(const std::string& in_path,
         rep.error = "no body was eligible";
         return rep;
     }
-    w.add_section(".0junk", region, /*executable=*/true);
+    w.add_section(kSectionRelocated, region, /*executable=*/true);
 
     std::vector<MovedBody> described;
     described.reserve(moves.size());

@@ -763,7 +763,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
     cs_close(&cs);
 
     if (done.empty()) { rep.error = "no body was eligible"; return rep; }
-    w.add_section(".0cff", region, /*executable=*/true);
+    w.add_section(kSectionFlattened, region, /*executable=*/true);
 
     // The same rebuilding the junk engine needs, with one difference: a flattened body is longer than the one it replaces, so its FDE has to be told the new range or the unwinder stops describing it part-way.
     std::vector<MovedBody> described;

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Measure what an engine costs and what it buys, as a percentage, over a corpus.
 
-Both engines leave the original code where it was and put what they add in a section of their own, .0junk or .0cff, so the two images can be measured the same way: decode every executable section of each, count the same five things, and compare. Nothing here depends on reaching code from an entry point, which an indirect dispatch would hide, and nothing depends on symbol sizes, which neither engine updates.
+Both engines leave the original code where it was and put what they add in a section of their own, .text.cold or .text.unlikely, so the two images can be measured the same way: decode every executable section of each, count the same five things, and compare. Nothing here depends on reaching code from an entry point, which an indirect dispatch would hide, and nothing depends on symbol sizes, which neither engine updates.
 
     file bytes          what the image costs on disk, padding included
     executable bytes    the bytes of every SHF_EXECINSTR section

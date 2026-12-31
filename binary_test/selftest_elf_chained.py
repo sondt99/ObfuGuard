@@ -4,7 +4,7 @@
 
 Two passes, in all four orders, on x86-64 and aarch64. Three things are asked of what comes out, because three things were wrong with it and only one could be seen from outside.
 
-  * No two sections share a name. Both passes called theirs .0junk, so everything that looks a section up by name read one of the two at random -- this project's own verifier among them, which then reported a mapped address as not mapped.
+  * No two sections share a name. Both passes called theirs .0junk, as the sections were named then, so everything that looks a section up by name read one of the two at random -- this project's own verifier among them, which then reported a mapped address as not mapped.
   * verify_elf.py accepts it, read against the image before the second pass and against the one before the first. And it still refuses the same image once one branch is made to leave it, because a check that was taught to accept something can as easily have been taught to accept anything.
   * It prints what the original prints, and part of what it prints is how many frames the unwinder finds from the bottom of a chain of calls. The second pass rebuilt the search table out of .eh_frame, where the bodies the first pass moved are not described, so they were gone from it. Such an image runs correctly until something is thrown through one of them, and then it ends.
 

@@ -649,7 +649,7 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
     cs_close(&cs);
 
     if (done.empty()) { rep.error = "no body was eligible"; return rep; }
-    w.add_section(".0cff", region, /*executable=*/true);
+    w.add_section(kSectionFlattened, region, /*executable=*/true);
 
     std::vector<MovedBody> described;
     described.reserve(done.size());

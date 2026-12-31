@@ -621,7 +621,7 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
         eh.insert(eh.end(), fde.begin(), fde.end());
         table.push_back({m.new_va, eh_va + off});
     }
-    w.add_section(".0ehfrm", eh, /*executable=*/false);
+    w.add_section(kSectionUnwindFrame, eh, /*executable=*/false);
 
     // Every body the image already described stays described: the old FDE now covers the trampoline, which is correct, and the table must still carry it or the unwinder loses those functions entirely. One the table cannot name, because it is more than two gigabytes away, is left out only when nothing is mapped where it starts -- a linker leaves an FDE at address zero behind when it discards the function -- and is a reason to stop when something is.
     const uint64_t hdr_va = w.next_section_vaddr(16);
@@ -659,7 +659,7 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
             !put32(hdr, 16 + 8 * i, distance(table[i].fde, hdr_va)))
             return false;
     }
-    w.add_section(".0ehhdr", hdr, /*executable=*/false);
+    w.add_section(kSectionUnwindHeader, hdr, /*executable=*/false);
     return w.retarget_eh_frame_hdr(hdr_va);
 }
 

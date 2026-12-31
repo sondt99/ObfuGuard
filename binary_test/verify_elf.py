@@ -73,7 +73,7 @@ class Elf:
         self.path = path
         self.data = path.read_bytes()
         self.file = ELFFile(open(path, "rb"))
-        # In the order of the section table, because a name does not say which section is meant: nothing in the format keeps two from sharing one, and an image that came through an older build of this tool twice has two called .0junk. Kept in a dict by name, one of the two was compared against the other, and code in the one that lost was reported as not mapped.
+        # In the order of the section table, because a name does not say which section is meant: nothing in the format keeps two from sharing one, and an image that came through an older build of this tool twice has two called .text.cold. Kept in a dict by name, one of the two was compared against the other, and code in the one that lost was reported as not mapped.
         self.sections = []
         for s in self.file.iter_sections():
             self.sections.append({
