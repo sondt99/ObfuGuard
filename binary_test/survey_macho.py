@@ -393,6 +393,9 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="check the reader and the translation, reading no image")
     ap.add_argument("--check", action="store_true",
                     help="also disassemble each FRAME body's prologue and compare it with its encoding")
+    # A survey that reads nothing prints zeroes and succeeds, which on a developer machine is a true answer and on CI is the build having failed two steps earlier without anybody noticing.
+    ap.add_argument("--least", type=int, default=0, metavar="N",
+                    help="fail unless at least N functions were counted and every image could be read")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
@@ -405,6 +408,7 @@ def main() -> int:
             total.update(survey(path, args.check))
         except Exception as why:            # a corpus is other people's files, and one of them being odd is not a crash here
             print(f"  {path}: {why}")
+            total["unreadable"] += 1
     functions = total["functions"] or 1
     print(f"  {'functions':34} {total['functions']}")
     for key in ("FRAME", "FRAMELESS", "DWARF", "NONE", "no __unwind_info at all", "before the first entry"):
@@ -423,6 +427,10 @@ def main() -> int:
     print(f"  {'dwarf entries == fdes, both':34} {total['fdes']}")
     for key in sorted(k for k in total if k.startswith("check: ")):
         print(f"  {key:34} {total[key]}")
+    if args.least and (total["functions"] < args.least or total["unreadable"]):
+        print(f"\n  --least {args.least}: {total['functions']} function(s) counted in "
+              f"{len(args.images)} image(s), {total['unreadable']} of them unreadable")
+        return 1
     return 1 if total["check: DISPLACEMENTS DISAGREE"] else 0
 
 

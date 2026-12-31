@@ -520,6 +520,93 @@ jobs:
             binary_test/**/*.pdb
           retention-days: 2
 
+  # The only host that can tell us whether what survey_macho.py reads is what Apple's own toolchain writes. Everything it checks was worked out on redistributed wheels, which were built by somebody else's clang at some point in the past; this builds fresh ones here and reads those instead. macOS runners are free for a public repository, and this job is minutes rather than tens of them.
+  macos:
+    name: The Mach-O reader, against what Apple's toolchain just produced
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install what the reader needs
+        run: python -m pip install --upgrade pip capstone pyelftools
+
+      - name: Build dylibs whose prologues are deliberately varied
+        # One body per shape the encoding has to describe: a leaf that touches nothing, a leaf that keeps callee-saved registers without a frame pointer, a body with a frame pointer and most of the pairs in use, a body whose frame is far larger than the twelve-bit frameless field can hold, and one that throws, which is where a personality routine and an LSDA come in. Three optimisation levels because -O0 gives nearly everything a frame pointer and -Os takes most of them away.
+        run: |
+          set -euo pipefail
+          mkdir -p build-macho
+          cat > build-macho/shapes.cpp <<'CPP'
+          #include <cstdlib>
+          #include <cstring>
+          #include <stdexcept>
+          extern "C" {
+          long leaf_nothing(long a, long b) { return a * b + (a ^ b); }
+          long leaf_saves(const long *v, long n) {
+              long a = 0, b = 1, c = 2, d = 3, e = 5, f = 8;
+              for (long i = 0; i < n; ++i) { a += v[i]; b ^= a; c += b; d ^= c; e += d; f ^= e; }
+              return a + b + c + d + e + f;
+          }
+          double many_pairs(const double *v, long n) {
+              double a=0,b=1,c=2,d=3,e=4,f=5,g=6,h=7;
+              long p=0,q=1,r=2,s=3,t=4;
+              for (long i = 0; i < n; ++i) {
+                  a+=v[i]; b*=1.0001+a; c+=b; d*=1.0001+c; e+=d; f*=1.0001+e; g+=f; h*=1.0001+g;
+                  p+=i; q^=p; r+=q; s^=r; t+=s;
+              }
+              return a+b+c+d+e+f+g+h+(double)(p+q+r+s+t);
+          }
+          long huge_frame(long n) {
+              volatile char pad[200000];
+              std::memset((void *)pad, (int)(n & 0x7f), sizeof pad);
+              return pad[n % sizeof pad] + pad[0];
+          }
+          long throws_through(long n) {
+              try { if (n > 0) throw std::runtime_error("x"); return 0; }
+              catch (const std::exception &why) { return (long)std::strlen(why.what()); }
+          }
+          }
+          CPP
+          for o in O0 O2 Os; do
+            clang++ -std=c++17 -$o -g -fexceptions -dynamiclib \
+              -arch arm64 -o "build-macho/shapes-$o.dylib" build-macho/shapes.cpp
+          done
+          ls -l build-macho/*.dylib
+        shell: bash
+
+      - name: The reader's own self-test, which reads no image
+        run: python binary_test/survey_macho.py --self-test
+
+      - name: The compact-to-DWARF translation, read back by pyelftools
+        run: python binary_test/selftest_macho_cfi.py
+
+      - name: Read what Apple's linker just wrote, and disassemble every prologue it describes
+        # --check disassembles each frame-pointer body and compares where the encoding says a register was kept against where the prologue actually keeps it, so a wrong rule fails here rather than being believed. --least is what stops this passing on an empty read: if the build above produced nothing, or every file became unreadable, zero functions is not a result.
+        run: python binary_test/survey_macho.py --check --least 12 build-macho/shapes-O0.dylib build-macho/shapes-O2.dylib build-macho/shapes-Os.dylib
+
+      - name: What Apple's own tools make of the same bytes
+        # A probe, not yet a gate. llvm-objdump decodes __unwind_info independently of anything written here, so the two decodings can be compared -- but the shape of its output is not something that can be checked from a Linux machine, so this run prints it and the comparison is written against what it actually says rather than against a guess.
+        run: |
+          set -euo pipefail
+          xcrun llvm-objdump --macho --unwind-info build-macho/shapes-O2.dylib | head -80
+          echo "--- entries that llvm-objdump names:"
+          xcrun llvm-objdump --macho --unwind-info build-macho/shapes-O2.dylib | grep -c "function offset=" || true
+          echo "--- entries this repo's reader finds:"
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, "binary_test")
+          import survey_macho as M
+          data = open("build-macho/shapes-O2.dylib", "rb").read()
+          secs, tv = M.sections(data)
+          hit = secs.get(("__TEXT", "__unwind_info"))
+          print(len(M.unwind_entries(data, hit[2], tv)) if hit else "no __unwind_info")
+          PY
+        shell: bash
+
   fingerprint-match:
     name: The same seed must give the same bytes on both hosts
     runs-on: ubuntu-latest
