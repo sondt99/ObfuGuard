@@ -6,6 +6,16 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
+### Added (what a Mach-O engine would face, counted before one is written)
+
+- **Ported by swapping the container writer alone, this tool would find almost nothing on Mach-O.** Every engine here finds the bodies it may move through the FDEs of a DWARF unwind table, and on Mach-O that table is nearly empty by design: Apple's linker writes `__TEXT,__unwind_info`, a compact table with about thirty-two bits a function, and emits an FDE only for the bodies compact cannot describe. **Measured over twenty-seven real arm64 images holding 24,070 functions: 339 FDEs. An `.eh_frame` reader finds 1.4% of the image.**
+
+- **`binary_test/survey_macho.py` counts what is actually there.** Reading `__unwind_info` the way the system unwinder does and decoding each compact encoding: 39.3% of those functions are in FRAME mode and 43.5% in FRAMELESS, both of which carry everything a DWARF CFI program needs. **82.8% could be described, against the 1.4% an `.eh_frame` reader sees.** Of the rest, 3.6% carry no unwind information at all and 12.1% are in one image that ships no `__unwind_info` section.
+
+- **Two claims about machine code, and what checks them.** Every entry whose mode is DWARF names an FDE, so the count of those entries and the count of FDEs are read from two unrelated structures and must agree: over the corpus they do, **339 against 339, in every file**. And an entry in FRAME mode says which callee-saved pairs a body keeps and, by the convention the unwinder implements, at what displacement from the CFA -- which is checkable against the body itself. `--check` disassembles each prologue and compares. **Over 4,868 bodies where the prologue stores something this can see, not one displacement disagreed.** The remainder are bodies whose prologue was outlined into a shared helper, so there is nothing at the address to compare.
+
+- The survey writes nothing and builds nothing, and its `--self-test` reads no image: it decodes a `__unwind_info` section built by hand. That covers the two mistakes that yield a plausible wrong count rather than a crash -- running the common encoding table and a page's own table together, and translating a gap in the saved-register flags as though the pairs after it moved up into the missing slot.
+
 ### Changed (the sections an engine adds no longer name the engine)
 
 - **An obfuscated image said what had been done to it, from `readelf -S` and nothing else.** The appended sections were called `.0cff`, `.0junk`, `.0ehfrm` and `.0ehhdr`, so one command named the pass that wrote them, and running both engines left both names behind rather than hiding either. They are now `.text.unlikely` for a flattened body, `.text.cold` for a relocated one, and the rebuilt unwind pair takes the names of the sections it duplicates, which `free_name` suffixes to `.eh_frame.1` and `.eh_frame_hdr.1`. All four live in `elf_writer.h` as constants, because ten call sites across eight engines had each spelled their own.

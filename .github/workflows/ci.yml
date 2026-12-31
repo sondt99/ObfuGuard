@@ -49,6 +49,10 @@ jobs:
         # survey_aarch64.py writes nothing and builds nothing: it counts what an aarch64 engine would face, so the decision to write one is made on numbers. Its one real failure mode is reading an operand wrongly, which yields a plausible wrong number instead of a crash -- tbz and tbnz carry a bit position before the label, and taking the first immediate overstated the work threefold until it was caught. This checks ten assembled instructions against known answers, and needs neither a build nor an aarch64 toolchain.
         run: python binary_test/survey_aarch64.py --self-test
 
+      - name: The Mach-O survey must read a compact unwind table correctly
+        # survey_macho.py counts what a Mach-O engine would face, so that the decision to write one rests on numbers rather than on the shape of the format. Its two failure modes both produce a plausible wrong count instead of a crash: running the common encoding table and a page's own table together, which mislabels every entry past the common ones, and translating a gap in the saved-register flags as though the pairs after it moved up into the missing slot. Both are checked here against a table built by hand, so this needs no image and no corpus.
+        run: python binary_test/survey_macho.py --self-test
+
       - name: Empty-suite gate must fail
         # A suite that discovers no pairs must not go green having verified zero binaries; --allow-empty is the only way to opt out.
         run: |
