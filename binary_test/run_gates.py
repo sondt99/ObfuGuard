@@ -145,6 +145,11 @@ def main() -> int:
     ap.add_argument("--seed-inputs", nargs="*", default=None,
                     help="binaries for sweep_seeds.py (default: the PE sample CI uses)")
     ap.add_argument("--only", default="", help="substring: run just the gates matching it")
+    # On a developer machine a gate that finds no cross compiler says so and that is the honest answer. On a machine built to have every toolchain it is not an answer at all, it is the gate quietly not running, which is how a green CI can mean less than it looks. The steps this replaced each carried their own shell guard turning that skip into an error; this is the same guard, once.
+    ap.add_argument("--require-all", action="store_true",
+                    help="a gate that could not run here is a failure, except those named by --may-skip")
+    ap.add_argument("--may-skip", nargs="*", default=[],
+                    help="gate file names allowed to say they cannot run under --require-all")
     args = ap.parse_args()
 
     if args.elf_corpus is None:
@@ -218,6 +223,13 @@ def main() -> int:
           f"{len(skipped)} could not run here, {len(failed)} failed")
     if skipped:
         print(f"  not run: {', '.join(skipped)}")
+    if args.require_all:
+        unexpected = [n for n in skipped if n not in args.may_skip]
+        if unexpected:
+            print("\n  --require-all: this machine was given what these need, so a skip is a fault rather than an answer:")
+            for n in unexpected:
+                print(f"    {n}")
+            return 1
     return 1 if failed else 0
 
 

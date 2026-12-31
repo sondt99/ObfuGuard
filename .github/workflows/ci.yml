@@ -29,12 +29,13 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install the Python packages every gate below needs
-        # Once, instead of in each of the eighteen steps that used to do it. verify_elf.py reads program headers and .eh_frame, which needs pyelftools; selftest_workflow_yaml.py needs pyyaml; the MIPS gate assembles with keystone.
+        # Once, instead of in each of the eighteen steps that used to do it. Between them the gates read ELF program headers and .eh_frame, parse these workflow files, and assemble MIPS.
         run: python -m pip install --upgrade pip capstone pyelftools pyyaml keystone-engine
 
       - name: Byte-compile every harness script
@@ -47,10 +48,6 @@ jobs:
       - name: The aarch64 survey must read aarch64 correctly
         # survey_aarch64.py writes nothing and builds nothing: it counts what an aarch64 engine would face, so the decision to write one is made on numbers. Its one real failure mode is reading an operand wrongly, which yields a plausible wrong number instead of a crash -- tbz and tbnz carry a bit position before the label, and taking the first immediate overstated the work threefold until it was caught. This checks ten assembled instructions against known answers, and needs neither a build nor an aarch64 toolchain.
         run: python binary_test/survey_aarch64.py --self-test
-
-      - name: Self-test the structural verifier
-        # verify_pe.py is the regression gate for the two failure modes that match_check.py cannot see. A gate that has quietly stopped detecting anything still reports a green build, so feed it synthetic PEs with known verdicts before trusting it below. `--help` only proved argparse worked. Verified by mutation: reverting the interior-zero-slot check makes this step fail.
-        run: python binary_test/selftest_verify_pe.py
 
       - name: Empty-suite gate must fail
         # A suite that discovers no pairs must not go green having verified zero binaries; --allow-empty is the only way to opt out.
@@ -87,6 +84,7 @@ jobs:
         shell: bash
 
       # restore + save rather than actions/cache, because that only writes the cache when the whole job succeeds. Building LIEF takes about five minutes, and a job that fails at the compile step after it would throw that away and pay it again on the next push -- which is exactly what happened while this job was being brought up.
+
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
         uses: actions/cache/restore@v4
@@ -122,8 +120,24 @@ jobs:
           cmake --build build -j"$(nproc)"
         shell: bash
 
-      - name: Malformed PEs must be refused, not crash
-        run: python3 binary_test/selftest_pe_reject.py ./build/ObfuGuard
+      - name: Every cross toolchain the gates below need
+        # Once. Four of the steps this replaces apt-got the same arm cross compiler and three more the same qemu, on one runner, one after another.
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-aarch64-linux-gnu gcc-aarch64-linux-gnu g++-arm-linux-gnueabihf qemu-user clang
+        shell: bash
+
+      - name: Every gate in binary_test
+        # One call rather than thirty steps that each named a gate. run_gates.py discovers them, so a gate added to binary_test runs here without anyone remembering this file -- which is what had already gone wrong: selftest_elf_unwind.py, selftest_elf_opaque_state.py, selftest_i386_cff.py, selftest_mips_cff.py, sweep_elf.py and sweep_libraries.py were in the tree and none of them ran here.
+        # --require-all is the guard those steps carried one at a time. This runner is given every toolchain above, so a gate that reports it cannot run is not answering, it is missing, and that is a failure. selftest_android_bionic.py is the exception: it needs an unpacked Android system and an NDK, about five gigabytes, and runs on a developer machine instead.
+        # The counts are the ones the replaced steps passed: sixty shapes a sweep, twenty-four seeds.
+        run: |
+          set -euo pipefail
+          python3 binary_test/run_gates.py ./build/ObfuGuard \
+            --sweep-count 60 --seed-count 24 \
+            --require-all --may-skip selftest_android_bionic.py
+        shell: bash
 
       - name: Hostile paths, directories, stdin, limits and races
         # Everything AROUND the input rather than inside it: a path with a space or a symlink loop, a read-only output directory, stdin that ends mid-prompt, a virtual-memory cap, eight instances at once. This step found three aborts the first time it ran -- a symlink loop, a path past PATH_MAX and a megabyte-long line all reached std::filesystem's throwing overloads with no catch above them. Linux-only by construction: mkfifo, chmod and ulimit have no equivalent in the Windows job.
@@ -132,219 +146,6 @@ jobs:
       - name: Boundary images both engines must handle or refuse
         # Legal PE32+ images built to sit on limits the 63-program corpus never reaches: no functions, one, twenty thousand, a body too short for a five-byte trampoline, a megabyte-long one, a header with no room for another section header, and an image already at PE_MAX_SECTIONS. Each must be obfuscated soundly or refused cleanly -- never crashed on, and never shipped as output that fails the structural gate.
         run: python3 binary_test/stress_synthetic_pe.py ./build/ObfuGuard
-
-      - name: A switch must still reach every case after its body moves
-        # A jump table is the one thing a verbatim relocation does not carry: its entries are deltas from the table, the table stays in read-only data, and so every case keeps naming bytes the trampoline has overwritten. The engine rebuilds the table beside the moved body. The failure hides well -- the binary loads, main runs, and only the cases nobody exercised jump into the fill -- so this builds switches whose every case IS exercised, at four optimisation shapes, and compares the whole output.
-        run: |
-          set -uo pipefail
-          python3 binary_test/selftest_elf_jumptable.py --tool ./build/ObfuGuard
-        shell: bash
-
-      - name: A shared library must still load and answer the same
-        # A .so has no entry point, and the engines used to find .text by asking which section held one: with none, every function in every library was refused and not a single body had ever been moved in a .so. The appended segment was also aligned to 4 KB, which a 16 KB page device will not map -- an Android library built that way does not load at all. This builds libraries instead of programs, dlopens them, and calls every export over its whole input range.
-        run: python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard
-        shell: bash
-
-      - name: An aarch64 program and library must still do the same thing
-        # Both aarch64 engines, at four optimisation levels, plus the Android shape: a .so that is dlopened and called over its whole input range. A mis-encoded adrp yields a pointer into the wrong page rather than a crash, so this compares whole output under a real emulator rather than exit codes. It also holds two refusals that have no other home: a static program has no PT_GNU_EH_FRAME, so a rebuilt unwind table would be read by nothing and both engines have to say so.
-        run: |
-          set -uo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user
-          python3 binary_test/selftest_elf_aarch64.py --tool ./build/ObfuGuard
-
-      - name: An aarch64 body whose handler pointers are eight bytes wide must still unwind
-        # A personality pointer and an LSDA pointer are written at whatever width the CIE's augmentation names. gcc writes sdata4 and clang writes sdata8, which means every library the Android NDK built is the second kind: over eight arm64-v8a libraries that one difference accounted for 10,807 refused bodies, more than every other reason on that machine.
-        #
-        # gcc cannot produce the shape at any optimisation level or code model, so clang compiles the object and the cross g++ links it. The script reads the encoding back out of what it built and skips rather than passing if it is not sdata8, because a test that quietly starts exercising the four-byte path still passes and that is worse than having none.
-        run: |
-          set -uo pipefail
-          sudo apt-get install -y -qq g++-aarch64-linux-gnu qemu-user clang
-          out=$(python3 binary_test/selftest_arm64_sdata8.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
-          echo "$out"
-          # A skip is the honest answer on a machine missing a toolchain and the wrong one here, where clang, the cross g++ and qemu are installed just above. Green has to mean the gate ran.
-          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
-        shell: bash
-
-      - name: The search for branches must reach the end of the code, and must not hold it all
-        # The engines leave a body alone when another function branches in below its top, and the list of branches used to end at the first bytes that would not decode, which in hand-written assembly is the first table. The same call kept every instruction it decoded: 26 GB for an 80 MB library.
-        #
-        # It builds that shape, runs it through both engines, and measures the peak memory of each.
-        run: |
-          set -uo pipefail
-          out=$(python3 binary_test/selftest_elf_scan.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
-          echo "$out"
-          case "$out" in skipped:*|*"not checked"*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
-        shell: bash
-
-      - name: A malformed ELF must be refused, not read past the end of the file
-        # Every structure the readers trust, broken one field at a time: a section header past the end, a program header count that overflows, a 64-bit DWARF length in .eh_frame that makes the CFI walk step backwards, a prel31 that wraps. On the build before this suite, 427 of 1,150 runs misbehaved.
-        run: |
-          set -euo pipefail
-          python3 -I binary_test/selftest_elf_reject.py ./build/ObfuGuard --jobs 2
-        shell: bash
-
-      - name: A constant wider than a word must move with its 32-bit ARM body
-        # A literal pool entry and an address built in two halves both name a byte, and both were guarded as if they were four bytes wide. 57 of 58 shapes came out wrong on the build before the fix.
-        run: |
-          set -euo pipefail
-          python3 binary_test/selftest_arm32_constants.py ./build/ObfuGuard
-        shell: bash
-
-      - name: A second pass must not leave two sections with one name
-        # An image that went through the tool twice lost the first pass's unwind rules and ended up with two sections sharing a name, which the verifier then reported four different ways.
-        run: |
-          set -uo pipefail
-          out=$(python3 binary_test/selftest_elf_chained.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
-          echo "$out"
-          # This gate has one half per machine and passes when a half cannot be built, which is the honest answer on a machine with no cross compiler and the wrong one here: the aarch64 g++ and qemu are installed earlier in this job. Without this, reordering the job would halve the gate and nothing would say so.
-          case "$out" in skipped:*|*"did not run"*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
-        shell: bash
-
-      - name: A call inside a flattened 32-bit ARM body must come back to the right block
-        # It ran the call and then re-entered the dispatcher in the wrong state. On the build before the fix, four of the six flattened images crash.
-        run: |
-          set -uo pipefail
-          sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
-          out=$(python3 binary_test/selftest_arm32_calls.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
-          echo "$out"
-          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
-        shell: bash
-
-      - name: The dispatcher must keep its state out of the function's own red zone
-        # The ABI gives the 128 bytes below rsp to the function, and the flattener was writing sixteen of them on every edge between blocks. A leaf with locals there went on running and computed something else, and every structural check passed, so this one builds the shapes and the programs and runs them.
-        run: |
-          set -uo pipefail
-          out=$(python3 binary_test/selftest_elf_redzone.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
-          echo "$out"
-          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
-        shell: bash
-
-      - name: A PE body must be moved whole, or not at all
-        # Four shapes the PE engines used to get wrong and nothing noticed: a branch too short to reach its target after the move, a frame whose saved registers moved with it and whose unwind codes did not, a function reached only from inside another body, and two exception entries that begin at one address.
-        run: |
-          set -euo pipefail
-          python3 binary_test/selftest_pe_branches.py ./build/ObfuGuard
-          python3 binary_test/selftest_pe_duplicates.py ./build/ObfuGuard
-          python3 binary_test/selftest_pe_frame.py ./build/ObfuGuard
-          python3 binary_test/selftest_pe_inbound.py ./build/ObfuGuard
-        shell: bash
-
-      - name: A PE move must cost the original code five bytes and nothing else
-        # An unwind entry's extent is not a promise that it holds one function. The junk engine used to fill the whole range, which erased a second function that nothing branched to, and named each new section after a function, which collided with a section the input already had.
-        run: |
-          set -euo pipefail
-          python3 binary_test/selftest_pe_junk_body.py ./build/ObfuGuard
-          python3 binary_test/selftest_pe_junk_names.py ./build/ObfuGuard
-        shell: bash
-
-      - name: Many shapes of aarch64 program must survive both engines
-        # The flattener emits instructions rather than only moving them, and a mis-encoded immediate decodes as a different address instead of failing to decode. One program at four optimisation levels does not reach enough shapes to find that; sixty generated ones do.
-        run: python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
-        shell: bash
-
-      - name: An i386 image that computes its own address must still compute it after moving
-        run: |
-          set -uo pipefail
-          # An i386 function reaches global data by obtaining its own address and adding a link-time constant to it. Move the body and the constant is wrong by the distance moved. Nothing structural sees this -- the call still targets the same place and the add is not a branch -- so the only test that counts runs the program. i386 runs natively on the x86-64 runner, no emulator.
-          python3 binary_test/selftest_i386_pic.py ./build/ObfuGuard
-        shell: bash
-
-      - name: A flattened prologue that ends on a call must still reach it
-        run: |
-          set -uo pipefail
-          # The engine preserves the bytes up to the last CFI rule and reorders the rest. It used to copy that prefix verbatim, which is right only if nothing in it names an address -- and a direct call does. Whether a call lands in the prefix depends on where the compiler stops emitting CFI: gcc adds a rule in the epilogue and pushes the last rule to the end of the function, clang usually stops after the prologue and leaves the call as the last thing preserved. No gcc here produces the clang shape, so this one is written in assembler, and it is run rather than read: with the prefix copied as it was, it segfaults before writing a byte.
-          python3 binary_test/selftest_cff_prologue_call.py ./build/ObfuGuard
-        shell: bash
-
-      - name: Every workflow must parse the way GitHub parses it
-        # A duplicate key is the one YAML mistake PyYAML keeps quiet about and GitHub refuses outright: the run fails in zero seconds, no step executes, the log says only that there is a workflow file issue, and the owner gets an email about it. Two runs went that way from one stray shell: bash left behind when a step was inserted ahead of another, while a yaml.safe_load check on the same file reported it valid. Seconds, and nothing to build.
-        run: |
-          set -uo pipefail
-          out=$(python3 binary_test/selftest_workflow_yaml.py) || { echo "$out"; exit 1; }
-          echo "$out"
-          # Without PyYAML this gate says so and returns 0, which is right on a machine that has not got it and useless here.
-          case "$out" in skipped:*) echo "::error::the workflow check needs PyYAML and this runner has none"; exit 1;; esac
-        shell: bash
-
-      - name: Both build systems must list the same sources
-        # CMake builds on Linux, an MSVC project builds on Windows, and each keeps its own list of files. Adding a source to one and not the other does not fail the build in front of you; it fails the other one, at link time, with an unresolved external naming a function that is sitting right there in the tree. That is how the 32-bit ARM engine broke the Windows build after passing everything here. Seconds, and no compiler.
-        run: python3 binary_test/selftest_build_parity.py
-        shell: bash
-
-      - name: A 32-bit ARM image must go through the armeabi-v7a engine and verify
-        # The ARM32 engine was built against libraries downloaded from Maven Central, and CI cannot download them: that corpus is how you find out what the world ships, not how you guard a build. So this builds its own sample the way stress_synthetic_pe.py builds PE files, out of hand-encoded Thumb whose bytes are written out in the script. A compiled sweep runs further down; this one is here because it asserts verdicts a compiler would never let you choose. It is not a smoke test. The four functions in the image are chosen so the engine has to reach a different verdict on each, and the script asserts the verdicts rather than the exit code: the two clean ones must move, the one that branches through a register must be refused, the output must pass verify_arm32.py, and which bodies moved is read back out of the image rather than believed from the log.
-        run: |
-          set -uo pipefail
-          # Asked for here rather than relied on from an earlier step. verify_arm32.py needs capstone to read the branches back, and a gate that passes only because some step above it happened to install something is a gate that breaks the day that step moves.
-          python3 binary_test/selftest_arm32_synthetic.py ./build/ObfuGuard
-        shell: bash
-
-      - name: A 32-bit ARM shared object must still run after it is obfuscated
-        # The gate above asserts the engine's verdicts and hands the output to verify_arm32.py. Both read the image. This one runs it, and it is here because reading was not enough twice: once a BL was copied with a stale displacement, and once -- for the whole life of the engine until this was written -- every trampoline held the address the linker chose rather than the one the loader would use.
-        #
-        # That second bug is why the image is ET_DYN and position-independent. qemu-arm maps an ET_DYN image at a bias; a trampoline carrying a link-time address runs perfectly in a fixed-address executable and jumps into nothing here. Reverting the trampoline to its old form makes this step fail with signal 11 and no output.
-        run: |
-          set -uo pipefail
-          sudo apt-get install -y --no-install-recommends qemu-user
-          # This step hands its output to verify_arm32.py as well as running it, so it needs capstone here and not only in whichever step above happened to install it.
-          python3 binary_test/selftest_arm32_run.py ./build/ObfuGuard
-        shell: bash
-
-      - name: Many shapes of compiled 32-bit ARM program must survive the junk engine
-        # The two steps above build their images by hand, so those images hold the shapes I thought to write. A compiler emits shapes nobody chose -- literal pools inside functions, constants completed by adding the pc, tail calls, switch tables, IT blocks -- at four optimisation levels and in both instruction sets.
-        #
-        # Every one of them throws. Both engines enumerate bodies from .ARM.exidx, and until this existed nothing anywhere ran an exception through a body either had changed: the table was checked structurally and never exercised. A table that is well formed and wrong unwinds into the wrong frame, and no structural check sees it. They all throw because a sweep where half did measured nothing: the junk engine took no body at all from a program with no exceptions in it, both ways of building one, 0 programs and 0 bodies.
-        #
-        # The junk engine only. The flattener arm was here and was taken out, because across forty compiled programs at four optimisation levels in both instruction sets it flattened almost nothing, and what it did take was the same handful of shapes every time: a step that exercises three bodies out of forty programs is a step whose green says little, and it cost CI minutes to say it. The flattener is covered instead by selftest_arm32_run.py, which builds the shapes it has to refuse as well as the ones it must take and checks the result with verify_arm32_cff.py, and by the mobile corpus, where real libraries have the function shapes a compiler will not produce at this size.
-        run: |
-          set -uo pipefail
-          sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
-          python3 binary_test/sweep_arm32.py --tool ./build/ObfuGuard --count 40
-        shell: bash
-
-      - name: A 32-bit ARM range entered below its top must still unwind
-        # The one shape nothing else in the suite produces, and the junk engine's interior-entry gate exists for it. Not a function called in the middle -- entering past a prologue leaves the epilogue popping a frame nobody pushed, and no compiler emits that. A cold fragment is: a function split in two, the cold half with an .ARM.exidx entry of its own, reached by a branch carrying the frame the hot half established. So the branch is written in assembly, because nothing else puts a second described range inside one function's control flow.
-        #
-        # What it catches, measured: write EXIDX_CANTUNWIND over the range a moved body left -- which is what the rebuilt index used to do, on the grounds that a jump establishes no frame -- and this prints "terminate called after throwing an instance of 'int'" and aborts, while every structural check on the same image passes.
-        run: |
-          set -uo pipefail
-          sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
-          out=$(python3 binary_test/selftest_arm32_cold_entry.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
-          echo "$out"
-          # A skip is the honest answer on a machine missing a toolchain and the wrong one here, where the cross g++ and qemu are installed just above. Green has to mean the gate ran.
-          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
-        shell: bash
-
-      - name: A 32-bit ARM function must survive a jump over the empty one before it
-        # The linker folds neighbours whose unwinding is identical into one .ARM.exidx entry, so a four-byte jump over a two-byte function takes the first instruction of the next one with it. No branch in the image says anyone enters there: the caller is another library holding the symbol, or an address the code computed. The junk engine did this to 81 exported functions across eleven of 23 shipping libraries and the flattener to 3, and every structural check passed.
-        #
-        # It builds that shape, calls everything through both engines, and also re-encodes the image's relative relocations as RELR and as Android's packed stream, because an engine that reads one encoding of three makes a different decision about the same library.
-        run: |
-          set -uo pipefail
-          sudo apt-get install -y -qq g++-arm-linux-gnueabihf qemu-user
-          out=$(python3 binary_test/selftest_arm32_neighbours.py --tool ./build/ObfuGuard) || { echo "$out"; exit 1; }
-          echo "$out"
-          case "$out" in skipped:*) echo "::error::this gate skipped on a runner that has everything it asks for"; exit 1;; esac
-        shell: bash
-
-      - name: A MIPS image must go through the MIPS engine and still run
-        # Four images, because two things change what the engine writes and each has a wrong answer that still runs. ET_EXEC against ET_DYN decides whether the trampoline may name an address or has to compute one. o32 against n64 decides whether its add is addu or daddu, and addu is right exactly while every address fits in 32 bits -- qemu maps an n64 ET_DYN image well above that, which is what turns the wrong one into a crash instead of a coincidence.
-        #
-        # qemu executes each program before and after and the two must print the same six lines: a trampoline that assembles cleanly and lands four bytes off produces a structurally perfect image that dies, and nothing that only inspects bytes will say so.
-        #
-        # There is no MIPS cross-compiler on a GitHub runner and none is wanted: keystone assembles the instructions and the script writes the ELF around them, so what is tested is the engine and not a toolchain's habits. Three deliberate breakages were tried against it while it was being written -- the relative branch left un-re-encoded, `j` treated as relative, and the trampoline's low half dropped -- and it caught all three.
-        #
-        # Half the functions leave through `j` and half through `beq`, because those are two separate paths in the engine and the real MIPS library this was built against turned out to contain 1,249 branches that all stay inside their own body, 0 that leave one and no `j` at all. A corpus can tell you what the world ships without telling you what your code does.
-        run: |
-          set -uo pipefail
-          sudo apt-get install -y --no-install-recommends qemu-user
-          python3 binary_test/selftest_mips_synthetic.py ./build/ObfuGuard
-        shell: bash
-
-      - name: OBFUGUARD_SEED must pin the output
-        # Both engines are random by design, so a failure seen once could not be reproduced and CI could not diff anything. Every run now prints the seed it used, and this proves the variable is not decorative: the same seed twice is byte-identical, two seeds differ, no seed stays random, and a seed that is not a number is reported rather than ignored.
-        run: python3 binary_test/selftest_determinism.py ./build/ObfuGuard
 
       - name: Fingerprint a seeded run
         # Whether a seed means the same thing on both hosts is a claim, and a claim about output is settled by hashing the output. Same committed PE, same seed, both engines. The fingerprint-match job below compares this against the Windows job's and fails when they disagree.
@@ -371,16 +172,6 @@ jobs:
         # The one input shape the tool is guaranteed to meet in the field and the corpus can never provide: seventy one-function sections, a rebuilt exception directory in .0Pdata, trampolines where entries were, and the section budget mostly spent. Two orders must work, two must be refused, and a third pass is always refused.
         run: python3 binary_test/stress_chained.py ./build/ObfuGuard
 
-      - name: Many seeds, not only the one this run drew
-        # Every other gate judges one run of the obfuscator, and that run used one seed. Users who set nothing get a random 64-bit one, so "it works" is a claim about the seed space. A shuffle that is wrong one time in thirty passes thirty runs out of thirty-one and breaks the first binary a user tries.
-        #
-        # --inputs, not --corpus: binary_test/ holds 180 .exe files on a developer's disk and NONE in a fresh checkout -- they are build output, not tracked. The first version of this step pointed at that directory, found nothing, and failed saying so. The one PE this repository actually ships is the input here, and it is swept deeply instead of widely. The corpus-wide sweep belongs to the Windows job, which builds the corpus in the same run.
-        run: |
-          set -uo pipefail
-          python3 binary_test/sweep_seeds.py --tool ./build/ObfuGuard \
-            --inputs binary_exeption/test_no_pdb.exe --seeds 24
-        shell: bash
-
       - name: The escape hatch still works (OBFUGUARD_CFF_FRAME=0)
         # Structural half of the same question. The frame-slot engine is the default, so the steps above already cover it; this covers the way back to the old one.
         env:
@@ -390,10 +181,6 @@ jobs:
           python3 binary_test/sweep_seeds.py --tool ./build/ObfuGuard \
             --inputs binary_exeption/test_no_pdb.exe --seeds 4
         shell: bash
-
-      - name: The games' terminal interface, through a real pty
-        # The games pick their mode from isatty(stdin), so every gate that redirects stdin takes the deterministic branch and play_terminal -- raw mode, the ANSI frame writer, the input decoder, the restore on the way out -- is never executed at all. A pty is the only way in.
-        run: python3 binary_test/selftest_terminal_games.py --build
 
       - name: Obfuscate a real PE from Linux
         # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this exercises exactly the path Linux depends on: function bounds read from .pdata instead of DbgHelp. Then the same structural verifier the Windows job uses judges the result.
@@ -409,17 +196,6 @@ jobs:
             echo "no junk output was produced; the tool ran but obfuscated nothing"
             exit 1
           fi
-        shell: bash
-
-      - name: The exhaustive library call test must pass at 32 bits too
-        run: |
-          set -euo pipefail
-          # The same rig as the 64-bit shared-library gate, pointed at i386. gcc-multilib is what lets the driver link; without it the test reports that it did not run and exits nonzero, rather than passing quietly.
-          #
-          # Last in the job on purpose. Installing gcc-multilib removes gcc-aarch64-linux-gnu, which two steps above this one need, and apt does it without being asked. Nothing may run after this that wants a cross compiler.
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-multilib
-          python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard --cflags=-m32
         shell: bash
 
       - name: Build with the sanitizers on
@@ -456,6 +232,16 @@ jobs:
           timeout 900 python3 binary_test/selftest_elf_scan.py --tool ./build-asan/ObfuGuard
         shell: bash
 
+      - name: The exhaustive library call test must pass at 32 bits too
+        run: |
+          set -euo pipefail
+          # The same rig as the 64-bit shared-library gate, pointed at i386. gcc-multilib is what lets the driver link; without it the test reports that it did not run and exits nonzero, rather than passing quietly.
+          #
+          # Last in the job on purpose. Installing gcc-multilib removes gcc-aarch64-linux-gnu, which the gate run above this one needs, and apt does it without being asked. Nothing may run after this that wants a cross compiler.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-multilib
+          python3 binary_test/selftest_elf_shared.py --tool ./build/ObfuGuard --cflags=-m32
+        shell: bash
   build:
     name: Build and verify (Windows)
     runs-on: windows-latest
