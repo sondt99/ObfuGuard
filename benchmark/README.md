@@ -78,7 +78,39 @@ The first version of this script had only `intact` and `degraded`. Over eleven f
 
 A whole-binary `cyclomatic_complexity` that **rises** while per-function recovery collapses is not a contradiction. The blocks the dispatcher sprays into the new section are recovered as functions of their own, so the image gains nodes and edges while each named function loses them. The two columns answer different questions and a table should carry both.
 
-### Two decompilers, because one tool giving up is not a property of the code
+### What obfuscation costs a program that is doing something
+
+`benchmark_runtime.py` starts each binary with no arguments. For a program that prints its usage and exits, nearly all of that is process startup, and over this corpus it put every variant within one percent of its original -- true of the startup path, silent about the code. `benchmark_workload.py` gives each program real work instead: seventy megabytes to compress, 1.4 million lines to sort, a file to hash. Every run's output is hashed and compared against the original's, so a faster wrong answer cannot become a measurement.
+
+Two things had to be fixed before the numbers meant anything.
+
+The first was the program's own name. The coreutils on the measuring host is uutils, one multi-call image that dispatches on `argv[0]`, and invoked as `x64_wc_cff` it answers `unknown program 'x64_wc_cff'` and exits 1 without running a byte of what was being measured. The first run reported five programs as giving wrong answers under all three engines; every one of them was the filename. Variants are copied into a directory of their own and measured under the original's name.
+
+The second was drift. Measuring all the runs of one binary and then all the runs of the next lets anything that moves over a few seconds land entirely on one side: the first version of this reported the junk engine making `sed` twenty percent faster and `sha256sum` five percent faster, which inserting trampolines cannot do. Runs are interleaved now, and a second copy of the original is measured alongside as a control. Whatever that control differs by is the noise floor for that program, and anything inside it is reported as indistinguishable rather than as a number.
+
+Median of seven interleaved runs, every answer identical to the original's:
+
+| program | noise floor | junk | CFF | both |
+|---|---|---|---|---|
+| bzip2 | 2.3% | indistinguishable | indistinguishable | indistinguishable |
+| xz | 2.4% | +2.7% | indistinguishable | indistinguishable |
+| sha256sum | 2.1% | -3.5% | indistinguishable | -2.6% |
+| gzip | 3.2% | +6.8% | +81.6% | +87.8% |
+| base64 | 11.4% | indistinguishable | +33.6% | +28.1% |
+| sed | 10.2% | indistinguishable | +41.1% | +59.4% |
+| tr | 7.9% | indistinguishable | +73.7% | +71.5% |
+| head | 12.5% | indistinguishable | +131.5% | +133.0% |
+| sort | 1.9% | +7.5% | +817.0% | +835.2% |
+| cut | 0.9% | +12.4% | +830.7% | +941.2% |
+| wc | 1.9% | indistinguishable | +1002.0% | +1058.5% |
+
+**The junk engine never cost more than 12.4%**, and on most of these it could not be told apart from the original. **Flattening ranges from free to eleven times slower.** `wc`, `sort` and `cut` are the same story: a small hot loop, flattened, is a small hot loop walking a dispatcher on every iteration. The combined mode tracks whichever engine did more, which is flattening wherever flattening applied.
+
+That spread is the point. Neither engine has one cost; the cost depends on whether what was flattened is what the program spends its time in, and a single headline percentage would hide a factor of eleven. Anyone choosing between them on a program that runs in a loop should measure that program.
+
+One residue worth naming rather than smoothing over: `sha256sum` comes out 3.5% faster under the junk engine against a 2.1% floor. Inserting code does not make a program faster, so that is either a floor still slightly too generous or a code-layout effect -- moved bodies land on different cache lines. It is small, it is reproducible, and it is not explained here.
+
+## Two decompilers, because one tool giving up is not a property of the code
 
 angr's number falls, and the paragraph above explains why: its CFG recovery stops at the dispatcher's indirect jump. That explanation is true and it is still the wrong number to lead with, because a reader who sees -66.7% under a heading that says "complexity" has been told the opposite of what happened.
 

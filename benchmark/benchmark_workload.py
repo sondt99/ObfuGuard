@@ -58,8 +58,8 @@ WORKLOADS: dict[str, dict] = {
     "base64":    {"work": ["{big}"],                    "trivial": ["--version"]},
     "tr":        {"work": ["a-z", "A-Z"],               "trivial": ["--version"], "stdin": "{big}"},
     "cut":       {"work": ["-d,", "-f2,4", "{lines}"],  "trivial": ["--version"]},
-    "head":      {"work": ["-n", "200000", "{lines}"],  "trivial": ["--version"]},
-    "tail":      {"work": ["-n", "200000", "{lines}"],  "trivial": ["--version"]},
+    "head":      {"work": ["-n", "1200000", "{lines}"], "trivial": ["--version"]},
+    "tail":      {"work": ["-n", "1200000", "{lines}"], "trivial": ["--version"]},
     "uniq":      {"work": ["{sorted}"],                 "trivial": ["--version"]},
     "du":        {"work": ["-s", "{tree}"],             "trivial": ["--version"]},
     "sed":       {"work": ["s/[aeiou]/_/g", "{lines}"], "trivial": ["--version"]},
@@ -71,18 +71,18 @@ def build_inputs(d: pathlib.Path) -> dict[str, str]:
     big = d / "big.bin"
     chunk = bytes(range(256)) * 64          # compressible, but not trivially so
     with big.open("wb") as fh:
-        for i in range(1200):               # about 20 MB
+        for i in range(4200):               # about 70 MB
             fh.write(chunk)
             fh.write(f"line {i} padding text for the line-oriented tools\n".encode())
 
     lines = d / "lines.csv"
     with lines.open("w") as fh:
-        for i in range(400_000):
+        for i in range(1_400_000):
             fh.write(f"{(i * 7919) % 100000},alpha{i % 977},{i},beta{i % 113}\n")
 
     srt = d / "sorted.txt"
     with srt.open("w") as fh:
-        for i in range(300_000):
+        for i in range(1_200_000):
             fh.write(f"{i // 3}\n")         # runs of three, so uniq has work
 
     tree = d / "tree"
@@ -124,31 +124,46 @@ def run_once(exe: pathlib.Path, args: list[str], stdin_path: Optional[str]) -> t
     return el, p.returncode, hashlib.sha256(p.stdout).hexdigest()
 
 
-def measure(exe: pathlib.Path, args: list[str], stdin_path: Optional[str],
-            runs: int) -> Optional[tuple[float, float, int, str]]:
-    """Median and interquartile spread over `runs`, after one untimed warm-up."""
-    try:
-        run_once(exe, args, stdin_path)
-    except Exception:
-        return None
-    times, rc, digest = [], None, None
-    for _ in range(runs):
-        try:
-            el, r, h = run_once(exe, args, stdin_path)
-        except Exception:
-            return None
-        if rc is None:
-            rc, digest = r, h
-        elif r != rc or h != digest:
-            return None                      # not reproducible: not a measurement
-        times.append(el)
-    times.sort()
+def _summarise(times: list[float]) -> tuple[float, float]:
+    times = sorted(times)
     if len(times) >= 4:
         q = statistics.quantiles(times, n=4, method="inclusive")
-        spread = q[2] - q[0]
-    else:
-        spread = times[-1] - times[0]
-    return statistics.median(times), spread, rc, digest
+        return statistics.median(times), q[2] - q[0]
+    return statistics.median(times), times[-1] - times[0]
+
+
+def measure_together(exes: list[tuple[str, pathlib.Path]], args: list[str],
+                     stdin_path: Optional[str], runs: int) -> dict:
+    """Time several binaries on the same work, interleaved, one round at a time.
+
+    Measuring all the runs of one binary and then all the runs of the next lets
+    anything that drifts over a few seconds -- another process waking, the CPU
+    changing frequency, the page cache warming -- land entirely on one side and
+    read as a difference between them. Interleaving spreads that over all of them.
+
+    It matters more than it sounds. Measured in blocks, this reported the junk
+    engine making sed twenty percent faster and sha256sum five percent faster,
+    which inserting trampolines cannot do. Those were the drift.
+    """
+    for _, exe in exes:                      # warm the cache for all of them first
+        try:
+            run_once(exe, args, stdin_path)
+        except Exception:
+            return {}
+    times: dict[str, list[float]] = {k: [] for k, _ in exes}
+    answer: dict[str, tuple[int, str]] = {}
+    for _ in range(runs):
+        for key, exe in exes:
+            try:
+                el, rc, h = run_once(exe, args, stdin_path)
+            except Exception:
+                return {}
+            if key not in answer:
+                answer[key] = (rc, h)
+            elif answer[key] != (rc, h):
+                return {}                    # not reproducible: not a measurement
+            times[key].append(el)
+    return {k: (*_summarise(v), *answer[k]) for k, v in times.items()}
 
 
 def variant_of(name: str) -> Optional[tuple[str, str]]:
@@ -192,44 +207,56 @@ def main() -> int:
             sin = spec.get("stdin", "").format(**paths) or None
 
             stage = pathlib.Path(tmp) / "stage"
-            o_exe = under_its_own_name(orig, base, stage / "orig")
-            ow = measure(o_exe, work, sin, args.runs)
-            ot = measure(o_exe, triv, None, args.runs)
-            if ow is None or ot is None:
-                print(f"  {base:<10} the original could not be measured; skipped")
-                continue
-            print(f"  {base:<10} original {ow[0]*1000:8.1f} ms of work, "
-                  f"{ot[0]*1000:6.1f} ms to start")
-
+            # The control is a second copy of the original, measured exactly as a
+            # variant is. Whatever difference it shows is this host's noise floor for
+            # this workload, and any variant inside that margin is not distinguishable
+            # from the original however the percentage reads.
+            entries = [("orig", under_its_own_name(orig, base, stage / "orig")),
+                       ("control", under_its_own_name(orig, base, stage / "control"))]
             for path, kind in variants:
-                v_exe = under_its_own_name(path, base, stage / kind)
-                vw = measure(v_exe, work, sin, args.runs)
-                vt = measure(v_exe, triv, None, args.runs)
-                if vw is None or vt is None:
-                    print(f"     {kind:<4} did not reproduce the original's output")
-                    rows.append([orig.name, path.name, kind, "", "", "", "", "", "", "differs"])
+                entries.append((kind, under_its_own_name(path, base, stage / kind)))
+
+            w = measure_together(entries, work, sin, args.runs)
+            t = measure_together(entries, triv, None, args.runs)
+            if not w or not t:
+                print(f"  {base:<10} could not be measured; skipped")
+                continue
+
+            ow_med, ow_iqr, ow_rc, ow_h = w["orig"]
+            ot_med = t["orig"][0]
+            floor = abs(w["control"][0] / ow_med - 1) * 100
+            print(f"  {base:<10} original {ow_med*1000:8.1f} ms "
+                  f"(IQR {ow_iqr*1000:.1f}), start {ot_med*1000:5.1f} ms, "
+                  f"noise floor {floor:.1f}%")
+
+            for kind, _exe in entries:
+                if kind in ("orig", "control"):
                     continue
-                if vw[3] != ow[3] or vw[2] != ow[2]:
+                vw_med, vw_iqr, vw_rc, vw_h = w[kind]
+                vt_med = t[kind][0]
+                if (vw_rc, vw_h) != (ow_rc, ow_h):
                     print(f"     {kind:<4} WRONG ANSWER")
-                    rows.append([orig.name, path.name, kind, "", "", "", "", "", "", "wrong"])
+                    rows.append([orig.name, f"{orig.name}_{kind}", kind,
+                                 "", "", "", "", "", "", f"{floor:.1f}", "wrong"])
                     continue
-                # Startup is in both numbers, so the cost of the code itself is what is
-                # left when it is taken out of each side.
-                ob = max(ow[0] - ot[0], 1e-9)
-                vb = max(vw[0] - vt[0], 1e-9)
-                rows.append([orig.name, path.name, kind,
-                             f"{ow[0]*1000:.2f}", f"{vw[0]*1000:.2f}",
-                             f"{(vw[0]/ow[0]-1)*100:.1f}",
-                             f"{ot[0]*1000:.2f}", f"{vt[0]*1000:.2f}",
-                             f"{(vb/ob-1)*100:.1f}", "same"])
-                print(f"     {kind:<4} {vw[0]*1000:8.1f} ms  "
-                      f"total {(vw[0]/ow[0]-1)*100:+6.1f}%   "
-                      f"work alone {(vb/ob-1)*100:+7.1f}%")
+                total = (vw_med / ow_med - 1) * 100
+                ob = max(ow_med - ot_med, 1e-9)
+                vb = max(vw_med - vt_med, 1e-9)
+                alone = (vb / ob - 1) * 100
+                verdict = "under the noise floor" if abs(total) <= floor else "measured"
+                rows.append([orig.name, f"{orig.name}_{kind}", kind,
+                             f"{ow_med*1000:.2f}", f"{vw_med*1000:.2f}", f"{total:.1f}",
+                             f"{ot_med*1000:.2f}", f"{vt_med*1000:.2f}", f"{alone:.1f}",
+                             f"{floor:.1f}", verdict])
+                mark = "" if abs(total) > floor else "  (under the noise floor)"
+                print(f"     {kind:<4} {vw_med*1000:8.1f} ms  total {total:+7.1f}%   "
+                      f"work alone {alone:+8.1f}%{mark}")
 
     out = pathlib.Path(args.out)
     with out.open("w") as fh:
         fh.write("Original,Variant,Type,work_orig_ms,work_variant_ms,work_diff(%),"
-                 "start_orig_ms,start_variant_ms,work_minus_start_diff(%),answer\n")
+                 "start_orig_ms,start_variant_ms,work_minus_start_diff(%),"
+                 "noise_floor(%),verdict\n")
         for r in rows:
             fh.write(",".join(r) + "\n")
     print(f"\n{len(rows)} comparison(s) -> {out}")
