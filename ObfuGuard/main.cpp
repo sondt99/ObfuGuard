@@ -5,8 +5,6 @@
 #include <filesystem>
 #include <vector>
 #include <utility>
-#include <limits>
-#include <iomanip>
 #include <chrono>
 #include <stdexcept>
 #include <fstream>
@@ -14,7 +12,6 @@
 #include <cstdlib>
 #include <system_error>
 
-#include <cstring>
 // Only DWORD is needed here, and that is a PE/COFF type, not an API.
 #include "common/pe_format.h"
 
