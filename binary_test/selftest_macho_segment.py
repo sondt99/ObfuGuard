@@ -85,6 +85,16 @@ def build(content: int = TEXT_CONTENT) -> bytes:
     return bytes(image)
 
 
+def with_command_on(base: bytes, extra: bytes) -> bytes:
+    """`base` with one more load command spliced into its header padding."""
+    image = bytearray(base)
+    ncmds, sizeofcmds = struct.unpack_from("<2I", image, 16)
+    at = 32 + sizeofcmds
+    image[at:at + len(extra)] = extra
+    struct.pack_into("<2I", image, 16, ncmds + 1, sizeofcmds + len(extra))
+    return bytes(image)
+
+
 def with_command(extra: bytes) -> bytes:
     """The fixture with one more load command spliced into its header padding, to test a refusal."""
     image = bytearray(build())
@@ -259,6 +269,43 @@ def main() -> int:
     except M.Refused:
         pass
 
+    # Reclaiming header room. Two of the three real arm64 images measured -- fd and ripgrep for
+    # macOS -- carry 104 and 64 bytes of padding against the 152 a segment command needs, and a
+    # hundred and twenty bytes of load commands nothing reads. The fixture is built the same way:
+    # too little padding to take a command, plus reclaimable commands worth more than the
+    # shortfall. Without --reclaim it must still be refused; with it, it must be written, and the
+    # commands given up must be exactly the ones named and no others.
+    # The fixture already carries LC_FUNCTION_STARTS, so four more make five reclaimable
+    # commands worth 88 bytes. 136 bytes of padding less the 72 those four occupy leaves 64,
+    # which is ripgrep's real shortfall, and 64 + 88 is 152 exactly.
+    tight = build(content=commands_end + 136)
+    for cmd, size in ((0x1B, 24), (0x2A, 16), (0x29, 16), (0x1D, 16)):
+        tight = with_command_on(tight, struct.pack("<2I", cmd, size) + bytes(size - 8))
+    try:
+        M.add_segment(tight, payload)
+        bad.append("an image with no header padding was written without reclaiming anything")
+    except M.Refused:
+        pass
+    stripped, gone = M.drop_commands(tight, M.RECLAIMABLE)
+    if sorted(gone) != sorted(M.RECLAIMABLE.values()):
+        bad.append(f"reclaim gave up {gone}, not the five commands it names")
+    before_n, before_size = struct.unpack_from("<2I", tight, 16)
+    after_n, after_size = struct.unpack_from("<2I", stripped, 16)
+    if (before_n - after_n, before_size - after_size) != (5, 88):
+        bad.append(f"reclaim removed {before_n - after_n} command(s) worth "
+                   f"{before_size - after_size} bytes, not 5 worth 88")
+    if len(stripped) != len(tight):
+        bad.append("reclaim changed the length of the image, so section content moved")
+    for cmd in M.RECLAIMABLE:
+        if any(c == cmd for c, _s, _o in M.commands(stripped)):
+            bad.append(f"{cmd:#x} survived the reclaim")
+    try:
+        out = M.add_segment(tight, payload, reclaim=True)
+        if struct.unpack_from("<I", out, 16)[0] != after_n + 1:
+            bad.append("the reclaimed image does not carry exactly one more command than stripped")
+    except M.Refused as why:
+        bad.append(f"reclaiming did not make room: {why}")
+
     if bad:
         for line in bad[:20]:
             print(f"  {line}")
@@ -268,7 +315,8 @@ def main() -> int:
           f"offset into it moved by exactly that, eight-byte offsets included, no segment "
           f"overlapping another, the chained-fixups payload untouched, and four images refused -- "
           f"no header padding, fixups above the insertion point, encrypted text, a command this "
-          f"does not know")
+          f"does not know. An image too tight for a segment command took one after giving up the "
+          f"five load commands nothing reads, 88 bytes, without changing its length")
     return 0
 
 

@@ -36,8 +36,13 @@ OFFSET_FIELDS = {
 # LC_NOTE names its payload with a 64-bit offset where every command above uses 32, so it gets its own arithmetic rather than widening theirs.
 WIDE_OFFSET_FIELDS = {LC_NOTE: (24,)}
 # These carry no file offset at all, so they need nothing doing to them. LC_MAIN is here on a technicality worth stating: its entryoff is counted from the start of __TEXT, and __TEXT is the one segment this never moves.
+# 0x0E is LC_LOAD_DYLINKER and 0x0F its LC_ID_DYLINKER twin. Both are a dylinker_command: a
+# cmd, a cmdsize and an lc_str whose offset is counted from the start of the load command
+# itself, not from the start of the file -- the same shape as LC_LOAD_DYLIB at 0x0C, which was
+# already here. Leaving them out refused every real image measured: jq, fd and ripgrep for
+# macOS all carry LC_LOAD_DYLINKER, and all three stopped on it.
 NO_OFFSETS = {
-    0x0C, 0x0D, 0x1B, 0x20, 0x24, 0x25, 0x27, 0x2A, 0x2D, 0x2F, 0x30, 0x32,
+    0x0C, 0x0D, 0x0E, 0x0F, 0x1B, 0x20, 0x24, 0x25, 0x27, 0x2A, 0x2D, 0x2F, 0x30, 0x32,
     0x80000018, 0x8000001C, 0x8000001F, 0x80000023, 0x80000028, LC_SEGMENT_64,
 }
 # Refused on purpose rather than by omission. LC_ENCRYPTION_INFO and its 64-bit form say the text is encrypted, which makes writing to the image wrong before any offset arithmetic comes into it; LC_SYMSEG, LC_TWOLEVEL_HINTS and LC_FILESET_ENTRY all name a file position this does not shift. They are listed so that a reader can tell a deliberate refusal from an unknown command, and so that nobody quietly adds one to NO_OFFSETS.
@@ -46,6 +51,22 @@ REFUSED_ON_PURPOSE = {0x03: "LC_SYMSEG", 0x16: "LC_TWOLEVEL_HINTS", 0x21: "LC_EN
 PAGE = 0x4000                           # arm64 macOS maps in sixteen-kilobyte pages
 SEGMENT_COMMAND_BYTES = 72 + 80
 VM_PROT_READ, VM_PROT_EXECUTE = 0x01, 0x04
+
+
+# What may be given up to make room, and what it costs. Two of the three real arm64 images
+# measured here -- fd and ripgrep for macOS -- have 104 and 64 bytes of header padding against
+# the 152 a segment command needs, so without this they are refused for want of eighty-eight
+# bytes while carrying a hundred and twenty they do not need. jq has 496 and needs none of it.
+#
+# LC_BUILD_VERSION is deliberately NOT here. It names the platform and the minimum OS, and the
+# loader reads both; the others are read by debuggers, by dsymutil, or by nothing.
+RECLAIMABLE = {
+    0x1D: "LC_CODE_SIGNATURE",    # 16: every byte written here invalidates it anyway, and re-signing writes a new one
+    0x26: "LC_FUNCTION_STARTS",   # 16: a debugger aid; the data stays in __LINKEDIT with nothing pointing at it
+    0x29: "LC_DATA_IN_CODE",      # 16: likewise
+    0x1B: "LC_UUID",              # 24: the link from this image to its dSYM
+    0x2A: "LC_SOURCE_VERSION",    # 16: metadata
+}
 
 
 class Refused(Exception):
@@ -64,8 +85,39 @@ def commands(data: bytes):
         off += size
 
 
-def add_segment(data: bytes, payload: bytes, name: bytes = b"__OBFU") -> bytes:
+def drop_commands(data: bytes, which: dict[int, str]) -> tuple[bytes, list[str]]:
+    """The image with those load commands removed, and the names of the ones that went.
+
+    A pre-pass rather than part of add_segment: every offset add_segment works from is read
+    afresh from the bytes it is given, so removing commands first and handing it the result is
+    the same thing as removing them inside it, minus the chance of leaving one offset behind.
+
+    Only the command is removed. Whatever it pointed at in __LINKEDIT stays where it is, with
+    nothing naming it -- dead weight, not a dangling reference.
+    """
+    ncmds, sizeofcmds = struct.unpack_from("<2I", data, 16)
+    kept, gone = bytearray(), []
+    for cmd, size, off in commands(data):
+        if cmd in which:
+            gone.append(which[cmd])
+        else:
+            kept += data[off:off + size]
+    if not gone:
+        return data, []
+    freed = sizeofcmds - len(kept)
+    # The freed bytes become padding rather than closing up, because every section's content is
+    # named by an absolute file offset: closing the gap would move all of it and name none of it.
+    out = bytearray(data)
+    out[32:32 + sizeofcmds] = bytes(kept) + bytes(freed)
+    struct.pack_into("<2I", out, 16, ncmds - len(gone), len(kept))
+    return bytes(out), gone
+
+
+def add_segment(data: bytes, payload: bytes, name: bytes = b"__OBFU",
+                reclaim: bool = False) -> bytes:
     """The image with `payload` in a new executable segment placed just below __LINKEDIT."""
+    if reclaim:
+        data, _gone = drop_commands(data, RECLAIMABLE)
     if data[:4] != MH_MAGIC_64:
         raise Refused("not a 64-bit little-endian Mach-O")
     if struct.unpack_from("<i", data, 4)[0] != CPU_TYPE_ARM64:
@@ -174,15 +226,22 @@ def main() -> int:
     ap.add_argument("image")
     ap.add_argument("output")
     ap.add_argument("--bytes", type=int, default=4096, help="how much room to ask for")
+    ap.add_argument("--reclaim", action="store_true",
+                    help="give up the load commands in RECLAIMABLE to make header room; "
+                         "needed by images whose padding is shorter than a segment command")
     args = ap.parse_args()
     data = open(args.image, "rb").read()
+    gone = []
     try:
+        if args.reclaim:
+            data, gone = drop_commands(data, RECLAIMABLE)
         out = add_segment(data, b"\x1f\x20\x03\xd5" * (args.bytes // 4))
     except Refused as why:
         print(f"  refused: {why}")
         return 1
     open(args.output, "wb").write(out)
-    print(f"  {len(data)} -> {len(out)} bytes, one segment added")
+    print(f"  {len(data)} -> {len(out)} bytes, one segment added"
+          + (f"; gave up {', '.join(gone)}" if gone else ""))
     return 0
 
 
