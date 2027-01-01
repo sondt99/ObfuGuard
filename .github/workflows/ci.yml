@@ -632,10 +632,19 @@ jobs:
               return 0;
           }
           CPP
-          clang++ -std=c++17 -O2 -g -fexceptions -arch arm64 \
-            -o build-macho/shapes-main build-macho/shapes-main.cpp
-          clang++ -std=c++17 -O2 -g -fexceptions -arch arm64 -Wl,-headerpad_max_install_names \
-            -o build-macho/shapes-padded build-macho/shapes-main.cpp
+          # Both are linked with header padding. A plainly linked executable has 128 bytes
+          # where a segment command needs 152, and --reclaim does not close that gap: dropping
+          # load commands frees bytes inside sizeofcmds, and the padding is what follows it.
+          # The writer refuses such an image and is right to, which selftest_macho_segment.py
+          # already covers; this step is about running what was written, so it links images
+          # that can be written. One goes through --reclaim and one does not, because those
+          # are two different paths through the writer and both end in a program that has to
+          # start.
+          for who in shapes-main shapes-padded; do
+            clang++ -std=c++17 -O2 -g -fexceptions -arch arm64 \
+              -Wl,-headerpad_max_install_names \
+              -o "build-macho/$who" build-macho/shapes-main.cpp
+          done
 
           for who in shapes-main shapes-padded; do
             want="$(./build-macho/$who)"
