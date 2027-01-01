@@ -30,8 +30,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-# Menu entry, output suffix, and the word the tool counts with.
-ENGINES = [("2", "_junk", "Relocated"), ("1", "_cff", "Flattened")]
+# CLI option, output suffix, and the word the tool counts with.
+ENGINES = [("--junk", "_junk", "Relocated"), ("--cff", "_cff", "Flattened")]
 
 # The tool refusing because no function qualified, as opposed to failing.
 NOTHING_ELIGIBLE = re.compile(r"No function could be flattened|no body was eligible")
@@ -484,9 +484,9 @@ def main() -> int:
                 failures += 1
                 continue
 
-            for menu, suffix, verb in ENGINES:
+            for flag, suffix, verb in ENGINES:
                 name = f"{label} {suffix.lstrip('_')}"
-                proc = subprocess.run([str(args.tool)], input=f"{menu}\n{prog}\n",
+                proc = subprocess.run([str(args.tool), flag, str(prog)], input="",
                                       capture_output=True, text=True, timeout=900,
                                       cwd=str(args.tool.parent))
                 log = proc.stdout + proc.stderr
@@ -574,10 +574,10 @@ def main() -> int:
                       f"(exit {base.returncode})")
                 failures += 1
             else:
-                for menu, suffix, verb in ENGINES:
+                for flag, suffix, verb in ENGINES:
                     name = f"shared {suffix.lstrip('_')}"
                     out = lib.with_name("libt" + suffix + ".so")
-                    proc = subprocess.run([str(args.tool)], input=f"{menu}\n{lib}\n",
+                    proc = subprocess.run([str(args.tool), flag, str(lib)], input="",
                                           capture_output=True, text=True, timeout=900,
                                           cwd=str(args.tool.parent))
                     log = proc.stdout + proc.stderr
@@ -621,9 +621,9 @@ def main() -> int:
         static = d / "prog_static"
         if subprocess.run([cc, "-O2", "-static", "-o", str(static), str(d / "prog.c")],
                           capture_output=True).returncode == 0:
-            for menu, suffix, _ in ENGINES:
+            for flag, suffix, _ in ENGINES:
                 name = f"static {suffix.lstrip('_')}"
-                proc = subprocess.run([str(args.tool)], input=f"{menu}\n{static}\n",
+                proc = subprocess.run([str(args.tool), flag, str(static)], input="",
                                       capture_output=True, text=True, timeout=900,
                                       cwd=str(args.tool.parent))
                 out = static.with_name(static.name + suffix)
@@ -647,12 +647,12 @@ def main() -> int:
         if subprocess.run([cc, "-O2", "-o", str(bad), str(d / "baddrv.c"), str(d / "bad.S")],
                           capture_output=True).returncode == 0:
             before = run([qemu, "-L", args.sysroot, str(bad)])
-            for menu, suffix, _ in ENGINES:
+            for flag, suffix, _ in ENGINES:
                 name = f"unsafe br {suffix.lstrip('_')[0]}"
                 out = bad.with_name(bad.name + suffix)
                 if out.exists():
                     out.unlink()
-                proc = subprocess.run([str(args.tool)], input=f"{menu}\n{bad}\n",
+                proc = subprocess.run([str(args.tool), flag, str(bad)], input="",
                                       capture_output=True, text=True, timeout=900,
                                       cwd=str(args.tool.parent))
                 log = proc.stdout + proc.stderr
@@ -691,12 +691,12 @@ def main() -> int:
                 print("  safe br    FAIL  the program does not finish before obfuscation")
                 failures += 1
             else:
-                for menu, suffix, verb in ENGINES:
+                for flag, suffix, verb in ENGINES:
                     name = f"safe br {suffix.lstrip('_')[0]}"
                     out = safe.with_name(safe.name + suffix)
                     if out.exists():
                         out.unlink()
-                    proc = subprocess.run([str(args.tool)], input=f"{menu}\n{safe}\n",
+                    proc = subprocess.run([str(args.tool), flag, str(safe)], input="",
                                           capture_output=True, text=True, timeout=900,
                                           cwd=str(args.tool.parent))
                     log = proc.stdout + proc.stderr

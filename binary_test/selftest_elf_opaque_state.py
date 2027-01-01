@@ -74,7 +74,7 @@ OPAQUE_MID = bytes((0x0F, 0xAF, 0xC0, 0x03, 0x44, 0x24))
 def flatten(tool: Path, target: Path, opaque: bool) -> tuple[Path | None, str]:
     env = dict(os.environ)
     env["OBFUGUARD_OPAQUE_STATE"] = "1" if opaque else "0"
-    proc = subprocess.run([str(tool)], input=f"1\n{target}\n", capture_output=True, text=True,
+    proc = subprocess.run([str(tool), "--cff", str(target)], input="", capture_output=True, text=True,
                           timeout=600, cwd=str(tool.parent), env=env)
     out = target.with_name(target.name.replace(".so", "") + "_cff.so")
     return (out if out.is_file() else None), proc.stdout + proc.stderr

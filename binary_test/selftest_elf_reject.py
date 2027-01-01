@@ -789,9 +789,13 @@ def run(tool: Path, mode: int, target: Path, limits: Limits):
     """(verdict, text). The verdict is an exit status, or a sentence when the run did not end by itself."""
     log = target.with_suffix(".log")
     with log.open("wb") as sink:
-        p = subprocess.Popen([str(tool)], stdin=subprocess.PIPE, stdout=sink, stderr=subprocess.STDOUT)
+        # The engines take their option and path on the command line now. stdin stays open and is
+        # closed without a byte, because this gate is about what the tool does when a run is cut
+        # short by a limit, and a process whose stdin was never a pipe would not reach that path.
+        flag = "--cff" if mode == 1 else "--junk"
+        p = subprocess.Popen([str(tool), flag, str(target)], stdin=subprocess.PIPE,
+                             stdout=sink, stderr=subprocess.STDOUT)
         try:
-            p.stdin.write(f"{mode}\n{target}\n".encode())
             p.stdin.close()
         except OSError:
             pass

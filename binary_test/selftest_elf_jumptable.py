@@ -130,8 +130,8 @@ def build(src: Path, out: Path, compiler: str, flags: list[str]) -> bool:
 
 
 def obfuscate(tool: Path, target: Path, engine: str) -> tuple[Path | None, str]:
-    menu = "2" if engine == "junk" else "1"
-    proc = subprocess.run([str(tool)], input=f"{menu}\n{target}\n", capture_output=True,
+    flag = "--junk" if engine == "junk" else "--cff"
+    proc = subprocess.run([str(tool), flag, str(target)], input="", capture_output=True,
                           text=True, timeout=600, cwd=str(tool.parent))
     out = target.with_name(target.name + f"_{engine}")
     text = proc.stdout + proc.stderr

@@ -230,7 +230,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         src = pathlib.Path(tmp) / "synthetic.so"
         addrs = build(src)
-        proc = subprocess.run([str(tool)], input=f"2\n{src}\n", text=True,
+        proc = subprocess.run([str(tool), "--junk", str(src)], input="", text=True,
                               capture_output=True, timeout=300)
         log = proc.stdout + proc.stderr
         out = src.with_name("synthetic_junk.so")

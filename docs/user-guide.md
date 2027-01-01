@@ -14,13 +14,25 @@ From a directory that contains the tool and its DLLs:
 ========================================
 
 Select obfuscation mode:
-  1. Control Flow Flattening
-  2. Insert Junk Code - Trampoline
+  1. Obfuscate (flatten, then inject junk)
   0. Exit
-Enter your choice (0-2):
+Enter your choice (0-1):
 ```
 
 Paths may be entered with surrounding quotes (Windows drag-and-drop).
+
+The menu offers one thing because the two engines are not alternatives: an image that has been through both is what this is for, and which order to run them in is measured rather than chosen. Flattening first and then injecting leaves a program behaving exactly as it did; the other way round, the flattener refuses the image, because the junk engine leaves a branch where the prologue was.
+
+Either engine can still be asked for alone, by name rather than from the menu:
+
+```
+ObfuGuard --obfuscate <file>    flatten, then inject junk     -> <stem>_obf<ext>
+ObfuGuard --cff       <file>    flatten only                  -> <stem>_cff<ext>
+ObfuGuard --junk      <file>    inject junk only              -> <stem>_junk<ext>
+ObfuGuard --help
+```
+
+A combined run leaves one file: the intermediate is removed, because two would leave the question of which to ship. If one engine refuses the image the other still runs, and only both refusing is a failure.
 
 ## Prerequisites for every run
 
@@ -30,12 +42,14 @@ Paths may be entered with surrounding quotes (Windows drag-and-drop).
    - PE: **x86-64 only**, both modes — a PE32 is rejected early  
    - ELF: **x86-64, aarch64, 32-bit ARM** (Android `armeabi-v7a`), **i386 and MIPS**, all five in both modes. A statically linked program is refused for having no `PT_GNU_EH_FRAME`
 
-## Mode 1 — Control Flow Flattening
+## Control Flow Flattening, on its own
+
+The menu runs both engines. To run this one alone, ask for it by name: `ObfuGuard --cff <file>`.
 
 ### Steps
 
-1. Select `1`.  
-2. Enter the path to a **64-bit** PE, or to an ELF for x86-64, aarch64 or 32-bit ARM. An ELF is routed to the engine written for its machine — the three have nothing in common but the writer — and writes `<stem>_cff<ext>` rather than `<stem>.cff.exe`. An ELF output carries the input's execute bits, so an executable in gives an executable out; a `0644` library stays `0644`. A 32-bit ELF of any other machine is named and refused, with a line saying which transforms its machine does have.  
+1. Run `ObfuGuard --cff <file>`, or pick `1` at the menu to get this followed by the junk engine.  
+2. The path is a **64-bit** PE, or to an ELF for x86-64, aarch64 or 32-bit ARM. An ELF is routed to the engine written for its machine — the three have nothing in common but the writer — and writes `<stem>_cff<ext>` rather than `<stem>.cff.exe`. An ELF output carries the input's execute bits, so an executable in gives an executable out; a `0644` library stays `0644`. A 32-bit ELF of any other machine is named and refused, with a line saying which transforms its machine does have.  
 3. ObfuGuard will:
    - Detect architecture (rejects non-x64)  
    - Discover functions via `FunctionDiscovery`  
@@ -95,13 +109,15 @@ Where the gates let a function through and the engine then finds it cannot move 
 | Section `.0Cff` | Relocated flattened code |
 | `.text` stubs | `jmp` into `.0Cff`, the bytes under it untouched |
 
-## Mode 2 — Junk code + trampoline
+## Junk code + trampoline, on its own
+
+Likewise: `ObfuGuard --junk <file>`.
 
 ### Steps
 
-1. Select `2`.  
-2. Enter the path to a 64-bit PE, or to an ELF for x86-64, aarch64, 32-bit ARM, i386 or MIPS at either width — the prompt reads `Enter input PE or ELF file path:`.  
-3. Choose sub-mode:
+1. Run `ObfuGuard --junk <file>`.  
+2. The path is a 64-bit PE, or an ELF for x86-64, aarch64, 32-bit ARM, i386 or MIPS at either width.  
+3. On a PE, choose sub-mode. This is the one question left, and it is why `--junk` still reads standard input; an ELF never reaches it:
 
 ```
 Select injection mode:

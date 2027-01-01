@@ -43,10 +43,10 @@ from verify_pe import verify_pair  # noqa: E402
 
 OBFUSCATE_TIMEOUT = 180
 
-# stdin scripts for the tool's menu. CFF is mode 1; junk is mode 2 followed by the "auto" sub-mode, matching what auto_test.py drives in CI.
+# The option each engine is asked for by name, and what is left for it to read: on PE the junk engine still asks which functions to take, and "auto" is what auto_test.py drives in CI.
 ENGINES = (
-    ("cff", ".cff.exe", "1\n{path}\n"),
-    ("junk", ".junk.exe", "2\n{path}\n1\n"),
+    ("cff", ".cff.exe", "--cff", b""),
+    ("junk", ".junk.exe", "--junk", b"1\n"),
 )
 
 MASK64 = (1 << 64) - 1
@@ -112,14 +112,14 @@ def discover(corpus: Path, only, with_source: bool = False):
     return found
 
 
-def obfuscate(tool: Path, target: Path, script: str, seed: int):
+def obfuscate(tool: Path, target: Path, option: str, answer: bytes, seed: int):
     """Drive one engine over one binary. Returns (ok, detail)."""
     env = dict(os.environ)
     env["OBFUGUARD_SEED"] = str(seed)
     try:
         proc = subprocess.run(
-            [str(tool)],
-            input=script.format(path=target).encode(),
+            [str(tool), option, str(target)],
+            input=answer,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=OBFUSCATE_TIMEOUT,
@@ -156,9 +156,9 @@ def sweep_one(job):
         link_or_copy(Path(src_pdb), work / f"{name}.pdb")
 
     record = {"seed": seed, "program": name, "engines": {}}
-    for engine, suffix, script in ENGINES:
+    for engine, suffix, option, answer in ENGINES:
         entry = {"status": "fail", "detail": "", "digest": None}
-        ok, detail = obfuscate(Path(tool), target, script, seed)
+        ok, detail = obfuscate(Path(tool), target, option, answer, seed)
         if not ok:
             entry["detail"] = detail
             record["engines"][engine] = entry
@@ -323,7 +323,7 @@ def report(records, programs, seeds, report_path) -> int:
     print()
     print("=" * 62)
     varied_totals = {}
-    for engine, _, _ in ENGINES:
+    for engine, _, _, _ in ENGINES:
         per_program = {}
         for r in records:
             e = r["engines"].get(engine)

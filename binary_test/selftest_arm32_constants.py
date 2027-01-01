@@ -401,6 +401,7 @@ def main() -> int:
     here, bad, runs, moved = Path(__file__).resolve().parent, [], 0, {1: 0, 2: 0}
     engines = {1: ("flattened", "cff", "verify_arm32_cff.py"),
                2: ("moved", "junk", "verify_arm32.py")}
+    flags = {1: "--cff", 2: "--junk"}
     with tempfile.TemporaryDirectory() as tmp:
         for shape, is_arm, by_junk, by_cff in CASES:
             name = shape.__name__
@@ -416,7 +417,7 @@ def main() -> int:
             for mode, taken in ((1, by_cff), (2, by_junk)):
                 verb, suffix, verifier = engines[mode]
                 runs += 1
-                log = subprocess.run([str(tool)], input=f"{mode}\n{src}\n", text=True,
+                log = subprocess.run([str(tool), flags[mode], str(src)], input="", text=True,
                                      capture_output=True, timeout=120,
                                      env=dict(os.environ, OBFUGUARD_SEED="7"))
                 out = src.with_name(f"{name}_{suffix}")

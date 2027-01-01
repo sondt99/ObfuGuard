@@ -104,7 +104,7 @@ def flatten(tool: Path, target: Path) -> tuple[Path | None, int]:
     The tool puts `_cff` before the last extension, so `libfoo.so.1` becomes `libfoo.so_cff.1`, and deriving that spelling here would only be a second place to get it wrong. Taking whatever is new in the directory cannot disagree with the tool about its own naming.
     """
     before = {p.name for p in target.parent.iterdir()}
-    r = subprocess.run([str(tool)], input=f"1\n{target}\n", capture_output=True, text=True,
+    r = subprocess.run([str(tool), "--cff", str(target)], input="", capture_output=True, text=True,
                        timeout=900, cwd=str(tool.parent))
     fresh = [p for p in target.parent.iterdir() if p.name not in before]
     m = re.search(r"Flattened (\d+) of", r.stdout)

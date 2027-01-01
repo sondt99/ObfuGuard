@@ -114,7 +114,7 @@ def ask_taken(tool: Path, work: Path) -> list[str]:
 def ask_second_pass(tool: Path, work: Path) -> list[str]:
     source, im, answers = program(work / "twice.exe")
     # Manual mode, two of the seven, so that there is something left for the second pass to do.
-    r = subprocess.run([str(tool)], input=f"2\n{source}\n2\n1,2\n".encode(), capture_output=True, timeout=TIMEOUT)
+    r = subprocess.run([str(tool), "--junk", str(source)], input="2\n1,2\n".encode(), capture_output=True, timeout=TIMEOUT)
     first = source.with_name("twice.junk.exe")
     if not first.exists():
         return [f"second pass: the first one produced nothing\n{(r.stdout + r.stderr).decode('utf-8', 'replace')[-600:]}"]

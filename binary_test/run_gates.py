@@ -86,6 +86,9 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_elf_chained.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_jumptable.py": ["--tool", str(tool)],
         "selftest_elf_opaque_state.py": ["--tool", str(tool)],
+        "selftest_obfuscate_both.py": ["--tool", str(tool)],
+        # Skips itself unless OG_VM_VMX, OG_VM_USER and OG_VM_PASS name a Windows guest: the two shapes it covers, a program whose work is in its DLLs and a program with a window, cannot be checked by comparing console output and cannot be checked under Wine either.
+        "selftest_windows_cases.py": ["--tool", str(tool)],
         "selftest_elf_scan.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_redzone.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_shared.py": ["--tool", str(tool)],

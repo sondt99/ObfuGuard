@@ -160,7 +160,7 @@ def obfuscate(tool: Path, source: Path, policy: str = "") -> tuple[Path | None, 
     env.pop("OBFUGUARD_UNWIND_POLICY", None)
     if policy:
         env["OBFUGUARD_UNWIND_POLICY"] = policy
-    r = subprocess.run([str(tool)], input=f"2\n{source}\n1\n".encode(), capture_output=True,
+    r = subprocess.run([str(tool), "--junk", str(source)], input="1\n".encode(), capture_output=True,
                        timeout=TIMEOUT, env=env)
     log = (r.stdout + r.stderr).decode("utf-8", "replace")
     out = source.with_name(source.stem + ".junk.exe")

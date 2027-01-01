@@ -258,16 +258,15 @@ def main() -> int:
     total = 0
     with tempfile.TemporaryDirectory() as td:
         for name, data in cases(base):
-            for mode, template in ((1, "1\n{}\n"), (2, "2\n{}\n1\n")):
+            for mode, option, answer in ((1, "--cff", ""), (2, "--junk", "1\n")):
                 # One directory per (case, mode). Sharing one between the modes let mode 2 find the .cff.exe mode 1 had just written and report it as its own output.
                 d = Path(td) / f"{name}_m{mode}"
                 d.mkdir()
                 target = d / "t.exe"
                 target.write_bytes(data)
-                stdin = template.format(target)
                 total += 1
                 try:
-                    r = subprocess.run([str(tool)], input=stdin.encode(),
+                    r = subprocess.run([str(tool), option, str(target)], input=answer.encode(),
                                        capture_output=True, timeout=TIMEOUT)
                 except subprocess.TimeoutExpired:
                     failures.append(f"{name} mode{mode}: hung >{TIMEOUT}s")

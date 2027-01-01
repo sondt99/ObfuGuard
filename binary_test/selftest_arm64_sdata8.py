@@ -150,7 +150,7 @@ def main() -> int:
                   f"err={before.stderr.strip()[:200]!r}")
             return 1
 
-        got = subprocess.run([str(args.tool)], input=f"2\n{prog}\n",
+        got = subprocess.run([str(args.tool), "--junk", str(prog)], input="",
                              capture_output=True, text=True, timeout=600,
                              cwd=str(args.tool.parent))
         text = got.stdout + got.stderr

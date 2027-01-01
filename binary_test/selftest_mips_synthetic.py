@@ -346,7 +346,7 @@ def main() -> int:
                       f"rc={before.returncode} out={before.stdout!r}")
                 return 1
 
-            got = run([str(tool)], input=f"2\n{exe}\n")
+            got = run([str(tool), "--junk", str(exe)], input="")
             out = exe.parent / f"{exe.name}_junk"
             if not out.is_file():
                 print(f"{kind}: the tool wrote no output:\n{got.stdout}\n{got.stderr}")
@@ -378,7 +378,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "mips"
         build(exe, bits=64, base=1 << 50)
-        got = run([str(tool)], input=f"2\n{exe}\n")
+        got = run([str(tool), "--junk", str(exe)], input="")
         reason = f"{all_of_them} at an address the jump left behind cannot carry"
         if (exe.parent / f"{exe.name}_junk").exists() or reason not in got.stdout:
             print(f"an image at 2^50 has to be refused and counted, and this is what came back:\n{got.stdout}{got.stderr}")

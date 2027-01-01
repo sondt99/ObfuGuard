@@ -36,21 +36,21 @@ from verify_pe import verify_pair  # noqa: E402
 
 TIMEOUT = 300
 
-# (engine, suffix the tool appends, stdin script)
-CFF = ("cff", ".cff.exe", "1\n{path}\n")
-JUNK = ("junk", ".junk.exe", "2\n{path}\n1\n")
+# (engine, suffix the tool appends, the option that asks for it, what is left for it to read)
+CFF = ("cff", ".cff.exe", "--cff", b"")
+JUNK = ("junk", ".junk.exe", "--junk", b"1\n")
 ORDERS = {"cff-junk": (CFF, JUNK), "junk-cff": (JUNK, CFF)}
 
 
 def run_engine(tool: Path, target: Path, engine, seed: str):
     """One pass. Returns (produced_path | None, detail)."""
-    name, suffix, script = engine
+    name, suffix, option, answer = engine
     env = dict(os.environ)
     if seed:
         env["OBFUGUARD_SEED"] = seed
     try:
         proc = subprocess.run(
-            [str(tool)], input=script.format(path=target).encode(),
+            [str(tool), option, str(target)], input=answer,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=TIMEOUT, cwd=str(tool.parent), env=env)
     except subprocess.TimeoutExpired:

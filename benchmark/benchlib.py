@@ -55,10 +55,12 @@ class Format:
     ELF = "elf"
 
 
-# main.cpp builds every output with build_output_path(), which splices the suffix between stem and extension -- so foo.exe becomes foo.cff.exe and libfoo.so becomes libfoo_cff.so. The two engines disagree only on the separator: the PE path passes ".cff"/".junk", the ELF path "_cff"/"_junk".
+# main.cpp builds every output with build_output_path(), which splices the suffix between stem and extension -- so foo.exe becomes foo.cff.exe and libfoo.so becomes libfoo_cff.so. The two engines disagree only on the separator: the PE path passes ".cff"/".junk"/".obf", the ELF path "_cff"/"_junk"/"_obf".
+#
+# "obf" is what the menu produces, and it is the one of the three a reader is most likely to be holding: the other two exist because the test suite asks for an engine by name. It is both engines over one image, flattened first and then injected, so it is not the sum of the other two columns and must not be read as one -- going through the flattener first costs the junk engine some of its bodies, and what is measured here is the image somebody would actually ship.
 VARIANT_SUFFIXES = {
-    Format.PE: ((".cff", "cff"), (".junk", "junk")),
-    Format.ELF: (("_cff", "cff"), ("_junk", "junk")),
+    Format.PE: ((".cff", "cff"), (".junk", "junk"), (".obf", "obf")),
+    Format.ELF: (("_cff", "cff"), ("_junk", "junk"), ("_obf", "obf")),
 }
 
 
@@ -178,8 +180,8 @@ def require_pairs(root: str) -> list[Pair]:
     if not pairs:
         raise SystemExit(
             f"No obfuscated pairs under {os.path.abspath(root)}.\n"
-            "  Expected PE   <name>.exe beside <name>.cff.exe / <name>.junk.exe,\n"
-            "        or ELF  <name>     beside <name>_cff     / <name>_junk.\n"
+            "  Expected PE   <name>.exe beside <name>.obf.exe / <name>.cff.exe / <name>.junk.exe,\n"
+            "        or ELF  <name>     beside <name>_obf     / <name>_cff     / <name>_junk.\n"
             "  Build the corpus and run ObfuGuard over it first; a run with no\n"
             "  input produces an empty CSV, which is not a measurement."
         )
@@ -573,10 +575,10 @@ def _self_test() -> int:
                 h.write(magic + b"padding")
             return path
 
-        # PE, the shape the suite always understood.
-        put("prog.exe", pe); put("prog.cff.exe", pe); put("prog.junk.exe", pe)
+        # PE, the shape the suite always understood, plus the combined output the menu now writes.
+        put("prog.exe", pe); put("prog.cff.exe", pe); put("prog.junk.exe", pe); put("prog.obf.exe", pe)
         # ELF executable: no extension at all, which an *.exe filter cannot see.
-        put("tool", elf); put("tool_cff", elf); put("tool_junk", elf)
+        put("tool", elf); put("tool_cff", elf); put("tool_junk", elf); put("tool_obf", elf)
         # ELF library: the suffix goes before .so, not after.
         put("lib/libfoo.so", elf); put("lib/libfoo_junk.so", elf)
         # An ELF that happens to be named .exe still takes the ELF suffixes.
@@ -595,9 +597,14 @@ def _self_test() -> int:
             ("odd.exe", "odd_cff.exe", "cff", "elf"),
             ("prog.exe", "prog.cff.exe", "cff", "pe"),
             ("prog.exe", "prog.junk.exe", "junk", "pe"),
+            ("prog.exe", "prog.obf.exe", "obf", "pe"),
             ("tool", "tool_cff", "cff", "elf"),
             ("tool", "tool_junk", "junk", "elf"),
+            ("tool", "tool_obf", "obf", "elf"),
         ])
+        # The combined output is itself an obfuscated image, so it must never be taken for an original and paired with anything. Miss this and prog.obf.exe acquires variants of its own, and the corpus grows rows that compare obfuscated code against obfuscated code.
+        check("a combined output is not an original",
+              [p for p in pairs if p[0].endswith(("obf", "obf.exe"))], [])
         check("text file is not a binary", sniff_format(os.path.join(root, "notes.txt")), None)
 
     # An empty corpus must stop the run, not produce a header and a tick.

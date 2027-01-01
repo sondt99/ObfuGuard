@@ -20,14 +20,14 @@ fail_count = 0
 failed_files = []
 
 
-def run_obfuscation(mode_input: str):
+def run_obfuscation(option: str, target: Path, answer: str = ""):
     try:
         if not obfuguard_path.is_file():
             raise FileNotFoundError(f"ObfuGuard executable not found: {obfuguard_path}")
 
         process = subprocess.run(
-            [str(obfuguard_path)],
-            input=mode_input.encode("utf-8"),
+            [str(obfuguard_path), option, str(target)],
+            input=answer.encode("utf-8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=60,
@@ -61,7 +61,7 @@ def process_binary(binary_path: Path):
     print(f"\n[+] Processing: {binary_path.name}")
 
     # Control Flow Flattening
-    cff_output = run_obfuscation(f"1\n{binary_path}\n")
+    cff_output = run_obfuscation("--cff", binary_path)
     if "Error" in cff_output or cff_output.startswith("[!]"):
         print(f"  [-] CFF Failed: {cff_output}")
         fail_count += 1
@@ -71,7 +71,7 @@ def process_binary(binary_path: Path):
     print(f"  [CFF] Output: {cff_output}")
 
     # Junk Code Injection (auto mode)
-    junk_output = run_obfuscation(f"2\n{binary_path}\n1\n")
+    junk_output = run_obfuscation("--junk", binary_path, "1\n")
     if "Error" in junk_output or junk_output.startswith("[!]"):
         print(f"  [-] Junk Code Injection Failed: {junk_output}")
         fail_count += 1

@@ -79,8 +79,9 @@ def tool_path() -> Path:
 class Case:
     """One hostile setup.
 
-    `build` prepares a directory and returns the stdin to feed. Anything else it
-    needs to say about the verdict it says through the keyword arguments.
+    `build` prepares a directory and returns the arguments to run the tool with
+    and the stdin to feed it. Anything else it needs to say about the verdict it
+    says through the keyword arguments.
     """
 
     def __init__(self, name, build, *, allow_abort=False, cwd_is_case=False,
@@ -130,11 +131,15 @@ def build_cases(seed: bytes):
         p.write_bytes(seed)
         return p
 
-    def simple(name, make_path, mode=1, **kw):
+    # The path is an argument now, so these cases attack argv rather than the prompt. --obfuscate is what the menu's one entry did -- flatten, then inject junk -- and it answers the junk engine's question itself, so there is nothing left to feed it on stdin.
+    def simple(name, make_path, flag="--obfuscate", **kw):
         def build(d):
             target = make_path(d, plant)
-            return f"{mode}\n{target}\n1\n".encode()
+            return [flag, str(target)], b""
         return Case(name, build, **kw)
+
+    # Every name the tool may write under --obfuscate: each engine's own output, the junk engine's output when it is handed the flattened image, and the one file that is left when it is done.
+    output_names = ("t.cff.exe", "t.junk.exe", "t.cff.junk.exe", "t.obf.exe")
 
     # --- the path the tool is handed ------------------------------------
     yield simple("path_with_spaces",
@@ -173,10 +178,9 @@ def build_cases(seed: bytes):
 
     def relative(d, plant):
         plant(d)
-        return Path("./t.exe")
-    yield Case("path_relative",
-               lambda d: (plant(d), b"1\n./t.exe\n")[1],
-               cwd_is_case=True, expect_output=True)
+        # A string, not a Path: Path("./t.exe") is spelled "t.exe" once it is a string again, and the leading "./" is the thing this case is named for.
+        return "./t.exe"
+    yield simple("path_relative", relative, cwd_is_case=True, expect_output=True)
 
     yield simple("path_trailing_slash",
                  lambda d, plant: Path(str(plant(d)) + "/"))
@@ -210,12 +214,13 @@ def build_cases(seed: bytes):
         return p
     yield simple("path_is_a_fifo", fifo)
 
-    yield Case("path_empty", lambda d: (plant(d), b"1\n\n")[1])
-    yield Case("path_whitespace_only", lambda d: (plant(d), b"1\n   \n")[1])
-    yield Case("path_past_path_max",
-               lambda d: (plant(d), b"1\n/" + b"z" * 9000 + b"\n")[1])
+    yield simple("path_empty", lambda d, plant: (plant(d), "")[1])
+    yield simple("path_whitespace_only", lambda d, plant: (plant(d), "   ")[1])
+    yield simple("path_past_path_max", lambda d, plant: (plant(d), "/" + "z" * 9000)[1])
+    # Left at the prompt, because execve cannot carry a NUL inside an argument -- subprocess refuses the call before the tool is started -- so typing it is the only way this path can reach the tool at all.
     yield Case("path_with_embedded_nul",
-               lambda d: (plant(d), b"1\n" + str(d / "t.exe").encode() + b"\x00junk\n")[1])
+               lambda d: (plant(d), ([], b"1\n" + str(d / "t.exe").encode()
+                                     + b"\x00junk\n"))[1])
 
     # --- where the output has to go -------------------------------------
     def read_only_dir(d, plant):
@@ -228,14 +233,14 @@ def build_cases(seed: bytes):
 
     def output_taken_by_directory(d, plant):
         p = plant(d)
-        (d / "t.cff.exe").mkdir()
-        (d / "t.junk.exe").mkdir()
+        for name in output_names:
+            (d / name).mkdir()
         return p
     yield simple("output_path_is_a_directory", output_taken_by_directory)
 
     def output_exists_read_only(d, plant):
         p = plant(d)
-        for name in ("t.cff.exe", "t.junk.exe"):
+        for name in output_names:
             q = d / name
             q.write_bytes(b"old")
             q.chmod(stat.S_IRUSR)
@@ -243,37 +248,46 @@ def build_cases(seed: bytes):
     yield simple("output_file_read_only", output_exists_read_only)
 
     # --- stdin ------------------------------------------------------------
-    yield Case("stdin_empty", lambda d: b"")
-    yield Case("stdin_eof_after_menu", lambda d: b"1\n")
-    yield Case("stdin_invalid_menu", lambda d: b"x\ny\nz\n")
-    yield Case("stdin_only_newlines", lambda d: b"\n" * 20000)
-    yield Case("stdin_one_megabyte", lambda d: b"A" * (1 << 20))
+    #
+    # These run the tool with no arguments on purpose. That is still a supported way in -- it prints the menu, then asks for a path -- and it is the only part of the tool that reads a path from a human rather than from argv, quote-stripping it and stat'ing it through code no argument ever reaches. Pointing these at an option would move them off that code and leave nothing on it.
+    yield Case("stdin_empty", lambda d: ([], b""))
+    yield Case("stdin_eof_after_menu", lambda d: ([], b"1\n"))
+    yield Case("stdin_invalid_menu", lambda d: ([], b"x\ny\nz\n"))
+    yield Case("stdin_only_newlines", lambda d: ([], b"\n" * 20000))
+    yield Case("stdin_one_megabyte", lambda d: ([], b"A" * (1 << 20)))
     yield Case("stdin_binary_noise",
-               lambda d: bytes((i * 37 + 11) & 0xFF for i in range(1 << 16)))
-    yield Case("stdin_very_long_line", lambda d: b"1\n" + b"q" * (1 << 20) + b"\n")
+               lambda d: ([], bytes((i * 37 + 11) & 0xFF for i in range(1 << 16))))
+    yield Case("stdin_very_long_line",
+               lambda d: ([], b"1\n" + b"q" * (1 << 20) + b"\n"))
+    # The one question an option still puts up: the junk engine asks a PE's caller whether to take every eligible function, and it is answered with a line like any other.
+    yield Case("stdin_eof_at_the_junk_question",
+               lambda d: (["--junk", str(plant(d))], b""))
+    yield Case("stdin_junk_question_very_long_line",
+               lambda d: (["--junk", str(plant(d))], b"q" * (1 << 20) + b"\n"))
 
-    # --- resource limits --------------------------------------------------- 256 MB of address space against a tool that maps the whole image and builds a second copy of it. An uncaught bad_alloc aborts, which is a controlled stop; a segfault here would mean an allocation failure the code never noticed it had.
+    # --- resource limits --------------------------------------------------- 256 MB of address space against a tool that maps the whole image and builds a second copy of it. An uncaught bad_alloc aborts, which is a controlled stop; a segfault here would mean an allocation failure the code never noticed it had. This used to ask for the junk engine alone; --obfuscate runs both engines and so builds that second copy twice.
     yield Case("memory_capped_256mb",
-               lambda d: f"2\n{plant(d)}\n1\n".encode(),
+               lambda d: (["--obfuscate", str(plant(d))], b""),
                wrap="ulimit -v 262144; ", allow_abort=True,
                needs_address_space=True)
     yield Case("no_core_no_files",
-               lambda d: f"1\n{plant(d)}\n".encode(),
+               lambda d: (["--obfuscate", str(plant(d))], b""),
                wrap="ulimit -c 0; ulimit -n 32; ", allow_abort=True)
 
 
 def run_case(tool: Path, case: Case, workroot: Path):
     d = workroot / case.name.replace("/", "_")
     d.mkdir(parents=True)
-    stdin = case.build(d)
+    args, stdin = case.build(d)
     cwd = d if case.cwd_is_case else None
     # output_file_read_only plants its own .cff.exe/.junk.exe so the tool has something to collide with. Without this snapshot those planted files are read back as the tool's output and reported as a corrupt one.
     planted = {q: read_or_none(q) for q in d.rglob("*.exe") if q.is_file()}
 
     if case.wrap:
-        argv = ["bash", "-c", f"{case.wrap}exec \"$0\"", str(tool)]
+        # "$@" carries the option and the path through bash; without it a wrapped case would reach the tool with no arguments and sit at the menu under a limit meant for the engines.
+        argv = ["bash", "-c", f"{case.wrap}exec \"$0\" \"$@\"", str(tool), *args]
     else:
-        argv = [str(tool)]
+        argv = [str(tool), *args]
 
     try:
         r = subprocess.run(argv, input=stdin, capture_output=True,
@@ -293,8 +307,10 @@ def run_case(tool: Path, case: Case, workroot: Path):
                     if "runtime error:" in l or "AddressSanitizer" in l), "")
         problems.append(f"{case.name}: sanitizer :: {key.strip()[:120]}")
 
+    # .obf.exe is what --obfuscate leaves behind; the other two are each engine's own name, and one of those surviving a run that was cut short -- by the memory cap, or by a crash -- is exactly the kind of half-written file worth checking.
     written = sorted(p for p in d.rglob("*.exe")
-                     if p.name.endswith((".cff.exe", ".junk.exe")) and p.is_file()
+                     if p.name.endswith((".cff.exe", ".junk.exe", ".obf.exe"))
+                     and p.is_file()
                      and planted.get(p, _ABSENT) != read_or_none(p))
     for p in written:
         why = pe_is_readable(p)
@@ -323,17 +339,16 @@ def concurrency(tool: Path, workroot: Path, seed: bytes):
         p.write_bytes(seed)
         targets.append(p)
 
-    def run_one(target: Path, mode: int):
-        stdin = (f"{mode}\n{target}\n1\n").encode()
-        return subprocess.run([str(tool)], input=stdin, capture_output=True,
-                              timeout=TIMEOUT)
+    def run_one(target: Path):
+        return subprocess.run([str(tool), "--obfuscate", str(target)], input=b"",
+                              capture_output=True, timeout=TIMEOUT)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for i, r in enumerate(pool.map(lambda t: run_one(t, 1), targets)):
+        for i, r in enumerate(pool.map(run_one, targets)):
             if r.returncode < 0:
                 problems.append(f"parallel_separate[{i}]: died on signal {-r.returncode}")
     for i, t in enumerate(targets):
-        out = t.with_suffix(".cff.exe")
+        out = t.with_suffix(".obf.exe")
         if not out.exists():
             problems.append(f"parallel_separate[{i}]: no output")
             continue
@@ -346,14 +361,14 @@ def concurrency(tool: Path, workroot: Path, seed: bytes):
     one = same / "t.exe"
     one.write_bytes(seed)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda _: run_one(one, 1), range(8)))
+        results = list(pool.map(lambda _: run_one(one), range(8)))
     for i, r in enumerate(results):
         if r.returncode < 0:
             problems.append(f"parallel_same_file[{i}]: died on signal {-r.returncode}")
         out = (r.stdout + r.stderr).decode("utf-8", "replace")
         if "AddressSanitizer" in out or "runtime error:" in out:
             problems.append(f"parallel_same_file[{i}]: sanitizer report")
-    winner = same / "t.cff.exe"
+    winner = same / "t.obf.exe"
     if winner.exists():
         why = pe_is_readable(winner)
         if why:

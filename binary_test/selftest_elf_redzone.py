@@ -194,7 +194,9 @@ def main() -> int:
         root = Path(d)
 
         def through(lib: Path, mode: int, kind: str) -> tuple[Path, str, list[str]]:
-            r = subprocess.run([str(tool)], input=f"{mode}\n{lib}\n", capture_output=True, text=True, errors="replace", timeout=300)
+            # The engine is named on the command line and the path beside it. The one question either engine still asks is the junk engine's, it is asked only about a PE, and these are libraries: nothing here reads stdin.
+            flag = "--cff" if mode == 1 else "--junk"
+            r = subprocess.run([str(tool), flag, str(lib)], input="", capture_output=True, text=True, errors="replace", timeout=300)
             out = lib.with_name(f"{lib.stem}_{kind}.so")
             if not out.is_file():
                 return out, r.stdout + r.stderr, [f"no output, exit {r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}"]

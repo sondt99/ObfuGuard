@@ -261,7 +261,7 @@ def one(tool: Path, t: Target, lib: Path, exe: Path, expected: str) -> list[str]
     """Flatten the library, put it back where the program looks for it, and make it unwind."""
     sysroot = os.environ.get(t.sysroot_env, "") if t.sysroot_env else ""
     launch = [*t.runner, *(["-L", sysroot] if t.runner and sysroot else []), str(exe)]
-    done = subprocess.run([str(tool)], input=f"1\n{lib}\n", capture_output=True,
+    done = subprocess.run([str(tool), "--cff", str(lib)], input="", capture_output=True,
                           text=True, timeout=900)
     report = done.stdout + done.stderr
     out = lib.with_name(lib.stem + "_cff.so")

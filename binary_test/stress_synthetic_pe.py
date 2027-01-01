@@ -196,14 +196,15 @@ CASES = [
 def check(tool: Path, name, sizes, kwargs, expect, why, workroot: Path, cap: int):
     problems = []
     import verify_pe
-    for mode, suffix in ((1, ".cff.exe"), (2, ".junk.exe")):
+    for mode, flag, suffix in ((1, "--cff", ".cff.exe"), (2, "--junk", ".junk.exe")):
         d = workroot / f"{name}_m{mode}"
         d.mkdir(parents=True)
         source = build_pe(sizes, d / "t.exe", **kwargs)
-        stdin = f"{mode}\n{source}\n1\n".encode()
+        # Only the junk engine still asks anything about a PE: take every eligible function. The flattener reads nothing.
+        stdin = b"1\n" if mode == 2 else b""
         try:
-            r = subprocess.run([str(tool)], input=stdin, capture_output=True,
-                               timeout=TIMEOUT)
+            r = subprocess.run([str(tool), flag, str(source)], input=stdin,
+                               capture_output=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             problems.append(f"{name} mode{mode}: hung >{TIMEOUT}s")
             continue

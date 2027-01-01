@@ -222,10 +222,12 @@ def main() -> int:
                                 str(prog)], capture_output=True, text=True, timeout=120)
             return r.returncode, r.stdout
 
+        flags = {1: "--cff", 2: "--junk"}
+
         def obfuscate(choice: int, image: Path, suffix: str) -> Path:
             out = image.with_name(image.stem + suffix + image.suffix)
             out.unlink(missing_ok=True)
-            got = subprocess.run([str(args.tool)], input=f"{choice}\n{image}\n", text=True,
+            got = subprocess.run([str(args.tool), flags[choice], str(image)], input="", text=True,
                                  capture_output=True, timeout=300, cwd=str(args.tool.parent))
             if not out.is_file():
                 raise RuntimeError(f"no output for {image.name}:\n{got.stdout}\n{got.stderr}")

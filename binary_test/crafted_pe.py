@@ -324,8 +324,10 @@ def obfuscate(tool: Path, source: Path, mode: int, seed: int = 7, timeout: int =
         (where / name).write_text(text, encoding="utf-8")
     env = dict(os.environ, OBFUGUARD_SEED=str(seed))
     began = time.monotonic()
+    # On a PE, --junk asks one question: 1 is every eligible function. --cff asks nothing.
+    flag, answer = ("--cff", b"") if mode == CFF else ("--junk", b"1\n")
     try:
-        r = subprocess.run([str(tool)], input=f"{mode}\n{target}\n1\n".encode(),
+        r = subprocess.run([str(tool), flag, str(target)], input=answer,
                            capture_output=True, timeout=timeout, env=env, cwd=str(where))
     except subprocess.TimeoutExpired:
         return Run(target, None, None, "", time.monotonic() - began)

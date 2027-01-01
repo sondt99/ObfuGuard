@@ -36,8 +36,8 @@ def obfuscate(tool: Path, src: Path, workdir: Path, engine: str) -> tuple[Path |
     staged = workdir / src.name
     shutil.copy2(src, staged)
     staged.chmod(0o755)
-    menu = "2" if engine == "junk" else "1"
-    proc = subprocess.run([str(tool)], input=f"{menu}\n{staged}\n",
+    option = "--junk" if engine == "junk" else "--cff"
+    proc = subprocess.run([str(tool), option, str(staged)], input="",
                           capture_output=True, text=True, timeout=600,
                           cwd=str(tool.parent))
     out = staged.with_name(staged.stem + f"_{engine}" + staged.suffix)

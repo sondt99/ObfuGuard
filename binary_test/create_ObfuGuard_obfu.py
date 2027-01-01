@@ -21,7 +21,7 @@ def run_obfguard(mode: int):
         return None
 
     process = subprocess.Popen(
-        [str(EXE_PATH)],
+        [str(EXE_PATH), "--cff" if mode == 1 else "--junk", "ObfuGuard.exe"],
         cwd=str(WORK_DIR),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -29,7 +29,8 @@ def run_obfguard(mode: int):
         text=True,
     )
 
-    inputs = "1\nObfuGuard.exe\n" if mode == 1 else "2\nObfuGuard.exe\n1\n"
+    # Only the junk engine still has a question, and only on PE: take every eligible function, or pick by hand.
+    inputs = "" if mode == 1 else "1\n"
 
     try:
         stdout, stderr = process.communicate(input=inputs, timeout=120)

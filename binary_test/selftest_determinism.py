@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 SEED_PE = REPO / "binary_exeption" / "test_no_pdb.exe"
 TIMEOUT = 600
 
-MODES = {"cff": (1, ".cff.exe"), "junk": (2, ".junk.exe")}
+MODES = {"cff": ("--cff", ".cff.exe"), "junk": ("--junk", ".junk.exe")}
 
 
 def tool_path() -> Path:
@@ -55,7 +55,7 @@ def tool_path() -> Path:
 def obfuscate(tool: Path, source: Path, mode_name: str, workroot: Path,
               tag: str, seed):
     """Run one pass in its own directory; returns (bytes or None, stdout)."""
-    mode, suffix = MODES[mode_name]
+    flag, suffix = MODES[mode_name]
     d = workroot / tag
     d.mkdir(parents=True)
     target = d / "t.exe"
@@ -67,7 +67,9 @@ def obfuscate(tool: Path, source: Path, mode_name: str, workroot: Path,
     else:
         env["OBFUGUARD_SEED"] = str(seed)
 
-    r = subprocess.run([str(tool)], input=f"{mode}\n{target}\n1\n".encode(),
+    # On a PE, --junk still asks whether to take every eligible function; --cff asks nothing.
+    r = subprocess.run([str(tool), flag, str(target)],
+                       input=b"1\n" if flag == "--junk" else b"",
                        capture_output=True, timeout=TIMEOUT, env=env)
     out = (r.stdout + r.stderr).decode("utf-8", "replace")
     produced = d / f"t{suffix}"

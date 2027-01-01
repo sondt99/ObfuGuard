@@ -155,8 +155,9 @@ def answers(lib: Path) -> list[int]:
 def obfuscate(tool: Path, mode: int, lib: Path) -> tuple[int, str, float]:
     """Exit code, what was said, and the peak memory of that one process in megabytes."""
     with tempfile.TemporaryFile() as said:
-        p = subprocess.Popen([str(tool)], stdin=subprocess.PIPE, stdout=said, stderr=subprocess.STDOUT)
-        p.stdin.write(f"{mode}\n{lib}\n".encode())
+        flag = "--cff" if mode == 1 else "--junk"
+        p = subprocess.Popen([str(tool), flag, str(lib)], stdin=subprocess.PIPE,
+                             stdout=said, stderr=subprocess.STDOUT)
         p.stdin.close()
         _pid, status, usage = os.wait4(p.pid, 0)
         p.returncode = os.waitstatus_to_exitcode(status)

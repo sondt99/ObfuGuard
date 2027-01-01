@@ -158,7 +158,7 @@ def main() -> int:
                   f"out={before.stdout!r}")
             return 1
 
-        got = run([str(tool)], input=f"1\n{exe}\n")
+        got = run([str(tool), "--cff", str(exe)], input="")
         out = exe.parent / f"{exe.name}_cff"
         if not out.is_file():
             print(f"the tool wrote no output:\n{got.stdout}\n{got.stderr}")

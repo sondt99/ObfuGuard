@@ -80,7 +80,7 @@ def main() -> int:
         return 0
 
     # The junk engine only. The flattener was here too and took nothing in forty programs, which is a fact about the programs: both ARM32 engines enumerate bodies out of .ARM.exidx, and g++ describes a function there only when something could unwind through it. A program of pure arithmetic gets one to four entries however it is built -- with exceptions, with -fno-exceptions, with -funwind-tables, with -fasynchronous-unwind-tables, as an executable or as a shared library, all measured -- and each of those few is then refused for an ordinary reason. Real armeabi-v7a libraries carry a full index, which is where the flattener's 93 verified bodies come from. Running it here cost CI time to print a row of zeros.
-    engines = (("2", "_junk", "Relocated", Path(__file__).with_name("verify_arm32.py")),)
+    engines = (("--junk", "_junk", "Relocated", Path(__file__).with_name("verify_arm32.py")),)
     tally = {suffix: [0, 0, 0] for _, suffix, _, _ in engines}   # built, bodies, failing
     skipped = thrown = 0
     refused: dict[str, str] = {}
@@ -109,8 +109,8 @@ def main() -> int:
                 continue
 
             counted = False
-            for menu, suffix, verb, verifier in engines:
-                proc = subprocess.run([str(args.tool)], input=f"{menu}\n{prog}\n",
+            for option, suffix, verb, verifier in engines:
+                proc = subprocess.run([str(args.tool), option, str(prog)], input="",
                                       capture_output=True, text=True, timeout=900,
                                       cwd=str(args.tool.parent))
                 out = prog.with_name("a" + suffix)

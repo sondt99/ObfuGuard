@@ -43,9 +43,29 @@ void print_banner() {
     std::cout << "========================================\n\n";
 }
 
+// One way in, because the two transforms are not alternatives: an image that has been through both is what this tool is for, and asking a person to pick one was asking them a question the measurements already answer.
+//
+// The engines are still reachable one at a time, through --cff and --junk, which is what the test suite uses and what anyone wanting a single transform can use. They are in --help rather than here because a menu is for the choice somebody actually has.
 void print_menu() {
-    std::cout << "Select obfuscation mode:\n  1. Control Flow Flattening\n  2. Insert Junk Code - Trampoline\n  0. Exit\n";
-    std::cout << "Enter your choice (0-2): ";
+    std::cout << "Select obfuscation mode:\n  1. Obfuscate (flatten, then inject junk)\n  0. Exit\n";
+    std::cout << "Enter your choice (0-1): ";
+}
+
+void print_usage() {
+    std::cout <<
+        "Usage: ObfuGuard [option] <file>\n"
+        "\n"
+        "  (no argument)         ask for a path, then flatten it and inject junk\n"
+        "  --obfuscate <file>    flatten, then inject junk     -> <file>_obf\n"
+        "  --cff <file>          flatten only                  -> <file>_cff\n"
+        "  --junk <file>         inject junk only              -> <file>_junk\n"
+        "                        on PE this still asks which functions to take\n"
+        "  --help                print this\n"
+        "\n"
+        "The suffixes above are how an ELF is named. A PE takes the same words with a dot,\n"
+        "as its engines always have: t.obf.exe, t.cff.exe, t.junk.exe.\n"
+        "\n"
+        "Only on binaries you own or are authorised to modify. See SECURITY.md.\n";
 }
 
 [[nodiscard]] bool get_file_input(const std::string& prompt, std::string& file_path) {
@@ -545,14 +565,15 @@ void print_elapsed_time(std::chrono::steady_clock::time_point start_time, const 
     std::cout << mode_name << " completed in " << elapsed << " seconds." << std::endl;
 }
 
-int mode_control_flow_flattening() {
+// Flattening, once the path is in hand.
+//
+// Asking for the path used to be the first thing this did, which left the engine reachable only from a terminal. The combined mode has to hand it a path and then hand what comes back to the junk engine, and --cff has to hand it one off the command line; neither can answer a prompt.
+int cff_on(const std::string& probe) {
     std::cout << "\n=== Control Flow Flattening Mode ===\n";
     std::string binary_path;
     bool is_64_bit = false;
 
     {
-        std::string probe;
-        if (!get_file_input("Enter PE or ELF file path for CFF: ", probe)) return 1;
         if (ObfuGuard::looks_like_elf64(probe)) {
             ObfuGuard::ElfIndex probe_idx(probe);
             if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_AARCH64)
@@ -645,10 +666,20 @@ int mode_control_flow_flattening() {
 
         if (estimated_section_bytes < ObfuGuard::DEFAULT_SECTION_SIZE)
             estimated_section_bytes = ObfuGuard::DEFAULT_SECTION_SIZE;
-        if (estimated_section_bytes > ObfuGuard::CFF_SECTION_SIZE) {
+        // The cap is a guard against reserving an absurd section, not a property of any format, and the message used to end "raise the cap" while giving nobody a way to raise it. fd.exe from its own release page estimates 13,222,884 bytes against the built-in ten million and is refused for a reason that is a constant in a header. So the constant is a default and this is how it is moved, in the same shape as OBFUGUARD_ARM32_MAX_MOVES and OBFUGUARD_SEED.
+        uint64_t section_cap = ObfuGuard::CFF_SECTION_SIZE;
+        if (const char* raw = std::getenv("OBFUGUARD_CFF_SECTION_MAX")) {
+            char* stop = nullptr;
+            const unsigned long long n = std::strtoull(raw, &stop, 10);
+            if (stop && *stop == '\0' && n > 0) section_cap = static_cast<uint64_t>(n);
+            else std::cerr << "Warning: OBFUGUARD_CFF_SECTION_MAX is not a positive number, "
+                              "so the built-in cap stands.\n";
+        }
+        if (estimated_section_bytes > section_cap) {
             std::cerr << "Error: Estimated flattened code (" << estimated_section_bytes
-                << " bytes) exceeds maximum CFF section size (" << ObfuGuard::CFF_SECTION_SIZE
-                << "). Reduce eligible functions or raise the cap.\n";
+                << " bytes) exceeds the maximum CFF section size (" << section_cap
+                << "). Flatten fewer functions, or set OBFUGUARD_CFF_SECTION_MAX to at least "
+                << estimated_section_bytes << ".\n";
             return 1;
         }
 
@@ -723,15 +754,16 @@ int mode_control_flow_flattening() {
     return 0;
 }
 
-int mode_trampoline_junkcode() {
+// The junk engine, once the path is in hand, for the same reason as cff_on above.
+//
+// `ask` is what separates a person at a terminal from everything else. The PE path offers a choice between injecting into every eligible function and picking them by hand, and there is nobody to answer it when the caller is the combined mode or --junk; those take the automatic one, which is what the hand-picking path falls back to anyway once nothing is picked.
+int junk_on(const std::string& probe, bool ask) {
     std::cout << "\n=== Junk Code Injection with Trampoline Mode ===\n";
     std::string input_pe_path;
     bool is_64_bit = false;
 
     {
         // An ELF input is handled by its own engine rather than refused: the tool now writes for both formats, and only the target has to be one or the other.
-        std::string probe;
-        if (!get_file_input("Enter input PE or ELF file path: ", probe)) return 1;
         if (ObfuGuard::looks_like_elf64(probe)) {
             ObfuGuard::ElfIndex probe_idx(probe);
             if (probe_idx.ok() && probe_idx.machine() == ObfuGuard::EM_AARCH64)
@@ -810,12 +842,14 @@ int mode_trampoline_junkcode() {
             return 1;
         }
 
-        // 3. Choose mode
-        std::string mode_choice;
-        std::cout << "\nSelect injection mode:\n  1. Auto-inject functions\n  2. Manually choose multiple functions\nEnter your choice (1 or 2): ";
-        if (!std::getline(std::cin, mode_choice)) {
-            std::cerr << "Error: Failed to read input.\n";
-            return 1;
+        // 3. Choose mode, when there is somebody to choose. A caller that cannot answer gets the automatic one rather than a prompt nothing will read: asking anyway would consume whatever the next line of input happens to be, which for a script driving this is the path of the next file.
+        std::string mode_choice = "1";
+        if (ask) {
+            std::cout << "\nSelect injection mode:\n  1. Auto-inject functions\n  2. Manually choose multiple functions\nEnter your choice (1 or 2): ";
+            if (!std::getline(std::cin, mode_choice)) {
+                std::cerr << "Error: Failed to read input.\n";
+                return 1;
+            }
         }
 
         // 4. Run engine
@@ -848,9 +882,91 @@ int mode_trampoline_junkcode() {
     }
 }
 
-int main() {
+// Both engines over one image, in the only order that works.
+//
+// Which order was measured before this was written, because the two are not symmetric. Over forty x86-64 programs, copied, rewritten and then run and compared byte for byte against the original, flattening and then injecting left 38 behaving exactly as they had and refused the other two outright; the reverse order was refused by the flattener on all forty. The reason is visible in the counts on an arm64 library: the junk engine leaves a trampoline at a body's old address, so the prologue now ends in a branch, which is the one shape the flattener will not take -- going junk first turns 789 flattened bodies into 242, while going flattener first costs the junk engine 68 of its 3704.
+//
+// Either engine refusing is not a failure of the run, because a refusal with a stated reason is a correct answer and the other engine may still have something to say. Only both refusing is.
+int obfuscate_both(const std::string& path, bool ask) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    // The two formats are named differently by the engines that write them -- t_cff.so against t.cff.exe -- and each engine picks its own because each knows which format it is for. The combined mode is the one caller that does not, so it has to ask. Getting this wrong does not fail loudly: it looks for a file under the other format's name, does not find it, and reports that the flattener produced nothing.
+    const std::string mark = ObfuGuard::sniff_elf(path) == ObfuGuard::ElfKind::NotElf ? "." : "_";
+
+    // An output left by an earlier run would otherwise be mistaken for this one's.
+    const std::string cff_out = build_output_path(path, mark + "cff");
+    fs::remove(cff_out, ec);
+    const bool flattened = cff_on(path) == 0 && fs::exists(cff_out, ec);
+    if (!flattened)
+        std::cout << "\nThe flattener produced nothing, so the junk engine is given the original image.\n";
+
+    const std::string into = flattened ? cff_out : path;
+    const std::string junk_out = build_output_path(into, mark + "junk");
+    fs::remove(junk_out, ec);
+    const bool injected = junk_on(into, ask) == 0 && fs::exists(junk_out, ec);
+
+    std::string result;
+    if (injected) {
+        result = junk_out;
+    } else if (flattened) {
+        std::cout << "\nThe junk engine produced nothing, so the result is the flattened image alone.\n";
+        result = cff_out;
+    } else {
+        std::cerr << "\nNeither engine could take this image. The reasons are above.\n";
+        return 1;
+    }
+
+    const std::string out = build_output_path(path, mark + "obf");
+    fs::remove(out, ec);
+    fs::rename(result, out, ec);
+    if (ec) {
+        std::cerr << "Error: wrote " << result << " but could not name it " << out
+                  << " (" << ec.message() << ").\n";
+        return 1;
+    }
+    // One file was asked for, so one file is left: two would leave the question of which to ship.
+    if (injected && flattened) fs::remove(cff_out, ec);
+    mirror_execute_bits(path, out);
+    std::cout << "\nWrote " << out << "\n";
+    return 0;
+}
+
+int mode_obfuscate() {
+    std::string probe;
+    if (!get_file_input("Enter PE or ELF file path: ", probe)) return 1;
+    return obfuscate_both(probe, true);
+}
+
+int main(int argc, char** argv) {
     // Both mode functions open a try block, but only AFTER they have taken a path from the user and stat'ed it, and main() itself had none at all -- so every throw outside those two blocks reached std::terminate and aborted the process. For a tool whose whole input is attacker-shaped that is the wrong last resort: an abort loses the diagnostic, returns a signal instead of an exit code, and on a crash-reporting host looks like memory corruption. Report it and exit.
     try {
+        const std::vector<std::string> args(argv + 1, argv + argc);
+        if (!args.empty()) {
+            if (args[0] == "--help" || args[0] == "-h") { print_usage(); return 0; }
+            if (args.size() != 2) {
+                std::cerr << "Error: expected one option and one file.\n";
+                print_usage();
+                return 1;
+            }
+            // The option is settled before the file, so that a typo in the option is reported as a typo in the option rather than as whatever happens to be wrong with the file beside it.
+            if (args[0] != "--cff" && args[0] != "--junk" && args[0] != "--obfuscate") {
+                std::cerr << "Error: unknown option " << args[0] << ".\n";
+                print_usage();
+                return 1;
+            }
+            // The engines read the file themselves and say so when they cannot, but they say it in the words of whichever format they guessed at. A path that is simply not there deserves to be told that and nothing else.
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(args[1], ec)) {
+                std::cerr << "Error: " << args[1] << " is not a file that can be read.\n";
+                return 1;
+            }
+            if (args[0] == "--cff") return cff_on(args[1]);
+            // --junk still asks, because on PE there is a second question -- inject into everything, or pick by hand -- and hand-picking exists only for somebody who can answer it. An ELF never reaches that question, so an ELF caller needs no input at all.
+            if (args[0] == "--junk") return junk_on(args[1], true);
+            return obfuscate_both(args[1], false);
+        }
+
         print_banner();
         print_menu();
 
@@ -863,9 +979,7 @@ int main() {
 
         switch (choice) {
         case 1:
-            return mode_control_flow_flattening();
-        case 2:
-            return mode_trampoline_junkcode();
+            return mode_obfuscate();
         case 0:
             std::cout << "Exiting ObfuGuard by sondt. Goodbye!\n";
             return 0;

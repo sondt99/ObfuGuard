@@ -338,7 +338,7 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
                   f"rc={before.returncode} out={before.stdout!r}")
             return 1
 
-        got = subprocess.run([str(tool)], input=f"1\n{exe}\n", capture_output=True, text=True)
+        got = subprocess.run([str(tool), "--cff", str(exe)], input="", capture_output=True, text=True)
         out = exe.parent / f"{exe.name}_cff"
         if not out.is_file():
             print("the flattener wrote no output:\n"
@@ -384,7 +384,7 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             print(f"the ip-carrying image does not work before obfuscation: "
                   f"rc={before.returncode} out={before.stdout!r}")
             return 1
-        got = subprocess.run([str(tool)], input=f"1\n{exe}\n", capture_output=True, text=True)
+        got = subprocess.run([str(tool), "--cff", str(exe)], input="", capture_output=True, text=True)
         out = exe.parent / f"{exe.name}_cff"
         m = re.search(r"Flattened (\d+) of", got.stdout)
         flattened = int(m.group(1)) if m else 0
@@ -408,7 +408,7 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             print(f"the flattenable gap-caller image does not work before obfuscation: "
                   f"rc={before.returncode} out={before.stdout!r}")
             return 1
-        got = subprocess.run([str(tool)], input=f"1\n{exe}\n", capture_output=True, text=True)
+        got = subprocess.run([str(tool), "--cff", str(exe)], input="", capture_output=True, text=True)
         out = exe.parent / f"{exe.name}_cff"
         m = re.search(r"Flattened (\d+) of", got.stdout)
         flattened = int(m.group(1)) if m else 0
@@ -434,7 +434,7 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             print(f"the interior-entry image does not work before obfuscation: "
                   f"rc={before.returncode} out={before.stdout!r}")
             return 1
-        got = subprocess.run([str(tool)], input=f"2\n{exe}\n", capture_output=True, text=True)
+        got = subprocess.run([str(tool), "--junk", str(exe)], input="", capture_output=True, text=True)
         out = exe.parent / f"{exe.name}_junk"
         m = re.search(r"Relocated (\d+) of", got.stdout + got.stderr)
         moved = int(m.group(1)) if m else 0
@@ -467,7 +467,7 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             print(f"the gap-caller image does not work before obfuscation: "
                   f"rc={before.returncode} out={before.stdout!r}")
             return 1
-        got = subprocess.run([str(tool)], input=f"2\n{exe}\n", capture_output=True, text=True)
+        got = subprocess.run([str(tool), "--junk", str(exe)], input="", capture_output=True, text=True)
         out = exe.parent / f"{exe.name}_junk"
         m = re.search(r"Relocated (\d+) of", got.stdout + got.stderr)
         moved = int(m.group(1)) if m else 0
@@ -527,7 +527,7 @@ def main() -> int:
                       f"rc={before.returncode} out={before.stdout!r}")
                 return 1
 
-            got = subprocess.run([str(tool)], input=f"2\n{exe}\n",
+            got = subprocess.run([str(tool), "--junk", str(exe)], input="",
                                  capture_output=True, text=True)
             out = exe.parent / f"{exe.name}_junk"
             if not out.is_file():

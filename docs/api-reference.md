@@ -504,12 +504,21 @@ bool get_multiple_rvas_by_interactive_selection(...);
 
 ## CLI surface
 
-Interactive only (no argv mode flags today). Entry: `main()` in `main.cpp`.
+Entry: `main(argc, argv)` in `main.cpp`. With no argument it prints the menu; with one it does the job named and asks nothing it does not have to.
 
-| Choice | Function |
-|--------|----------|
-| `1` | `mode_control_flow_flattening()` |
-| `2` | `mode_trampoline_junkcode()` |
+| Argument | Function | Output |
+|----------|----------|--------|
+| *(none)* | menu, then `mode_obfuscate()` | as `--obfuscate` |
+| `--obfuscate <file>` | `obfuscate_both(path, ask=false)` | `<stem>_obf<ext>`, `<stem>.obf.exe` on PE |
+| `--cff <file>` | `cff_on(path)` | `<stem>_cff<ext>`, `<stem>.cff.exe` on PE |
+| `--junk <file>` | `junk_on(path, ask=true)` | `<stem>_junk<ext>`, `<stem>.junk.exe` on PE |
+| `--help` | `print_usage()` | — |
+
+| Menu choice | Function |
+|-------------|----------|
+| `1` | `mode_obfuscate()` |
 | `0` | Exit |
 
-Output path helper: `build_output_path(input, ".cff"|".junk")`.
+`cff_on` and `junk_on` take a path rather than asking for one, which is what lets `obfuscate_both` hand the first engine's output to the second. `ask` governs the one question left: on PE the junk engine offers automatic or hand-picked function selection, and a caller that cannot answer gets the automatic one rather than a prompt nothing will read.
+
+Output path helper: `build_output_path(input, mark + "cff"|"junk"|"obf")`, where `mark` is `_` for ELF and `.` for PE — each engine knows its own format and passes a constant; `obfuscate_both` is the one caller that has to ask, because it has to find what the previous engine wrote.

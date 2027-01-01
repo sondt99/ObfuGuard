@@ -39,7 +39,7 @@ import tempfile
 from pathlib import Path
 
 SYSROOT = "/usr/aarch64-linux-gnu"
-ENGINES = [("2", "_junk", "Relocated"), ("1", "_cff", "Flattened")]
+ENGINES = [("--junk", "_junk", "Relocated"), ("--cff", "_cff", "Flattened")]
 
 # Each maker returns the C for one function and the expression that calls it.
 SHAPES = [
@@ -150,8 +150,8 @@ def main() -> int:
                 skipped += 1
                 continue
 
-            for menu, suffix, verb in ENGINES:
-                proc = subprocess.run([str(args.tool)], input=f"{menu}\n{prog}\n",
+            for option, suffix, verb in ENGINES:
+                proc = subprocess.run([str(args.tool), option, str(prog)], input="",
                                       capture_output=True, text=True, timeout=900,
                                       cwd=str(args.tool.parent))
                 out = prog.with_name("a" + suffix)

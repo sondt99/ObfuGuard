@@ -64,7 +64,7 @@ int main(void) {
 }
 """
 
-MODES = {"junk": "2", "cff": "1"}
+MODES = {"junk": "--junk", "cff": "--cff"}
 # These have to come out. A flattener that runs second may find nothing left, because a body with a jump over its first bytes has no prologue to keep.
 MUST_WRITE = {("junk", "junk"), ("cff", "junk")}
 ORDERS = [("junk", "junk"), ("junk", "cff"), ("cff", "junk"), ("cff", "cff")]
@@ -160,7 +160,7 @@ def main() -> int:
                     label = f"{t.name} {opt} {' then '.join(order)}"
                     here = [original]
                     for mode in order:
-                        r = subprocess.run([str(tool)], input=f"{MODES[mode]}\n{here[-1]}\n", capture_output=True, text=True)
+                        r = subprocess.run([str(tool), MODES[mode], str(here[-1])], input="", capture_output=True, text=True)
                         out = here[-1].with_name(here[-1].name + "_" + mode)
                         if not out.is_file():
                             break
@@ -192,7 +192,7 @@ def main() -> int:
                     if rc == 0 or "is not mapped" not in said:
                         bad.append(f"{label}: verify_elf.py accepts a branch that leaves the image")
                     if notes(last) == 0:
-                        r = subprocess.run([str(tool)], input=f"2\n{last}\n", capture_output=True, text=True)
+                        r = subprocess.run([str(tool), "--junk", str(last)], input="", capture_output=True, text=True)
                         if last.with_name(last.name + "_junk").exists() or "no PT_NOTE to convert" not in r.stdout + r.stderr:
                             bad.append(f"{label}: a third pass has no program header left to use and does not say so")
                     if len(bad) == before:

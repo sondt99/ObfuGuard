@@ -109,18 +109,20 @@ $ ./build/ObfuGuard
 ========================================
 
 Select obfuscation mode:
-  1. Control Flow Flattening
-  2. Insert Junk Code - Trampoline
+  1. Obfuscate (flatten, then inject junk)
   0. Exit
 ```
 
 ```bash
-printf '1\n/path/to/libnative.so\n'  | ./build/ObfuGuard   # control flow flattening
-printf '2\n/path/to/libnative.so\n'  | ./build/ObfuGuard   # junk + trampoline
-printf '2\n/path/to/target.exe\n1\n' | ./build/ObfuGuard   # a PE, with automatic function selection
+./build/ObfuGuard --obfuscate /path/to/libnative.so   # both, in the order that works
+./build/ObfuGuard --cff       /path/to/libnative.so   # control flow flattening alone
+./build/ObfuGuard --junk      /path/to/libnative.so   # junk + trampoline alone
+printf '1\n' | ./build/ObfuGuard --junk /path/to/target.exe   # a PE, picking functions automatically
 ```
 
-The output is written beside the input: `libnative_cff.so` and `libnative_junk.so` for ELF, `target.cff.exe` and `target.junk.exe` for PE. Junk mode on a PE asks whether to pick functions automatically or by hand; the ELF engines run straight through.
+The output is written beside the input: `libnative_obf.so` for a combined run, and `libnative_cff.so` or `libnative_junk.so` when one engine is asked for on its own; on PE the names are `target.cff.exe` and `target.junk.exe`. `--junk` on a PE asks whether to pick functions automatically or by hand, which is the one question left; the ELF engines run straight through.
+
+The two are not alternatives and not interchangeable in order. Flattening first and then injecting leaves a program behaving as it did -- measured over forty x86-64 programs, run and compared byte for byte -- while the other order is refused by the flattener, because the junk engine leaves a branch where the prologue was.
 
 Every run ends with how many bodies were transformed and a breakdown of the rest by reason:
 

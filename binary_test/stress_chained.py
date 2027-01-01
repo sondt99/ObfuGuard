@@ -49,7 +49,7 @@ TIMEOUT = 600
 
 sys.path.insert(0, str(HERE))
 
-MODE = {"cff": (1, ".cff.exe"), "junk": (2, ".junk.exe")}
+MODE = {"cff": ("--cff", ".cff.exe"), "junk": ("--junk", ".junk.exe")}
 
 # Engines that may find nothing to do partway through a chain and refuse, rather than this meaning the chain broke. Junk mode moves bodies out of the primary code section and not into it, so once flattening has taken what it wanted there may be nothing left.
 SOMETIMES_EMPTY = {"junk"}
@@ -110,11 +110,12 @@ def inputs():
 
 def run_stage(tool: Path, mode_name: str, source: Path):
     """(output path or None, problem or None)."""
-    mode, suffix = MODE[mode_name]
-    stdin = f"{mode}\n{source}\n1\n".encode()
+    flag, suffix = MODE[mode_name]
+    # The junk engine asks one question about a PE -- take every eligible function, or pick by hand -- and that is the whole of what either engine now reads from stdin.
+    stdin = b"1\n" if mode_name == "junk" else b""
     try:
-        r = subprocess.run([str(tool)], input=stdin, capture_output=True,
-                           timeout=TIMEOUT)
+        r = subprocess.run([str(tool), flag, str(source)], input=stdin,
+                           capture_output=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         return None, f"hung >{TIMEOUT}s"
     out = (r.stdout + r.stderr).decode("utf-8", "replace")

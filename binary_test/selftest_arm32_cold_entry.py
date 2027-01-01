@@ -130,7 +130,7 @@ def main() -> int:
                   f"out={before.stdout!r} err={before.stderr.strip()[:200]!r}")
             return 1
 
-        got = subprocess.run([str(args.tool)], input=f"2\n{prog}\n",
+        got = subprocess.run([str(args.tool), "--junk", str(prog)], input="",
                              capture_output=True, text=True, timeout=300,
                              cwd=str(args.tool.parent))
         out = prog.with_name("cold_junk")
@@ -184,11 +184,12 @@ def main() -> int:
                 image[at:at + 4] = bytes(4)
         pie = d / "pie"
         pie.write_bytes(bytes(image))
+        flags = {1: "--cff", 2: "--junk"}
         for static in (fixed, pie):
             if static is pie and int.from_bytes(image[16:18], "little") != 3:
                 continue                    # this toolchain does not build PIE by default
             for choice, suffix in ((1, "_cff"), (2, "_junk")):
-                got = subprocess.run([str(args.tool)], input=f"{choice}\n{static}\n",
+                got = subprocess.run([str(args.tool), flags[choice], str(static)], input="",
                                      capture_output=True, text=True, timeout=300,
                                      cwd=str(args.tool.parent))
                 said = got.stdout + got.stderr

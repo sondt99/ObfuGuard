@@ -123,6 +123,7 @@ def main() -> int:
 
     here = Path(__file__).resolve().parent
     engines = {1: ("flattened", "_cff", "verify_arm32_cff.py"), 2: ("moved", "_junk", "verify_arm32.py")}
+    flags = {1: "--cff", 2: "--junk"}
     taken, images, bad = {1: 0, 2: 0}, {1: 0, 2: 0}, []
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
@@ -150,8 +151,9 @@ def main() -> int:
                 for mode, (verb, suffix, verifier) in engines.items():
                     out = d / f"p{suffix}"
                     out.unlink(missing_ok=True)
-                    log = subprocess.run([str(tool)], input=f"{mode}\n{exe}\n", text=True, capture_output=True,
-                                         timeout=300, env=dict(os.environ, OBFUGUARD_SEED="7"))
+                    log = subprocess.run([str(tool), flags[mode], str(exe)], input="", text=True,
+                                         capture_output=True, timeout=300,
+                                         env=dict(os.environ, OBFUGUARD_SEED="7"))
                     if not out.is_file():
                         if log.returncode < 0:
                             bad.append(f"{isa} {level}: the tool died of signal {-log.returncode}")

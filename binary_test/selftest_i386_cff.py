@@ -390,12 +390,12 @@ def main() -> int:
                   f"  {before.stderr}")
             return 1
 
-        got = run([str(tool)], input=f"1\n{exe}\n")
+        got = run([str(tool), "--cff", str(exe)], input="")
         out = exe.parent / f"{exe.name}_cff"
         if not out.is_file():
             print(f"the tool wrote no output:\n{got.stdout}\n{got.stderr}")
             return 1
-        # Searched for rather than matched at the start of a line: the tool's prompt has no trailing newline, so the count arrives on the same line as "Enter PE or ELF file path for CFF: ".
+        # Searched for rather than matched at the start of a line. There is no prompt in front of it any more, now that the path arrives as an argument, but the line is still not the first thing printed and anchoring it would be a guess about what comes before.
         m = re.search(r"Flattened (\d+) of (\d+) eligible", got.stdout)
         moved = int(m.group(1)) if m else 0
         if moved == 0:

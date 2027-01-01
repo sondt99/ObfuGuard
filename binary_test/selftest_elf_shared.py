@@ -248,8 +248,9 @@ def mapping_fault(before: Path, after: Path) -> str:
 
 
 def obfuscate(tool: Path, target: Path, engine: str) -> tuple[Path | None, str]:
-    menu = "2" if engine == "junk" else "1"
-    proc = subprocess.run([str(tool)], input=f"{menu}\n{target}\n", capture_output=True,
+    flag = "--junk" if engine == "junk" else "--cff"
+    # The junk engine's one question is asked about a PE and these are libraries, so neither engine reads anything.
+    proc = subprocess.run([str(tool), flag, str(target)], input="", capture_output=True,
                           text=True, timeout=600, cwd=str(tool.parent))
     out = target.with_name(f"{target.stem}_{engine}{target.suffix}")
     return (out if out.is_file() else None), proc.stdout + proc.stderr
@@ -349,7 +350,7 @@ def main() -> int:
                     failures += 1
                     continue
                 checked += 1
-                # The tool's prompt has no newline after it, so its first line of report shares a line with "Enter input ... path: ".
+                # Searched for within the line rather than matched at its start: the count is not always the first thing on the line that carries it.
                 m = next((re.search(r"(Relocated|Flattened) .*", l) for l in log.splitlines()
                           if "Relocated " in l or "Flattened " in l), None)
                 moved = m.group(0).strip() if m else ""

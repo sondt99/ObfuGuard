@@ -107,8 +107,8 @@ def phoff_of(path: Path) -> int:
 
 
 def obfuscate(tool: Path, target: Path, engine: str) -> tuple[Path | None, str]:
-    feed = f"2\n{target}\n" if engine == "junk" else f"1\n{target}\n1\n"
-    p = subprocess.run([str(tool)], input=feed, capture_output=True, text=True,
+    option = "--junk" if engine == "junk" else "--cff"
+    p = subprocess.run([str(tool), option, str(target)], input="", capture_output=True, text=True,
                        timeout=1800, cwd=str(tool.parent))
     out = target.with_name(f"{target.stem}_{engine}{target.suffix}")
     return (out if out.is_file() else None), p.stdout + p.stderr
