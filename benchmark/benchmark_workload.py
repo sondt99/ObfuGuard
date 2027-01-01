@@ -254,11 +254,20 @@ def main() -> int:
 
     out = pathlib.Path(args.out)
     with out.open("w") as fh:
-        fh.write("Original,Variant,Type,work_orig_ms,work_variant_ms,work_diff(%),"
-                 "start_orig_ms,start_variant_ms,work_minus_start_diff(%),"
-                 "noise_floor(%),verdict\n")
+        # Format and Arch are fixed: this runs the binary, so it only ever sees native
+        # ELF on the measuring host. They are on the row because paper_table.py groups
+        # by them and would otherwise put every measurement under "?".
+        #
+        # runtime_diff(%) repeats work_diff(%), but only where the difference cleared
+        # the noise floor. paper_table.py takes a median across a group, and a median
+        # that counts drift as a measurement is a median of drift.
+        fh.write("Original,Variant,Type,Format,Arch,work_orig_ms,work_variant_ms,"
+                 "work_diff(%),runtime_diff(%),start_orig_ms,start_variant_ms,"
+                 "work_minus_start_diff(%),noise_floor(%),verdict\n")
         for r in rows:
-            fh.write(",".join(r) + "\n")
+            measured = r[-1] == "measured"
+            fh.write(",".join(r[:3] + ["elf", "x86-64"] + r[3:6]
+                              + [r[5] if measured else ""] + r[6:]) + "\n")
     print(f"\n{len(rows)} comparison(s) -> {out}")
     return 0
 
