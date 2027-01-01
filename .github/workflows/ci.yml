@@ -199,7 +199,7 @@ jobs:
         run: |
           set -uo pipefail
           cp binary_exeption/test_no_pdb.exe /tmp/target.exe
-          printf '2\n/tmp/target.exe\n1\n' | ./build/ObfuGuard || true
+          printf '1\n' | ./build/ObfuGuard --junk /tmp/target.exe || true
           echo "--- produced:"
           ls -la /tmp/*.exe
           if [ -f /tmp/target.junk.exe ]; then
