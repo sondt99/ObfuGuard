@@ -16,6 +16,8 @@ python benchmark_runtime.py    # execution cost                     -> benchmark
 python boxplot_tech.py         # figures from benchmark_comparison_all.csv
 python boxplot_time.py         # figures from benchmark_time_compare.csv
 python boxplot_runtime.py      # figures from benchmark_runtime_*.csv
+python benchmark_functions.py  # per-function complexity            -> benchmark_functions.csv
+python paper_table.py          # the CSVs above as one table        -> stdout, or --out
 ```
 
 Each measurement script takes `--root` (what to walk, default `../binary_test`) and `--out` (where to write). Each plotting script takes `--csv` and `--format`.
@@ -31,9 +33,11 @@ Discovery is in `benchlib.py` and goes by the file's first four bytes, not its n
 
 | Container | Original | Variants |
 |---|---|---|
-| PE | `prog.exe` | `prog.cff.exe`, `prog.junk.exe` |
-| ELF executable | `prog` | `prog_cff`, `prog_junk` |
-| ELF library | `libfoo.so` | `libfoo_cff.so`, `libfoo_junk.so` |
+| PE | `prog.exe` | `prog.obf.exe`, `prog.cff.exe`, `prog.junk.exe` |
+| ELF executable | `prog` | `prog_obf`, `prog_cff`, `prog_junk` |
+| ELF library | `libfoo.so` | `libfoo_obf.so`, `libfoo_cff.so`, `libfoo_junk.so` |
+
+`obf` is what the tool's one menu option writes, and it is the row to quote: both engines over one image, flattened first and then injected. It is not the sum of the `cff` and `junk` rows and must not be read as one. Running the flattener first is what the ordering was measured to require, and it costs the junk engine some of the bodies it would otherwise have moved, so `obf` is smaller than `cff` plus `junk` by a margin that is itself a property of the image. The other two rows exist because each engine can still be asked for by name, which is how a regression is attributed to one of them.
 
 Both naming schemes come from one function, `build_output_path()` in `main.cpp`, which splices the suffix between stem and extension.
 
@@ -55,6 +59,77 @@ Every row carries `Format` and `Arch`, and the plotters refuse to draw one box o
 * **ELF aarch64, i386, 32-bit ARM, MIPS32 and MIPS64** — `benchmark.py` and `benchmark_time_pro.py` read all of them. capstone is selected from `project.arch`, and the function-entry scan matches each machine's own frame setup rather than an x86 byte string: a masked `stp x29, x30, [sp, #-N]!` on aarch64, `push {..., lr}` in both Thumb and ARM encodings on 32-bit ARM, `addiu`/`daddiu $sp, $sp, -N` on MIPS. On 32-bit ARM the machine alone does not settle it: an image holds both instruction sets and only the low bit of a symbol's address says which, so each function is decoded in its own. Reading an Android armeabi-v7a library as ARM throughout halves the instruction count and invents the half it keeps. `benchmark_runtime.py` cannot time any of them on an x86-64 host, because the host cannot start them; it reports that per binary instead of counting it as a failed run.
 * **Machines with no engine** — ppc64, ppc64le, riscv64, s390x, loongarch64 and sparc are all present in the pinned mobile corpus and none of them is obfuscated, so none of them produces a pair. They never reach this suite, and `--arch` does not offer them.
 * **PE** — the naming rules are exercised, the analysis path is unchanged from the version that produced the original results, but the corpus is built by MSVC and is not committed, so the numbers come from a Windows host.
+
+## Per-function complexity
+
+`benchmark.py` gives one number per binary, which answers "how much did this image change" and cannot answer "what happened to this function". A library is not read whole; it is read one function at a time, and a technique that collapses four hundred functions while leaving nine thousand alone is a different thing from one that adds a little to every one. A whole-binary mean hides which of the two you are holding.
+
+`benchmark_functions.py` matches functions **by name** across the pair, because every address moves. Each row carries a `recovery` column, and it is the first one to read:
+
+| `recovery` | What it means |
+|---|---|
+| `untouched` | Same blocks, same edges, same size: the engine passed over this body, for one of the reasons it states when it runs. Says nothing about the technique. |
+| `intact` | The body changed and the graph still came back whole. The complexity number means what it says. |
+| `degraded` | The graph came back with fewer blocks than it went in with. |
+
+`degraded` is the one that matters, and it is also the one a reader will misread. A flattened function's measured complexity goes **down**, sometimes by two thirds — not because the code got simpler but because the dispatcher is an indirect jump through a state variable, angr cannot resolve it, and the recovered graph stops at the first switch. The function did not get simpler; the analysis gave up. That is the effect being measured, so the count of `degraded` bodies is the headline and their complexity numbers are never averaged with the rest.
+
+The first version of this script had only `intact` and `degraded`. Over eleven functions of which the flattener took three, it reported a median change of zero — the eight it had not touched — next to −67% for the three it had. Neither number was the answer on its own, which is why there are three populations and why `--summary` prints them apart.
+
+A whole-binary `cyclomatic_complexity` that **rises** while per-function recovery collapses is not a contradiction. The blocks the dispatcher sprays into the new section are recovered as functions of their own, so the image gains nodes and edges while each named function loses them. The two columns answer different questions and a table should carry both.
+
+### Two decompilers, because one tool giving up is not a property of the code
+
+angr's number falls, and the paragraph above explains why: its CFG recovery stops at the dispatcher's indirect jump. That explanation is true and it is still the wrong number to lead with, because a reader who sees -66.7% under a heading that says "complexity" has been told the opposite of what happened.
+
+So the complexity claim rests on decompilers that do not stop there. Ghidra and IDA Pro both decompile the dispatcher loop into C, so their numbers move in the direction the code actually moved. They are run over the same pairs and write the same JSON, field for field -- `binary_test/ida/OgMeasureIda.py` imports the Ghidra driver's aggregation rather than restating it -- so the two can be put in one table without quietly measuring different things.
+
+Ghidra, pooled over a static-PIE x86-64 ELF and a Windows PE:
+
+| | before | after | change |
+|---|---|---|---|
+| median C lines per function | 43.0 | 95.5 | 2.22x |
+| median cyclomatic complexity | 6.0 | 10.0 | 1.67x |
+| total decompiled C lines | 253,918 | 454,751 | 1.79x |
+| summed cyclomatic complexity | 31,441 | 50,940 | 1.62x |
+| functions holding a dispatcher loop | 32 | 1,205 | 37.7x |
+| decompiler wall-clock | 279s | 516s | 1.85x |
+
+IDA Pro over the static-PIE x86-64 pair: median C lines 45.0 to 61.0, median cyclomatic 4.0 to 8.0, functions found 1,105 to 2,406, decompile time 44.1s to 73.2s.
+
+The two disagree on magnitude and agree on direction, which is the point of running both: a number only one tool produces is a fact about that tool.
+
+Three things about driving IDA headless are written down in `measure_ida.py` because each one silently produces a wrong answer rather than an error: IDAPython does not load without its libpython preloaded and IDA still exits 0; `-L` leaves the previous run's log in place when a run dies early, so a stale success line reads as a fresh one; and IDA asks a Hex-Rays server about the functions it is looking at, which the driver refuses to let happen.
+
+### Windows shapes the console-output comparison cannot reach
+
+`binary_test/selftest_windows_cases.py` covers two shapes nothing else here does, on a real Windows guest, because Wine is not the loader being tested.
+
+A program whose work is in its DLLs: the embeddable Python distribution, 31 PE files of which 21 are extension DLLs that `import` loads through LoadLibrary. 30 were obfuscated and `python3.dll` refused, it being export forwarders with no code. All 13 probes answered identically, the subprocess launch included. Exports came through intact: 1,699 exported names, none moved, and the 211 that do not point at executable code are Python's type objects and were data exports before.
+
+A program with a window: Notepad++ portable, 7 PE files, none refused. A GUI program that failed to load a plugin keeps running and shows a window anyway, so the window is not the test -- the list of modules the process actually mapped is, compared against the same list from the unobfuscated run.
+
+| | size (PE files only) | runtime | |
+|---|---|---|---|
+| Python distribution | 17.15 MB to 24.34 MB, +41.9% | 0.1403s to 0.3589s | 2.56x |
+| Notepad++ | 10.33 MB to 14.46 MB, +40.0% | window opened, stayed responsive, closed cleanly | |
+
+The timed runs are only comparable because every one of them computed the same answer; a faster wrong answer is not a faster program, so the script fails if the answers differ.
+
+## The table
+
+`paper_table.py` collapses the CSVs to one row per format, architecture and technique — the finest grouping the suite allows, since `restrict_to_arch` already refuses to draw one box over two machines and a table is a box with the shape taken out.
+
+Every cell is a **median and interquartile range**, not a mean and standard deviation. The quantities are ratios over a corpus whose members differ by three orders of magnitude; those distributions are skewed and their outliers are real, not errors. A mean is dragged by whichever extreme the corpus happened to include, and a standard deviation implies a symmetry that is not there. `n` is on every row, because a median of three is a number and not a result.
+
+```bash
+python paper_table.py --static benchmark_comparison_all.csv \
+                      --runtime benchmark_runtime_summary.csv \
+                      --functions benchmark_functions.csv \
+                      --format latex
+```
+
+`--format` is `md`, `latex` or `csv`. A CSV that was not passed contributes no column at all rather than an empty one: a blank column invites the reader to assume the measurement was zero or that it failed, when it was never asked for.
 
 ## Evaluation criteria
 

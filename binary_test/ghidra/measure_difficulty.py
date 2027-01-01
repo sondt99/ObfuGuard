@@ -251,9 +251,13 @@ def main():
     if not args.pair:
         print("give at least one --pair LABEL ORIGINAL OBFUSCATED", file=sys.stderr)
         return 2
-    for name, path, must_exist in (("Ghidra's analyzeHeadless", GHIDRA, True),
-                                   ("the job limiter", LIMITED, True),
-                                   ("a Java home", JDK, False)):
+    # Re-reading cached JSON and C dumps needs none of these: demanding them turned
+    # a free re-aggregation into a run that could not happen on a machine without
+    # Ghidra installed, which is exactly where the cached results get read.
+    needed = () if args.reaggregate else (("Ghidra's analyzeHeadless", GHIDRA, True),
+                                          ("the job limiter", LIMITED, True),
+                                          ("a Java home", JDK, False))
+    for name, path, must_exist in needed:
         if not path:
             print(f"{name} was not given: pass it on the command line or in the environment", file=sys.stderr)
             return 2
