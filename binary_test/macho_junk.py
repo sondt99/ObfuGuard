@@ -44,7 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
-from survey_macho import function_starts, sections
+from survey_macho import MODE_DWARF, MODE_MASK, function_starts, sections, unwind_entries
 
 try:
     import capstone
@@ -52,6 +52,12 @@ except ImportError:
     capstone = None
 
 B_OPC = 0x14000000
+
+# From libunwind's compact encoding. An entry that carries an LSDA or names a personality
+# routine is a function the unwinder has real work to do in; MODE_DWARF means the compact form
+# gave up and pointed at an FDE instead.
+UNWIND_HAS_LSDA = 0x40000000
+UNWIND_PERSONALITY_MASK = 0x30000000
 
 
 class Refused(Exception):
@@ -121,6 +127,35 @@ def target_of(word: int, addr: int, form) -> int:
 def retarget(word: int, new_addr: int, target: int, form):
     base = (new_addr & ~0xFFF) if form[6] else new_addr
     return write_imm(word, form, target - base)
+
+
+def unwinding(data: bytes):
+    """{function address: encoding} for every function __unwind_info describes.
+
+    Moving a body out of __TEXT leaves this table pointing at the address the body used to
+    have, and nothing at all covering the address it now has. The instructions are all correct
+    -- the checker in this directory confirms that and confirmed it here -- but the unwinder
+    looks a program counter up in this table, and a program counter in __OBFU is not in it.
+
+    What that costs depends on the function. One that catches, or that has cleanups to run,
+    fails the moment it throws: the macOS job caught exactly that, a std::runtime_error that
+    the catch block four lines below the throw no longer received, reported as an uncaught
+    exception and a dead process. One that merely happens to be on the stack while something
+    else unwinds past it fails only then. Neither is acceptable by default, so both are
+    refused, and --move-unwinding is there for images where nothing ever unwinds -- a C
+    program, or Rust built with panic=abort.
+    """
+    secs, _vm = sections(data)
+    if ("__TEXT", "__unwind_info") not in secs:
+        return {}
+    addr, size, off = secs[("__TEXT", "__unwind_info")]
+    if not size:
+        return {}
+    try:
+        return dict(unwind_entries(data[off:off + size], 0, 0))
+    except Exception:
+        # A table this cannot read is a reason to refuse everything, not to move everything.
+        return None
 
 
 def text_of(data: bytes):
@@ -230,7 +265,8 @@ def relocate(body: bytes, addr: int, new_addr: int, md, rng, chunks_wanted: int)
 
 
 def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, largest: int,
-        limit: int, reclaim: bool, quiet: bool, map_path: Path | None = None):
+        limit: int, reclaim: bool, quiet: bool, map_path: Path | None = None,
+        move_unwinding: bool = False):
     if capstone is None:
         raise Refused("capstone is not installed, and this cannot read arm64 without it")
     data = path.read_bytes()
@@ -246,10 +282,27 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     rng = random.Random(seed)
 
+    unwind = {} if move_unwinding else unwinding(data)
+    if unwind is None:
+        raise Refused("__unwind_info is there and cannot be read, so which bodies are safe "
+                      "to move is unknown; --move-unwinding says to move them anyway")
+
     payload, moved, refused = bytearray(), [], {}
     for addr, off, n in found:
         if limit and len(moved) >= limit:
             break
+        enc = unwind.get(addr - (vmaddr - 0), unwind.get(addr))
+        if enc:
+            if enc & (UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK):
+                refused["catches or has cleanups, and would lose its unwind info"] = \
+                    refused.get("catches or has cleanups, and would lose its unwind info", 0) + 1
+                continue
+            if enc & MODE_MASK == MODE_DWARF:
+                refused["unwinds through an FDE, which does not follow the body"] = \
+                    refused.get("unwinds through an FDE, which does not follow the body", 0) + 1
+                continue
+            refused["unwinding passes through it"] = refused.get("unwinding passes through it", 0) + 1
+            continue
         new_addr = base + len(payload)
         blob, placed, why = relocate(data[off:off + n], addr, new_addr, md, rng, chunks)
         if blob is None:
@@ -453,6 +506,8 @@ def main() -> int:
                     help="drop the load commands a rewritten image invalidates")
     ap.add_argument("--map", type=Path, dest="map_path",
                     help="write where every moved instruction landed, for selftest_macho_junk.py")
+    ap.add_argument("--move-unwinding", action="store_true", dest="move_unwinding",
+                    help="move bodies the unwinder describes too; only safe where nothing unwinds")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
     if args.selftest:
@@ -463,7 +518,7 @@ def main() -> int:
     out = args.out or args.image.with_name(args.image.name + "_junk")
     try:
         run(args.image, out, args.chunks, args.seed, args.smallest, args.largest,
-            args.limit, args.reclaim, args.quiet, args.map_path)
+            args.limit, args.reclaim, args.quiet, args.map_path, args.move_unwinding)
     except (Refused, seg.Refused) as exc:
         print(f"{args.image.name}: refused -- {exc}", file=sys.stderr)
         return 1
