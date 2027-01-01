@@ -616,6 +616,28 @@ jobs:
           NI static long deep(long n) { return n <= 1 ? 1 : n + deep(n - 1); }
           NI static long add(long a, long b) { return a + b; }
           NI static long mul(long a, long b) { return a * b; }
+          NI static long bits(long n) {
+              long r = 0;
+              for (int i = 0; i < 64; ++i) if (n & (1L << i)) r += i * i;
+              return r;
+          }
+          NI static long strish(const char *s) {
+              long r = 0;
+              while (*s) { r = r * 31 + (unsigned char)*s; ++s; }
+              return r;
+          }
+          NI static double floaty(double x) {
+              double a = x, b = 1.0;
+              for (int i = 1; i < 12; ++i) { b *= (double)i; a += x / b; }
+              return a;
+          }
+          NI static long nested(long a, long b) {
+              if (a <= 0) return b;
+              long acc = 0;
+              for (long i = 0; i < a; ++i) { if (i % 3 == 0) acc += b; else if (i % 3 == 1) acc ^= i; else acc -= 1; }
+              return acc;
+          }
+          NI static long chain(long n) { return n <= 0 ? 0 : n + chain(n - 2); }
           NI static long thrower(long n) {
               try { if (n % 5 == 0) throw std::runtime_error("five"); return n; }
               catch (const std::exception &why) { return (long)std::strlen(why.what()) * n; }
@@ -627,6 +649,8 @@ jobs:
               long (*fns[2])(long, long) = { add, mul };
               for (int i = 0; i < 2; ++i) acc = fns[i](acc, 3);
               for (int i = 0; i < 25; ++i) acc += thrower(i);
+              acc += bits(acc) + strish("obfuguard") + nested(50, 3) + chain(41);
+              acc += (long)floaty(1.5);
               volatile long hot = 0;
               for (long i = 0; i < 4000000; ++i) hot += (i ^ acc) & 7;
               std::printf("acc=%ld hot=%ld\n", acc, (long)hot);
