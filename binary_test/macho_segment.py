@@ -113,6 +113,29 @@ def drop_commands(data: bytes, which: dict[int, str]) -> tuple[bytes, list[str]]
     return bytes(out), gone
 
 
+def planned_vmaddr(data: bytes) -> int:
+    """Where add_segment will put the new segment: the first page above every existing one.
+
+    The junk engine has to know this before it builds the payload, because relocated code
+    contains its own address -- a branch out of a moved body is computed from where the body
+    lands. Asking after the fact is too late, so both callers read the answer from here and
+    there is only one answer to be wrong about.
+    """
+    highest = None
+    for cmd, _size, off in commands(data):
+        if cmd != LC_SEGMENT_64:
+            continue
+        if data[off + 8:off + 24].rstrip(b"\0") == b"__LINKEDIT":
+            continue
+        vmaddr, vmsize = struct.unpack_from("<2Q", data, off + 24)
+        end = vmaddr + vmsize
+        if highest is None or end > highest:
+            highest = end
+    if highest is None:
+        raise Refused("no segment to place a new one above")
+    return (highest + PAGE - 1) // PAGE * PAGE
+
+
 def add_segment(data: bytes, payload: bytes, name: bytes = b"__OBFU",
                 reclaim: bool = False) -> bytes:
     """The image with `payload` in a new executable segment placed just below __LINKEDIT."""
@@ -163,6 +186,7 @@ def add_segment(data: bytes, payload: bytes, name: bytes = b"__OBFU",
 
     grow = (len(payload) + PAGE - 1) // PAGE * PAGE
     new_vmaddr = (highest + PAGE - 1) // PAGE * PAGE
+    assert new_vmaddr == planned_vmaddr(data), "planned_vmaddr disagrees with the placement"
     out = bytearray(data[:le_fileoff]) + bytearray(grow) + bytearray(data[le_fileoff:])
     out[le_fileoff:le_fileoff + len(payload)] = payload
 
