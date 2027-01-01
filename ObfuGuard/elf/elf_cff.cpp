@@ -398,6 +398,28 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         }
         if (!usable) { give_up(indirect ? rep.rejected_indirect : rep.rejected_shape); continue; }
 
+        // The same bound ambiguity the junk engine refuses, refused here for the same reason. A
+        // table's length is read back from the range check before its dispatch by scanning back
+        // from the lea, and in a body with two dispatches that scan can settle on the compare
+        // belonging to the other one. Here a short bound means the cases past it never become
+        // blocks and the rebuilt table is short by the same amount, so the dispatch reaches past
+        // its own table. Two dispatches resting on one compare, or two tables whose extents cross,
+        // cannot both be right; the body is left alone rather than flattened on a guess. Two
+        // tables agreeing in base and length are one table reached twice.
+        for (std::size_t a = 0; a + 1 < tables.size() && usable; ++a) {
+            for (std::size_t b = a + 1; b < tables.size(); ++b) {
+                if (tables[a].base == tables[b].base &&
+                    tables[a].targets.size() == tables[b].targets.size()) continue;
+                if (tables[a].bound_at != 0 && tables[a].bound_at == tables[b].bound_at) {
+                    usable = false; break;
+                }
+                const uint64_t a_lo = tables[a].base, a_hi = a_lo + 4 * tables[a].targets.size();
+                const uint64_t b_lo = tables[b].base, b_hi = b_lo + 4 * tables[b].targets.size();
+                if (a_lo < b_hi && b_lo < a_hi) { usable = false; break; }
+            }
+        }
+        if (!usable) { give_up(rep.rejected_indirect); continue; }
+
         std::sort(leaders.begin(), leaders.end());
         leaders.erase(std::unique(leaders.begin(), leaders.end()), leaders.end());
         // Every leader must be an instruction boundary, or the decode drifted.

@@ -104,6 +104,7 @@ JumpTableResult recover_jump_table(csh cs, const ElfWriter& w,
 
     // The bound is the only thing that says where the table stops. Reading entries until one stops making sense would silently truncate a table whose tail happens to point somewhere plausible, so the count has to come from the range check the compiler already wrote down.
     std::size_t entries = 0;
+    uint64_t bound_at = 0;
     {
         const std::size_t lo_k = lea_index > kWindow ? lea_index - kWindow : 0;
         for (std::size_t k = lea_index; k-- > lo_k;) {
@@ -117,6 +118,7 @@ JumpTableResult recover_jump_table(csh cs, const ElfWriter& w,
             const int64_t imm = x.operands[1].imm;
             if (imm < 0 || static_cast<uint64_t>(imm) + 1 > kMaxEntries) break;
             entries = static_cast<std::size_t>(imm) + (insn[k + 1].id == X86_INS_JA ? 1 : 0);
+            bound_at = insn[k].address;
             break;
         }
     }
@@ -145,6 +147,7 @@ JumpTableResult recover_jump_table(csh cs, const ElfWriter& w,
 
     if (lx.encoding.disp_offset == 0) return JumpTableResult::Rejected;
     out.base = base;
+    out.bound_at = bound_at;
     out.lea_addr = lea.address;
     out.lea_size = lea.size;
     out.lea_disp_at = static_cast<std::size_t>(lea.address - lo) + lx.encoding.disp_offset;

@@ -127,6 +127,42 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
         jts.push_back(std::move(jt));
     }
 
+    // The length of a table is not written down anywhere, so it is read back from the range check
+    // the compiler emitted before the dispatch, found by scanning back from the lea. In a body with
+    // one switch that is sound. In a body with two, the scan can walk past the compare that guards
+    // this dispatch and settle on the one guarding the other, and nothing downstream notices: the
+    // table is copied to the new section at the length believed, the lea is pointed at the copy,
+    // and every index beyond that length reads whatever follows. In the original image those bytes
+    // were the rest of the table. In the copy they are fill.
+    //
+    // /usr/bin/xz is the case that showed it. One body there has two dispatches, and both took
+    // their count from the same `cmp` at 0xe1c6, so both tables were written 36 entries long. The
+    // program ran until an input drove the second dispatch to index 51, which read fill and jumped
+    // to an address in no mapping at all.
+    //
+    // Two dispatches resting on one compare is the shape of that mistake, and it can be seen from
+    // here: the scan cannot say which of them the compare belongs to, and being wrong costs a
+    // silent miscompile, so the body is left where it is. Overlapping extents are refused for the
+    // same reason -- two bases whose tables cross cannot both be right. Two tables agreeing in base
+    // and length are one table reached twice, which is not a disagreement at all.
+    for (std::size_t a = 0; a + 1 < jts.size(); ++a) {
+        for (std::size_t b = a + 1; b < jts.size(); ++b) {
+            const bool same_table = jts[a].base == jts[b].base &&
+                                    jts[a].targets.size() == jts[b].targets.size();
+            if (same_table) continue;       // one table reached from two places
+            if (jts[a].bound_at != 0 && jts[a].bound_at == jts[b].bound_at) {
+                cs_free(insn, n);
+                return FixResult::IndirectJump;
+            }
+            const uint64_t a_lo = jts[a].base, a_hi = a_lo + 4 * jts[a].targets.size();
+            const uint64_t b_lo = jts[b].base, b_hi = b_lo + 4 * jts[b].targets.size();
+            if (a_lo < b_hi && b_lo < a_hi) {
+                cs_free(insn, n);
+                return FixResult::IndirectJump;
+            }
+        }
+    }
+
     if (i386) {
         const FixResult got = fix_got_setup(w, body, old_va, delta, insn, n);
         if (got != FixResult::Ok) { cs_free(insn, n); return got; }

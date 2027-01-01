@@ -96,6 +96,109 @@ static uint64_t twice(int a, int b, uint64_t seed) {
     return acc;
 }
 
+
+// Two dense switches in one function with the SAME number of cases, which is the
+// shape that caught the engines out. A table's length is not written down: it is
+// read back from the range check before the dispatch, found by scanning back from
+// the lea. With two switches in reach of one another that scan can settle on the
+// other one's compare, and when both switches have the same case count the wrong
+// answer is the right size and nothing downstream notices. /usr/bin/xz had this,
+// both tables were written 36 entries against an original running to 75, and it
+// jumped out of every mapping the first time an input reached index 51.
+//
+// Both are exercised over every case and past both ends, so a table that stops
+// short shows up as a wrong answer rather than as a number in a report.
+static uint64_t twin(int a, int b, uint64_t seed) {
+    uint64_t acc = seed;
+    switch (a) {
+        case 0: acc = acc * 3 + 1; break;
+        case 1: acc = acc * 10 + 12; break;
+        case 2: acc = acc * 17 + 23; break;
+        case 3: acc = acc * 24 + 34; break;
+        case 4: acc = acc * 31 + 45; break;
+        case 5: acc = acc * 38 + 56; break;
+        case 6: acc = acc * 45 + 67; break;
+        case 7: acc = acc * 52 + 78; break;
+        case 8: acc = acc * 59 + 89; break;
+        case 9: acc = acc * 66 + 100; break;
+        case 10: acc = acc * 73 + 111; break;
+        case 11: acc = acc * 80 + 122; break;
+        case 12: acc = acc * 87 + 133; break;
+        case 13: acc = acc * 94 + 144; break;
+        case 14: acc = acc * 101 + 155; break;
+        case 15: acc = acc * 108 + 166; break;
+        case 16: acc = acc * 115 + 177; break;
+        case 17: acc = acc * 122 + 188; break;
+        case 18: acc = acc * 129 + 199; break;
+        case 19: acc = acc * 136 + 210; break;
+        case 20: acc = acc * 143 + 221; break;
+        case 21: acc = acc * 150 + 232; break;
+        case 22: acc = acc * 157 + 243; break;
+        case 23: acc = acc * 164 + 254; break;
+        case 24: acc = acc * 171 + 265; break;
+        case 25: acc = acc * 178 + 276; break;
+        case 26: acc = acc * 185 + 287; break;
+        case 27: acc = acc * 192 + 298; break;
+        case 28: acc = acc * 199 + 309; break;
+        case 29: acc = acc * 206 + 320; break;
+        case 30: acc = acc * 213 + 331; break;
+        case 31: acc = acc * 220 + 342; break;
+        case 32: acc = acc * 227 + 353; break;
+        case 33: acc = acc * 234 + 364; break;
+        case 34: acc = acc * 241 + 375; break;
+        case 35: acc = acc * 248 + 386; break;
+        case 36: acc = acc * 255 + 397; break;
+        case 37: acc = acc * 262 + 408; break;
+        case 38: acc = acc * 269 + 419; break;
+        case 39: acc = acc * 276 + 430; break;
+        default: acc += 97; break;
+    }
+    switch (b) {
+        case 0: acc = acc ^ 5u; acc += 2; break;
+        case 1: acc = acc ^ 18u; acc += 5; break;
+        case 2: acc = acc ^ 31u; acc += 8; break;
+        case 3: acc = acc ^ 44u; acc += 11; break;
+        case 4: acc = acc ^ 57u; acc += 14; break;
+        case 5: acc = acc ^ 70u; acc += 17; break;
+        case 6: acc = acc ^ 83u; acc += 20; break;
+        case 7: acc = acc ^ 96u; acc += 23; break;
+        case 8: acc = acc ^ 109u; acc += 26; break;
+        case 9: acc = acc ^ 122u; acc += 29; break;
+        case 10: acc = acc ^ 135u; acc += 32; break;
+        case 11: acc = acc ^ 148u; acc += 35; break;
+        case 12: acc = acc ^ 161u; acc += 38; break;
+        case 13: acc = acc ^ 174u; acc += 41; break;
+        case 14: acc = acc ^ 187u; acc += 44; break;
+        case 15: acc = acc ^ 200u; acc += 47; break;
+        case 16: acc = acc ^ 213u; acc += 50; break;
+        case 17: acc = acc ^ 226u; acc += 53; break;
+        case 18: acc = acc ^ 239u; acc += 56; break;
+        case 19: acc = acc ^ 252u; acc += 59; break;
+        case 20: acc = acc ^ 265u; acc += 62; break;
+        case 21: acc = acc ^ 278u; acc += 65; break;
+        case 22: acc = acc ^ 291u; acc += 68; break;
+        case 23: acc = acc ^ 304u; acc += 71; break;
+        case 24: acc = acc ^ 317u; acc += 74; break;
+        case 25: acc = acc ^ 330u; acc += 77; break;
+        case 26: acc = acc ^ 343u; acc += 80; break;
+        case 27: acc = acc ^ 356u; acc += 83; break;
+        case 28: acc = acc ^ 369u; acc += 86; break;
+        case 29: acc = acc ^ 382u; acc += 89; break;
+        case 30: acc = acc ^ 395u; acc += 92; break;
+        case 31: acc = acc ^ 408u; acc += 95; break;
+        case 32: acc = acc ^ 421u; acc += 98; break;
+        case 33: acc = acc ^ 434u; acc += 101; break;
+        case 34: acc = acc ^ 447u; acc += 104; break;
+        case 35: acc = acc ^ 460u; acc += 107; break;
+        case 36: acc = acc ^ 473u; acc += 110; break;
+        case 37: acc = acc ^ 486u; acc += 113; break;
+        case 38: acc = acc ^ 499u; acc += 116; break;
+        case 39: acc = acc ^ 512u; acc += 119; break;
+        default: acc += 89; break;
+    }
+    return acc;
+}
+
 // A table reached through a function pointer, which is NOT a switch and must
 // not be mistaken for one.
 using Fn = uint64_t (*)(uint64_t);
@@ -111,6 +214,9 @@ int main() {
     for (int a = -1; a < 9; ++a)
         for (int b = -1; b < 8; ++b)
             acc = twice(a, b, acc) % 1000003;
+    for (int a = -2; a < 43; ++a)
+        for (int b = -2; b < 43; b += 7)
+            acc = twin(a, b, acc) % 1000003;
     for (int i = 0; i < 3; ++i) acc = kTable[i](acc) % 1000003;
     std::printf("acc %llu\n", (unsigned long long)acc);
     for (int k = -3; k < 36; ++k)
@@ -119,6 +225,10 @@ int main() {
         for (int b = -1; b < 8; ++b)
             std::printf("twice %d %d -> %llu\n", a, b,
                         (unsigned long long)twice(a, b, 999));
+    for (int a = -2; a < 43; ++a)
+        for (int b = -2; b < 43; ++b)
+            std::printf("twin %d %d -> %llu\n", a, b,
+                        (unsigned long long)twin(a, b, 4242));
     return 0;
 }
 """

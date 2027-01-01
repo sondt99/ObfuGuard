@@ -19,6 +19,7 @@ struct JumpTable {
     uint64_t lea_addr = 0;          // the instruction that loads `base`
     uint64_t lea_size = 0;
     std::size_t lea_disp_at = 0;    // its disp32, as an offset into the body
+    uint64_t bound_at = 0;          // the compare whose immediate gave the entry count
     std::vector<uint64_t> targets;  // absolute, in table order
 };
 
