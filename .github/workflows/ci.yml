@@ -602,7 +602,8 @@ jobs:
           #include <cstdlib>
           #include <cstring>
           #include <stdexcept>
-          static long dispatch(int which, long n) {
+          #define NI __attribute__((noinline))
+          NI static long dispatch(int which, long n) {
               switch (which) {
                   case 0: return n + 1;     case 1: return n * 3;
                   case 2: return n - 7;     case 3: return n ^ 0x5a;
@@ -612,10 +613,10 @@ jobs:
                   default: return 0;
               }
           }
-          static long deep(long n) { return n <= 1 ? 1 : n + deep(n - 1); }
-          static long add(long a, long b) { return a + b; }
-          static long mul(long a, long b) { return a * b; }
-          static long thrower(long n) {
+          NI static long deep(long n) { return n <= 1 ? 1 : n + deep(n - 1); }
+          NI static long add(long a, long b) { return a + b; }
+          NI static long mul(long a, long b) { return a * b; }
+          NI static long thrower(long n) {
               try { if (n % 5 == 0) throw std::runtime_error("five"); return n; }
               catch (const std::exception &why) { return (long)std::strlen(why.what()) * n; }
           }
@@ -653,6 +654,12 @@ jobs:
             if [ "$who" = "shapes-main" ]; then extra="--reclaim"; fi
             python binary_test/macho_junk.py "build-macho/$who" $extra \
               --map "build-macho/$who.json" --out "build-macho/${who}_junk"
+            moved="$(python -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["bodies"]))' "build-macho/$who.json")"
+            echo "$who: $moved bodies moved"
+            if [ "$moved" -lt 4 ]; then
+              echo "::error::$who moved only $moved bodies, so this proves next to nothing"
+              exit 1
+            fi
             python binary_test/selftest_macho_junk.py "build-macho/$who" \
               "build-macho/${who}_junk" "build-macho/$who.json"
             chmod +x "build-macho/${who}_junk"

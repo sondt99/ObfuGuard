@@ -197,6 +197,15 @@ def relocate(body: bytes, addr: int, new_addr: int, md, rng, chunks_wanted: int)
             form = classify(word)
             if form is not None:
                 tgt = target_of(word, here, form)
+                if addr <= tgt < addr + len(body) and form[0] in ("ldr.lit", "adr"):
+                    # A load or an address-of pointing inside the body means the body holds
+                    # data, not only code: a literal pool between two function starts. The
+                    # shuffle tracks one word at a time, so an eight- or sixteen-byte constant
+                    # can be cut across two chunks and read back as a word of it followed by
+                    # whatever the compiler happened to put after that chunk. Nothing later in
+                    # this file would notice -- the checker walks words too, and would find
+                    # every word present and agree with itself about a broken constant.
+                    return None, None, f"{form[0]} reaches data inside the body"
                 if addr <= tgt < addr + len(body):
                     if (tgt - addr) % 4:
                         return None, None, "pc-relative target inside the body is not an instruction"
