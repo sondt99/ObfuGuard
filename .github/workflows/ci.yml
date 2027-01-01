@@ -45,6 +45,14 @@ jobs:
         # benchlib decides what the benchmark suite measures and which machine each row is attributed to. A wrong rule here does not raise -- it measures a smaller corpus, or none, or files a MIPS result under aarch64, and the CSV still looks like a result. That is exactly how all three scripts came to recognise only *.exe and report success on an empty ELF run. Verified by mutation: restoring the .exe filter, fixing the aarch64 immediate, misnaming a machine in either of the two tables that name one, or letting an empty corpus through each makes this fail.
         run: python benchmark/benchlib.py --self-test
 
+      - name: Self-test the per-function classification
+        # Three populations, and keeping them apart is the measurement. A body the engine passed over, filed as one it touched and left no harder, reads exactly like a technique that did nothing -- over a real library most functions are untouched, so pooling them takes a technique that collapses every body it takes and reports a median of zero. Verified by mutation: moving the floor, dropping the untouched rule, or copying the angr branch's verdicts into the Ghidra one each makes this fail. It needs no angr and no binary.
+        run: python benchmark/benchmark_functions.py --self-test
+
+      - name: Self-test the paper table's grouping and statistic
+        # One row per container, machine and technique, and never fewer: two architectures averaged into one row look exactly like one architecture, and nothing in the printed table can show otherwise. The statistic is a median with an interquartile range because the quantities are ratios over a corpus spanning three orders of magnitude, and statistics.quantiles offers two definitions that disagree -- the corpus is the population, so it is the inclusive one. Verified by mutation: dropping the architecture from the key, reading an unmeasured cell as zero, or printing a range from three points each makes this fail.
+        run: python benchmark/paper_table.py --self-test
+
       - name: The aarch64 survey must read aarch64 correctly
         # survey_aarch64.py writes nothing and builds nothing: it counts what an aarch64 engine would face, so the decision to write one is made on numbers. Its one real failure mode is reading an operand wrongly, which yields a plausible wrong number instead of a crash -- tbz and tbnz carry a bit position before the label, and taking the first immediate overstated the work threefold until it was caught. This checks ten assembled instructions against known answers, and needs neither a build nor an aarch64 toolchain.
         run: python binary_test/survey_aarch64.py --self-test
@@ -134,13 +142,13 @@ jobs:
 
       - name: Every gate in binary_test
         # One call rather than thirty steps that each named a gate. run_gates.py discovers them, so a gate added to binary_test runs here without anyone remembering this file -- which is what had already gone wrong: selftest_elf_unwind.py, selftest_elf_opaque_state.py, selftest_i386_cff.py, selftest_mips_cff.py, sweep_elf.py and sweep_libraries.py were in the tree and none of them ran here.
-        # --require-all is the guard those steps carried one at a time. This runner is given every toolchain above, so a gate that reports it cannot run is not answering, it is missing, and that is a failure. Two gates are exempt. selftest_android_bionic.py needs an unpacked Android system and an NDK, about five gigabytes, and runs on a developer machine instead. selftest_macho_objdump.py decodes a Mach-O table a second time with llvm-objdump and there is neither on a Linux runner; the macOS job calls it directly with images, which is the only place it can say anything.
+        # --require-all is the guard those steps carried one at a time. This runner is given every toolchain above, so a gate that reports it cannot run is not answering, it is missing, and that is a failure. Two gates are exempt. selftest_android_bionic.py needs an unpacked Android system and an NDK, about five gigabytes, and runs on a developer machine instead. selftest_macho_objdump.py decodes a Mach-O table a second time with llvm-objdump and there is neither on a Linux runner; the macOS job calls it directly with images, which is the only place it can say anything. selftest_windows_cases.py drives a real Windows guest through vmrun, because the two shapes it covers -- a program whose work is in its DLLs, and a program with a window -- cannot be checked by comparing console output and cannot be checked under Wine either; a hosted runner has no guest, so it runs on a developer machine.
         # The counts are the ones the replaced steps passed: sixty shapes a sweep, twenty-four seeds.
         run: |
           set -euo pipefail
           python3 binary_test/run_gates.py ./build/ObfuGuard \
             --sweep-count 60 --seed-count 24 \
-            --require-all --may-skip selftest_android_bionic.py selftest_macho_objdump.py
+            --require-all --may-skip selftest_android_bionic.py selftest_macho_objdump.py selftest_windows_cases.py
         shell: bash
 
       - name: Hostile paths, directories, stdin, limits and races
@@ -156,8 +164,8 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p /tmp/fp && cp binary_exeption/test_no_pdb.exe /tmp/fp/t.exe
-          OBFUGUARD_SEED=20261213 ./build/ObfuGuard <<< $'1\n/tmp/fp/t.exe\n' > /dev/null
-          OBFUGUARD_SEED=20261213 ./build/ObfuGuard <<< $'2\n/tmp/fp/t.exe\n1\n' > /dev/null
+          OBFUGUARD_SEED=20261213 ./build/ObfuGuard --cff /tmp/fp/t.exe > /dev/null
+          OBFUGUARD_SEED=20261213 ./build/ObfuGuard --junk /tmp/fp/t.exe <<< $'1\n' > /dev/null
           {
             echo "cff  $(sha256sum /tmp/fp/t.cff.exe  | cut -c1-64)"
             echo "junk $(sha256sum /tmp/fp/t.junk.exe | cut -c1-64)"
@@ -363,8 +371,8 @@ jobs:
           New-Item -ItemType Directory -Force $fp | Out-Null
           Copy-Item binary_exeption\test_no_pdb.exe "$fp\t.exe" -Force
           $env:OBFUGUARD_SEED = "20261213"
-          "1`n$fp\t.exe`n"      | & x64\Release\ObfuGuard.exe | Out-Null
-          "2`n$fp\t.exe`n1`n"   | & x64\Release\ObfuGuard.exe | Out-Null
+          & x64\Release\ObfuGuard.exe --cff "$fp\t.exe" | Out-Null
+          "1`n" | & x64\Release\ObfuGuard.exe --junk "$fp\t.exe" | Out-Null
           $lines = foreach ($v in @("cff", "junk")) {
             $f = "$fp\t.$v.exe"
             if (Test-Path $f) {
@@ -777,7 +785,7 @@ jobs:
             echo "the same seed produced DIFFERENT bytes on Linux and Windows."
             echo "Download the fingerprint-windows artifact, which carries the"
             echo "binaries themselves, and diff against a local seeded run:"
-            echo "  OBFUGUARD_SEED=20261213 ./build/ObfuGuard  (menu 1, then 2)"
+            echo "  OBFUGUARD_SEED=20261213 ./build/ObfuGuard --cff <file>, then --junk <file>"
             exit 1
           fi
         shell: bash
