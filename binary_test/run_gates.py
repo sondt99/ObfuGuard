@@ -110,6 +110,10 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_macho_dynamic.py": [],
         # Needs llvm-objdump and a Mach-O, so it skips everywhere but the macOS job, which passes it images.
         "selftest_macho_objdump.py": [],
+        # Builds an arm64 image, puts it through the Mach-O engine, checks every relocated
+        # instruction, and then breaks the result four ways to confirm the check fails when it
+        # should. No image and no corpus, so unlike the gate above it runs on all three hosts.
+        "selftest_macho_junk.py": ["--self-test"],
         "selftest_verify_pe.py": [],
         "selftest_terminal_games.py": ["--build"],
     }
