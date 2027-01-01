@@ -80,22 +80,22 @@ A whole-binary `cyclomatic_complexity` that **rises** while per-function recover
 
 ### The table
 
-46 distinct images: 5 x86-64 ELF programs, 9 aarch64 and 4 armeabi-v7a Android shared libraries, 28 Windows PE. Each put through both engines separately and then through the combined mode, 140 measurements in all.
+46 distinct images: 5 x86-64 ELF programs, 9 aarch64 and 4 armeabi-v7a Android shared libraries, 28 Windows PE. Each put through both engines separately and then through the combined mode, 140 whole-image measurements and 74,804 per-function ones.
 
-| format | arch | technique | n | size % | instructions % | branch density % | cyclomatic % | runtime % |
-|---|---|---|---|---|---|---|---|---|
-| elf | aarch64 | cff | 9 | +14.8 (+8.9..+21.4) | +0.0 (+0.0..+0.0) | +1.1 (+0.4..+2.5) | +19.6 (+8.7..+60.5) | -- |
-| elf | aarch64 | junk | 9 | +59.9 (+51.8..+68.4) | +0.0 (+0.0..+0.0) | +5.8 (+5.2..+6.5) | +92.1 (+86.2..+107.2) | -- |
-| elf | aarch64 | obf | 9 | +73.5 (+67.8..+88.0) | +0.0 (+0.0..+0.0) | +5.8 (+5.2..+6.5) | +107.9 (+96.3..+167.7) | -- |
-| elf | arm32 | cff | 4 | +3.3 (+3.0..+3.7) | +0.0 (-0.0..+0.0) | +0.0 (+0.0..+0.0) | +0.1 (+0.0..+0.4) | -- |
-| elf | arm32 | junk | 4 | +15.8 (+14.0..+17.1) | -0.3 (-0.3..-0.2) | +1.9 (+1.6..+2.1) | +14.7 (+12.6..+16.0) | -- |
-| elf | arm32 | obf | 6 | +20.6 (+19.6..+21.5) | -0.3 (-0.3..-0.2) | +2.1 (+1.9..+2.4) | +16.3 (+15.3..+18.4) | -- |
-| elf | x86-64 | cff | 5 | +40.0 (+29.7..+62.8) | -0.2 (-0.2..-0.2) | +1.2 (+0.8..+1.4) | +20.3 (+16.8..+43.2) | +106.5 (+65.6..+820.4) |
-| elf | x86-64 | junk | 5 | +56.0 (+47.0..+64.3) | -0.5 (-0.5..-0.4) | +3.2 (+3.0..+3.5) | +78.4 (+76.3..+86.8) | +6.8 (+2.7..+7.5) |
-| elf | x86-64 | obf | 5 | +107.5 (+93.9..+120.8) | -0.5 (-0.5..-0.4) | +3.2 (+3.0..+3.5) | +103.4 (+96.9..+121.1) | +87.8 (+59.4..+835.2) |
-| pe | x86-64 | cff | 28 | +60.1 (+38.2..+67.8) | -0.0 (-0.1..-0.0) | +2.6 (+1.4..+3.6) | +56.9 (+39.6..+91.8) | -- |
-| pe | x86-64 | junk | 28 | +19.7 (+16.5..+26.7) | -0.1 (-0.2..-0.0) | +3.7 (+2.6..+5.4) | +57.4 (+42.0..+79.5) | -- |
-| pe | x86-64 | obf | 28 | +71.5 (+50.2..+82.8) | -0.1 (-0.2..-0.0) | +3.7 (+2.6..+5.4) | +86.0 (+54.7..+113.3) | -- |
+| format | arch | technique | n | size % | instructions % | branch density % | cyclomatic % | runtime % | bodies changed | recovery lost |
+|---|---|---|---|---|---|---|---|---|---|---|
+| elf | aarch64 | cff | 9 | +14.8 (+8.9..+21.4) | +0.0 (+0.0..+0.0) | +1.1 (+0.4..+2.5) | +19.6 (+8.7..+60.5) | -- | 521 | 100% |
+| elf | aarch64 | junk | 9 | +59.9 (+51.8..+68.4) | +0.0 (+0.0..+0.0) | +5.8 (+5.2..+6.5) | +92.1 (+86.2..+107.2) | -- | 3991 | 86% |
+| elf | aarch64 | obf | 9 | +73.5 (+67.8..+88.0) | +0.0 (+0.0..+0.0) | +5.8 (+5.2..+6.5) | +107.9 (+96.3..+167.7) | -- | 3983 | 86% |
+| elf | arm32 | cff | 4 | +3.3 (+3.0..+3.7) | +0.0 (-0.0..+0.0) | +0.0 (+0.0..+0.0) | +0.1 (+0.0..+0.4) | -- | 0 | -- |
+| elf | arm32 | junk | 4 | +15.8 (+14.0..+17.1) | -0.3 (-0.3..-0.2) | +1.9 (+1.6..+2.1) | +14.7 (+12.6..+16.0) | -- | 2619 | 79% |
+| elf | arm32 | obf | 6 | +20.6 (+19.6..+21.5) | -0.3 (-0.3..-0.2) | +2.1 (+1.9..+2.4) | +16.3 (+15.3..+18.4) | -- | 2646 | 79% |
+| elf | x86-64 | cff | 5 | +40.0 (+29.7..+62.8) | -0.2 (-0.2..-0.2) | +1.2 (+0.8..+1.4) | +20.3 (+16.8..+43.2) | +106.5 (+65.6..+820.4) | 4 | 100% |
+| elf | x86-64 | junk | 5 | +56.0 (+47.0..+64.3) | -0.5 (-0.5..-0.4) | +3.2 (+3.0..+3.5) | +78.4 (+76.3..+86.8) | +6.8 (+2.7..+7.5) | 11 | 64% |
+| elf | x86-64 | obf | 5 | +107.5 (+93.9..+120.8) | -0.5 (-0.5..-0.4) | +3.2 (+3.0..+3.5) | +103.4 (+96.9..+121.1) | +87.8 (+59.4..+835.2) | 11 | 64% |
+| pe | x86-64 | cff | 28 | +60.1 (+38.2..+67.8) | -0.0 (-0.1..-0.0) | +2.6 (+1.4..+3.6) | +56.9 (+39.6..+91.8) | -- | 672 | 95% |
+| pe | x86-64 | junk | 28 | +19.7 (+16.5..+26.7) | -0.1 (-0.2..-0.0) | +3.7 (+2.6..+5.4) | +57.4 (+42.0..+79.5) | -- | 830 | 95% |
+| pe | x86-64 | obf | 28 | +71.5 (+50.2..+82.8) | -0.1 (-0.2..-0.0) | +3.7 (+2.6..+5.4) | +86.0 (+54.7..+113.3) | -- | 804 | 95% |
 
 Median (interquartile range) over the corpus, by container, machine and technique. obf is both engines over one image, flattened first and then injected; it is the output of the tool's one menu option and is not the sum of the cff and junk rows.
 
@@ -103,9 +103,19 @@ Two things about the shape of that corpus are worth saying before the numbers ar
 
 The x86-64 row is five programs, not the eighteen first measured. Fourteen of the eighteen were the same uutils multi-call binary copied under fourteen names, and counting them as fourteen programs turned one measurement into fourteen and collapsed the interquartile range to nothing: the first table read `+74.5 (+74.5..+74.5)`, which is not a spread but a number printed three times. Originals are deduplicated by content hash now.
 
-The runtime column is narrow on purpose. It only covers x86-64 ELF, because measuring runtime means running the binary, and this host cannot run an Android library or a Windows DLL. Where a difference did not clear its noise floor it is left out of the median rather than averaged in.
+The runtime column only covers x86-64 ELF, because measuring runtime means running the binary, and this host cannot run an Android library or a Windows DLL. Where a difference did not clear its noise floor it is left out of the median rather than averaged in.
 
-`instructions %` being flat at roughly zero across every row is not a bug. Neither engine adds instructions to the image in a way a linear disassembly of the original sections can see: flattening moves bodies into a new section and leaves the old bytes where they were, and the junk engine does the same. What changes is where control goes, which is what the cyclomatic and branch-density columns measure.
+### The last two columns are the point
+
+`bodies changed` counts the functions an engine actually rewrote or moved, matched by name between the two images. `recovery lost` is the share of those whose control-flow graph angr could no longer recover. Across every distinct image: **74,804 functions compared, 58,712 untouched, 16,092 changed, and 13,783 of those changed ones -- 85.6% -- defeated recovery.**
+
+That is the number the whole exercise is for, and it is the one a whole-image average cannot express. An engine that adds a little to every function and one that makes a fifth of them unreadable produce similar medians and are not similar things.
+
+Flattening loses recovery on 100% of what it touches on aarch64 and x86-64, and 95% on PE. The junk engine is lower -- 86%, 79%, 64% -- which is the honest ordering: a trampoline moves a body, and a moved body is still a body; a flattened one is a dispatcher loop.
+
+Two rows need their small numbers explained rather than read as results. `elf/arm32/cff` shows 0 bodies changed because the flattener took almost nothing there, which the +0.1% cyclomatic column says too. `elf/x86-64` shows 4 and 11 because those programs are stripped: the matching is by name, and a name that is in neither image cannot be matched in both. The aarch64 and PE rows, where symbols survive, carry the weight of the per-function result.
+
+`instructions %` sits near zero on every row, which is not a bug. Neither engine adds instructions a linear read of the original sections can see: both leave the old bytes in place and put the new code in a new section. What changes is where control goes, which is what the remaining columns measure.
 
 ## What obfuscation costs a program that is doing something
 
