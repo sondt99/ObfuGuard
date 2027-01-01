@@ -60,7 +60,13 @@ MAVEN = "https://repo1.maven.org/maven2"
 
 # Pinned by digest. A version alone is not a pin: Maven Central is immutable in policy, and the digest is what makes that a fact rather than a promise.
 ARTIFACTS = (
-    # group, artifact, version, packaging, sha256, why this one
+    # group, artifact, version, packaging[:classifier], sha256, why this one
+    ("com.facebook.react", "hermes-android", "0.82.1", "aar:release",
+     "408bbe7be526d0b1a80e10a09893fdcf5f4a456864464ae3456c3bb871374ab7",
+     "a JavaScript engine, and the only thing here linked for a 16 KB page: its arm64 and x86_64 LOAD segments are aligned to 0x4000, which is what Android 15 requires and what nothing else in this list has. It also ships each library twice, stripped and with its debug sections, so both go through"),
+    ("org.matrix.rustcomponents", "crypto-android", "0.11.0", "aar",
+     "6cfb3068eb7c37253940c8d89e8c0e6b0b8a0a12e00c89b4ad741fb2e713226a",
+     "the first Rust in the corpus: four ABIs out of a toolchain whose idea of a function, a landing pad and a jump table is its own, not the C++ compiler's that wrote everything else here"),
     ("com.datadoghq", "dd-sdk-android-ndk", "2.23.0", "aar",
      "cb8ba6efb817a5ddf7a862a44a3928ae85145ada99f78a7edadcb1448db5fe6c",
      "a crash reporter's native half: small, and built to run inside a signal handler, which is a shape nothing else here has"),
@@ -153,7 +159,7 @@ ARTIFACTS = (
      "compression, tight inner loops"),
 )
 
-# A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Eighteen is a measured number, not a guess: it is what the first four pinned artifacts produced, six aarch64 libraries and three x86_64 ones through two engines each. Those four are still in the list, so the floor still holds now that the list is twenty-one and the engines take armeabi-v7a and i386 as well -- both of which only add to what clears it. It is deliberately a floor and not an expectation: which libraries succeed is not pinned, because a stated refusal is a correct answer and pinning it would turn every honest one into a failure.
+# A tool that refuses every input would satisfy every invariant above, so the run also has to clear a floor. Eighteen is a measured number, not a guess: it is what the first four pinned artifacts produced, six aarch64 libraries and three x86_64 ones through two engines each. Those four are still in the list, so the floor still holds now that the list is thirty-two and the engines take armeabi-v7a and i386 as well -- both of which only add to what clears it. It is deliberately a floor and not an expectation: which libraries succeed is not pinned, because a stated refusal is a correct answer and pinning it would turn every honest one into a failure.
 MIN_OBFUSCATED = 18
 
 # Every machine the pinned artifacts actually contain, not only the ones an engine reads. A sweep that summarises a refusal under "0x102" reports something nobody can act on, and loongarch64, 32-bit PowerPC and SPARC were all being named that way.
@@ -171,7 +177,7 @@ def machine_name(machine: int, little_endian: bool) -> str:
         return "ppc64le"
     return name
 ET = {1: "REL", 2: "EXEC", 3: "DYN", 4: "CORE"}
-ENGINES = (("1", "cff", "_cff"), ("2", "junk", "_junk"))
+ENGINES = (("--cff", "cff", "_cff"), ("--junk", "junk", "_junk"))
 
 
 def elf_header(path: pathlib.Path) -> dict | None:
@@ -220,15 +226,28 @@ def executable_bytes(path: pathlib.Path) -> int | None:
         return None
 
 
+def filename_of(artifact: str, version: str, packaging: str) -> str:
+    """The file one Maven coordinate names.
+
+    Nearly every coordinate here is `artifact-version.packaging`. Some are not: a project that publishes several builds of one version tells them apart with a classifier, and React Native ships `-debug`, `-debugOptimized` and `-release` of the same `hermes-android` version. Only the last of those is the one that reaches a phone, so it is the only one worth measuring, and without this it cannot be named at all.
+
+    A classifier is written in the packaging field as `packaging:classifier`, which leaves every entry that does not need one exactly as it was.
+    """
+    packaging, _, classifier = packaging.partition(":")
+    return f"{artifact}-{version}{'-' + classifier if classifier else ''}.{packaging}"
+
+
 def download(group: str, artifact: str, version: str, packaging: str,
              digest: str, into: pathlib.Path) -> pathlib.Path:
     """Fetch one artifact into its own empty directory and check its digest."""
     into.mkdir(parents=True, exist_ok=True)
-    archive = into / f"{artifact}-{version}.{packaging}"
+    archive = into / filename_of(artifact, version, packaging)
     if not archive.exists():
         url = (f"{MAVEN}/{group.replace('.', '/')}/{artifact}/{version}/"
-               f"{artifact}-{version}.{packaging}")
-        with urllib.request.urlopen(url, timeout=180) as r, open(archive, "wb") as fh:
+               f"{archive.name}")
+        # A coordinate that redirects lands on a CDN which answers 403 to the header urllib sends by default, and every coordinate here that redirects is one of the newer ones -- thirty of them were fetched for months without this. The name says what the client is and nothing about whose machine it runs on.
+        request = urllib.request.Request(url, headers={"User-Agent": "corpus-fetch/1"})
+        with urllib.request.urlopen(request, timeout=180) as r, open(archive, "wb") as fh:
             shutil.copyfileobj(r, fh)
     got = hashlib.sha256(archive.read_bytes()).hexdigest()
     if got != digest:
@@ -266,9 +285,9 @@ def extract_shared_objects(archive: pathlib.Path, into: pathlib.Path) -> list[pa
     return sorted(out)
 
 
-def run_engine(tool: str, choice: str, target: pathlib.Path, timeout: int):
+def run_engine(tool: str, option: str, target: pathlib.Path, timeout: int):
     try:
-        p = subprocess.run([tool], input=f"{choice}\n{target}\n",
+        p = subprocess.run([tool, option, str(target)], input="",
                            capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, ""
@@ -363,7 +382,8 @@ def main() -> int:
     here = pathlib.Path(__file__).resolve().parent
     verifiers = {"elf": here / "verify_elf.py", "arm32": here / "verify_arm32.py",
                  "arm32_cff": here / "verify_arm32_cff.py",
-                 "mips": here / "verify_mips.py"}
+                 "mips": here / "verify_mips.py",
+                 "mips_cff": here / "verify_mips_cff.py"}
     for name, path in verifiers.items():
         if not path.is_file():
             print(f"{path.name} is missing beside {__file__}.", file=sys.stderr)
@@ -384,8 +404,10 @@ def main() -> int:
             return 2
     else:
         for group, artifact, version, packaging, digest, why in ARTIFACTS:
-            print(f"{group}:{artifact}:{version} -- {why}")
-            home = root / f"{artifact}-{version}"
+            classifier = packaging.partition(":")[2]
+            print(f"{group}:{artifact}:{version}{':' + classifier if classifier else ''} -- {why}")
+            # The file stem carries the classifier, which is the only thing telling two builds of one version apart. Without it the second would be unpacked over the first and the run would measure one of them twice.
+            home = root / pathlib.Path(filename_of(artifact, version, packaging)).stem
             archive = download(group, artifact, version, packaging, digest, home)
             for so in extract_shared_objects(archive, home / "extracted"):
                 libraries.append((origin_of(so, root), so))
@@ -402,10 +424,10 @@ def main() -> int:
             continue
         print(f"{origin}\n    {header['bits']}-bit {header['machine']} "
               f"{header['type']}  {lib.stat().st_size / 1e6:.2f} MB")
-        for choice, kind, suffix in ENGINES:
+        for option, kind, suffix in ENGINES:
             produced = lib.with_name(lib.stem + suffix + lib.suffix)
             produced.unlink(missing_ok=True)
-            rc, output = run_engine(str(tool), choice, lib, args.timeout)
+            rc, output = run_engine(str(tool), option, lib, args.timeout)
             size = produced.stat().st_size if produced.exists() else 0
             reason = last_meaningful_line(output)
             checked = ""
@@ -429,9 +451,12 @@ def main() -> int:
                     # MIPS does use .eh_frame, but every instruction verify_elf.py decodes is an x86 one, so it would read a MIPS body as undecodable rather than as wrong.
                     #
                     # The two ARM32 engines need different verifiers and used not to get them. verify_arm32.py holds a body's branches to being the same branches afterwards, which is right for a body that moved whole and wrong for one the flattener took apart: it reported libzstd-jni's flattened armeabi-v7a as broken, and because the junk engine was judged by the same run the library came out as one no engine could take. It was a verifier reading the wrong kind of output.
+                    # MIPS splits the same way and did not get the same treatment: verify_mips.py holds a moved body to being a byte-for-byte copy of the one it came from, which the junk engine produces and the flattener does not. It read the three bodies CFF moved and flattened in jna's mips and mips64 libjnidispatch.so, found their new FDEs covering more than the originals -- 700 bytes against 420, because a flattened body is bigger -- and called the pair broken. verify_mips_cff.py checks the same two files and passes every one of its checks. Both engines were right and the corpus was asking the wrong one.
                     arm32 = header["bits"] == 32 and header["machine"] == "arm"
-                    which = ("arm32_cff" if arm32 and kind == "cff"
+                    flattened = kind in ("cff", "obf")
+                    which = ("arm32_cff" if arm32 and flattened
                              else "arm32" if arm32
+                             else "mips_cff" if header["machine"] == "mips" and flattened
                              else "mips" if header["machine"] == "mips"
                              else "elf")
                     # The verifier reads every body and every branch in the output, so what it costs grows with the file and not with the run that made it. A 68 MB library takes it a little over twenty minutes, on the build before this one as well, and a flat 900 seconds reported five of the corpus's largest libraries as failures when all five pass given the time. One minute per megabyte of output, never less than --timeout.

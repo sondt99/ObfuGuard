@@ -17,7 +17,8 @@ namespace ObfuGuard {
 
 enum class CfiClass : uint8_t {
     PlainCfi = 0,   // rules only: the copy is described by the same FDE
-    HasLsda,        // a personality routine and a call-site table come with it
+    // A personality routine and a call-site table come with it, and that table's try and landing-pad ranges are offsets from the start of the function, exactly like the rules above. Moving a body whole keeps them true, so the junk engines take these. No flattener does: it puts the blocks back in a different order, and a range that was contiguous is not any more. That is the answer rather than a gap left open -- it is what "left alone: N with an exception handler" counts, and how large N grows is a property of the language, not of the engine: over org.matrix.rustcomponents:crypto-android, whose Rust unwinds out of nearly everything, it is 13236 bodies on aarch64 against the 4595 flattened. The same sentence sits on ExidxClass::HasPersonality, which is where ARM32 asks the question.
+    HasLsda,
     Malformed,      // unreadable: fail closed
 };
 

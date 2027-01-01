@@ -48,6 +48,9 @@ binary_test/
 ├── selftest_determinism.py     # OBFUGUARD_SEED must pin the output
 ├── sweep_seeds.py              # every gate again, under many different seeds
 ├── chain_corpus.py             # both engines chained over the whole corpus
+├── github_corpus.py            # released binaries fetched from GitHub: Rust, C, C++, Go, two MSVC PEs, one Mach-O
+├── selftest_obfuscate_both.py  # the one option runs both engines, flattener first, leaving one file
+├── selftest_windows_cases.py   # a program whose work is in its DLLs, and one with a window, on a real Windows guest
 ├── selftest_terminal_games.py  # the games' terminal interface, through a pty
 ├── verify_elf.py               # structural verifier, ELF (x86-64, aarch64)
 ├── verify_arm32.py             # structural verifier, 32-bit ARM (.ARM.exidx)
@@ -61,6 +64,7 @@ binary_test/
 ├── attack_elf_cff.py           # puts a flattened body's original control flow back, and says how much came
 ├── selftest_elf_opaque_state.py # the attack against both builds: all of the plain one, none of the defended one
 ├── ghidra/measure_difficulty.py # how much harder Ghidra finds the output, measured rather than claimed
+├── ida/measure_ida.py          # the same measurement from IDA Pro, so the claim does not rest on one decompiler
 ├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
 ├── selftest_arm32_neighbours.py # a second function beginning inside the jump over the first
 ├── selftest_arm32_cold_entry.py # a described range entered below its top, which then unwinds
@@ -533,8 +537,7 @@ python create_ObfuGuard_obfu.py
 ## Manual single-target test
 
 ```powershell
-.\ObfuGuard.exe
-# mode 1 or 2, path to target.exe
+.\ObfuGuard.exe --cff target.exe     # or --junk, or --obfuscate for both
 
 .\target.exe < binary_test\input.txt > o.txt
 .\target.cff.exe < binary_test\input.txt > c.txt
@@ -928,8 +931,8 @@ for /d %d in (binary_test\*) do x86_64-w64-mingw32-g++ -std=c++20 -O2 -o %d\%~nd
 # the three games need -lgdi32 -luser32 as well
 
 # on Linux: both engines over every one of them, then read what came out
-printf '1\n%s\n' <path>.exe | ./ObfuGuard      # flattening
-printf '2\n%s\n1\n' <path>.exe | ./ObfuGuard  # junk injection, auto mode
+./ObfuGuard --cff  <path>.exe                  # flattening
+printf '1\n' | ./ObfuGuard --junk <path>.exe   # junk injection, auto mode
 python3 binary_test/verify_pe.py --suite --corpus <dir>
 
 # back on Windows: does it still behave
