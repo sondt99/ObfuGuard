@@ -6,9 +6,13 @@ Running the writer over a corpus says the result reads back the same, which is w
 
 So this builds a Mach-O here, with every offset chosen rather than discovered, and checks the result against arithmetic written out below. The image is small and artificial, and that is the point: nothing about it was taken from a real file, so nothing about it can quietly encode a habit of one linker.
 
-Verified by mutation. Each of these makes it fail: inserting the load command rather than writing it into the header padding, leaving __LINKEDIT's file offset where it was, leaving its address where it was, skipping the symbol table's string offset, shifting a zero field that means a table is absent rather than only the fields that point into __LINKEDIT, placing the new segment where it overlaps __TEXT in memory, and leaving the chained-fixups seg_count alone.
+Verified by mutation, thirteen faults and each one caught: inserting the load command rather than writing it into the header padding, leaving __LINKEDIT's file offset where it was, leaving its address where it was, skipping the symbol table's string offset, shifting a zero field that means a table is absent rather than only the fields that point into __LINKEDIT, placing the new segment where it overlaps __TEXT in memory, growing the chained-fixups starts array over the structure that follows it, deleting the check that says growing it is unnecessary, filing LC_DYLIB_CODE_SIGN_DRS or LC_NOTE back under the commands that carry no offset, accepting an encrypted image instead of refusing it, restoring a value to that table that is not a load command at all, and knowing LC_DYLD_INFO_ONLY while not knowing LC_DYLD_INFO.
 
-One thing here is checked but cannot be caught that way, and saying so is more use than a claim that sounds stronger. The chained-fixups starts array is indexed by segment, so inserting a segment should insert an entry at that index rather than append one -- but the segment goes in immediately below __LINKEDIT, and __LINKEDIT never holds fixups, so the entry being displaced is always zero and the two operations give the same array. Insert is what the format means; append happens to agree with it on every image anyone will meet.
+Two things here are checked and cannot be caught that way. Saying which, and why, is more use than a count that sounds stronger than it is.
+
+The chained-fixups starts array is indexed by segment, so inserting a segment looks like it should insert an entry at that index. It should not: the array is followed by the structures it points at, so growing it overwrites the first of them, and leaving it alone is correct because the only entry at or above the insertion point belongs to __LINKEDIT and is zero. The writer checks that rather than assuming it, and the check is caught by mutation; the reasoning behind it is what cannot be.
+
+LC_NOTE's offset is eight bytes where every other command here uses four. Reading four of them, adding a page and writing four back gives the same eight bytes on a little-endian machine unless the addition carries out of the low half, which needs a file offset within a page of four gigabytes. The wide read is right because the field is wide, and no image can tell the difference.
 """
 from __future__ import annotations
 
@@ -21,6 +25,8 @@ import macho_segment as M                                   # noqa: E402
 
 LC_SEGMENT_64, LC_SYMTAB, LC_FUNCTION_STARTS = 0x19, 0x02, 0x26
 LC_DYLD_CHAINED_FIXUPS, LC_DYLD_INFO_ONLY = 0x80000034, 0x80000022
+LC_NOTE, LC_DYLIB_CODE_SIGN_DRS, LC_ENCRYPTION_INFO_64 = 0x31, 0x2B, 0x2C
+NOTE_FILE, DRS_FILE = 0x30, 0x140
 CHAINED_FILE, CHAINED_SIZE = 0x1A0, 0x60
 MH_DYLIB = 6
 TEXT_VM, TEXT_SIZE = 0x100000000, 0x8000
@@ -55,6 +61,11 @@ def build(content: int = TEXT_CONTENT) -> bytes:
         struct.pack("<12I", LC_DYLD_INFO_ONLY, 48,
                     LINKEDIT_FILE + 0x40, 0x10, LINKEDIT_FILE + 0x60, 0x10,
                     0, 0, LINKEDIT_FILE + 0x80, 0x10, LINKEDIT_FILE + 0xA0, 0x10),
+        # A 64-bit offset, where every other command here uses 32. A writer that shifts it with the same arithmetic as the rest reads the low half of the offset, adds a page to it, and writes it back over a field that was never only four bytes wide.
+        struct.pack("<2I16s2Q", LC_NOTE, 40, b"obfuguard".ljust(16, b"\0"),
+                    LINKEDIT_FILE + NOTE_FILE, 0x10),
+        # One of the commands that spent this project's life so far classified as carrying no offset while carrying one.
+        struct.pack("<4I", LC_DYLIB_CODE_SIGN_DRS, 16, LINKEDIT_FILE + DRS_FILE, 0x40),
     ]
     body = b"".join(cmds)
     header = struct.pack("<4I4i", 0xFEEDFACF, M.CPU_TYPE_ARM64, 0, MH_DYLIB,
@@ -71,6 +82,16 @@ def build(content: int = TEXT_CONTENT) -> bytes:
     struct.pack_into("<4I", image, at + 32, 3, 0, 16, 0)
     # The structure that second entry points at, immediately after the array rather than beyond any padding, which is where libquadmath keeps its first one. A writer that grows the array by four bytes overwrites this, and that is the fault this fixture exists to catch.
     struct.pack_into("<IHHQ", image, at + 32 + 16, 24, 0x4000, 2, DATA_FILE)
+    return bytes(image)
+
+
+def with_command(extra: bytes) -> bytes:
+    """The fixture with one more load command spliced into its header padding, to test a refusal."""
+    image = bytearray(build())
+    ncmds, sizeofcmds = struct.unpack_from("<2I", image, 16)
+    at = 32 + sizeofcmds
+    image[at:at + len(extra)] = extra
+    struct.pack_into("<2I", image, 16, ncmds + 1, sizeofcmds + len(extra))
     return bytes(image)
 
 
@@ -98,6 +119,7 @@ def main() -> int:
     bad: list[str] = []
     before = build()
     payload = b"\x1f\x20\x03\xd5" * 64          # 256 bytes, which rounds up to one page
+    commands_end = 32 + struct.unpack_from("<I", before, 20)[0]
     after = M.add_segment(before, payload)
     grow = M.PAGE
 
@@ -180,9 +202,59 @@ def main() -> int:
     except M.Refused:
         pass
 
+    # The 64-bit offset, shifted by its own arithmetic and read back as eight bytes. What this catches is LC_NOTE going unshifted, which is how it sat in this tree until the table was checked against loader.h. What it cannot catch is the width: on a little-endian machine, reading the low half, adding a page and writing four bytes back gives the same eight bytes as doing it properly, unless the addition carries out of the low half -- which needs an offset within a page of four gigabytes, and no Mach-O has one. The wide read is here because the field is eight bytes wide, not because any image can tell.
+    for cmd, size, off in M.commands(after):
+        if cmd == LC_NOTE:
+            note = struct.unpack_from("<Q", after, off + 24)[0]
+            if note != LINKEDIT_FILE + NOTE_FILE + grow:
+                bad.append(f"LC_NOTE points at {note:#x}, should be "
+                           f"{LINKEDIT_FILE + NOTE_FILE + grow:#x}")
+            break
+    else:
+        bad.append("the image lost its LC_NOTE")
+    drs = field(after, LC_DYLIB_CODE_SIGN_DRS, 8)
+    if drs != LINKEDIT_FILE + DRS_FILE + grow:
+        bad.append(f"LC_DYLIB_CODE_SIGN_DRS points at {drs:#x}, should be "
+                   f"{LINKEDIT_FILE + DRS_FILE + grow:#x}")
+
+    # The same image with LC_DYLD_INFO in place of LC_DYLD_INFO_ONLY. They are one structure under two numbers, the second meaning dyld must understand it, and a table that lists only the second shifts nothing in an image built by a linker that emits the first.
+    plain = bytearray(before)
+    for cmd, size, off in M.commands(before):
+        if cmd == LC_DYLD_INFO_ONLY:
+            struct.pack_into("<I", plain, off, M.LC_DYLD_INFO)
+            break
+    moved = M.add_segment(bytes(plain), payload)
+    got = want = None
+    for cmd, size, off in M.commands(moved):
+        if cmd == M.LC_DYLD_INFO:
+            raw = struct.unpack_from("<10I", moved, off + 8)
+            got = (raw[0], raw[2], raw[4], raw[6], raw[8])
+            want = (LINKEDIT_FILE + 0x40 + grow, LINKEDIT_FILE + 0x60 + grow, 0,
+                    LINKEDIT_FILE + 0x80 + grow, LINKEDIT_FILE + 0xA0 + grow)
+            break
+    else:
+        bad.append("the image lost its LC_DYLD_INFO")
+    if got is not None and got != want:
+        bad.append(f"LC_DYLD_INFO shifted to {got}, should be {want}")
+
+    # An image that says its text is encrypted is one to refuse, not one to shift offsets in, and a reader cannot see the text anyway. The 64-bit form, because the 32-bit one is twenty bytes long and a load command in a 64-bit image has to be a multiple of eight: built with the wrong one, this passed by being refused as a malformed command, and went on passing after the refusal it was meant to check had been deleted.
+    try:
+        M.add_segment(with_command(struct.pack("<6I", LC_ENCRYPTION_INFO_64, 24,
+                                               0x4000, 0x4000, 1, 0)), payload)
+        bad.append("an image whose text is encrypted was written anyway")
+    except M.Refused:
+        pass
+
+    # A load command this does not recognise. 0x18 used to sit in the table of commands carrying no offsets, where it meant nothing: the real command is 0x80000018, and the bare value is not a command at all, so listing it only ever disarmed the refusal for a value no linker emits.
+    try:
+        M.add_segment(with_command(struct.pack("<2I8x", 0x18, 16)), payload)
+        bad.append("an unrecognised load command was written past anyway")
+    except M.Refused:
+        pass
+
     # An image with no padding cannot be given a load command, and must be told so rather than written wrongly.
     try:
-        M.add_segment(build(content=32 + 400 + 8), payload)
+        M.add_segment(build(content=commands_end + 8), payload)
         bad.append("an image with no header padding was written anyway")
     except M.Refused:
         pass
@@ -193,8 +265,10 @@ def main() -> int:
         print(f"{len(bad)} thing(s) wrong")
         return 1
     print(f"a Mach-O built here took a {grow}-byte segment: __TEXT unmoved, __LINKEDIT and every "
-          f"offset into it moved by exactly that, no segment overlapping another, and an image "
-          f"without header padding refused")
+          f"offset into it moved by exactly that, eight-byte offsets included, no segment "
+          f"overlapping another, the chained-fixups payload untouched, and four images refused -- "
+          f"no header padding, fixups above the insertion point, encrypted text, a command this "
+          f"does not know")
     return 0
 
 

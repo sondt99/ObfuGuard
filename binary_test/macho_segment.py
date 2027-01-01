@@ -20,21 +20,29 @@ MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"
 CPU_TYPE_ARM64 = 0x0100000C
 LC_SEGMENT_64, LC_SYMTAB, LC_DYSYMTAB, LC_CODE_SIGNATURE = 0x19, 0x02, 0x0B, 0x1D
 LC_DYLD_CHAINED_FIXUPS, LC_DYLD_INFO_ONLY = 0x80000034, 0x80000022
+LC_DYLD_INFO, LC_NOTE = 0x22, 0x31
 
-# Every load command that names a position in __LINKEDIT by file offset, and where in the command those offsets sit. A command missing from this table and carrying one would be left pointing at whatever moved into its place, so the writer refuses a command it does not recognise rather than hoping it holds none.
-LINKEDIT_DATA = (LC_CODE_SIGNATURE, 0x1E, 0x26, 0x29, 0x80000033, LC_DYLD_CHAINED_FIXUPS, 0x36)
+# Every load command that names a position in __LINKEDIT by file offset, and where in the command those offsets sit. A command missing from this table and carrying one would be left pointing at whatever moved into its place, so the writer refuses a command it does not recognise rather than hoping it holds none. Every entry below was read out of loader.h rather than remembered, after six commands turned out to be sitting in NO_OFFSETS with offsets they were never going to have shifted.
+LINKEDIT_DATA = (LC_CODE_SIGNATURE, 0x1E, 0x26, 0x29, 0x2B, 0x2E, 0x80000033,
+                 LC_DYLD_CHAINED_FIXUPS, 0x36)
 OFFSET_FIELDS = {
     LC_SYMTAB: (8, 16),
     LC_DYSYMTAB: (32, 40, 48, 56, 64, 72),
+    # LC_DYLD_INFO is the same structure as LC_DYLD_INFO_ONLY without the bit that says dyld must understand it, and listing only the second is the kind of omission that loads fine until it meets a linker that emits the first.
     LC_DYLD_INFO_ONLY: (8, 16, 24, 32, 40),
+    LC_DYLD_INFO: (8, 16, 24, 32, 40),
     **{cmd: (8,) for cmd in LINKEDIT_DATA},
 }
-# These carry no file offset at all, so they need nothing doing to them.
+# LC_NOTE names its payload with a 64-bit offset where every command above uses 32, so it gets its own arithmetic rather than widening theirs.
+WIDE_OFFSET_FIELDS = {LC_NOTE: (24,)}
+# These carry no file offset at all, so they need nothing doing to them. LC_MAIN is here on a technicality worth stating: its entryoff is counted from the start of __TEXT, and __TEXT is the one segment this never moves.
 NO_OFFSETS = {
-    0x0C, 0x0D, 0x18, 0x1B, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x27, 0x28,
-    0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x35, 0x80000018,
-    0x8000001C, 0x8000001D, 0x8000001E, 0x8000001F, 0x80000023, 0x80000028, LC_SEGMENT_64,
+    0x0C, 0x0D, 0x1B, 0x20, 0x24, 0x25, 0x27, 0x2A, 0x2D, 0x2F, 0x30, 0x32,
+    0x80000018, 0x8000001C, 0x8000001F, 0x80000023, 0x80000028, LC_SEGMENT_64,
 }
+# Refused on purpose rather than by omission. LC_ENCRYPTION_INFO and its 64-bit form say the text is encrypted, which makes writing to the image wrong before any offset arithmetic comes into it; LC_SYMSEG, LC_TWOLEVEL_HINTS and LC_FILESET_ENTRY all name a file position this does not shift. They are listed so that a reader can tell a deliberate refusal from an unknown command, and so that nobody quietly adds one to NO_OFFSETS.
+REFUSED_ON_PURPOSE = {0x03: "LC_SYMSEG", 0x16: "LC_TWOLEVEL_HINTS", 0x21: "LC_ENCRYPTION_INFO",
+                      0x2C: "LC_ENCRYPTION_INFO_64", 0x80000035: "LC_FILESET_ENTRY"}
 PAGE = 0x4000                           # arm64 macOS maps in sixteen-kilobyte pages
 SEGMENT_COMMAND_BYTES = 72 + 80
 VM_PROT_READ, VM_PROT_EXECUTE = 0x01, 0x04
@@ -84,7 +92,10 @@ def add_segment(data: bytes, payload: bytes, name: bytes = b"__OBFU") -> bytes:
                 if where and (first_content is None or where < first_content):
                     first_content = where
                 at += 80
-        elif cmd not in OFFSET_FIELDS and cmd not in NO_OFFSETS:
+        elif cmd in REFUSED_ON_PURPOSE:
+            raise Refused(f"{REFUSED_ON_PURPOSE[cmd]} ({cmd:#x}) names a file position this does "
+                          f"not know how to move, or says the image should not be written to")
+        elif cmd not in OFFSET_FIELDS and cmd not in WIDE_OFFSET_FIELDS and cmd not in NO_OFFSETS:
             raise Refused(f"load command {cmd:#x} is not one this knows how to move")
     if linkedit is None:
         raise Refused("no __LINKEDIT segment")
@@ -109,6 +120,10 @@ def add_segment(data: bytes, payload: bytes, name: bytes = b"__OBFU") -> bytes:
             value = struct.unpack_from("<I", out, off + field)[0]
             if value >= le_fileoff:
                 struct.pack_into("<I", out, off + field, value + grow)
+        for field in WIDE_OFFSET_FIELDS.get(cmd, ()):
+            value = struct.unpack_from("<Q", out, off + field)[0]
+            if value >= le_fileoff:
+                struct.pack_into("<Q", out, off + field, value + grow)
     struct.pack_into("<2Q", out, le_off + 24, le_vmaddr + grow, le_vmsize)
     struct.pack_into("<2Q", out, le_off + 40, le_fileoff + grow, le_filesize)
 

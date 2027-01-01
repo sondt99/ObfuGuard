@@ -8,9 +8,11 @@ So this reads __unwind_info the way the system's unwinder does, decodes each com
 
 Two things here are claims about machine code, and a claim is worth what checks it:
 
-  * Every entry whose mode is DWARF names an FDE in __eh_frame. So the count of those entries and the count of FDEs are two numbers read from two unrelated structures, and they must agree. Over the corpus they do, 339 against 339, in every file.
+  * Every entry whose mode is DWARF names an FDE in __eh_frame. So the count of those entries and the count of FDEs are two numbers read from two unrelated structures, and they must agree. Over the corpus they do, 7,043 against 7,043, in every file.
 
-  * An entry in FRAME mode says which callee-saved pairs the body keeps and, by the convention the unwinder implements, where. That is checkable against the body itself: disassemble the prologue, find what it actually stores and at what displacement, and compare. --check does that, and over the corpus it found no body whose real prologue contradicted its encoding.
+  * An entry in FRAME mode says which callee-saved pairs the body keeps and, by the convention the unwinder implements, where. That is checkable against the body itself: disassemble the prologue, find what it actually stores and at what displacement, and compare. --check does that, and over the corpus it found no body whose real prologue contradicted its encoding, across 206,402 comparisons. That figure was 185,196 until recently, and the difference is not more images: capstone calls x29 fp and x30 lr, this compared by name, and a name in neither list is quietly in neither comparison. So the frame record itself -- the two registers the whole mode is named for -- went unchecked, and 22,805 bodies that store nothing but those two were filed as storing nothing visible.
+
+  * A FRAMELESS entry says the same, by a different convention, for the 23.5% of functions that keep no frame pointer. That convention was read off four real bodies and contradicts the description of it that is easiest to find, which made it the least supported claim in this file for a long while: --check skipped FRAMELESS entirely and nobody had noticed. It no longer does. Over the corpus, 1,839 bodies agree with where their encoding says their registers are and none disagree, and 2,050 agree with the size of stack it claims they reserve. Finding where a frameless prologue begins is the awkward part, because a compiler will put an early exit in front of one, so nothing counts until the stack pointer first moves and a body whose prologue is not in view says so rather than reporting a frame of nothing.
 
 Usage:
     survey_macho.py --self-test                 # no image, no corpus
@@ -230,8 +232,17 @@ def fde_count(data: bytes, secs) -> int:
     return count
 
 
-def measure_prologue(data: bytes, text_addr: int, text_off: int, func: int, window: int = 28):
-    """{register: displacement from the CFA} read out of the body itself, or None when the frame pointer is never set up where this can see it.
+# capstone calls x29 fp and x30 lr, and a comparison keyed by name silently drops whatever it has no name in common for. That is how the frame record went unchecked here through 185,196 agreements: every one of them was about the callee-saved pairs, and x29 and x30 were quietly not in the conversation.
+CAPSTONE_NAMES = {"fp": "x29", "lr": "x30"}
+
+
+def measure_prologue(data: bytes, text_addr: int, text_off: int, func: int, window: int = 28,
+                     frameless: bool = False):
+    """{register: displacement from the CFA} read out of the body itself, and for a frameless body the stack it claims, or None when there is no frame here this can measure.
+
+    A FRAME body announces where its prologue ends: the frame pointer is set up, and the CFA is fixed from that point. A FRAMELESS body announces neither end. Its CFA is the stack pointer as the function was entered, which is zero in the running total below.
+
+    Where it begins is not the first instruction either, and assuming so is what made this disagree with forty-four encodings before it agreed with any: compilers put an early exit ahead of the prologue, so a body can open with a `cbz` and only then reserve its stack. So nothing counts until the stack pointer first moves, branches included, and once it has moved the next branch ends the prologue -- past that, a store to a callee-saved register is the body spilling it again rather than the prologue saving it, which is why only the first store to each register counts. A body whose stack pointer never moves inside the window has a prologue this cannot see, and says so instead of reporting a frame of nothing.
 
     Imported lazily so that --self-test needs nothing installed.
     """
@@ -240,25 +251,38 @@ def measure_prologue(data: bytes, text_addr: int, text_off: int, func: int, wind
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
     at = text_off + (func - text_addr)
-    sp, saves, cfa = 0, {}, None
+    sp, saves, cfa, started = 0, {}, None, False
     for ins in md.disasm(data[at:at + 4 * window], func, window):
         ops = ins.operands
+        if frameless and started and (ins.group(capstone.CS_GRP_JUMP)
+                                     or ins.group(capstone.CS_GRP_CALL)
+                                     or ins.group(capstone.CS_GRP_RET)):
+            break
         if ins.mnemonic == "sub" and len(ops) == 3 and ops[0].reg == ARM64_REG_SP and ops[1].reg == ARM64_REG_SP:
-            sp -= ops[2].imm
+            started = True
+            # A frame over four kilobytes is written as an immediate shifted left by twelve, and reading the immediate alone makes a 16 KB frame look like a 4-byte one.
+            sp -= ops[2].imm << (ops[2].shift.value if ops[2].shift.type else 0)
         elif ins.mnemonic in ("stp", "str") and ops[-1].type == ARM64_OP_MEM and ops[-1].mem.base == ARM64_REG_SP:
             disp = ops[-1].mem.disp
             if ins.writeback:      # pre-index: the displacement moves sp and is not part of the address
                 sp += disp
                 disp = 0
+                started = True
+            elif frameless and not started:
+                continue           # a store through a stack pointer that has not moved yet is not this prologue
             for k, op in enumerate(ops[:-1]):
                 if op.type == ARM64_OP_REG:
-                    saves[ins.reg_name(op.reg)] = sp + disp + 8 * k
+                    name = ins.reg_name(op.reg)
+                    saves.setdefault(CAPSTONE_NAMES.get(name, name), sp + disp + 8 * k)
         elif ins.mnemonic == "add" and len(ops) == 3 and ops[0].reg == ARM64_REG_X29 and ops[1].reg == ARM64_REG_SP:
             cfa = sp + ops[2].imm + 16
             break
         elif ins.mnemonic == "mov" and len(ops) == 2 and ops[0].reg == ARM64_REG_X29 and ops[1].reg == ARM64_REG_SP:
             cfa = sp + 16
             break
+    if frameless:
+        # The CFA is the stack pointer on entry, which is where this total starts, so the saves are already displacements from it. -sp is what the prologue actually reserved, against what the encoding claims, and None means no prologue was in view to measure.
+        return saves, (-sp if started else None)
     if cfa is None:
         return None
     return {reg: where - cfa for reg, where in saves.items()}
@@ -331,20 +355,40 @@ def survey(path: str, check: bool) -> Counter:
     if check and ("__TEXT", "__text") in secs:
         text_addr, text_size, text_off = secs[("__TEXT", "__text")]
         for addr, enc in entries:
-            if enc & MODE_MASK != MODE_FRAME or not text_addr <= addr < text_addr + text_size:
+            mode = enc & MODE_MASK
+            if mode not in (MODE_FRAME, MODE_FRAMELESS):
                 continue
-            want = cfi_frame(enc)
-            got = measure_prologue(data, text_addr, text_off, addr)
-            if got is None:
-                tally["check: no frame pointer set up here"] += 1
+            if not text_addr <= addr < text_addr + text_size:
                 continue
+            if mode == MODE_FRAME:
+                want, got = cfi_frame(enc), measure_prologue(data, text_addr, text_off, addr)
+                if got is None:
+                    tally["check: no frame pointer set up here"] += 1
+                    continue
+                agree, differ, silent = ("check: FRAME displacements agree",
+                                         "check: FRAME DISPLACEMENTS DISAGREE",
+                                         "check: FRAME prologue stores nothing visible")
+            else:
+                # The slot convention for a frameless body was read off four real ones and contradicts the description of it that is easiest to find, so it is worth rather more than the usual amount of checking against bodies a different compiler wrote.
+                want = cfi_frameless(enc)
+                got, reserved = measure_prologue(data, text_addr, text_off, addr, frameless=True)
+                claimed = describe(enc)[1]
+                if reserved is None:
+                    tally["check: frameless prologue not in view"] += 1
+                elif want or claimed:
+                    key = ("check: frameless stack size agrees" if reserved == claimed
+                           else "check: FRAMELESS STACK SIZE DISAGREES")
+                    tally[key] += 1
+                agree, differ, silent = ("check: frameless displacements agree",
+                                         "check: FRAMELESS DISPLACEMENTS DISAGREE",
+                                         "check: frameless prologue stores nothing visible")
             both = [r for r in want if r in got]
             if not both:
-                tally["check: prologue stores nothing visible"] += 1
+                tally[silent] += 1
             elif all(want[r] == got[r] for r in both):
-                tally["check: displacements agree"] += 1
+                tally[agree] += 1
             else:
-                tally["check: DISPLACEMENTS DISAGREE"] += 1
+                tally[differ] += 1
     return tally
 
 
@@ -447,7 +491,13 @@ def main() -> int:
         print(f"\n  --least {args.least}: {total['functions']} function(s) counted in "
               f"{len(args.images)} image(s), {wrong} of which this reader could not read")
         return 1
-    return 1 if total["check: DISPLACEMENTS DISAGREE"] else 0
+    # A run where nothing could be read prints a tally of zeroes, and a tally of zeroes has no disagreements in it, so without this it leaves quietly with a success. That is the same fault an x86_64 image found here once -- answering confidently about nothing -- wearing different clothes, and a mistyped path is a likelier way to meet it than a wrong architecture.
+    if args.images and wrong == len(args.images):
+        print(f"\n  none of the {len(args.images)} image(s) named could be read, so nothing "
+              f"above was measured")
+        return 1
+    # Every key a check raises on is spelled in capitals, and this counts all of them rather than naming one. Naming one is how the rename above came within a commit of leaving this reading a key that no longer exists, which a Counter answers with a silent zero.
+    return 1 if sum(v for k, v in total.items() if "DISAGREE" in k) else 0
 
 
 if __name__ == "__main__":

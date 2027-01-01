@@ -687,6 +687,48 @@ jobs:
         # Was a probe one run ago, printing llvm-objdump's output because its shape could not be checked from here. It has been seen now, so it is a gate. What that output calls a function offset appears in the top level index, in the LSDA descriptors and in each second level page entry, and only the last is a function's encoding, which is why a plain count of those lines said seven where this reader said three and both were right about different things.
         run: python binary_test/selftest_macho_objdump.py --least 3 build-macho/shapes-O0.dylib build-macho/shapes-O2.dylib build-macho/shapes-Os.dylib
 
+      - name: The same decoding over a package nobody here built, where the entries run to thousands
+        # Three dylibs this job writes yield eleven unwind entries between them. That is enough to catch a reader wrong about everything and not enough to catch one wrong about an encoding that is merely uncommon. numpy's twenty extension modules carry around four thousand seven hundred, out of a different toolchain and a different source tree, and llvm-objdump reads the same bytes. A floor rather than a figure, because the version that installs here will drift.
+        run: |
+          set -euo pipefail
+          python -m pip install --no-compile --target build-macho/pkg numpy
+          python binary_test/selftest_macho_objdump.py --least 2000 \
+            $(find build-macho/pkg \( -name '*.so' -o -name '*.dylib' \))
+
+      - name: Add a segment to every Mach-O in that package, re-sign them all, and make Python import it
+        # One dylib this job built, loaded once, is the narrowest honest version of "it still loads". This grows every image in a package nobody here built, re-signs each, and asks Python to import it and compute something whose answer is known. A wrong offset in any one of them is a failure at import, which is where it would be met in earnest.
+        run: |
+          set -euo pipefail
+          work() { PYTHONPATH=build-macho/pkg python -c "import numpy; print(numpy.__version__); print(numpy.arange(12).reshape(3, 4).sum(axis=0)); print(round(float(numpy.linalg.det(numpy.eye(4) * 3)), 6)); print(numpy.fft.fft(numpy.arange(8)).real.round(6))"; }
+          work > build-macho/before.txt
+          cat build-macho/before.txt
+          python - build-macho/pkg <<'PY'
+          import pathlib
+          import sys
+
+          sys.path.insert(0, "binary_test")
+          import macho_segment as M
+
+          grown = refused = 0
+          for path in pathlib.Path(sys.argv[1]).rglob("*"):
+              if path.suffix not in (".so", ".dylib") or not path.is_file():
+                  continue
+              try:
+                  path.write_bytes(M.add_segment(path.read_bytes(), b"\x1f\x20\x03\xd5" * 1024))
+                  grown += 1
+              except M.Refused:
+                  refused += 1
+          print(f"{grown} image(s) grown by a page each, {refused} refused")
+          # Without a floor this step passes loudest when the writer refuses everything.
+          if grown < 15:
+              raise SystemExit(f"only {grown} were grown, which tests almost nothing")
+          PY
+          find build-macho/pkg \( -name '*.so' -o -name '*.dylib' \) -exec codesign -f -s - {} +
+          find build-macho/pkg \( -name '*.so' -o -name '*.dylib' \) -exec codesign -v {} +
+          work > build-macho/after.txt
+          diff build-macho/before.txt build-macho/after.txt
+          echo "every image in the package was rewritten and it computes what it computed before"
+
       - name: Throw through code in a fresh mapping, described only by the CFI this tree emits
         # The same test the Linux job runs against libgcc, put here to the unwinder that matters. The generated program takes whichever registration interface it finds, so on macOS it goes through the callback a JIT registers and on Linux through __register_frame, and the description handed over is identical.
         run: |
