@@ -333,7 +333,7 @@ jobs:
       - name: A malformed ELF must be refused, not read past the end of the file
         run: |
           python -m pip install --quiet capstone pyelftools
-          python -I binary_test/selftest_elf_reject.py x64/Release/ObfuGuard.exe --jobs 2
+          python -I binary_test/selftest_elf_reject.py x64/Release/ObfuGuard.exe --jobs 4
           if ($LASTEXITCODE -ne 0) { exit 1 }
         shell: pwsh
 
@@ -422,7 +422,7 @@ jobs:
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         # This is the gate for the two defects a stdout comparison cannot see: relocated code with no RUNTIME_FUNCTION entry, and branches into bytes the obfuscator overwrote. No --allow-empty: a suite that discovers nothing must fail rather than go green having verified zero binaries.
         working-directory: binary_test
-        run: python verify_pe.py --suite --with-source
+        run: python verify_pe.py --suite --with-source --jobs 4
         shell: pwsh
 
       - name: Many seeds, not only the one this run drew

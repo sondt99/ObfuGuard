@@ -32,6 +32,7 @@ import bisect
 import re
 import struct
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 try:
@@ -1679,10 +1680,17 @@ def discover_suite(root: Path, with_source: bool = False):
                     yield original, variant
 
 
+def _verify_one(pair: tuple) -> "Result":
+    """Picklable entry point for the pool: a bound method or a lambda would not cross a process."""
+    return verify_pair(pair[0], pair[1])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pair", nargs="*", help="original.exe obfuscated.exe")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="verify this many pairs at once (default 1). Output order does not change.")
     ap.add_argument("--suite", action="store_true",
                     help="verify every original/variant pair under binary_test/")
     ap.add_argument("--quiet", action="store_true", help="only print failures")
@@ -1710,8 +1718,19 @@ def main() -> int:
         pairs = [(Path(args.pair[0]), Path(args.pair[1]))]
 
     failed = 0
-    for original, obfuscated in pairs:
-        res = verify_pair(original, obfuscated)
+    # Each pair is read and disassembled on its own and shares nothing with the others, so the
+    # work divides cleanly. It stays sequential unless asked: a verifier that behaves differently
+    # by default depending on how many cores are free is not one whose verdict can be compared
+    # between runs. Results are consumed in the order the pairs were discovered, whichever
+    # worker finished first, so the log reads the same either way -- a failure has to be
+    # reproducible from what the log says, not from which core happened to be idle.
+    if args.jobs > 1 and len(pairs) > 1:
+        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            results = list(pool.map(_verify_one, pairs))
+    else:
+        results = [verify_pair(original, obfuscated) for original, obfuscated in pairs]
+
+    for (original, obfuscated), res in zip(pairs, results):
         if res.ok and args.quiet:
             continue
         status = "PASS" if res.ok else "FAIL"
