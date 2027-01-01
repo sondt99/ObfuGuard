@@ -4,7 +4,6 @@
 
 ```
 ObfuGuard/
-├── ObfuGuard.sln
 ├── ObfuGuard/                      # Tool (C++20)
 │   ├── main.cpp                    # CLI, ELF/PE sniff, arch detect, routing to nine engines
 │   ├── constants.h                 # Named limits and section names
@@ -55,7 +54,7 @@ ObfuGuard/
 ├── docs/                           # This documentation
 ├── PoC/                            # Screenshots
 ├── binary_exeption/                # Edge cases (e.g. no PDB)
-└── x64/Release/                    # Built tool + DLLs (local)
+└── build/Release/                  # Built tool + DLLs (local, CMake multi-config)
 ```
 
 ## Symmetric mode pipeline
@@ -208,13 +207,13 @@ One Capstone handle is held for the injector's lifetime. There is no Keystone ha
 
 ## Build / security-related project settings
 
-Recent releases enable (where configured in the `.vcxproj`):
+Recent releases enable (where configured in `CMakeLists.txt`):
 
 - `/std:c++20`  
 - `/W4`, Control Flow Guard, CET/high-entropy VA on Release|x64  
 - Exception handling enabled on Release|x64 (required for try/catch)  
 
-Exact flags: see `ObfuGuard/ObfuGuard.vcxproj` and `CHANGELOG.md`.
+Exact flags: see `CMakeLists.txt` and `CHANGELOG.md`.
 
 ## Extension points
 

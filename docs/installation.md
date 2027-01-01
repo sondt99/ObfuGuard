@@ -7,7 +7,7 @@ ObfuGuard builds and runs on **Windows and Linux**, and targets two formats: a W
 | Requirement | Windows | Linux |
 |-------------|---------|-------|
 | Toolchain | Visual Studio 2022, MSVC v143, C++20 | g++ 11+ or clang 14+, C++20 |
-| Build system | `ObfuGuard.sln` (or CMake) | CMake 3.21+ |
+| Build system | CMake 3.21+ | CMake 3.21+ |
 | Libraries | Zydis, Capstone (x86 and arm64), Keystone, LIEF, asmjit — via vcpkg | the same five, via vcpkg |
 | PDB reading | DbgHelp, from the Windows SDK | **not available** — see below |
 
@@ -107,7 +107,7 @@ git clone https://github.com/sondt99/ObfuGuard.git
 cd ObfuGuard
 ```
 
-1. Open **`ObfuGuard.sln`** in Visual Studio 2022.  
+1. Configure with **CMake**, pointing it at the vcpkg toolchain file.  
 2. Configuration: **Release**  
 3. Platform: **x64**  
 4. Build Solution (`Ctrl+Shift+B`).
@@ -115,7 +115,7 @@ cd ObfuGuard
 Primary output:
 
 ```
-x64\Release\ObfuGuard.exe
+build\Release\ObfuGuard.exe
 ```
 
 Debug builds work for development; use **Release|x64** for evaluation and tests (exception handling and hardening flags are enabled for that config in recent versions).
@@ -163,7 +163,7 @@ See [junk-code-injection.md](junk-code-injection.md#function-blacklist).
 ## Verify install
 
 ```powershell
-cd x64\Release
+cd build\Release
 .\ObfuGuard.exe
 # Choose 0 to exit
 ```

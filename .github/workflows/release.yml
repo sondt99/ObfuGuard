@@ -24,7 +24,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: microsoft/setup-msbuild@v2
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
@@ -51,11 +50,13 @@ jobs:
             lief:x64-windows `
             asmjit:x64-windows `
             zydis:x64-windows
-          ./vcpkg/vcpkg.exe integrate install
         shell: pwsh
 
       - name: Build Release x64
-        run: msbuild ObfuGuard.sln /p:Configuration=Release /p:Platform=x64 /m
+        run: |
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build --config Release --parallel
         shell: pwsh
 
       - name: Stage the distributable
@@ -71,8 +72,8 @@ jobs:
 
           # The tool plus the vcpkg DLLs it loads at runtime. The PDB is not
           # shipped: it is a build artifact, not something users need.
-          Copy-Item "x64/Release/ObfuGuard.exe" $dist
-          Get-ChildItem "x64/Release/*.dll" | Copy-Item -Destination $dist
+          Copy-Item "build/Release/ObfuGuard.exe" $dist
+          Get-ChildItem "build/Release/*.dll" | Copy-Item -Destination $dist
           Copy-Item "ObfuGuard/blacklist_default.txt" $dist
           Copy-Item "LICENSE", "README.md" $dist
 

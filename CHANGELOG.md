@@ -38,6 +38,14 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 - **Two MIPS libraries were reported broken by a verifier that holds a moved body to being a byte-for-byte copy of the one it came from.** That is what the junk engine produces and what the flattener does not. `verify_mips.py` read the three bodies CFF moved and flattened in jna's `mips` and `mips64` `libjnidispatch.so`, found their new FDEs covering more than the originals -- **700 bytes against 420, because a flattened body is bigger** -- and called the pair broken. `verify_mips_cff.py`, which already existed, **passes every check on both files**. The engines were right and `mobile_corpus.py` was asking the wrong one. This is the same mistake the file already carried a paragraph about having made on 32-bit ARM; MIPS splits the same way and had not been given the same treatment. With the right verifier the corpus is **223 of 223**.
 
+### Removed (the Visual Studio project, and the gate that existed because there were two of them)
+
+- **`ObfuGuard.sln` and `ObfuGuard/ObfuGuard.vcxproj` are gone; Windows builds with CMake,** the way Linux and macOS already did. All three workflows configure with `-A x64` and the vcpkg toolchain file and build `--config Release`, so the output moved from `x64/Release/` to `build/Release/` in thirty-seven places.
+
+- **`vcpkg integrate install` went with them.** It writes a user-wide props file that MSBuild reads to find headers, and this repository once had a workflow that failed every run for want of it. The CMake toolchain file passes those paths directly, so the step has nothing left to do.
+
+- **`selftest_build_parity.py` is gone, and that is the point of the change rather than a casualty of it.** It existed because two build systems kept two lists of sources: the ARM32 engine was added to `CMakeLists.txt` and not to the project file, built clean on Linux, passed every gate, ran against three dozen shipping libraries, and then failed to link on Windows with `LNK2001: unresolved external symbol ... elf_arm32_inject_junk`. One build system is one list, and that whole class of defect stops being possible rather than being caught.
+
 ### Fixed (one compare cannot bound two switches, and the engines were letting it)
 
 - **The junk engine made `/usr/bin/xz` crash.** Not refuse it, not garble a report: produce a binary that ran, compressed nothing, and jumped to an address in no mapping the process owned. Fourteen other system binaries came through byte-identical, which is what made it worth chasing rather than shrugging at.

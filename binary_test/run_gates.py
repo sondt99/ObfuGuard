@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Run every gate in binary_test, and refuse to run only some of them.
 
-This exists because of a commit that broke the Windows build. selftest_build_parity.py says exactly what was wrong -- "elf/elf_arm32_cff.cpp is built by CMake and not by MSVC: it will link on Linux and fail on Windows" -- and it had said so for two days, having been added the first time that mistake was made. The commit went out anyway, because thirteen gates were run by hand and that was not one of them. Five red CI runs followed, all of them the same unresolved external.
+This exists because of a commit that broke the Windows build. A gate said exactly what was wrong -- "elf/elf_arm32_cff.cpp is built by CMake and not by MSVC: it will link on Linux and fail on Windows" -- and had said so for two days, having been added the first time that mistake was made. The commit went out anyway, because thirteen gates were run by hand and that was not one of them. Five red CI runs followed, all of them the same unresolved external. That particular gate is gone now, along with the second source list it compared against, but the lesson it was bought with is the reason nothing here is run by hand.
 
 So the list is not typed here. Every selftest_*.py and sweep_*.py in this directory is discovered, and a file that is not in HOW_TO_RUN below stops the run rather than being skipped quietly: adding a gate forces a line here, and that line is the only place its arguments live.
 
@@ -101,7 +101,6 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "sweep_seeds.py": ["--tool", str(tool), "--seeds", str(args.seed_count),
                            "--inputs"] + args.seed_inputs,
         # No tool: these read the repository, or build what they need themselves.
-        "selftest_build_parity.py": [str(ROOT)],
         "selftest_workflow_yaml.py": [],
         # Reads no image and builds nothing: it emits DWARF CFI for compact unwind encodings and has pyelftools read it back, so it needs neither the tool nor a Mach-O corpus.
         "selftest_macho_cfi.py": [],

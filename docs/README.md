@@ -25,8 +25,8 @@ Official documentation for **ObfuGuard** — a post-link binary obfuscation tool
 # Dependencies (once)
 vcpkg install "capstone[core,x86,arm,arm64]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
 
-# Build ObfuGuard.sln → Release | x64
-.\x64\Release\ObfuGuard.exe
+# cmake --build build --config Release
+.\build\Release\ObfuGuard.exe
 ```
 
 You need a **64-bit PE**, or an **ELF** for x86-64, aarch64, 32-bit ARM, i386 or MIPS; every one of them has both transforms. A PDB is optional: without one, PE function bounds come from the exception directory and names are synthetic. A PE32 is named and rejected.

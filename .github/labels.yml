@@ -71,7 +71,7 @@
 
 - name: "component:build"
   color: "f9e4b7"
-  description: "Build system / vcxproj"
+  description: "Build system / CMake"
 
 # Risk labels
 - name: "risk:low"

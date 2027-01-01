@@ -1,6 +1,5 @@
 # ---- Visual Studio / MSBuild ----
 .vs/
-*.vcxproj.user
 *.VC.db
 *.VC.VC.opendb
 

@@ -70,7 +70,6 @@ binary_test/
 ├── selftest_arm32_cold_entry.py # a described range entered below its top, which then unwinds
 ├── sweep_arm32.py              # compiler-built 32-bit ARM programs, half of them throwing
 ├── selftest_elf_redzone.py     # the x86-64 dispatcher must keep its state where the body keeps nothing
-├── selftest_build_parity.py    # CMake and the MSVC project must list the same sources
 ├── selftest_i386_pic.py        # an i386 program that computes its own address, run before and after
 ├── selftest_elf_jumptable.py   # a switch must still reach every one of its cases
 ├── selftest_elf_scan.py        # branches past data in .text, and the memory finding them takes
@@ -181,7 +180,7 @@ Full list: every subdirectory of `binary_test/` that contains a `.pdb`.
 
 `binary_test/run_gates.py <tool>` runs every gate in `binary_test` and prints one line each.
 
-It does not hold a list of which gates exist. It globs `selftest_*.py` and `sweep_*.py`, and a file it finds that is not in its `how_to_run` map stops the run instead of being skipped, so adding a gate forces a line saying what arguments it takes. That is the whole reason it exists: a commit went out that broke the MSVC build, `selftest_build_parity.py` had been saying so since the first time that happened, and the thirteen gates run by hand before pushing did not include it. Five red CI runs followed, every one of them the same unresolved external.
+It does not hold a list of which gates exist. It globs `selftest_*.py` and `sweep_*.py`, and a file it finds that is not in its `how_to_run` map stops the run instead of being skipped, so adding a gate forces a line saying what arguments it takes. That is the whole reason it exists: a commit went out that broke the MSVC build, a gate had been saying so since the first time that happened, and the thirteen gates run by hand before pushing did not include it. Five red CI runs followed, every one of them the same unresolved external.
 
 A gate that cannot run here says `skipped` and is counted apart from the ones that passed, because a gate that found no cross-compiler is not evidence of anything.
 
@@ -218,7 +217,7 @@ Paths are **repo-relative**. Override the tool:
 $env:OBFUGUARD_EXE = "D:\build\ObfuGuard.exe"
 ```
 
-Default: `<repo>\x64\Release\ObfuGuard.exe`.
+Default: `<repo>\build\Release\ObfuGuard.exe`.
 
 ### `auto_test.py`
 
@@ -898,7 +897,7 @@ Exit code is 0 only when every check passes.
 >
 > It was not always so: the repository used to ship 240 `.exe`/`.pdb` files (81 MB) from a 2025 build, of which only three had sources. They failed the structural checks, could not be regenerated, and nobody could say what they were supposed to test. They are gone; the sources that replace them are deterministic by construction, because `match_check.py` compares stdout.
 >
-> `create_ObfuGuard_obfu.py` does *not* build the corpus: it obfuscates `x64/Release/ObfuGuard.exe` itself and never walks `binary_test/`.
+> `create_ObfuGuard_obfu.py` does *not* build the corpus: it obfuscates `build/Release/ObfuGuard.exe` itself and never walks `binary_test/`.
 >
 > `--with-source` on `auto_test.py`, `match_check.py` and `verify_pe.py` restricts a run to folders that carry a source. It now matches everything, and stays as the guard that keeps a gate from judging a stray binary.
 
@@ -995,7 +994,7 @@ A C program compiled without exceptions has almost no `.ARM.exidx`. The `armhf` 
 
 ## Two build systems, one list of files
 
-`selftest_build_parity.py` compares the sources in `CMakeLists.txt` against those in `ObfuGuard/ObfuGuard.vcxproj`, both directions, and checks that every file either one names is in the tree.
+There was a gate here comparing the sources in `CMakeLists.txt` against those in `ObfuGuard/ObfuGuard.vcxproj`, both directions. Windows builds with CMake now and there is no second list to drift from, so the gate and the project file went together.
 
 It exists because the 32-bit ARM engine was added to `CMakeLists.txt` and not to the project file. It built clean on Linux, passed every gate, ran against three dozen shipping libraries, and broke the Windows build with `LNK2001: unresolved external symbol ... elf_arm32_inject_junk` -- a definition that was sitting in the repository the whole time, in a file Windows was never told to compile.
 

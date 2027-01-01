@@ -31,7 +31,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip capstone
-      - uses: microsoft/setup-msbuild@v2
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -54,7 +53,7 @@ jobs:
         shell: pwsh
 
       - name: Install dependencies
-        # `integrate install` is what this job was missing, and why it had never once built: it writes the user-wide props file that tells every MSBuild project where vcpkg put the headers. Without it msbuild cannot find capstone/capstone.h or Zydis/Zydis.h and the build dies with twenty-one C1083 errors before a single corpus program is touched.
+        # This job once failed every run for want of `vcpkg integrate install`, which writes the user-wide props file MSBuild reads to find the headers. It builds with CMake now and the toolchain file passes the include and library paths directly, so neither the props file nor the integration step is in the picture.
         #
         # The feature list is CI's list. capstone's vcpkg port declares no default features, so every architecture is opt-in and `core` is not one of them; mips was absent here, which is how a MIPS body gets refused with "capstone would not open for 32-bit MIPS".
         run: |
@@ -64,11 +63,13 @@ jobs:
             lief:x64-windows `
             asmjit:x64-windows `
             zydis:x64-windows
-          ./vcpkg/vcpkg.exe integrate install
         shell: pwsh
 
       - name: Build ObfuGuard
-        run: msbuild ObfuGuard.sln /p:Configuration=Release /p:Platform=x64 /m
+        run: |
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build --config Release --parallel
         shell: pwsh
 
       - name: Build the generated corpus
@@ -80,7 +81,7 @@ jobs:
 
       - name: Obfuscate all of it, both engines
         env:
-          OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
+          OBFUGUARD_EXE: ${{ github.workspace }}\build\Release\ObfuGuard.exe
           OBFUGUARD_SEED: "20261213"
         run: python binary_test/auto_test.py --corpus binary_test/generated
         shell: pwsh

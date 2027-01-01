@@ -75,7 +75,7 @@ def main():
     print(f"Work dir : {WORK_DIR}")
 
     if not EXE_PATH.is_file():
-        print("[!] Set OBFUGUARD_EXE or build x64/Release/ObfuGuard.exe")
+        print("[!] Set OBFUGUARD_EXE or build build/Release/ObfuGuard.exe")
         return 1
 
     results = []

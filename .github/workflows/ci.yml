@@ -266,7 +266,6 @@ jobs:
 
       - run: python -m pip install --upgrade pip capstone
 
-      - uses: microsoft/setup-msbuild@v2
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@v4
@@ -297,11 +296,13 @@ jobs:
             lief:x64-windows `
             asmjit:x64-windows `
             zydis:x64-windows
-          ./vcpkg/vcpkg.exe integrate install
         shell: pwsh
 
       - name: Build ObfuGuard
-        run: msbuild ObfuGuard.sln /p:Configuration=Release /p:Platform=x64 /m
+        run: |
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build --config Release --parallel
         shell: pwsh
 
       - name: Build test programs
@@ -310,10 +311,10 @@ jobs:
         shell: pwsh
 
       - name: Obfuscate the freshly built test programs
-        # auto_test.py is the corpus obfuscator. create_ObfuGuard_obfu.py, which used to be invoked here, obfuscates x64/Release/ObfuGuard.exe itself and never touches binary_test/ -- so both gates below ran against stale committed artifacts instead. --with-source restricts the run to the folders build_tests.ps1 can actually rebuild, so a gate can only ever judge output of this build. (.gitignore keeps built binaries out of the tree now, so there are no committed artifacts left to drift.)
+        # auto_test.py is the corpus obfuscator. create_ObfuGuard_obfu.py, which used to be invoked here, obfuscates build/Release/ObfuGuard.exe itself and never touches binary_test/ -- so both gates below ran against stale committed artifacts instead. --with-source restricts the run to the folders build_tests.ps1 can actually rebuild, so a gate can only ever judge output of this build. (.gitignore keeps built binaries out of the tree now, so there are no committed artifacts left to drift.)
         working-directory: binary_test
         env:
-          OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
+          OBFUGUARD_EXE: ${{ github.workspace }}\build\Release\ObfuGuard.exe
         run: python auto_test.py --with-source
         shell: pwsh
         # Keep going when one engine fails. The gates below are the only way to learn anything about the output that WAS produced, and a run that stops here throws that away -- when junk mode failed while CFF produced three valid binaries, neither gate ran and the whole 18-minute cycle taught us one line. The job still fails, at the end, via "Obfuscation result".
@@ -328,39 +329,39 @@ jobs:
         shell: pwsh
 
       - name: Malformed PEs must be refused, not crash
-        run: python binary_test/selftest_pe_reject.py x64/Release/ObfuGuard.exe
+        run: python binary_test/selftest_pe_reject.py build/Release/ObfuGuard.exe
 
       - name: A malformed ELF must be refused, not read past the end of the file
         run: |
           python -m pip install --quiet capstone pyelftools
-          python -I binary_test/selftest_elf_reject.py x64/Release/ObfuGuard.exe --jobs 4
+          python -I binary_test/selftest_elf_reject.py build/Release/ObfuGuard.exe --jobs 4
           if ($LASTEXITCODE -ne 0) { exit 1 }
         shell: pwsh
 
       - name: A PE body must be moved whole, or not at all
         # The same four shapes the Linux job builds, run here because this is the host the PE engines were written for, and the only one where the PDB path exists.
         run: |
-          python binary_test/selftest_pe_branches.py x64/Release/ObfuGuard.exe
+          python binary_test/selftest_pe_branches.py build/Release/ObfuGuard.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          python binary_test/selftest_pe_duplicates.py x64/Release/ObfuGuard.exe
+          python binary_test/selftest_pe_duplicates.py build/Release/ObfuGuard.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          python binary_test/selftest_pe_frame.py x64/Release/ObfuGuard.exe
+          python binary_test/selftest_pe_frame.py build/Release/ObfuGuard.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          python binary_test/selftest_pe_inbound.py x64/Release/ObfuGuard.exe
+          python binary_test/selftest_pe_inbound.py build/Release/ObfuGuard.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
         shell: pwsh
 
       - name: A PE move must cost the original code five bytes and nothing else
         run: |
-          python binary_test/selftest_pe_junk_body.py x64/Release/ObfuGuard.exe
+          python binary_test/selftest_pe_junk_body.py build/Release/ObfuGuard.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          python binary_test/selftest_pe_junk_names.py x64/Release/ObfuGuard.exe
+          python binary_test/selftest_pe_junk_names.py build/Release/ObfuGuard.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
         shell: pwsh
 
       - name: OBFUGUARD_SEED must pin the output
         # The seed is only worth having if it means the same thing on both hosts, which is why Rng is std::mt19937 with its own bounded draw and Fisher-Yates: std::shuffle and std::uniform_int_distribution give different answers under MSVC than under libstdc++.
-        run: python binary_test/selftest_determinism.py x64/Release/ObfuGuard.exe
+        run: python binary_test/selftest_determinism.py build/Release/ObfuGuard.exe
 
       - name: Fingerprint a seeded run
         run: |
@@ -371,8 +372,8 @@ jobs:
           New-Item -ItemType Directory -Force $fp | Out-Null
           Copy-Item binary_exeption\test_no_pdb.exe "$fp\t.exe" -Force
           $env:OBFUGUARD_SEED = "20261213"
-          & x64\Release\ObfuGuard.exe --cff "$fp\t.exe" | Out-Null
-          "1`n" | & x64\Release\ObfuGuard.exe --junk "$fp\t.exe" | Out-Null
+          & build\Release\ObfuGuard.exe --cff "$fp\t.exe" | Out-Null
+          "1`n" | & build\Release\ObfuGuard.exe --junk "$fp\t.exe" | Out-Null
           $lines = foreach ($v in @("cff", "junk")) {
             $f = "$fp\t.$v.exe"
             if (Test-Path $f) {
@@ -410,13 +411,13 @@ jobs:
 
       - name: Chained passes, where the input is the tool's own output
         # Here the corpus is built, so this covers three real binaries rather than the one PE the Linux job has to make do with.
-        run: python binary_test/stress_chained.py x64/Release/ObfuGuard.exe
+        run: python binary_test/stress_chained.py build/Release/ObfuGuard.exe
 
       - name: Boundary images both engines must handle or refuse
         # Everything except a push to main. This answers a question about the ENGINE, not about one particular merge, and the pull request that changed it already answered it. "not a push" rather than "is a pull_request" so a manual workflow_dispatch runs the full suite too: the narrower form made a hand-triggered run quietly skip five steps, which is the opposite of what someone triggering one by hand wants. Every trigger runs this. It used to be skipped on a push, on the reasoning that it asks about the engine rather than about one merge -- true, and the cost of it was that a push's green tick and a manual run's green tick looked identical while covering different work. Minutes are free on a public repository; a check that means one thing is worth more than the 272 seconds the five skipped steps cost.
         if: ${{ !cancelled() }}
         # The same synthetic images the Linux job builds. They are plain PE32+ with no platform dependency, and the limits they sit on -- the section cap, the five-byte trampoline, header slack -- are in shared code, so the answer has to be the same on both hosts. Running it only on Linux would leave the MSVC build's version of those limits unmeasured.
-        run: python binary_test/stress_synthetic_pe.py x64/Release/ObfuGuard.exe
+        run: python binary_test/stress_synthetic_pe.py build/Release/ObfuGuard.exe
 
       - name: Structural check (unwind data + branch targets)
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
@@ -430,7 +431,7 @@ jobs:
         if: ${{ !cancelled() && steps.obfuscate.outcome != 'skipped' }}
         run: >
           python binary_test/sweep_seeds.py
-          --tool x64\Release\ObfuGuard.exe
+          --tool build\Release\ObfuGuard.exe
           --corpus binary_test --with-source --seeds 2 --behaviour on
         shell: pwsh
 
@@ -441,7 +442,7 @@ jobs:
         # A chosen subset, not the whole corpus. Chaining all 74 cost 142 s of a 450 s job -- a third of it -- to re-answer the same question 74 times. The shapes that make chaining hard are not spread evenly: they are a jump table, a chained unwind range, a handler funclet, 900 tiny functions, an ICF-folded tail, TLS, XMM spills, and a window procedure. These fourteen carry all of them.
         run: >
           python binary_test/chain_corpus.py
-          --tool x64\Release\ObfuGuard.exe
+          --tool build\Release\ObfuGuard.exe
           --corpus binary_test --with-source
           --only state_machine physics_exceptions deep_recursion thread_pool
           simd_math virtual_scene asset_cache shared_tail game_loop
@@ -457,7 +458,7 @@ jobs:
           OBFUGUARD_SEED: "20261213"
         run: >
           python binary_test/sweep_seeds.py
-          --tool x64\Release\ObfuGuard.exe
+          --tool build\Release\ObfuGuard.exe
           --corpus binary_test --with-source --seeds 1 --behaviour on
         shell: pwsh
 
@@ -483,7 +484,7 @@ jobs:
         # Separate from the corpus gates: this one runs ObfuGuard on its own binary.
         working-directory: binary_test
         env:
-          OBFUGUARD_EXE: ${{ github.workspace }}\x64\Release\ObfuGuard.exe
+          OBFUGUARD_EXE: ${{ github.workspace }}\build\Release\ObfuGuard.exe
         run: python create_ObfuGuard_obfu.py
         shell: pwsh
 

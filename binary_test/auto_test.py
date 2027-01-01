@@ -103,7 +103,7 @@ def main():
 
     if not obfuguard_path.is_file():
         print(f"[!] ObfuGuard executable not found: {obfuguard_path}")
-        print("    Set OBFUGUARD_EXE or build x64/Release/ObfuGuard.exe")
+        print("    Set OBFUGUARD_EXE or build build/Release/ObfuGuard.exe")
         return 1
 
     selected = 0

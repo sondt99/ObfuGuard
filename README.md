@@ -91,10 +91,11 @@ cmake --build build -j"$(nproc)"
 
 ```powershell
 vcpkg install 'capstone[core,x86,arm,arm64]:x64-windows' keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
-# then open ObfuGuard.sln, Release | x64, Build
+# cmake -B build -S . -A x64 -DCMAKE_TOOLCHAIN_FILE=vcpkg/scripts/buildsystems/vcpkg.cmake
+# cmake --build build --config Release
 ```
 
-Output lands in `build/ObfuGuard` or `x64\Release\ObfuGuard.exe`. The same CMake file works on Windows if you prefer it to the solution. Changing anything that does not touch the ELF half needs none of these libraries: [docs/installation.md](docs/installation.md) has the dependency-free build the fast CI job uses, and the full steps for both hosts.
+Output lands in `build/ObfuGuard` or `build\Release\ObfuGuard.exe`. The same CMake file works on Windows if you prefer it to the solution. Changing anything that does not touch the ELF half needs none of these libraries: [docs/installation.md](docs/installation.md) has the dependency-free build the fast CI job uses, and the full steps for both hosts.
 
 The same source builds on both hosts, and CI proves it on every push rather than claiming it: a Linux job, a Windows job, and a third that fails the build if the two produce different bytes from the same input and seed.
 
@@ -251,10 +252,8 @@ ObfuGuard/
 ├── docs/                   full documentation
 ├── PoC/                    screenshots
 ├── CMakeLists.txt          the CMake build, for both hosts
-└── ObfuGuard.sln           the MSVC build
 ```
 
-Both build systems list the same sources, and `binary_test/selftest_build_parity.py` fails if they drift apart.
 
 ## Documentation
 

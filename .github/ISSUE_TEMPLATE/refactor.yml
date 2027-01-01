@@ -23,7 +23,7 @@ body:
         - "func2rva (RVA resolver)"
         - "common (discovery, filtering, safety gates, .pdata rebuild)"
         - "main.cpp (CLI entry point)"
-        - "Build system (vcxproj)"
+        - "Build system (CMake)"
         - "Cross-cutting / multiple modules"
         - "Tests / benchmarks"
     validations:

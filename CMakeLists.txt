@@ -15,7 +15,8 @@
 #         -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake
 #   cmake --build build -j
 #
-# ObfuGuard.sln remains the Visual Studio path and is unchanged.
+# This is the only build system and the only list of sources. There was a Visual Studio project
+# beside it with a list of its own, and a gate to keep the two in step; both are gone.
 
 cmake_minimum_required(VERSION 3.21)
 project(ObfuGuard VERSION 4.2.0 LANGUAGES CXX)
