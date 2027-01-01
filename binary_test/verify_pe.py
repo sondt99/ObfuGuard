@@ -570,6 +570,7 @@ def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
 
     sizes = {b: e - b for b, e, _u in orig.runtime_functions()}
     checked = 0
+    transformed = 0
     bad = []
     for old_rva, new_rva in sorted(moves.items()):
         length = sizes.get(old_rva, 0)
@@ -577,11 +578,26 @@ def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
             continue
         before = decode(orig, old_rva, length)
         after = decode(obf, new_rva, length)
-        if len(before) != len(after):
-            continue  # lengths must be preserved; a mismatch is reported elsewhere
+        # This check can only speak about a body that was relocated verbatim, where instruction i
+        # of the copy is instruction i of the original at a new address. A body the engine also
+        # rewrote -- the flattener grows the frame to spill rax and the flags, so `sub rsp, 0x50`
+        # becomes `sub rsp, 0x60` and two instructions appear that were not there -- breaks that
+        # correspondence, and comparing by position then pairs unrelated instructions.
+        #
+        # Equal instruction counts do not establish the correspondence, which is what this used to
+        # rest on: decoding the same number of bytes from a rewritten body can land on the same
+        # count by coincidence. Nor does a per-pair check of mnemonic and size, because the pairs
+        # that matter here are indirect calls, and any two `call [rip + d]` agree on both. That is
+        # how a correct python312.dll was once failed: the original's call to 0x280710 was compared
+        # against the copy's call to 0x280700, two adjacent import slots, and the 0x10 between them
+        # was reported as a displacement left unadjusted.
+        #
+        # So require the whole instruction stream to correspond before trusting any one position.
+        if len(before) != len(after) or any(a.mnemonic != c.mnemonic or a.size != c.size
+                                            for a, c in zip(before, after)):
+            transformed += 1
+            continue
         for a, c in zip(before, after):
-            if a.mnemonic != c.mnemonic or a.size != c.size:
-                continue
             for ao, co in zip(a.operands, c.operands):
                 if ao.type != capstone.CS_OP_MEM or ao.mem.base != capstone.x86.X86_REG_RIP:
                     continue
@@ -593,6 +609,10 @@ def check_rip_targets(orig: PE, obf: PE, entries, res: Result) -> None:
                                 a.mnemonic, want, got))
 
     res.note(f"RIP-relative operands re-checked in relocated code: {checked}")
+    if transformed:
+        # Said out loud rather than skipped quietly: a reader has to be able to tell how much of
+        # the relocated code this check actually covered.
+        res.note(f"bodies the engine rewrote as well as moved, which this check cannot judge: {transformed}")
     for old_rva, new_rva, src, mn, want, got in bad[:10]:
         res.fail(f"function {old_rva:#x} moved to {new_rva:#x}: `{mn}` at original RVA "
                  f"{src:#x} referenced {want:#x} but its copy references {got:#x} "
