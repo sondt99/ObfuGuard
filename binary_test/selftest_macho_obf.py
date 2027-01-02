@@ -17,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import selftest_macho_cff as flattening
 import selftest_macho_junk as scattering
+from selftest_macho_unwind import complaints, lookup
+from survey_macho import sections
 from macho_junk import FORMS, capstone, classify, target_of, text_of, write_imm
 
 
@@ -30,7 +32,7 @@ def check(before: Path, after: Path, mapping: Path) -> int:
     (ta, _, to, _), (oa, _, oo, _) = text_of(orig), text_of(out)
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
-    read = flattening.reader(orig)
+    read, vm, moved = flattening.reader(orig), sections(orig)[1], []
     taken, failed, flat, instructions = set(), 0, 0, 0
     bodies = json.loads(mapping.read_text())["bodies"]
     for b in bodies:
@@ -54,12 +56,17 @@ def check(before: Path, after: Path, mapping: Path) -> int:
             whole[ob_off + at - ob_base:ob_off + at - ob_base + len(raw)] = raw
             struct.pack_into("<I", whole, oo + addr - oa, write_imm(0x14000000, FORMS[0], at - addr))
             n = plan["blocks"][-1]["last"]
-            bad += flattening.check_body(plan, list(struct.unpack_from(f"<{n}I", orig, to + addr - ta)), whole, span, oa, oo, md, read)
+            bad += flattening.check_body(plan, list(struct.unpack_from(f"<{n}I", orig, to + addr - ta)), whole, span, oa, oo, md, read, (lookup(orig, addr - vm) or (0,))[0])
         instructions += len(words)
+        moved.append((addr, placed, flattening.SLOT if plan else 0))
         if bad:
             failed += 1
             if failed <= 10:
                 print(f"  {addr:#x}: " + "; ".join(bad[:3]))
+    lost = complaints(orig, out, moved)
+    for line in lost[:5]:
+        print(f"  unwinding: {line}")
+    failed += bool(lost)
     print(f"{after.name}: {flat} flattened and scattered, {len(bodies) - flat} scattered only, {instructions} instructions checked, {failed} failing")
     return 1 if failed else 0
 
@@ -76,7 +83,7 @@ def self_test() -> int:
             print("the image this built does not pass its own check")
             return 1
         done = {b["addr"]: bool(b["plan"]) for b in json.loads(mp.read_text())["bodies"]}
-        for addr, name, moves, flattens in image.bodies_expected():
+        for addr, name, moves, flattens in image.bodies_expected(True):
             if (addr in done) != moves or done.get(addr, False) != flattens:
                 print(f"  {name!r}: expected moved={moves} flattened={flattens}, got moved={addr in done} flattened={done.get(addr, False)}")
                 bad += 1

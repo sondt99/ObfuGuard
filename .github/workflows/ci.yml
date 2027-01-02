@@ -592,13 +592,13 @@ jobs:
         shell: bash
 
       - name: Obfuscate a program, re-sign it, and check it still prints what it printed
-        # Everything else about the Mach-O engine is established by reading the image, because the host that writes these cannot run them. This is the one place in the project where a moved arm64 body executes, and it has already earned its keep twice: it found that --reclaim was giving up the LC_UUID dyld refuses to start an executable without, and it found that a body moved out of __TEXT loses the unwind information that describes it, so a throw inside one reached no catch and killed the process.
+        # Everything else about the Mach-O engine is established by reading the image, because the host that writes these cannot run them. This is the one place in the project where a moved arm64 body executes, and it has already earned its keep twice: it found that --reclaim was giving up the LC_UUID dyld refuses to start an executable without, and it found that a body moved out of __TEXT loses the unwind information that describes it, so a throw inside one reached no catch and killed the process. That is what macho_unwind.py answers, and here is where the answer is put to the libunwind that ships.
         #
         # So there are two programs here, because there are two things to show.
         #
         # The C one cannot unwind -- no exceptions, and nothing in it throws -- so --move-unwinding is safe and says so. It is the capability test: bodies move, it is re-signed, and it prints what it printed.
         #
-        # The C++ one throws through several frames and is obfuscated with the default, which refuses any body the unwinder describes. It is the safety test: the engine is supposed to leave those alone, and the proof that it does is that the program still catches what it throws. Run it with --move-unwinding and it terminates, which is how the rule was found.
+        # The C++ one throws through functions that were scattered, flattened, or both, and is obfuscated with the default, which moves what it can describe again and refuses what catches or cleans up. It has to print what it printed. Then the same thing is done with the linker's own table put back, and with the block number kept in among the saved registers, and each has to stop it: otherwise nothing was thrown through what moved.
         #
         # codesign is not optional either way. Apple Silicon refuses an arm64 binary whose signature does not cover its pages, and every image here has just had a segment added.
         run: |
@@ -660,26 +660,37 @@ jobs:
           #include <stdexcept>
           #define NI __attribute__((noinline))
           NI static long thrower(long n) {
-              if (n % 5 == 0) throw std::runtime_error("five");
+              if (n % 11 == 0) throw std::runtime_error("eleven");
               return n;
           }
           NI static long through(long n) { return thrower(n) + thrower(n + 1); }
+          NI static long winding(long n, long a, long b) {
+              volatile long kept[24];
+              long x = a, y = b, z = a ^ b;
+              for (long i = 0; i < 24; ++i) { if (i & 1) kept[i] = x + i; else kept[i] = y - i; }
+              for (long i = 0; i < 6; ++i) {
+                  if ((n + i) % 3 == 0) x += thrower(n + i);
+                  else if (z & 1) y ^= kept[i];
+                  else z += through(n + i + 1);
+                  x ^= z;
+              }
+              return x + y * 3 + z * 7 + kept[5];
+          }
           NI static long leafish(long a, long b) { return a * b + (a ^ b); }
           int main(void) {
-              long acc = 0, caught = 0;
-              for (int i = 0; i < 25; ++i) {
-                  try { acc += through(i); }
-                  catch (const std::exception &why) { caught += (long)std::strlen(why.what()); }
+              long acc = 0, caught = 0, steps = 0, whole = 0;
+              for (long i = 0; i < 60; ++i) {
+                  long before = acc * 3 + i;
+                  try { acc += through(i); steps += winding(i, acc, steps) & 0xffff; ++whole; }
+                  catch (const std::exception &why) { caught += (long)std::strlen(why.what()); acc += before & 15; }
               }
               acc += leafish(acc, 7);
-              std::printf("acc=%ld caught=%ld\n", acc, caught);
+              std::printf("acc=%ld steps=%ld caught=%ld whole=%ld\n", acc, steps, caught, whole);
               return 0;
           }
           CPP
           clang -std=c11 -O2 -g -fno-exceptions -arch arm64 \
             -Wl,-headerpad_max_install_names -o build-macho/plain build-macho/plain.c
-          clang++ -std=c++17 -O2 -g -fexceptions -arch arm64 \
-            -Wl,-headerpad_max_install_names -o build-macho/throws build-macho/throws.cpp
 
           check () {
             who="$1"; least="$2"; shift 2
@@ -706,36 +717,64 @@ jobs:
           # Nothing in this one unwinds, so moving the bodies the unwinder describes is safe.
           check plain 6 --move-unwinding
 
-          # The C++ program is the other half, and it is shown by two runs rather than one.
-          #
-          # With the default the engine must refuse every body: all four are described by
-          # __unwind_info, two because they catch or have cleanups and two because an
-          # exception crosses them. Refusing everything means writing nothing and exiting
-          # non-zero, which is the engine declining to damage the program, so the check here
-          # is that it declines and says why.
-          if python binary_test/macho_junk.py build-macho/throws \
-               --map build-macho/throws.json --out build-macho/throws_junk 2>build-macho/why; then
-            echo "::error::the engine moved bodies in a program that unwinds through all of them"
-            exit 1
-          fi
-          grep -q "unwind" build-macho/why || {
-            echo "::error::it refused for some other reason: $(cat build-macho/why)"; exit 1; }
-          echo "throws: refused, $(cat build-macho/why)"
-
-          # And with --move-unwinding it must break, because that is the whole argument for the
-          # rule above. A program whose throw no longer reaches its catch does not exit 0.
-          want="$(./build-macho/throws)"
-          python binary_test/macho_junk.py build-macho/throws --move-unwinding \
-            --map build-macho/throws.json --out build-macho/throws_forced --quiet
-          python binary_test/selftest_macho_junk.py build-macho/throws \
-            build-macho/throws_forced build-macho/throws.json
-          chmod +x build-macho/throws_forced
-          codesign -s - -f build-macho/throws_forced
-          if got="$(./build-macho/throws_forced 2>build-macho/stderr)" && [ "$got" = "$want" ]; then
-            echo "::error::forcing the unwinding bodies to move did no harm, so the rule refusing them is too strict"
-            exit 1
-          fi
-          echo "throws: forced to move, it dies as expected -- $(tail -1 build-macho/stderr)"
+          # The C++ program, with nothing said about unwinding. through() and winding() are what its exceptions pass, and both have to be among what moved.
+          cat > build-macho/passed.py <<'PYCODE'
+          import json, subprocess, sys
+          image, mapping, how = sys.argv[1:]
+          at = {name: int(addr, 16) for addr, _kind, name in (l.split() for l in subprocess.run(["nm", image], capture_output=True, text=True, check=True).stdout.splitlines() if len(l.split()) == 3)}
+          bodies = {b["addr"]: b for b in json.load(open(mapping))["bodies"]}
+          wanted = {next(a for n, a in at.items() if who in n): who for who in ("7through", "7winding")}
+          missing = [who for a, who in wanted.items() if a not in bodies]
+          flat = [who for a, who in wanted.items() if a in bodies and "dispatcher" in (bodies[a].get("plan") or bodies[a])]
+          if how == "cff" and "7winding" not in flat or how == "obf" and (missing or "7winding" not in flat) or how == "junk" and missing:
+              sys.exit(f"::error::{mapping}: {len(bodies)} bodies moved, without {missing}, and flattened {flat}: too little of what the exceptions pass")
+          print(f"{mapping}: {len(bodies)} bodies moved, {len(flat)} of the two that exceptions pass flattened")
+          PYCODE
+          finish () { chmod +x "$1"; codesign -s - -f "$1"; }
+          dies () {
+            finish "$1"
+            if got="$("./$1" 2>build-macho/stderr)" && [ "$got" = "$2" ]; then
+              echo "::error::$1 still printed the right answer, $3"
+              exit 1
+            fi
+            echo "$1: breaks, as it has to -- $(tail -1 build-macho/stderr | cut -c1-120)"
+          }
+          for opt in O0 O2; do
+            exe="build-macho/throws-$opt"
+            clang++ -std=c++17 "-$opt" -fexceptions -arch arm64 -Wl,-headerpad_max_install_names -o "$exe" build-macho/throws.cpp
+            want="$("./$exe")"
+            for how in junk cff obf; do
+              python "binary_test/macho_$how.py" "$exe" --map "$exe-$how.json" --out "$exe-$how"
+              python "binary_test/selftest_macho_$how.py" "$exe" "$exe-$how" "$exe-$how.json"
+              python build-macho/passed.py "$exe" "$exe-$how.json" "$how"
+              cp "$exe-$how" "$exe-$how-before-signing"
+              finish "$exe-$how"
+              got="$("./$exe-$how")" || got="it died"
+              if [ "$want" != "$got" ]; then
+                echo "::error::$exe-$how printed [$got], and the original [$want]"
+                exit 1
+              fi
+              echo "$exe-$how: output unchanged -- $got"
+            done
+            python - "$exe" "$exe-junk-before-signing" "$exe-old-table" "$exe-among-saved" <<'PYCODE'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "binary_test")
+          import macho_cff, macho_unwind
+          exe, moved, old_table, among = map(Path, sys.argv[1:])
+          was, now = exe.read_bytes(), bytearray(moved.read_bytes())
+          at = macho_unwind.read(was).file_offset
+          now[at:at + 28] = was[at:at + 28]
+          old_table.write_bytes(now)
+          macho_cff.slot_for = lambda ins, frame, encoding: (frame, None)
+          macho_cff.run(exe, among, 0, 32, 8192, 0, False, True, None, False)
+          PYCODE
+            dies "$exe-old-table" "$want" "so nothing was thrown through what moved"
+            dies "$exe-among-saved" "$want" "so nothing was thrown through what was flattened"
+            # What catches is refused by default. Moved anyway it cannot be described, and has to show it.
+            python binary_test/macho_junk.py "$exe" --move-unwinding --out "$exe-forced" --quiet
+            dies "$exe-forced" "$want" "so the rule refusing what catches is too strict"
+          done
 
           # And the flattener, alone and then followed by the other engine, which is what the tool does to an ELF or a PE. At -O2 these functions keep nearly everything in registers and few have the constant frame it needs, so the same source is built at -O0, where each keeps its locals on the stack, and at -Oz, where clang outlines what functions have in common and the outlined code reads its caller's frame.
           count() { python -c 'import json,sys; d=json.load(open(sys.argv[1]))["bodies"]; print(sum("dispatcher" in (b.get("plan") or b) for b in d), len(d))' "$1"; }
@@ -827,9 +866,9 @@ jobs:
           test "$before" = "$after"
         shell: bash
 
-      - name: Whether dyld owns an address in the added segment, which decides where unwind info for it could come from
-        # The answer came back on 2027-01-01 and the flag that allowed this step to fail is gone: dyld claims it, the callback is never reached, and a body moved there cannot be described. It stays a gate because that answer is a fact about a shipping loader rather than about this tree, and a future macOS could change it. If this step ever prints "no", the route it closed has reopened and somebody should be told.
-        # The one question that decides whether a body may be moved at all, asked of the libunwind that actually ships rather than of the one on github. A moved body sits outside the range __TEXT,__unwind_info covers -- 258 images out of 258 -- so something else has to describe it, and the only mechanism for that is the dynamic callback a JIT registers. Upstream libunwind reaches that callback only when _dyld_find_unwind_sections has already said no. If dyld claims an address inside the new segment, it says yes, returns the image's own table, and the callback is never consulted; a body moved there would then be undescribed with no way to describe it. Printing the answer is the point: either reading settles the design, and guessing settles nothing.
+      - name: Whether dyld owns an address in the added segment, and answers for it with the image's own unwind table
+        # The answer came back on 2027-01-01 and the flag that allowed this step to fail is gone: dyld claims it, so the dynamic callback is never reached, and what it hands the unwinder is the image's own table. macho_unwind.py rests on that answer: it makes that table say where the moved bodies are. It stays a gate because it is a fact about a shipping loader rather than about this tree, and a future macOS could change it. If this step ever prints "no", moved bodies have lost their descriptions.
+        # The one question that decides whether a body may be moved at all, asked of the libunwind that actually ships rather than of the one on github. A moved body sits outside the range __TEXT,__unwind_info covers -- 258 images out of 258 -- so something else has to describe it, and the only mechanism for that is the dynamic callback a JIT registers. Upstream libunwind reaches that callback only when _dyld_find_unwind_sections has already said no. If dyld claims an address inside the new segment, it says yes, returns the image's own table, and the callback is never consulted. Printing the answer is the point: either reading settles the design, and guessing settles nothing.
         run: |
           set -euo pipefail
           cat > build-macho/owns.c <<'C'
@@ -871,9 +910,9 @@ jobs:
                       printf("  and hands back compact_unwind %p length %lu\n",
                              s.compact_unwind_section, (unsigned long)s.compact_unwind_section_length);
                   printf("%s\n", owns
-                      ? "so the dynamic callback is never reached for it: a body moved here cannot be described"
-                      : "so the dynamic callback is reachable: a body moved here can be described by registering it");
-                  return 0;
+                      ? "so a body moved here is described by whatever the image's own table says"
+                      : "so the image's own table is not asked about a body moved here");
+                  return owns ? 0 : 1;
               }
               fprintf(stderr, "the image never appeared in the loaded list\n");
               return 1;

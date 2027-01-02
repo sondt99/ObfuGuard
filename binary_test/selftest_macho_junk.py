@@ -37,7 +37,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
-from macho_junk import build_image, classify, encoding_at, run as engine_run, target_of, text_of
+from macho_junk import build_image, classify, run as engine_run, target_of, text_of
+from macho_unwind import Table
+from selftest_macho_unwind import complaints
 
 try:
     import capstone
@@ -177,6 +179,10 @@ def check(before: Path, after: Path, mapping: Path, verbose: bool) -> int:
         elif verbose:
             print(f"  {addr:#x}: {n} instructions, agreed")
 
+    lost = complaints(orig, out, [(b["addr"], b["placed"], 0) for b in plan["bodies"]])
+    for line in lost[:5]:
+        print(f"  unwinding: {line}")
+    failed += bool(lost)
     print(f"{after.name}: {len(plan['bodies'])} moved bodies, {walked} instructions checked, "
           f"{failed} failing")
     return 1 if failed else 0
@@ -194,19 +200,25 @@ def self_test() -> int:
         return 2
     bad = 0
     # Entries are ranges: an address between two of them belongs to the one below it.
-    ranges = [(0x10, 7), (0x40, 0), (0x80, 9)]
-    if [encoding_at(ranges, a) for a in (0x0, 0x10, 0x20, 0x40, 0x50, 0x90)] != [0, 7, 7, 0, 0, 9]:
+    table = Table(0, 0, ((0x10, 7), (0x40, 0), (0x80, 9)), (), (), 0xA0)
+    if [table.encoding_at(a) for a in (0x0, 0x10, 0x20, 0x40, 0x50, 0x90, 0xA0)] != [0, 7, 7, 0, 0, 9, 0]:
         print("an address inside an unwind range was not recognised as described")
         bad += 1
     data = build_image()
     with tempfile.TemporaryDirectory() as tmp:
         src, out, mp = Path(tmp) / "synthetic", Path(tmp) / "junk", Path(tmp) / "map.json"
         src.write_bytes(data)
-        engine_run(src, out, chunks=3, seed=1, smallest=8, largest=4096,
-                   limit=0, reclaim=False, quiet=True, map_path=mp)
-        if check(src, out, mp, False) != 0:
-            print("the image this built does not pass its own check")
-            return 1
+        counts = []
+        for forced in (True, False):
+            engine_run(src, out, chunks=3, seed=1, smallest=8, largest=4096,
+                       limit=0, reclaim=False, quiet=True, map_path=mp, move_unwinding=forced)
+            if check(src, out, mp, False) != 0:
+                print("the image this built does not pass its own check")
+                return 1
+            counts.append(len(json.loads(mp.read_text())["bodies"]))
+        if counts[0] != counts[1] + 2:
+            print(f"{counts[0]} bodies moved with --move-unwinding and {counts[1]} without, and two of them cannot be described once moved")
+            bad += 1
 
         image = bytearray(out.read_bytes())
         span = obfu_span(bytes(image))

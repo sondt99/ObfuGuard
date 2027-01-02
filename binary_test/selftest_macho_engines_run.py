@@ -78,13 +78,15 @@ L og_scratch(L, L);
 L og_borrows(L, L);
 L og_lends(L, L);
 L og_ninth(L, L, L, L, L, L, L, L, L);
+L og_below(L, L);
+L og_chain(L, L);
 /* Hand-written, because a compiler emits these shapes when it feels like it and a gate needs them every time. */
 __asm__(
 ".text\n.globl og_flags\n.type og_flags,%function\nog_flags:\n sub sp, sp, #32\n cmp x0, #5\n b.lt 1f\n b.eq 2f\n mov x0, #300\n b 3f\n"
 "1: mov x0, #100\n b 3f\n2: mov x0, #200\n3: add sp, sp, #32\n ret\n.size og_flags, .-og_flags\n"
 ".globl og_scratch\n.type og_scratch,%function\nog_scratch:\n sub sp, sp, #32\n add x16, x0, #7\n cbz x0, 1f\n add x0, x0, #1\n"
 "1: cbz x1, 2f\n add x0, x0, #2\n2: add x0, x0, x16\n add sp, sp, #32\n ret\n.size og_scratch, .-og_scratch\n"
-/* What an outliner leaves behind: hp_frame reads the frame of whoever calls it, and hp_flags the flags. And an argument found through x29. */
+/* What an outliner leaves behind: hp_frame reads the frame of whoever calls it, and hp_flags the flags. Then the frame clang makes for Darwin, with x29 at the top: an argument above it, a local below it that is stored from sp and loaded from x29, and somebody who walks up the frames as an unwinder does. */
 ".globl og_borrows\n.type og_borrows,%function\nog_borrows:\n sub sp, sp, #48\n str x30, [sp, #32]\n str x0, [sp]\n str x1, [sp, #8]\n cbz x0, 1f\n bl hp_frame\n"
 "1: cbz x1, 2f\n add x0, x0, #1\n2: ldr x30, [sp, #32]\n add sp, sp, #48\n ret\n.size og_borrows, .-og_borrows\n"
 "hp_frame: ldp x9, x10, [sp]\n add x0, x9, x10, lsl #4\n ret\n"
@@ -93,10 +95,15 @@ __asm__(
 "hp_flags: cset x0, lt\n ret\n"
 ".globl og_ninth\n.type og_ninth,%function\nog_ninth:\n sub sp, sp, #48\n stp x29, x30, [sp, #32]\n add x29, sp, #32\n cbz x0, 1f\n add x0, x0, #1\n"
 "1: cbz x1, 2f\n ldr x9, [x29, #16]\n add x0, x0, x9\n2: ldp x29, x30, [sp, #32]\n add sp, sp, #48\n ret\n.size og_ninth, .-og_ninth\n"
+".globl og_below\n.type og_below,%function\nog_below:\n sub sp, sp, #48\n stp x29, x30, [sp, #32]\n add x29, sp, #32\n str x0, [sp, #8]\n str x1, [sp, #24]\n cbz x0, 1f\n add x0, x0, #1\n"
+"1: cbz x1, 2f\n ldur x9, [x29, #-24]\n add x0, x0, x9, lsl #4\n2: sub x9, x29, #8\n ldr x9, [x9]\n add x0, x0, x9, lsl #8\n ldp x29, x30, [sp, #32]\n add sp, sp, #48\n ret\n.size og_below, .-og_below\n"
+".globl og_chain\n.type og_chain,%function\nog_chain:\n sub sp, sp, #48\n stp x29, x30, [sp, #32]\n add x29, sp, #32\n cbz x0, 1f\n bl hp_walk\n"
+"1: cbz x1, 2f\n add x0, x0, #1\n2: ldp x29, x30, [sp, #32]\n add sp, sp, #48\n ret\n.size og_chain, .-og_chain\n"
+"hp_walk: stp x29, x30, [sp, #-16]!\n mov x29, sp\n ldr x9, [x29]\n ldr x0, [x9, #8]\n ldp x29, x30, [sp], #16\n ret\n"
 ".section .text.ogspace,\"ax\",%progbits\n.globl og_space\n.balign 4096\nog_space:\n .space 1048576\n.text\n");
 int main(void) {
     S s[20]; for (int i = 0; i < 20; ++i) for (int k = 0; k < 6; ++k) s[i].w[k] = i * 17 + k * 5 + (i ^ k);
-    for (L n = 0; n < 12; ++n) printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld\n", og_passes(n), og_borrows(n, n & 3), og_lends(n, n & 1), og_ninth(n, n & 1, 3, 4, 5, 6, 7, 8, 1000 + n), og_calls(n), og_recurse(n), og_stackargs(n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 + n), og_flags(n), og_scratch(n, n & 1));
+    for (L n = 0; n < 12; ++n) printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", og_below(n, n & 3), og_chain(n, n & 1), og_passes(n), og_borrows(n, n & 3), og_lends(n, n & 1), og_ninth(n, n & 1, 3, 4, 5, 6, 7, 8, 1000 + n), og_calls(n), og_recurse(n), og_stackargs(n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 + n), og_flags(n), og_scratch(n, n & 1));
     printf("%ld %.9f %ld\n", og_vectors(s, 20), og_floats(9.5), og_string("the quick brown fox, jumped over 13 lazy dogs"));
     return 0;
 }
@@ -184,23 +191,26 @@ def main() -> int:
                 joined += flattened
                 if how == "cff":
                     print(f"  {opt}: {done} flattened; refused " + "; ".join(f"{k[3:]}: {v}" for k, v in sorted(refused.items())))
-                    for name in ("og_flags", "og_scratch", "og_lends", "og_ninth"):
+                    for name in ("og_flags", "og_scratch", "og_lends"):
                         if name not in refused:
                             bad += 1
                             print(f"  {opt}: {name} was flattened, and it relies on something that changes")
-                    if "og_borrows" in refused:
-                        bad += 1
-                        print(f"  {opt}: og_borrows was refused, so nothing here has a callee that reads its frame")
+                    for name, what in (("og_borrows", "has a callee that reads its frame"), ("og_ninth", "finds an argument through x29"),
+                                       ("og_below", "finds a local through x29"), ("og_chain", "is walked through")):
+                        if name in refused:
+                            bad += 1
+                            print(f"  {opt}: {name} was refused, so nothing here {what}")
 
         exe = work / "p-O1"
-        want = run(exe)
+        want, shifted = run(exe), macho_cff.moved_offset
         for what, name, stand_in in (
                 ("the flags rule", "needs_flags", lambda block: False),
                 ("the x16 rule", "uses_scratch", lambda ins: False),
-                ("the sp shift", "shift_sp", lambda word, ins, frame, popped=False: (word, None)),
-                ("the rule about callees", "callee_objects", lambda ins, addr, size, frame, callees: None),
-                ("the x29 rule", "past_frame", lambda ins, frame: None),
-                ("the slot above the frame", "slot_at", lambda word, frame: word)):
+                ("the sp shift", "shift_sp", lambda word, ins, frame, slot, x29, popped=False: (word, None)),
+                ("the rule about callees", "callee_objects", lambda ins, addr, size, slot, callees: None),
+                ("the shift of what is found from x29", "moved_offset", lambda word, ins, at, slot, by: shifted(word, ins, at, slot, by) if by > 0 else (word, None)),
+                ("the rule that keeps saved registers together", "slot_for", lambda ins, frame, encoding: (frame, None)),
+                ("the slot above the locals", "slot_at", lambda word, slot: word)):
             kept = getattr(macho_cff, name)
             setattr(macho_cff, name, stand_in)
             try:
@@ -218,7 +228,7 @@ def main() -> int:
         print(f"  the combined mode flattened {joined} functions and the flattener alone {totals['cff']}")
     print(f"{bad} thing(s) wrong" if bad else
           f"{totals['cff']} functions flattened, {totals['junk']} scattered, and in the combined mode {joined} flattened then scattered with {totals['both'] - joined} scattered only, over four optimisation levels, three seeds each, "
-          "ran under qemu and printed what the untouched program printed; each of six rules, switched off, broke it")
+          "ran under qemu and printed what the untouched program printed; each of seven rules, switched off, broke it")
     return 1 if bad else 0
 
 

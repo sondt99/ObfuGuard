@@ -26,16 +26,12 @@ The last point is what makes it safe to do at all. Anything that jumped into the
 original body -- a switch elsewhere in the image, a handler address in unwind data -- still
 finds the original instructions at the original addresses, unchanged. Only the entry moves.
 
-The junk is the shuffle, not inserted instructions. Nothing is pushed, no register is touched
-and sp is never moved, so a body obfuscated here unwinds exactly as it did before: these images
-are Rust, and a panic walks back through frames that the unwinder has to recognise. An engine
-that wins a complexity number by breaking a panic has not won anything.
+The junk is the shuffle, not inserted instructions. Nothing is pushed, no register is touched and sp is never moved, so the frame is the one the linker described, and macho_unwind.py describes it again at its new address. An exception or a panic goes through a scattered body as it did before. A body that catches, or cleans up as one passes, is refused unless --move-unwinding says that nothing in the program ever unwinds.
 """
 
 from __future__ import annotations
 
 import argparse
-import bisect
 import json
 import random
 import struct
@@ -45,7 +41,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
-from survey_macho import MODE_DWARF, MODE_MASK, function_starts, sections, unwind_entries
+import macho_unwind
+from survey_macho import function_starts, sections
 
 try:
     import capstone
@@ -53,13 +50,6 @@ except ImportError:
     capstone = None
 
 B_OPC = 0x14000000
-
-# From libunwind's compact encoding. An entry that carries an LSDA or names a personality
-# routine is a function the unwinder has real work to do in; MODE_DWARF means the compact form
-# gave up and pointed at an FDE instead.
-UNWIND_HAS_LSDA = 0x40000000
-UNWIND_PERSONALITY_MASK = 0x30000000
-
 
 class Refused(Exception):
     pass
@@ -130,56 +120,27 @@ def retarget(word: int, new_addr: int, target: int, form):
     return write_imm(word, form, target - base)
 
 
-def unwinding(data: bytes):
-    """[(offset from the image base, encoding)], sorted, for every range __unwind_info describes.
-
-    Ranges, not functions. The linker folds neighbours with the same encoding into one entry, so an address is described by the last entry at or below it: read this through encoding_at.
-
-    Moving a body out of __TEXT leaves this table pointing at the address the body used to
-    have, and nothing at all covering the address it now has. The instructions are all correct
-    -- the checker in this directory confirms that and confirmed it here -- but the unwinder
-    looks a program counter up in this table, and a program counter in __OBFU is not in it.
-
-    What that costs depends on the function. One that catches, or that has cleanups to run,
-    fails the moment it throws: the macOS job caught exactly that, a std::runtime_error that
-    the catch block four lines below the throw no longer received, reported as an uncaught
-    exception and a dead process. One that merely happens to be on the stack while something
-    else unwinds past it fails only then. Neither is acceptable by default, so both are
-    refused, and --move-unwinding is there for images where nothing ever unwinds -- a C
-    program, or Rust built with panic=abort.
-    """
-    secs, _vm = sections(data)
-    if ("__TEXT", "__unwind_info") not in secs:
-        return []
-    addr, size, off = secs[("__TEXT", "__unwind_info")]
-    if not size:
-        return []
+def unwind_table(data: bytes, move_unwinding: bool):
+    """The image's unwind table, or None when it has none."""
     try:
-        return sorted(unwind_entries(data[off:off + size], 0, 0))
-    except Exception:
+        return macho_unwind.read(data)
+    except (ValueError, struct.error, IndexError) as exc:
         # A table this cannot read is a reason to refuse everything, not to move everything.
-        return None
+        if move_unwinding:
+            return None
+        raise Refused(f"__unwind_info is there and cannot be read ({exc}), so which bodies are safe to move is unknown; --move-unwinding says to move them anyway") from exc
 
 
-def encoding_at(ranges, offset: int) -> int:
-    """The encoding covering an offset, or 0. An exact match here missed every folded function: all 1039 bodies it let through in jq were described."""
-    i = bisect.bisect_right(ranges, offset, key=lambda entry: entry[0]) - 1
-    return ranges[i][1] if i >= 0 else 0
+def describe(payload: bytes, base: int, vmaddr: int, table, moved):
+    """(payload, patches) with the moved bodies described to the unwinder, or as they came when the image has no table."""
+    if table is None:
+        return payload, []
+    payload += b"\0" * (-len(payload) % 4)
+    blob, header = macho_unwind.extend(table, [(start - vmaddr, end - vmaddr, encoding) for start, end, encoding in moved], base + len(payload) - vmaddr)
+    return payload + blob, [(table.file_offset, header)]
 
 
-def why_not_move(ranges, offset: int) -> str | None:
-    """What moving the function at this offset would cost the unwinder, or None when it describes nothing there."""
-    enc = encoding_at(ranges, offset)
-    if not enc:
-        return None
-    if enc & (UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK):
-        return "catches or has cleanups, and would lose its unwind info"
-    if enc & MODE_MASK == MODE_DWARF:
-        return "unwinds through an FDE, which does not follow the body"
-    return "unwinding passes through it"
-
-
-def install(data: bytes, payload: bytes, base: int, trampolines, reclaim: bool) -> bytes:
+def install(data: bytes, payload: bytes, base: int, trampolines, reclaim: bool, patches=()) -> bytes:
     """The image with payload in __OBFU and each (file offset, branch) written over a function's first instruction."""
     out = bytearray(seg.add_segment(data, payload, b"__OBFU", reclaim=reclaim))
     placed = None
@@ -191,6 +152,8 @@ def install(data: bytes, payload: bytes, base: int, trampolines, reclaim: bool) 
         raise Refused(f"segment landed at {placed}, the payload was built for {base:#x}")
     for off, reach in trampolines:
         struct.pack_into("<I", out, off, reach)
+    for off, raw in patches:
+        out[off:off + len(raw)] = raw
     return bytes(out)
 
 
@@ -318,18 +281,15 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     rng = random.Random(seed)
 
-    unwind = [] if move_unwinding else unwinding(data)
-    if unwind is None:
-        raise Refused("__unwind_info is there and cannot be read, so which bodies are safe "
-                      "to move is unknown; --move-unwinding says to move them anyway")
-
-    payload, moved, refused = bytearray(), [], {}
+    table = unwind_table(data, move_unwinding)
+    payload, moved, described, refused = bytearray(), [], [], {}
     for addr, off, n in found:
         if limit and len(moved) >= limit:
             break
-        why = why_not_move(unwind, addr - vmaddr)
-        if why:
-            refused[why] = refused.get(why, 0) + 1
+        encoding = table.encoding_at(addr - vmaddr) if table else 0
+        lost = macho_unwind.objection(encoding)
+        if lost and not move_unwinding:
+            refused[lost] = refused.get(lost, 0) + 1
             continue
         new_addr = base + len(payload)
         blob, placed, why = relocate(data[off:off + n], addr, new_addr, md, rng, chunks)
@@ -341,12 +301,14 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
             refused["trampoline out of range"] = refused.get("trampoline out of range", 0) + 1
             continue
         payload += blob
+        described.append((new_addr, new_addr + len(blob), 0 if lost else encoding))
         moved.append((addr, off, placed, reach))
 
     if not moved:
         raise Refused(f"nothing could be moved: {refused}")
 
-    out_path.write_bytes(install(data, bytes(payload), base, [(off, reach) for _a, off, _p, reach in moved], reclaim))
+    whole, patches = describe(bytes(payload), base, vmaddr, table, described)
+    out_path.write_bytes(install(data, whole, base, [(off, reach) for _a, off, _p, reach in moved], reclaim, patches))
 
     if map_path is not None:
         # Where each instruction of each moved body ended up. The checker reads this to know
