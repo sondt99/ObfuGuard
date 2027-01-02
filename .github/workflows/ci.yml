@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The vcpkg both hosts build their libraries from. Moving it builds all of them again, once.
+  VCPKG_COMMIT: 358e9ec4dd92fbb59d939b0c5020e325eebfe56b
+
 concurrency:
   # The event is part of the group. With one group per ref, firing the manual run cancelled the push run for the same commit, and the commit was left showing two cancelled checks and four skipped ones -- a red tick for a tree where nothing was wrong.
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -97,34 +101,40 @@ jobs:
 
       # restore + save rather than actions/cache, because that only writes the cache when the whole job succeeds. Building LIEF takes about five minutes, and a job that fails at the compile step after it would throw that away and pay it again on the next push -- which is exactly what happened while this job was being brought up.
 
+      # A package is stored under a hash of everything that went into it, vcpkg's own scripts and the compiler among them. Cloning whatever vcpkg was that day changed the hash without changing the key, so the key was found, none of the packages in it fitted, all sixteen were built again, and nothing was saved because the key was there already: nine minutes of every run. So vcpkg is pinned, in VCPKG_COMMIT above, the pin is in the key, and what decides whether to save is whether anything was built.
       - name: Restore vcpkg binary cache
-        id: vcpkg-cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
-          restore-keys: vcpkg-linux-
+          key: vcpkg-linux-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vcpkg-linux-${{ env.VCPKG_COMMIT }}-
 
       - name: Set up vcpkg and dependencies
+        id: vcpkg
         run: |
           set -euo pipefail
-          if [ ! -x vcpkg/vcpkg ]; then
-            [ -d vcpkg ] || git clone --depth 1 https://github.com/microsoft/vcpkg.git
-            ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
-          fi
+          mkdir -p ~/.cache/vcpkg/archives
+          packages() { find ~/.cache/vcpkg/archives -name '*.zip' | sort | sha256sum; }
+          before=$(packages)
+          trap 'if [ "$(packages)" != "$before" ]; then echo "built=yes" >> "$GITHUB_OUTPUT"; fi' EXIT
+          git init -q vcpkg
+          git -C vcpkg fetch -q --depth 1 https://github.com/microsoft/vcpkg.git "$VCPKG_COMMIT"
+          git -C vcpkg checkout -q FETCH_HEAD
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
           ./vcpkg/vcpkg install --triplet x64-linux \
             'capstone[core,x86,arm,arm64,mips]' keystone lief asmjit zydis
         shell: bash
 
       - name: Save vcpkg binary cache
         # Deliberately not conditional on the build succeeding.
-        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: always() && steps.vcpkg.outputs.built == 'yes'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-linux-${{ hashFiles('CMakeLists.txt') }}
+          key: vcpkg-linux-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Configure and build
+        id: tool
         run: |
           set -euo pipefail
           cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
@@ -152,14 +162,18 @@ jobs:
         shell: bash
 
       - name: Hostile paths, directories, stdin, limits and races
+        # From here on no step needs the one before it, so one that fails does not hide what the others have to say.
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # Everything AROUND the input rather than inside it: a path with a space or a symlink loop, a read-only output directory, stdin that ends mid-prompt, a virtual-memory cap, eight instances at once. This step found three aborts the first time it ran -- a symlink loop, a path past PATH_MAX and a megabyte-long line all reached std::filesystem's throwing overloads with no catch above them. Linux-only by construction: mkfifo, chmod and ulimit have no equivalent in the Windows job.
         run: python3 binary_test/stress_linux.py ./build/ObfuGuard
 
       - name: Boundary images both engines must handle or refuse
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # Legal PE32+ images built to sit on limits the 63-program corpus never reaches: no functions, one, twenty thousand, a body too short for a five-byte trampoline, a megabyte-long one, a header with no room for another section header, and an image already at PE_MAX_SECTIONS. Each must be obfuscated soundly or refused cleanly -- never crashed on, and never shipped as output that fails the structural gate.
         run: python3 binary_test/stress_synthetic_pe.py ./build/ObfuGuard
 
       - name: Fingerprint a seeded run
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # Whether a seed means the same thing on both hosts is a claim, and a claim about output is settled by hashing the output. Same committed PE, same seed, both engines. The fingerprint-match job below compares this against the Windows job's and fails when they disagree.
         run: |
           set -uo pipefail
@@ -181,10 +195,12 @@ jobs:
           retention-days: 3
 
       - name: Chained passes, where the input is the tool's own output
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # The one input shape the tool is guaranteed to meet in the field and the corpus can never provide: seventy one-function sections, a rebuilt exception directory in .0Pdata, trampolines where entries were, and the section budget mostly spent. Two orders must work, two must be refused, and a third pass is always refused.
         run: python3 binary_test/stress_chained.py ./build/ObfuGuard
 
       - name: The escape hatch still works (OBFUGUARD_CFF_FRAME=0)
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # Structural half of the same question. The frame-slot engine is the default, so the steps above already cover it; this covers the way back to the old one.
         env:
           OBFUGUARD_CFF_FRAME: "0"
@@ -195,6 +211,7 @@ jobs:
         shell: bash
 
       - name: Obfuscate a real PE from Linux
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # binary_exeption/test_no_pdb.exe is a PE32+ that ships no PDB, so this exercises exactly the path Linux depends on: function bounds read from .pdata instead of DbgHelp. Then the same structural verifier the Windows job uses judges the result.
         run: |
           set -uo pipefail
@@ -211,6 +228,8 @@ jobs:
         shell: bash
 
       - name: Build with the sanitizers on
+        id: sanitized
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # RelWithDebInfo rather than Debug: these suites run thousands of images, and a Debug build of LIEF does not finish inside the job.
         run: |
           set -euo pipefail
@@ -222,6 +241,7 @@ jobs:
         shell: bash
 
       - name: Malformed images, under the sanitizers
+        if: ${{ !cancelled() && steps.sanitized.outcome == 'success' }}
         # detect_leaks=0: LIEF and the vcpkg libraries leak at exit by design, and a leak report would bury the reads and the overflows this is here for.
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:strict_string_checks=1
@@ -233,6 +253,7 @@ jobs:
         shell: bash
 
       - name: Well-formed images, under the sanitizers
+        if: ${{ !cancelled() && steps.sanitized.outcome == 'success' }}
         # The suites above feed it images built to be refused, so they exercise the readers and little else. These three run the engines end to end, which is where an overflow in the writers would be.
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:strict_string_checks=1
@@ -245,6 +266,7 @@ jobs:
         shell: bash
 
       - name: The exhaustive library call test must pass at 32 bits too
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         run: |
           set -euo pipefail
           # The same rig as the 64-bit shared-library gate, pointed at i386. gcc-multilib is what lets the driver link; without it the test reports that it did not run and exits nonzero, rather than passing quietly.
@@ -268,37 +290,49 @@ jobs:
 
 
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        # Keyed and saved the way the Linux job does it, for the reason given there.
+        uses: actions/cache/restore@v4
         with:
           # Binary cache only. Caching vcpkg/installed also recreated the vcpkg/ directory on restore, so the clone below was skipped and bootstrap was then invoked on a script that had never been checked out -- under $ErrorActionPreference='stop' every run after the first cache hit died there. The archives cache is what actually saves the time (LIEF).
           path: ~/AppData/Local/vcpkg/archives
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
-          restore-keys: vcpkg-${{ runner.os }}-
+          key: vcpkg-windows-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vcpkg-windows-${{ env.VCPKG_COMMIT }}-
 
       - name: Set up vcpkg
         run: |
-          # Gate on the bootstrap product, not the directory: whatever the cache
-          # restores must never be mistaken for a bootstrapped checkout.
-          if (-not (Test-Path vcpkg/vcpkg.exe)) {
-            if (-not (Test-Path vcpkg)) {
-              git clone --depth 1 https://github.com/microsoft/vcpkg.git
-            }
-            ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
-          }
+          git init -q vcpkg
+          git -C vcpkg fetch -q --depth 1 https://github.com/microsoft/vcpkg.git $env:VCPKG_COMMIT
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git -C vcpkg checkout -q FETCH_HEAD
+          ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
         shell: pwsh
 
       - name: Install dependencies
         # LIEF dominates this step; the cache above is what keeps it tolerable. capstone[x86,arm,arm64,mips]: the vcpkg port declares NO default-features, so every architecture is opt-in. A plain capstone:x64-windows builds a library with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH -- which is exactly how junk mode failed. arm64 is there for the aarch64 engine, which fails the same way without it. keystone has no features at all. mips was missing here while the two Linux installs had it, so every MIPS body on this host was refused with "capstone would not open for 32-bit MIPS" and selftest_elf_reject.py reported 83 of them.
+        id: vcpkg
         run: |
+          function Packages { (Get-ChildItem "$env:LOCALAPPDATA/vcpkg/archives" -Recurse -Filter *.zip -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object Name) -join ' ' }
+          $before = Packages
           ./vcpkg/vcpkg.exe install `
             capstone[x86,arm,arm64,mips]:x64-windows `
             keystone:x64-windows `
             lief:x64-windows `
             asmjit:x64-windows `
             zydis:x64-windows
+          $code = $LASTEXITCODE
+          if ((Packages) -ne $before) { "built=yes" >> $env:GITHUB_OUTPUT }
+          exit $code
         shell: pwsh
 
+      - name: Save vcpkg binary cache
+        if: always() && steps.vcpkg.outputs.built == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-windows-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Build ObfuGuard
+        id: tool
         run: |
           cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake"
@@ -329,9 +363,11 @@ jobs:
         shell: pwsh
 
       - name: Malformed PEs must be refused, not crash
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         run: python binary_test/selftest_pe_reject.py build/Release/ObfuGuard.exe
 
       - name: A malformed ELF must be refused, not read past the end of the file
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         run: |
           python -m pip install --quiet capstone pyelftools
           python -I binary_test/selftest_elf_reject.py build/Release/ObfuGuard.exe --jobs 4
@@ -339,6 +375,7 @@ jobs:
         shell: pwsh
 
       - name: A PE body must be moved whole, or not at all
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # The same four shapes the Linux job builds, run here because this is the host the PE engines were written for, and the only one where the PDB path exists.
         run: |
           python binary_test/selftest_pe_branches.py build/Release/ObfuGuard.exe
@@ -352,6 +389,7 @@ jobs:
         shell: pwsh
 
       - name: A PE move must cost the original code five bytes and nothing else
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         run: |
           python binary_test/selftest_pe_junk_body.py build/Release/ObfuGuard.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -360,10 +398,12 @@ jobs:
         shell: pwsh
 
       - name: OBFUGUARD_SEED must pin the output
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # The seed is only worth having if it means the same thing on both hosts, which is why Rng is std::mt19937 with its own bounded draw and Fisher-Yates: std::shuffle and std::uniform_int_distribution give different answers under MSVC than under libstdc++.
         run: python binary_test/selftest_determinism.py build/Release/ObfuGuard.exe
 
       - name: Fingerprint a seeded run
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         run: |
           # Inside the workspace, not C:\fp: upload-artifact refuses a path set
           # whose least common ancestor is outside the workspace, so the bytes
@@ -410,6 +450,7 @@ jobs:
           retention-days: 3
 
       - name: Chained passes, where the input is the tool's own output
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # Here the corpus is built, so this covers three real binaries rather than the one PE the Linux job has to make do with.
         run: python binary_test/stress_chained.py build/Release/ObfuGuard.exe
 
@@ -481,6 +522,7 @@ jobs:
           retention-days: 3
 
       - name: Self-obfuscation smoke test
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
         # Separate from the corpus gates: this one runs ObfuGuard on its own binary.
         working-directory: binary_test
         env:
@@ -966,8 +1008,8 @@ jobs:
   fingerprint-match:
     name: The same seed must give the same bytes on both hosts
     runs-on: ubuntu-latest
+    # Runs when both of them passed. With one of them red there may be nothing to compare, and that is one failure and not two.
     needs: [linux, build]
-    if: ${{ !cancelled() }}
     steps:
       - uses: actions/download-artifact@v4
         with:
