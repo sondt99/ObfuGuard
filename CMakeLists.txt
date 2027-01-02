@@ -19,7 +19,7 @@
 # beside it with a list of its own, and a gate to keep the two in step; both are gone.
 
 cmake_minimum_required(VERSION 3.21)
-project(ObfuGuard VERSION 4.2.0 LANGUAGES CXX)
+project(ObfuGuard VERSION 5.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -76,6 +76,8 @@ endif()
 
 add_executable(ObfuGuard ${OBFUGUARD_SOURCES})
 target_include_directories(ObfuGuard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# What --version prints. The number is written down in project() above and nowhere else in the sources.
+target_compile_definitions(ObfuGuard PRIVATE OBFUGUARD_VERSION="${PROJECT_VERSION}")
 
 find_package(Zydis CONFIG REQUIRED)
 find_package(LIEF CONFIG REQUIRED)

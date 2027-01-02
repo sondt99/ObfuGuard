@@ -60,6 +60,7 @@ void print_usage() {
         "  --cff <file>          flatten only                  -> <file>_cff\n"
         "  --junk <file>         inject junk only              -> <file>_junk\n"
         "                        on a PE it asks which functions to take, and takes all if nobody answers\n"
+        "  --version             print which version this is\n"
         "  --help                print this\n"
         "\n"
         "The suffixes above are how an ELF is named. A PE takes the same words with a dot,\n"
@@ -952,6 +953,7 @@ int main(int argc, char** argv) {
         const std::vector<std::string> args(argv + 1, argv + argc);
         if (!args.empty()) {
             if (args[0] == "--help" || args[0] == "-h") { print_usage(); return 0; }
+            if (args[0] == "--version") { std::cout << "ObfuGuard " OBFUGUARD_VERSION "\n"; return 0; }
             if (args.size() != 2) {
                 std::cerr << "Error: expected one option and one file.\n";
                 print_usage();

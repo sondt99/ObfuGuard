@@ -2,99 +2,201 @@
 # Copyright (c) 2025 Thai Son Dinh (sondt)
 #
 # Prebuilt binaries ship as release assets instead of being committed. Committing them made every build output a permanent blob in the repository history; a release asset can be replaced or deleted and never bloats a clone.
+#
+# Started by hand it builds both archives, tries them on machines that have nothing of the build on them, and keeps them as artifacts of the run: no release is touched. A tag does the same and then attaches them to the release of that name.
 name: Release
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to attach the build to (must already exist)"
-        required: true
-        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # The same commit as in ci.yml, so what is released is built from what was tested.
+  VCPKG_COMMIT: 358e9ec4dd92fbb59d939b0c5020e325eebfe56b
 
 jobs:
-  package:
-    name: Build and attach binaries
+  windows:
+    name: Build the Windows archive
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        # What the Windows job of ci.yml saved: same packages, same pin.
+        uses: actions/cache/restore@v4
         with:
-          # Binary cache only -- see the matching comment in ci.yml. Caching vcpkg/installed recreated vcpkg/ on restore, which skipped the clone and then ran a bootstrap script that was not there.
           path: ~/AppData/Local/vcpkg/archives
-          key: vcpkg-release-${{ runner.os }}-${{ hashFiles('.github/workflows/release.yml') }}
-          restore-keys: vcpkg-release-${{ runner.os }}-
+          key: vcpkg-windows-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}
+          restore-keys: vcpkg-windows-${{ env.VCPKG_COMMIT }}-
 
-      # capstone[x86,arm,arm64,mips]: the vcpkg port declares NO default-features, so every architecture is opt-in. A plain capstone:x64-windows builds a library with cs_support(CS_ARCH_X86) false, and cs_open returns CS_ERR_ARCH. arm64 belongs here too: without it the released binary reads PE and x86-64 ELF and refuses every aarch64 image, which is a shipped tool quietly missing half of what the ELF engines do. mips was left out here after ci.yml had it, so the released tool would have refused every MIPS image.
       - name: Set up vcpkg and dependencies
+        # The feature list of capstone is ci.yml's. The port has no default features, so a machine that is left out builds without a word and is refused when the released tool runs.
         run: |
-          # Gate on the bootstrap product, not the directory: whatever the cache
-          # restores must never be mistaken for a bootstrapped checkout.
-          if (-not (Test-Path vcpkg/vcpkg.exe)) {
-            if (-not (Test-Path vcpkg)) {
-              git clone --depth 1 https://github.com/microsoft/vcpkg.git
-            }
-            ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
-          }
-          ./vcpkg/vcpkg.exe install `
-            capstone[x86,arm,arm64,mips]:x64-windows `
-            keystone:x64-windows `
-            lief:x64-windows `
-            asmjit:x64-windows `
-            zydis:x64-windows
+          git init -q vcpkg
+          git -C vcpkg fetch -q --depth 1 https://github.com/microsoft/vcpkg.git $env:VCPKG_COMMIT
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git -C vcpkg checkout -q FETCH_HEAD
+          ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          ./vcpkg/vcpkg.exe install 'capstone[x86,arm,arm64,mips]:x64-windows' lief:x64-windows asmjit:x64-windows zydis:x64-windows
+          exit $LASTEXITCODE
         shell: pwsh
 
-      - name: Build Release x64
+      - name: Build
         run: |
-          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -A x64 `
-            -DCMAKE_TOOLCHAIN_FILE="$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          cmake -B build -S . -A x64 -DCMAKE_TOOLCHAIN_FILE="$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake"
           cmake --build build --config Release --parallel
+          exit $LASTEXITCODE
         shell: pwsh
 
-      - name: Stage the distributable
-        id: stage
+      - name: Pack
+        # With the libraries it loads, Microsoft's C++ runtime among them: a Windows nobody has developed on does not have that one. The PDB is not shipped.
         run: |
-          $tag = if ($env:GITHUB_REF -like 'refs/tags/*') {
-            $env:GITHUB_REF -replace '^refs/tags/', ''
-          } else {
-            '${{ inputs.tag }}'
-          }
-          $dist = "dist/ObfuGuard-$tag-win-x64"
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-
-          # The tool plus the vcpkg DLLs it loads at runtime. The PDB is not
-          # shipped: it is a build artifact, not something users need.
-          Copy-Item "build/Release/ObfuGuard.exe" $dist
-          Get-ChildItem "build/Release/*.dll" | Copy-Item -Destination $dist
-          Copy-Item "ObfuGuard/blacklist_default.txt" $dist
-          Copy-Item "LICENSE", "README.md" $dist
-
-          Compress-Archive -Path "$dist/*" -DestinationPath "dist/ObfuGuard-$tag-win-x64.zip" -Force
-          "archive=dist/ObfuGuard-$tag-win-x64.zip" >> $env:GITHUB_OUTPUT
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          $ErrorActionPreference = "Stop"
+          $version = (& build/Release/ObfuGuard.exe --version).Split(" ")[1]
+          $name = "ObfuGuard-$version-win-x64"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item build/Release/ObfuGuard.exe, build/Release/*.dll, ObfuGuard/blacklist_default.txt, LICENSE, README.md, SECURITY.md "dist/$name"
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          Copy-Item "$crt/msvcp140.dll", "$crt/vcruntime140.dll", "$crt/vcruntime140_1.dll" "dist/$name"
+          $env:PYTHONUTF8 = "1"
+          python packaging/notices.py vcpkg/installed/x64-windows | Out-File -Encoding utf8 "dist/$name/THIRD-PARTY-NOTICES.txt"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem "dist/$name" | Format-Table Name, Length
+          Compress-Archive "dist/$name" "dist/$name.zip"
         shell: pwsh
 
-      - name: Publish checksum
-        run: |
-          $hash = (Get-FileHash '${{ steps.stage.outputs.archive }}' -Algorithm SHA256).Hash
-          "$hash  $(Split-Path -Leaf '${{ steps.stage.outputs.archive }}')" |
-            Out-File -Encoding ascii 'dist/SHA256SUMS.txt'
-          Get-Content 'dist/SHA256SUMS.txt'
-        shell: pwsh
-
-      - name: Attach to the release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.stage.outputs.tag }}
+          name: archive-windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Build the Linux archive
+    runs-on: ubuntu-latest
+    # The oldest Ubuntu with a compiler that takes this source. A program needs at least the glibc it was linked with, so this decides who can run it.
+    container: ubuntu:22.04
+    steps:
+      - name: What a runner has and a container does not
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git cmake make ninja-build g++ pkg-config curl zip unzip tar python3 ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Set up vcpkg and dependencies
+        # Not from a cache: the ones ci.yml keeps were built by a newer compiler against a newer glibc.
+        run: |
+          set -eu
+          git init -q vcpkg
+          git -C vcpkg fetch -q --depth 1 https://github.com/microsoft/vcpkg.git "$VCPKG_COMMIT"
+          git -C vcpkg checkout -q FETCH_HEAD
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          ./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64,mips]' lief asmjit zydis
+
+      - name: Build and pack
+        run: |
+          set -eu
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build -j"$(nproc)"
+          packaging/pack.sh build vcpkg/installed/x64-linux dist
+          objdump -T build/ObfuGuard | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  files:
+    name: Sums and release notes
+    runs-on: ubuntu-latest
+    needs: [windows, linux]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: release
+          merge-multiple: true
+
+      - name: One version everywhere, and what it brings
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^project\(ObfuGuard VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)
+          ls -l release
+          [ -f "release/ObfuGuard-$version-win-x64.zip" ] && [ -f "release/ObfuGuard-$version-linux-x86_64.tar.gz" ]
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then echo "the tag is $GITHUB_REF_NAME and the version is $version"; exit 1; fi
+          # The introduction of this version's chapter in the changelog, up to its first list of changes.
+          awk -v v="## [$version]" 'index($0, v) == 1 {on = 1; next} on && /^###? / {exit} on' CHANGELOG.md > release/NOTES.md
+          [ "$(wc -w < release/NOTES.md)" -gt 50 ]
+          cat release/NOTES.md
+          cd release && sha256sum *.zip *.tar.gz | tee SHA256SUMS.txt
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release/*
+
+  try-linux:
+    name: The Linux archive on a clean ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    needs: files
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:26.04", "debian:12-slim"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - run: docker run --rm -v "$PWD:/w:ro" ${{ matrix.image }} /w/packaging/try_linux.sh /w/release /w/binary_exeption/test_no_pdb.exe
+
+  try-windows:
+    name: The Windows archive on a new machine
+    runs-on: windows-latest
+    needs: files
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Try it
+        # In the PowerShell every Windows has, not the one a runner adds. The ELF is the tool out of the other archive.
+        run: |
+          mkdir elf
+          tar -xzf (Get-Item release/*.tar.gz).FullName -C elf
+          powershell -ExecutionPolicy Bypass -File packaging/try_windows.ps1 release binary_exeption/test_no_pdb.exe (Get-Item elf/*/ObfuGuard).FullName
+          exit $LASTEXITCODE
+        shell: pwsh
+
+  publish:
+    name: Attach them to the release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    needs: [try-linux, try-windows]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ObfuGuard ${{ github.ref_name }}
+          body_path: release/NOTES.md
           files: |
-            ${{ steps.stage.outputs.archive }}
-            dist/SHA256SUMS.txt
+            release/ObfuGuard-*
+            release/SHA256SUMS.txt
           fail_on_unmatched_files: true

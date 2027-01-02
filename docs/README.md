@@ -2,7 +2,7 @@
 
 ObfuGuard rewrites machine code in a finished binary: control flow flattening, and junk code with trampolines. It takes a Windows PE for x86-64, and an ELF for x86-64, aarch64, 32-bit ARM, i386 or MIPS.
 
-**Version:** 4.2.0 · C++20 · CMake, with MSVC (VS 2022) on Windows and g++ or clang on Linux
+**Version:** 5.0.0 · C++20 · CMake, with MSVC (VS 2022) on Windows and g++ or clang on Linux
 
 ## Contents
 

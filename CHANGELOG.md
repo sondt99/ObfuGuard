@@ -2,9 +2,23 @@
 
 All notable changes to ObfuGuard are documented in this file. Format follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [5.0.0] - 2027-01-02
 
-> **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
+ObfuGuard takes ELF now: executables and shared libraries for x86-64, aarch64, 32-bit ARM, i386 and little-endian MIPS, with both transforms on each, which covers every ABI Android has shipped. 4.2.0 took a Windows PE and nothing else. The tool builds and runs on Linux as well as on Windows, and either host takes both formats.
+
+What changed for somebody who used 4.2.0: it is run with one option and one file, `--obfuscate`, `--cff` or `--junk`, and the menu has one entry, which flattens and then injects junk. A PDB is optional. The Visual Studio project is gone, and both hosts build with CMake. The junk engine writes one section named `.og0` where it used to write one for each function.
+
+Known limits. On a PE the flattener takes about 12% of the functions, because of what Windows unwind data allows. What is for a machine other than x86 has been run under qemu and not on a phone. A program linked with `-static` and a 32-bit PE are refused. Mach-O is arm64 only and a set of experimental scripts, not part of the tool. Flattening costs time where a program spends it, from nothing to more than ten times as much, and it does not hide the original from somebody who writes a tool against it.
+
+### Changed (no library under the GPL any more)
+
+- **Keystone is gone.** It was the one dependency under GPLv2, and it wrote two things, both in the 32-bit ARM junk engine: the distance in a branch that leaves a body and the one in a load of a constant. Those are written here now, in the form the instruction has. Over every distance each form can hold, 131 million, Capstone reads back what was asked for and Keystone wrote the same bytes, except for `b<c>.w`, which it aimed four bytes too far and which agrees with GNU `as`. One function of `libconscrypt_jni.so` is taken that was not, because Keystone answers a wide load with a narrow one when the distance fits. The other outputs of six libraries in three modes are the same bytes.
+
+- **`--junk` on a PE works from a script that gives it no input.** It asks which functions to take, and failed when there was nothing to read an answer from. It takes all of them now, as the other options always have.
+
+- **An ARM program linked in the upper half of the address space had the branches inside its functions taken for branches out of them.** Capstone gives an address as a signed number, and the 32-bit ARM engines read it as it came. What they wrote worked, and went back into the original body at the first branch.
+
+- **A release has a Linux archive, the licences of everything in it, and is tried before it is published.** `release.yml` had never run. Started by hand it builds both archives, unpacks them on machines that have nothing of the build on them, obfuscates a program with each and runs what comes out, the tool itself included, and touches no release. `--version` prints the version.
 
 ### Added (arm64 Mach-O, as experimental scripts)
 
