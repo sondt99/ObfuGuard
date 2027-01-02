@@ -3,241 +3,409 @@
 #include "elf_arm32_cff.h"
 
 #include <algorithm>
-#include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <random>
 #include <set>
 #include <utility>
 
-#include <capstone/capstone.h>
-#include <keystone/keystone.h>
-
 #include "elf_arm32.h"
+#include "elf_arm32_emit.h"
+#include "elf_arm32_flow.h"
+#include "elf_arm32_functions.h"
 #include "elf_arm_exidx.h"
 #include "elf_writer.h"
 
 namespace ObfuGuard {
 namespace {
 
-// A state fits in an eight-bit immediate, which both instruction sets can build in one mov with no literal and no second instruction. That is also the ceiling on how many blocks a body may be cut into.
-constexpr uint32_t kMaxState = 255;
+using arm32::Carry;
+using arm32::Flow;
+using arm32::Mode;
+using arm32::Step;
+using arm32::Use;
+using arm32::Walk;
 
-// What ends a block, and what that costs to emit.
-enum class End {
-    Fallthrough,   // the next instruction is a leader: one transition
-    Uncond,        // a branch to a block: one transition in place of the branch
-    Tail,          // a branch out of the body: written again for its new place
-    Conditional,   // two successors: a transition that picks between two states
-    Return,        // nothing follows
+// What a body may grow to when blocks are written out again behind every block that hands them its flags.
+constexpr std::size_t kMostCopies = 4;
+constexpr std::size_t kMaxBlocks = 2048;
+
+// Where a block goes when it is done: to another block, or to an address that runs where it always did.
+struct Exit {
+    bool inside = false;
+    std::size_t block = 0;
+    uint64_t addr = 0;
+};
+
+enum class End : uint8_t {
+    Stops,      // the last instruction leaves for good and is kept
+    Goes,       // one successor
+    Splits,     // the last instruction chooses between two
 };
 
 struct Block {
-    std::size_t first = 0;      // index of its first instruction
-    std::size_t count = 0;
-    uint64_t start = 0;         // where it was
-    End end = End::Fallthrough;
-    uint64_t taken = 0;
-    std::size_t taken_block = 0;
-    std::size_t next_block = 0;
+    uint64_t start = 0, stop = 0;
+    std::vector<const Step*> steps;
+    End end = End::Stops;
+    Exit next;
+    Exit taken;
+    bool joined = false;        // written out behind whatever leads to it, and reached through no dispatcher
     uint32_t state = 0;
-    uint64_t at = 0;            // where it lands, as an offset into the new body
-    std::size_t bytes = 0;
-    std::string cond;           // the condition on a Conditional end, as capstone spells it
-    std::string compare;        // for cbz and cbnz: the register whose value is the condition
+    uint64_t at = 0;            // where it lands
 };
 
-// Assemble one line and insist it came out the length the layout was computed from. Keystone picks a narrow encoding when it can, and a transition that assembles two bytes shorter than its slot leaves a hole every later offset is wrong by. Asking for the wide form is not enough on its own, because which mnemonics accept .w differs between the two instruction sets.
-bool emit(ks_engine* ks, const char* text, uint64_t at, std::size_t want,
-          std::vector<uint8_t>& out) {
-    unsigned char* enc = nullptr;
-    std::size_t len = 0, count = 0;
-    if (ks_asm(ks, text, at, &enc, &len, &count) != KS_ERR_OK) return false;
-    const bool good = len == want;
-    if (good) out.insert(out.end(), enc, enc + len);
-    ks_free(enc);
-    return good;
-}
-
-// The condition a branch carries, spelled the way keystone wants it back.
-const char* cond_name(arm_cc cc) {
-    switch (cc) {
-    case ARM_CC_EQ: return "eq";
-    case ARM_CC_NE: return "ne";
-    case ARM_CC_HS: return "hs";
-    case ARM_CC_LO: return "lo";
-    case ARM_CC_MI: return "mi";
-    case ARM_CC_PL: return "pl";
-    case ARM_CC_VS: return "vs";
-    case ARM_CC_VC: return "vc";
-    case ARM_CC_HI: return "hi";
-    case ARM_CC_LS: return "ls";
-    case ARM_CC_GE: return "ge";
-    case ARM_CC_LT: return "lt";
-    case ARM_CC_GT: return "gt";
-    case ARM_CC_LE: return "le";
-    default: return nullptr;
+// The blocks of a walk, in the order they were written. What stays where it is belongs to none of them.
+std::vector<Block> blocks_of(const Walk& walk) {
+    std::vector<Block> blocks;
+    std::map<uint64_t, std::size_t> starting;
+    for (auto it = walk.runs.begin(); it != walk.runs.end();) {
+        if (walk.kept.count(it->first)) { ++it; continue; }
+        Block b;
+        b.start = it->first;
+        do {
+            b.steps.push_back(it->second);
+            b.stop = it->second->end();
+            ++it;
+        } while (b.steps.back()->flow == Flow::Next && it != walk.runs.end() && it->first == b.stop && !walk.leaders.count(b.stop) && !walk.kept.count(b.stop));
+        starting[b.start] = blocks.size();
+        blocks.push_back(std::move(b));
     }
-}
-
-// The opposite condition, for the half of a two-way transition that is not taken.
-const char* inverse_of(arm_cc cc) {
-    switch (cc) {
-    case ARM_CC_EQ: return "ne";
-    case ARM_CC_NE: return "eq";
-    case ARM_CC_HS: return "lo";
-    case ARM_CC_LO: return "hs";
-    case ARM_CC_MI: return "pl";
-    case ARM_CC_PL: return "mi";
-    case ARM_CC_VS: return "vc";
-    case ARM_CC_VC: return "vs";
-    case ARM_CC_HI: return "ls";
-    case ARM_CC_LS: return "hi";
-    case ARM_CC_GE: return "lt";
-    case ARM_CC_LT: return "ge";
-    case ARM_CC_GT: return "le";
-    case ARM_CC_LE: return "gt";
-    default: return nullptr;
+    const auto leads_to = [&](uint64_t addr) {
+        const auto it = starting.find(addr);
+        return it == starting.end() ? Exit{false, 0, addr} : Exit{true, it->second, addr};
+    };
+    for (Block& b : blocks) {
+        const Step& last = *b.steps.back();
+        switch (last.flow) {
+        case Flow::Jump:
+            b.end = End::Goes;
+            b.next = leads_to(last.to);
+            break;
+        case Flow::JumpIf:
+            b.end = End::Splits;
+            b.taken = leads_to(last.to);
+            b.next = leads_to(b.stop);
+            break;
+        case Flow::Next:
+            b.end = End::Goes;
+            b.next = leads_to(b.stop);
+            break;
+        default:
+            break;
+        }
     }
+    return blocks;
 }
 
-// A branch to a given address, read back to confirm that is where it goes.
-//
-// Keystone is not consistent about what the immediate after a branch means. Assembling at 0x200c, "b.w #0x2046" lands on 0x2046 and "beq.w #0x2046" lands on 0x4056: the first took the number as an address and the second as a displacement. Nothing in the result says which happened, and checking only the length -- which is what this did first -- accepts both and ships a dispatcher whose cases jump into open space. The synthetic image flattened five of five bodies and died with SIGSEGV.
-//
-// So both spellings are tried and the answer is disassembled. This is the same rule the junk engine's branch re-encoding already follows, and the reason to follow it is that it is cheap and the alternative is believing an assembler.
-bool emit_branch(ks_engine* ks, csh cs, const char* mnemonic, uint64_t target, uint64_t at,
-                 std::size_t want, std::vector<uint8_t>& out) {
-    // The spellings worth trying: the address itself, and the displacement measured from the instruction, from the ARM reading of PC, and from the Thumb one. Which is right depends on the mnemonic and not on anything this can ask about, so all four are offered and the disassembly picks.
-    const int64_t to = static_cast<int64_t>(target);
-    const int64_t here = static_cast<int64_t>(at);
-    const int64_t forms[] = {to, to - here, to - here - 4, to - here - 8};
-    for (std::size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); ++f) {
-        char text[64];
-        std::snprintf(text, sizeof(text), "%s #%lld", mnemonic,
-                      static_cast<long long>(forms[f]));
-        unsigned char* enc = nullptr;
-        std::size_t len = 0, count = 0;
-        if (ks_asm(ks, text, at, &enc, &len, &count) != KS_ERR_OK) continue;
-        bool good = false;
-        if (len == want && count == 1) {
-            cs_insn* back = nullptr;
-            const std::size_t n = cs_disasm(cs, enc, len, at, 0, &back);
-            if (n == 1 && back[0].size == len) {
-                const cs_arm& a = back[0].detail->arm;
-                for (uint8_t k = 0; k < a.op_count; ++k)
-                    if (a.operands[k].type == ARM_OP_IMM &&
-                        static_cast<uint64_t>(a.operands[k].imm) == target)
-                        good = true;
+// What a block needs from before it, and which register is free for its number.
+class Demands {
+public:
+    Demands(arm32::Wants& wants, std::vector<Block>& blocks) : wants_(wants), blocks_(blocks) {}
+
+    // The dispatcher compares, so it destroys the flags. A block that reads them before setting them cannot come after one, and is written out again behind each block that leads to it. That includes a block that only passes them on.
+    void join() {
+        for (bool more = true; more;) {
+            more = false;
+            for (Block& b : blocks_)
+                if (!b.joined && takes(b, arm32::kFlags)) b.joined = more = true;
+        }
+    }
+
+    // A register nothing entered through the dispatcher takes from before it. The first block may want it, as one that puts lr away does, when nothing leads back there: it is entered directly then.
+    [[nodiscard]] bool carrier(unsigned& reg) {
+        const bool again = std::any_of(blocks_.begin(), blocks_.end(), [](const Block& b) {
+            return (b.end != End::Stops && b.next.inside && b.next.block == 0) || (b.end == End::Splits && b.taken.inside && b.taken.block == 0);
+        });
+        for (const unsigned r : {12u, 14u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 3u, 2u, 1u, 0u}) {
+            bool free = true;
+            for (std::size_t b = again && !blocks_[0].joined ? 0 : 1; b < blocks_.size() && free; ++b) free = blocks_[b].joined || !takes(blocks_[b], r);
+            if (!free) continue;
+            reg = r;
+            if (!again && !blocks_[0].joined && takes(blocks_[0], r)) blocks_[0].joined = true;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    bool takes(const Block& b, unsigned what) {
+        std::set<std::size_t> seen;
+        return takes(b, what, seen);
+    }
+
+    bool takes(const Block& b, unsigned what, std::set<std::size_t>& seen) {
+        if (!seen.insert(static_cast<std::size_t>(&b - blocks_.data())).second) return false;
+        for (const Step* const s : b.steps) {
+            const Use use = wants_.of(*s, what);
+            if (use != Use::Untouched) return use == Use::Taken;
+        }
+        const auto beyond = [&](const Exit& e) { return e.inside ? blocks_[e.block].joined && takes(blocks_[e.block], what, seen) : wants_.from(e.addr, what); };
+        return b.end != End::Stops && (beyond(b.next) || (b.end == End::Splits && beyond(b.taken)));
+    }
+
+    arm32::Wants& wants_;
+    std::vector<Block>& blocks_;
+};
+
+// Writes the new copy, front to back, with every branch in it aimed once all of it has a place.
+class Emitter {
+public:
+    Emitter(const ElfWriter& w, Mode mode, uint64_t va, unsigned reg, std::vector<Block>& blocks)
+        : w_(w), mode_(mode), va_(va), reg_(reg), blocks_(blocks), places_(blocks.size() + 1, 0) {}
+
+    [[nodiscard]] bool write(const std::vector<std::size_t>& order, std::size_t most_steps) {
+        left_ = most_steps;
+        if (blocks_[0].joined) {
+            run(0);
+            flush(false);
+        } else {
+            go({true, 0, 0});
+        }
+        place(dispatcher());
+        for (const std::size_t b : order) {
+            arm32::append(out_, arm32::test_state(mode_, reg_, blocks_[b].state));
+            aim_later(0, b);                                                     // eq
+        }
+        arm32::append_trap(mode_, out_);
+        for (const std::size_t b : order) {
+            place(b);
+            blocks_[b].at = here();
+            run(b);
+            flush(false);
+        }
+        for (const Later& l : later_) {
+            uint32_t word = 0;
+            const uint64_t at = va_ + l.at, to = l.addr ? l.addr : va_ + places_[l.place];
+            ok_ = ok_ && (l.cond == arm32::kAlways ? arm32::jump(mode_, at, to, word) : arm32::jump_if(mode_, l.cond, at, to, word));
+            arm32::replace(out_, l.at, word);
+        }
+        return ok_;
+    }
+
+    [[nodiscard]] const std::vector<uint8_t>& bytes() const noexcept { return out_; }
+
+private:
+    struct Later {
+        std::size_t at;
+        unsigned cond;
+        std::size_t place;
+        uint64_t addr;
+    };
+    struct Constant {
+        std::size_t at;             // the load
+        std::vector<uint8_t> value;
+    };
+
+    [[nodiscard]] uint64_t here() const noexcept { return va_ + out_.size(); }
+    [[nodiscard]] std::size_t dispatcher() const noexcept { return blocks_.size(); }
+    void place(std::size_t p) { places_[p] = out_.size(); }
+    std::size_t new_place() {
+        places_.push_back(0);
+        return places_.size() - 1;
+    }
+
+    void aim_later(unsigned cond, std::size_t place, uint64_t addr = 0) {
+        later_.push_back({out_.size(), cond, place, addr});
+        arm32::append(out_, 0);
+    }
+
+    // To the block a state names, or straight to an address.
+    void go(const Exit& e) {
+        if (!e.inside) {
+            aim_later(arm32::kAlways, 0, e.addr);
+        } else if (blocks_[e.block].joined) {
+            run(e.block);
+        } else {
+            arm32::append(out_, arm32::put_state(mode_, arm32::kAlways, reg_, blocks_[e.block].state));
+            aim_later(arm32::kAlways, dispatcher());
+        }
+    }
+
+    [[nodiscard]] bool dispatched(const Exit& e) const { return e.inside && !blocks_[e.block].joined; }
+
+    // A block, and behind it whatever it hands its flags to.
+    void run(std::size_t index) {
+        const Block& b = blocks_[index];
+        if (std::find(inside_.begin(), inside_.end(), index) != inside_.end() || left_ < b.steps.size()) { ok_ = false; return; }
+        inside_.push_back(index);
+        left_ -= b.steps.size();
+        const bool drop = b.steps.back()->flow == Flow::Jump || b.steps.back()->flow == Flow::JumpIf;
+        for (std::size_t k = 0; k + (drop ? 1 : 0) < b.steps.size() && ok_; ++k) carry(*b.steps[k]);
+        if (b.end == End::Goes) go(b.next);
+        if (b.end == End::Splits) split(b, *b.steps.back());
+        inside_.pop_back();
+    }
+
+    void split(const Block& b, const Step& last) {
+        const std::size_t taken = new_place();
+        if (last.zero >= 0) {
+            // cbz tests without touching the flags, so it is kept, and reaches over one way out to the other.
+            const bool near = dispatched(b.next) || !b.next.inside;
+            const std::size_t over = b.next.inside && near ? 8 : 4;
+            arm32::append_half(out_, arm32::branch_on_zero(last.cond != 0, static_cast<unsigned>(last.zero), static_cast<uint32_t>(over - 2)));
+            if (near) {
+                go(b.next);
+                go(b.taken);
+                return;
             }
-            if (n) cs_free(back, n);
+            const std::size_t next = new_place();
+            aim_later(arm32::kAlways, next);
+            go(b.taken);
+            place(next);
+            go(b.next);
+            return;
         }
-        if (good) out.insert(out.end(), enc, enc + len);
-        ks_free(enc);
-        if (good) return true;
-    }
-    return false;
-}
-
-// The word a pc-relative load reads, if that is what this is. The pc a Thumb load sees is its own address plus four, rounded down to a word; in ARM it is plus eight and already aligned.
-//
-// Which of the two it is has to be told. A wide Thumb load on a word boundary is four bytes at a multiple of four, exactly like an ARM one, and read as one it names the word after the right one.
-bool literal_address(const cs_insn& in, bool thumb, uint64_t* out) {
-    const cs_arm& a = in.detail->arm;
-    for (uint8_t k = 0; k < a.op_count; ++k) {
-        if (a.operands[k].type != ARM_OP_MEM) continue;
-        if (a.operands[k].mem.base != ARM_REG_PC) continue;
-        if (a.operands[k].mem.index != ARM_REG_INVALID) return false;
-        const uint64_t pc = thumb ? (in.address + 4) & ~uint64_t{3} : in.address + 8;
-        const int64_t disp = a.operands[k].mem.disp;
-        *out = static_cast<uint64_t>(static_cast<int64_t>(pc) + disp);
-        return true;
-    }
-    return false;
-}
-
-// A pc-relative load of a given word, read back to confirm that is the word it reads.
-//
-// Always the wide form, so the layout can be computed before anything is assembled: a narrow Thumb literal load is two bytes and reaches 1020 forward only, and which one keystone picks would otherwise decide how long the block is after the block has been placed.
-bool emit_literal(ks_engine* ks, csh cs, const char* rd, uint64_t target, uint64_t at,
-                  bool thumb, std::vector<uint8_t>& out) {
-    const uint64_t pc = thumb ? ((at + 4) & ~uint64_t{3}) : (at + 8);
-    const int64_t disp = static_cast<int64_t>(target) - static_cast<int64_t>(pc);
-    if (disp > 4095 || disp < -4095) return false;
-    char text[72];
-    std::snprintf(text, sizeof(text), "ldr%s %s, [pc, #%lld]", thumb ? ".w" : "", rd,
-                  static_cast<long long>(disp));
-    unsigned char* enc = nullptr;
-    std::size_t len = 0, count = 0;
-    if (ks_asm(ks, text, at, &enc, &len, &count) != KS_ERR_OK) return false;
-    bool good = false;
-    if (len == 4 && count == 1) {
-        cs_insn* back = nullptr;
-        const std::size_t n = cs_disasm(cs, enc, len, at, 0, &back);
-        if (n == 1 && back[0].size == 4) {
-            uint64_t got = 0;
-            good = literal_address(back[0], thumb, &got) && got == target;
+        if (dispatched(b.next) && dispatched(b.taken)) {
+            arm32::append(out_, arm32::put_state(mode_, arm32::kAlways, reg_, blocks_[b.next.block].state));
+            if (mode_ == Mode::Thumb) arm32::append_half(out_, arm32::it(last.cond));
+            arm32::append(out_, arm32::put_state(mode_, last.cond, reg_, blocks_[b.taken.block].state));
+            aim_later(arm32::kAlways, dispatcher());
+            return;
         }
-        if (n) cs_free(back, n);
+        aim_later(last.cond, taken);
+        go(b.next);
+        place(taken);
+        go(b.taken);
     }
-    if (good) out.insert(out.end(), enc, enc + len);
-    ks_free(enc);
-    return good;
-}
 
-// Whether an instruction names the pc as an operand, which is how a literal load, an adr, or the add that completes a pc-relative address reaches bytes that are about to be somewhere else.
-//
-// Asked of the operands and not of cs_regs_access, which answers a different question. Every relative branch reads the pc to work out where it goes, and svc reads it to record where to come back to; neither names a byte. Going by the register access refused all six speakers of the synthetic image, and 1022 bodies of libsqlcipher, for instructions that would have survived being moved perfectly well.
-bool names_pc_operand(const cs_insn& in) {
-    // The two-byte Thumb adr is the one form that names a byte and has no pc among its operands.
-    if (in.id == ARM_INS_ADR) return true;
-    const cs_arm& a = in.detail->arm;
-    for (uint8_t k = 0; k < a.op_count; ++k) {
-        if (a.operands[k].type == ARM_OP_REG && a.operands[k].reg == ARM_REG_PC) return true;
-        if (a.operands[k].type == ARM_OP_MEM && a.operands[k].mem.base == ARM_REG_PC)
-            return true;
-    }
-    return false;
-}
-
-bool conditional(const cs_insn& in) {
-    const arm_cc cc = in.detail->arm.cc;
-    return cc != ARM_CC_AL && cc != ARM_CC_INVALID;
-}
-
-// Whether a run of instructions looks at the condition flags before it sets them, and so at whatever the block that ran before it left there.
-//
-// Read off three things, because no one of them has all of it. A branch or an ARM instruction under a condition carries it in its encoding and lists no register for it; adc, sbc and rrx list one and carry no condition; and mrs does neither. An instruction that sets the flags under a condition may not have set them.
-bool wants_flags(csh cs, const cs_insn* insn, std::size_t count) {
-    for (std::size_t i = 0; i < count; ++i) {
-        const cs_insn& in = insn[i];
-        if (conditional(in) || in.id == ARM_INS_MRS) return true;
-        cs_regs reads{}, writes{};
-        uint8_t nr = 0, nw = 0;
-        if (cs_regs_access(cs, &in, reads, &nr, writes, &nw) != CS_ERR_OK) return true;
-        if (std::find(reads, reads + nr, ARM_REG_CPSR) != reads + nr) return true;
-        if (in.detail->arm.update_flags || std::find(writes, writes + nw, ARM_REG_CPSR) != writes + nw)
-            return false;
-    }
-    return false;
-}
-
-// Where a branch says it goes. cbz and cbnz put the register they test first and the target second, so reading operand zero and finding no immediate says the branch is indirect when it is nothing of the kind: on libsqlcipher that was 311 of the 982 bodies refused for it.
-bool imm_target(const cs_insn& in, uint64_t& out) {
-    const cs_arm& a = in.detail->arm;
-    for (uint8_t k = 0; k < a.op_count; ++k)
-        if (a.operands[k].type == ARM_OP_IMM) {
-            out = static_cast<uint64_t>(a.operands[k].imm);
-            return true;
+    // One step at its new place. Under an it everything stays one instruction, so the it goes on covering what it covered.
+    void carry(const Step& s) {
+        if (!constants_.empty() && out_.size() + s.size + 32 + 8 * constants_.size() > reach_) flush(true);
+        for (const arm32::Insn& i : s.parts) {
+            const bool narrow = i.in->size == 2;
+            uint32_t word = i.word;
+            switch (i.carry) {
+            case Carry::AsIs:
+                if (narrow) arm32::append_half(out_, word);
+                else arm32::append(out_, word);
+                break;
+            case Carry::Branch:
+                ok_ = ok_ && (i.in->id == ARM_INS_B ? arm32::jump(mode_, here(), i.names, word)
+                                                    : arm32::call(mode_, i.cond, i.in->id == ARM_INS_BLX, here(), i.names, word));
+                arm32::append(out_, word);
+                break;
+            case Carry::Literal: {
+                Constant c{out_.size(), w_.read(i.names, i.width)};
+                ok_ = ok_ && c.value.size() == i.width;
+                c.value.resize(i.width > 4 ? 8 : 4, 0);
+                if (mode_ == Mode::Thumb && narrow) word = 0xF8DFu | (word >> 8 & 7) << 28;
+                arm32::append(out_, word);
+                // A doubleword or a double is loaded from a quarter as far away as a word, and ARM's halfwords from a quarter of that.
+                const bool far = mode_ == Mode::Thumb ? (word & 0xFE1Fu) == 0xF81Fu : (word & 0x0F3F0000u) == 0x051F0000u;
+                const bool short_hop = mode_ == Mode::Arm && (word & 0x0F6F0090u) == 0x014F0090u;
+                reach_ = std::min(reach_, c.at + (far ? 4000 : short_hop ? 240 : 1000));
+                constants_.push_back(std::move(c));
+                break;
+            }
+            case Carry::PcSum:
+                if (narrow) arm32::append_half(out_, word);
+                else arm32::append(out_, word);
+                ok_ = ok_ && arm32::append_subtract(mode_, i.cond, i.rd, moved_by(i, narrow ? 2 : 4), out_);
+                break;
+            case Carry::PcLoad:
+                arm32::append(out_, i.cond << 28 | 0x008F0000u | i.rd << 12 | (word & 0xFFF));
+                ok_ = ok_ && arm32::append_subtract(mode_, i.cond, i.rd, moved_by(i, 4), out_);
+                arm32::append(out_, i.cond << 28 | 0x05900000u | (word & 0x00400000u) | i.rd << 16 | i.rd << 12);
+                break;
+            case Carry::Address:
+                ok_ = ok_ && arm32::append_address(mode_, i.cond, i.rd, here(), i.names, out_);
+                break;
+            case Carry::Stays:
+                ok_ = false;
+                break;
+            }
         }
-    return false;
+    }
+
+    // How far the instruction just written is from where it was.
+    [[nodiscard]] uint32_t moved_by(const arm32::Insn& i, std::size_t size) const noexcept { return static_cast<uint32_t>(here() - size - i.in->address); }
+
+    // The constants loaded since the last time, right here. In the middle of a block the code has to step over them.
+    void flush(bool step_over) {
+        if (constants_.empty()) return;
+        const std::size_t after = new_place();
+        if (step_over) aim_later(arm32::kAlways, after);
+        if (out_.size() % 4) arm32::append_half(out_, 0);
+        std::map<std::vector<uint8_t>, std::size_t> placed;
+        for (const Constant& c : constants_) {
+            const auto [it, fresh] = placed.emplace(c.value, out_.size());
+            if (fresh) out_.insert(out_.end(), c.value.begin(), c.value.end());
+            aim_load(c.at, it->second);
+        }
+        constants_.clear();
+        reach_ = SIZE_MAX;
+        place(after);
+    }
+
+    // The distance a load counts from the pc, which is now always forwards.
+    void aim_load(std::size_t at, std::size_t to) {
+        uint32_t word = static_cast<uint32_t>(out_[at]) | static_cast<uint32_t>(out_[at + 1]) << 8 | static_cast<uint32_t>(out_[at + 2]) << 16 | static_cast<uint32_t>(out_[at + 3]) << 24;
+        uint32_t most = 1020, field = 0;
+        if (mode_ == Mode::Thumb) {
+            const uint32_t by = static_cast<uint32_t>(to - ((at + 4) & ~std::size_t{3}));
+            const bool far = (word & 0xFE1Fu) == 0xF81Fu;
+            if (far) most = 4095;
+            field = (far ? by : by / 4) << 16;
+            word = (word & (far ? 0xF000FFFFu : 0xFF00FFFFu)) | 0x80u | field;
+            ok_ = ok_ && by <= most;
+        } else {
+            const uint32_t by = static_cast<uint32_t>(to - (at + 8));
+            if ((word & 0x0F3F0000u) == 0x051F0000u) {
+                most = 4095;
+                word = (word & 0xFFFFF000u) | by;
+            } else if ((word & 0x0F3F0E00u) == 0x0D1F0A00u) {
+                word = (word & 0xFFFFFF00u) | by / 4;
+            } else {
+                most = 255;
+                word = (word & 0xFFFFF0F0u) | (by & 0xF0) << 4 | (by & 15);
+            }
+            word |= 0x00800000u;
+            ok_ = ok_ && by <= most;
+        }
+        arm32::replace(out_, at, word);
+    }
+
+    const ElfWriter& w_;
+    Mode mode_;
+    uint64_t va_;
+    unsigned reg_;
+    std::vector<Block>& blocks_;
+    std::vector<std::size_t> places_;
+    std::vector<Later> later_;
+    std::vector<Constant> constants_;
+    std::vector<std::size_t> inside_;
+    std::vector<uint8_t> out_;
+    std::size_t reach_ = SIZE_MAX;
+    std::size_t left_ = 0;
+    bool ok_ = true;
+};
+
+// Every number one instruction of this set can hold, shuffled.
+std::vector<uint32_t> numbers(Mode mode, std::mt19937_64& rng) {
+    std::set<uint32_t> all;
+    for (uint32_t b = 1; b < 256; ++b) {
+        for (unsigned low = 0; low < 25; ++low)
+            if (arm32::holds(mode, b << low)) all.insert(b << low);
+        for (const uint32_t n : {b | b << 16, b << 8 | b << 24, b * 0x01010101u})
+            if (arm32::holds(mode, n)) all.insert(n);
+    }
+    std::vector<uint32_t> out(all.begin(), all.end());
+    std::shuffle(out.begin(), out.end(), rng);
+    return out;
 }
 
-// A call, which capstone files under the jumps as well. It ends a block like one, so that the dispatcher runs between it and what comes after it, but it comes back, and a jump does not.
-bool is_call(csh cs, const cs_insn& in) { return cs_insn_group(cs, &in, ARM_GRP_CALL) != 0; }
+// One body, taken apart.
+struct Flat {
+    const ExidxEntry* entry = nullptr;
+    uint64_t start = 0, new_va = 0, new_size = 0;
+    Mode mode = Mode::Unknown;
+    std::vector<uint8_t> trampoline;
+    std::vector<std::pair<uint64_t, uint64_t>> landings;
+};
 
 } // namespace
 
-ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::string& out_path,
-                                    const ElfArm32CffOptions& opts) {
+ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::string& out_path, const ElfArm32CffOptions& opts) {
     ElfArm32CffReport rep;
 
     ArmExidxIndex idx(in_path);
@@ -254,13 +422,11 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
         return rep;
     }
     if (!w.arm_exidx_size()) {
-        rep.error = "this image has no PT_ARM_EXIDX, so a rebuilt unwind index "
-                    "would be read by nothing";
+        rep.error = "this image has no PT_ARM_EXIDX, so a rebuilt unwind index would be read by nothing";
         return rep;
     }
     if (w.statically_linked()) {
-        rep.error = "this image is statically linked, so a rebuilt unwind index would be read by "
-                    "nothing: such a program finds .ARM.exidx through linker symbols instead";
+        rep.error = "this image is statically linked, so a rebuilt unwind index would be read by nothing: such a program finds .ARM.exidx through linker symbols instead";
         return rep;
     }
 
@@ -273,529 +439,107 @@ ElfArm32CffReport elf_arm32_flatten(const std::string& in_path, const std::strin
     const char* seed_text = std::getenv("OBFUGUARD_SEED");
     std::mt19937_64 rng(seed_text ? std::strtoull(seed_text, nullptr, 10) : 0x5eed5eed5eedULL);
 
-    const std::vector<arm32::Mode> modes = arm32::settle_modes(dec, w, idx);
-    const arm32::Entrances entrances(dec, w, idx, modes);
+    const arm32::Functions program = arm32::find_functions(dec, w, idx);
+    const arm32::Entrances entrances(dec, w, program.all);
+    arm32::Wants wants_thumb(dec, w, Mode::Thumb, program.known), wants_arm(dec, w, Mode::Arm, program.known);
+    arm32::Reading read_thumb(dec, w, Mode::Thumb), read_arm(dec, w, Mode::Arm);
 
-    struct Move {
-        const ExidxEntry* entry = nullptr;
-        uint64_t new_va = 0;
-        uint64_t new_size = 0;
-        arm32::Mode mode = arm32::Mode::Unknown;
-    };
-    std::vector<Move> moves;
+    std::vector<Flat> done;
     std::vector<uint8_t> region;
-
     const uint64_t code_va = w.next_section_vaddr(16);
-    std::size_t entry_at = 0;
-    for (const ExidxEntry& e : idx.entries()) {
-        const arm32::Mode settled_mode = modes[entry_at++];
-        if (opts.max_functions && moves.size() >= opts.max_functions) break;
-        if (e.cls == ExidxClass::HasPersonality || e.cls == ExidxClass::Malformed) {
-            ++rep.rejected_personality;
-            continue;
-        }
-        if (e.size < opts.min_size || e.size < arm32::short_trampoline_size()) {
-            ++rep.rejected_small;
-            continue;
-        }
-        if (e.start % 4) { ++rep.rejected_small; continue; }
-        if (idx.has_inner_entry(e.start, e.size)) { ++rep.rejected_shape; continue; }
-        if (!w.in_primary_code(e.start, e.size)) { ++rep.rejected_shape; continue; }
-        if (w.relative_pointer_inside(e.start, e.start + e.size)) {
-            ++rep.rejected_indirect;
-            continue;
-        }
+    for (const arm32::Function& f : program.all) {
+        if (opts.max_functions && done.size() >= opts.max_functions) break;
+        const ExidxEntry& e = *f.entry;
+        const Mode mode = f.mode;
+        if (e.cls == ExidxClass::HasPersonality || e.cls == ExidxClass::Malformed) { ++rep.rejected_personality; continue; }
+        if (mode == Mode::Unknown) { ++rep.rejected_mode; continue; }
+        if (f.size < opts.min_size) { ++rep.rejected_small; continue; }
+        const std::vector<uint8_t> body = w.read(f.start, f.size);
+        if (body.size() != f.size) { ++rep.rejected_shape; continue; }
 
-        std::vector<uint8_t> body = w.read(e.start, e.size);
-        if (body.size() != e.size) { ++rep.rejected_small; continue; }
-
-        const arm32::Mode mode = settled_mode;
-        if (mode == arm32::Mode::Unknown) { ++rep.rejected_mode; continue; }
-        const std::size_t jump_over = arm32::trampoline_size_for(e.start, code_va + region.size(), mode);
-        // Only the jump's own bytes. Everything past them is left as it was, so a branch from outside into the middle of this body runs the instructions it always ran, unflattened and with the frame the index still describes. Refusing every body with such a branch is what this used to do, and the junk engine had already stopped.
-        if (arm32::head_is_shared(dec, idx, entrances, mode, body, e.start, jump_over)) {
-            ++rep.rejected_interior_entry;
-            continue;
-        }
-
-        body.resize(body.size() - arm32::padding_after(dec, mode, body, e.start));
-
-        const bool thumb = mode == arm32::Mode::Thumb;
-        const csh cs = thumb ? dec.thumb : dec.arm;
-        ks_engine* const ks = thumb ? dec.ks_thumb : dec.ks_arm;
-
-        cs_insn* insn = nullptr;
-        const std::size_t n = cs_disasm(cs, body.data(), body.size(), e.start, 0, &insn);
-        const auto drop = [&](std::size_t& counter) {
-            ++counter;
-            if (n) cs_free(insn, n);
-        };
-        uint64_t decoded = 0;
-        for (std::size_t i = 0; i < n; ++i) decoded += insn[i].size;
-        if (!n || decoded != body.size()) { drop(rep.rejected_decode); continue; }
-
-        const uint64_t lo = e.start, hi = e.start + body.size();
-
-        // Where the dispatcher keeps its state. A body that calls nothing may use r12 for its whole length: AAPCS makes it call-clobbered, and with no call there is nothing to clobber it. A body that calls something has to borrow a register its own prologue already pushed and its code never reads or writes, so the frame the unwind recipe describes is the frame that exists.
-        bool calls = false, reads_pc = false, indirect = false, has_it = false;
-        std::set<unsigned> pushed, touched;
-        std::vector<uint64_t> literal_at(n, 0);   // per instruction: the word it reads, or zero
-        for (std::size_t i = 0; i < n; ++i) {
-            const cs_arm& a = insn[i].detail->arm;
-            if (is_call(cs, insn[i])) calls = true;
-            if (insn[i].id == ARM_INS_IT) has_it = true;
-            if (insn[i].id == ARM_INS_PUSH || insn[i].id == ARM_INS_STMDB) {
-                if (i < 3)
-                    for (uint8_t k = 0; k < a.op_count; ++k)
-                        if (a.operands[k].type == ARM_OP_REG)
-                            pushed.insert(static_cast<unsigned>(a.operands[k].reg));
-                continue;
-            }
-            // pop {r4, pc} names the pc because that is how a function returns, not because it reads anything relative to it. Capstone does not file it under the jump group, so the test above does not exclude it, and counting it refused 1963 of the bodies in eight libraries -- more than any other pc shape.
-            const bool pops_to_pc = insn[i].id == ARM_INS_POP || insn[i].id == ARM_INS_LDM;
-            if (!pops_to_pc && names_pc_operand(insn[i]) &&
-                !cs_insn_group(cs, &insn[i], ARM_GRP_JUMP) && !is_call(cs, insn[i])) {
-                // A literal load reading a word inside this body is the one pc-relative shape that survives being rearranged, because the word can come along. Everything else -- an adr, an add that completes an address, a load from outside the body -- names something this does not move and cannot re-point.
-                uint64_t at = 0;
-                if (insn[i].id == ARM_INS_LDR && !conditional(insn[i]) &&   // it is written again without one
-                    literal_address(insn[i], thumb, &at) &&
-                    at >= lo && at + 4 <= hi && a.op_count >= 1 &&
-                    a.operands[0].type == ARM_OP_REG)
-                    literal_at[i] = at;
-                else
-                    reads_pc = true;
-            }
-            if (insn[i].id == ARM_INS_POP || insn[i].id == ARM_INS_LDM) continue;
-            cs_regs reads{}, writes{};
-            uint8_t nr = 0, nw = 0;
-            if (cs_regs_access(cs, &insn[i], reads, &nr, writes, &nw) != CS_ERR_OK) {
-                indirect = true;
-                break;
-            }
-            bool reads_lr = false, writes_pc = false, names_pc = false;
-            for (uint8_t k = 0; k < nr; ++k) {
-                if (reads[k] == ARM_REG_PC) names_pc = true;
-                if (reads[k] == ARM_REG_LR) reads_lr = true;
-                touched.insert(reads[k]);
-            }
-            (void)names_pc;
-            for (uint8_t k = 0; k < nw; ++k) {
-                if (writes[k] == ARM_REG_PC) writes_pc = true;
-                touched.insert(writes[k]);
-            }
-            // What rearranging the blocks breaks is a jump whose target was computed, because the byte that pointer names is about to be a different instruction. Two things that look like one in capstone's groups are not that.
-            //
-            // Leaving the function is not an indirect jump: bx lr and mov pc, lr read the link register, pop {pc} takes it off the stack the prologue put it on. Calling through a register is not one either -- blx r3 comes back to the instruction after it, and the address it comes back to is pushed at run time, so where the block sits makes no difference. A shared library compiled PIC calls through a register constantly, and counting those refused 998 bodies of libsqlcipher's 1004.
-            const bool returns = writes_pc && (reads_lr || insn[i].id == ARM_INS_POP ||
-                                               insn[i].id == ARM_INS_LDM);
-            const bool call = is_call(cs, insn[i]);
-            uint64_t ignored = 0;
-            if (!returns && !call && cs_insn_group(cs, &insn[i], ARM_GRP_JUMP) &&
-                !imm_target(insn[i], ignored))
-                indirect = true;
-        }
-        if (indirect) { drop(rep.rejected_indirect); continue; }
-        // Milestone one leaves these alone. A pc-relative reference inside a flattened body needs the fix applied once per block with that block's own delta, which is a different piece of work from the one the junk engine does to a body moved whole.
-        if (reads_pc) { drop(rep.rejected_pc_relative); continue; }
-        // An IT block makes the next one to four instructions conditional, and a leader landing inside one would start a block whose first instructions carry a condition set by an instruction that is now somewhere else.
-        if (has_it) { drop(rep.rejected_it_block); continue; }
-
-        unsigned state_reg = 0;
-        std::size_t head = 0;                    // instructions kept verbatim at the front
-        // Calling nothing is what frees r12 from the ABI. It does not free it from the function: a leaf is still entitled to use r12 as a scratch register, and a compiler does. Handing the dispatcher a register the body writes gives a body that runs until its own mov lands in the state and the next trip through the dispatcher matches nothing and takes the trap.
-        //
-        // libc++_shared.so had exactly that, and it is why verify_arm32_cff.py checks that every state a block assigns is one the dispatcher tests: the body's own "mov ip, #192" read as a transition to a state that did not exist.
-        if (!calls && !touched.count(ARM_REG_IP)) {
-            state_reg = ARM_REG_IP;              // r12
-        } else {
-            for (const unsigned r : pushed)
-                if (!touched.count(r)) { state_reg = r; break; }
-            if (state_reg) {
-                // The push has to happen before the dispatcher reads the register, so everything up to and including the last prologue push stays at the front.
-                for (std::size_t i = 0; i < n && i < 3; ++i)
-                    if (insn[i].id == ARM_INS_PUSH || insn[i].id == ARM_INS_STMDB) head = i + 1;
-            }
-        }
-        if (!state_reg || (calls && !head)) { drop(rep.rejected_state_register); continue; }
-
-        const char* reg = cs_reg_name(cs, state_reg);
-        if (!reg) { drop(rep.rejected_state_register); continue; }
+        // The branches that lead back into the copy are four bytes each. Only what the one at the top overwrites has to belong to this function and no other.
+        const uint64_t lo = f.start, hi = f.start + f.size, new_va = code_va + region.size();
+        const std::size_t top = arm32::trampoline_size_for(lo, new_va, mode);
+        if (top > f.size) { ++rep.rejected_small; continue; }
+        if (arm32::head_is_shared(dec, idx, entrances, mode, body, lo, top)) { ++rep.rejected_interior_entry; continue; }
+        // The jump that reaches further goes through r12, which a caller may do to any function but not to a piece the compiler cut out of several.
+        if (top > arm32::short_trampoline_size() && (mode == Mode::Thumb ? wants_thumb : wants_arm).from(lo, 12)) { ++rep.rejected_register; continue; }
         ++rep.eligible;
 
-        const uint64_t flat_lo = (head < n) ? insn[head].address : hi;
+        arm32::Wants& wants = mode == Mode::Thumb ? wants_thumb : wants_arm;
+        wants.rest();
+        arm32::Reading& code = mode == Mode::Thumb ? read_thumb : read_arm;
+        if (code.remembered() > 20000) code.forget();
+        Walk walk = arm32::walk_from(code, w, mode, lo, hi, program.known);
+        if (walk.lost) { ++rep.rejected_indirect; continue; }
+        // The jump at the top goes over whatever is there, and what stays has to be there still.
+        if (walk.tangled || walk.runs.empty() || (!walk.kept.empty() && *walk.kept.begin() < lo + top)) { ++rep.rejected_shape; continue; }
+        const std::vector<uint64_t> ways_in = entrances.into(lo, f.size);
+        for (const uint64_t in : ways_in)
+            if (walk.runs.count(in)) walk.leaders.insert(in);
+        // And a place the function comes back to there is gone for whatever of it goes on running where it was.
+        if (const auto inner = walk.leaders.upper_bound(lo); inner != walk.leaders.end() && *inner < lo + top && (!walk.kept.empty() || !ways_in.empty())) { ++rep.rejected_shape; continue; }
 
-        // Leaders: the first instruction past the head, every branch target inside the flattened part, and whatever follows a branch.
-        std::set<uint64_t> leaders{flat_lo};
-        bool shape_ok = true;
-        std::vector<uint64_t> boundary;
-        boundary.reserve(n);
-        for (std::size_t i = 0; i < n; ++i) boundary.push_back(insn[i].address);
-        const auto is_boundary = [&](uint64_t a) {
-            return std::binary_search(boundary.begin(), boundary.end(), a);
-        };
-        const auto is_return = [&](const cs_insn& in) {
-            cs_regs r{}, wr{};
-            uint8_t nr = 0, nw = 0;
-            if (cs_regs_access(cs, &in, r, &nr, wr, &nw) != CS_ERR_OK) return false;
-            bool pc = false, lr = false;
-            for (uint8_t k = 0; k < nw; ++k) pc |= wr[k] == ARM_REG_PC;
-            for (uint8_t k = 0; k < nr; ++k) lr |= r[k] == ARM_REG_LR;
-            return pc && (lr || in.id == ARM_INS_POP || in.id == ARM_INS_LDM);
-        };
-        for (std::size_t i = head; i < n && shape_ok; ++i) {
-            const bool jump = cs_insn_group(cs, &insn[i], ARM_GRP_JUMP) != 0 &&
-                              !is_return(insn[i]);
-            const uint64_t after = insn[i].address + insn[i].size;
-            uint64_t t = 0;
-            if (jump && imm_target(insn[i], t) && is_call(cs, insn[i])) {
-                // A body that calls itself goes in through the jump at its old address, and one that calls further in runs the bytes left behind there, both like everybody else. What it cannot call is the middle of the jump.
-                if (t > lo && t < lo + jump_over) { shape_ok = false; break; }
-            } else if (jump && imm_target(insn[i], t)) {
-                if (t >= lo && t < flat_lo) { shape_ok = false; break; }   // back into the head
-                if (t >= flat_lo && t < hi) {
-                    if (!is_boundary(t)) { shape_ok = false; break; }
-                    leaders.insert(t);
-                } else if (conditional(insn[i]) || insn[i].id == ARM_INS_CBZ ||
-                           insn[i].id == ARM_INS_CBNZ) {
-                    // A conditional branch leaving the body would need its own landing pad to keep its reach from the new address.
-                    shape_ok = false;
-                    break;
-                }
-            }
-            if (jump && after < hi) leaders.insert(after);
-        }
-        if (!shape_ok) { drop(rep.rejected_shape); continue; }
-        if (leaders.size() < opts.min_blocks) { drop(rep.rejected_blocks); continue; }
-        if (leaders.size() > kMaxState) { drop(rep.rejected_blocks); continue; }
+        std::vector<Block> blocks = blocks_of(walk);
+        if (blocks.size() < opts.min_blocks || blocks.size() > kMaxBlocks) { ++rep.rejected_blocks; continue; }
+        // Something inside the jump at the top is only reached through the copy, which has it, unless it is reached from a part that stays.
+        if (blocks[0].start != lo) { ++rep.rejected_shape; continue; }
 
-        const auto index_of = [&](uint64_t addr, std::size_t& out) {
-            const auto it = std::lower_bound(boundary.begin(), boundary.end(), addr);
-            if (it == boundary.end() || *it != addr) return false;
-            out = static_cast<std::size_t>(it - boundary.begin());
-            return true;
-        };
+        wants.learn(walk);
+        Demands demands(wants, blocks);
+        demands.join();
+        unsigned reg = 0;
+        if (!demands.carrier(reg)) { ++rep.rejected_register; continue; }
 
-        std::vector<Block> blocks;
-        blocks.reserve(leaders.size());
-        {
-            std::vector<uint64_t> starts(leaders.begin(), leaders.end());
-            for (std::size_t b = 0; b < starts.size() && shape_ok; ++b) {
-                Block blk;
-                blk.start = starts[b];
-                std::size_t first = 0, end_i = n;
-                if (!index_of(starts[b], first)) { shape_ok = false; break; }
-                if (b + 1 < starts.size() && !index_of(starts[b + 1], end_i)) {
-                    shape_ok = false;
-                    break;
-                }
-                blk.first = first;
-                blk.count = end_i - first;
-                blocks.push_back(blk);
-            }
-        }
-        if (!shape_ok || blocks.empty()) { drop(rep.rejected_shape); continue; }
-        // The dispatcher runs between every two blocks and compares the state, which is one more setting of the flags. `cmp / beq / bgt` is two blocks and one comparison, and the second branch would be taken or not on the dispatcher's.
-        if (std::any_of(blocks.begin(), blocks.end(), [&](const Block& b) {
-                return wants_flags(cs, insn + b.first, b.count);
-            })) {
-            drop(rep.rejected_flags);
-            continue;
-        }
-
-        const auto block_of = [&](uint64_t addr, std::size_t& out) {
-            for (std::size_t b = 0; b < blocks.size(); ++b)
-                if (blocks[b].start == addr) { out = b; return true; }
-            return false;
-        };
-
-        // How many bytes each kind of transition takes. Both are written in wide forms so the layout below can be computed before anything is assembled.
-        const std::size_t mov_len = 4;
-        const std::size_t branch_len = 4;
-        const std::size_t it_len = thumb ? 2 : 0;
-        const std::size_t one_way = mov_len + branch_len;
-        const std::size_t two_way = mov_len + it_len + mov_len + branch_len;
-
-        for (std::size_t b = 0; b < blocks.size() && shape_ok; ++b) {
-            Block& blk = blocks[b];
-            if (!blk.count) { shape_ok = false; break; }
-            const cs_insn& last = insn[blk.first + blk.count - 1];
-            const cs_arm& a = last.detail->arm;
-            const bool call = is_call(cs, last);
-            const bool jump = cs_insn_group(cs, &last, ARM_GRP_JUMP) != 0 && !is_return(last) && !call;
-            uint64_t t = 0;
-            const bool has_imm = imm_target(last, t);
-            const bool in_body = has_imm && t >= flat_lo && t < hi;
-            const bool compare_branch = last.id == ARM_INS_CBZ || last.id == ARM_INS_CBNZ;
-            const bool may_fall = conditional(last) || compare_branch;
-            blk.next_block = b + 1;
-
-            cs_regs reads{}, writes{};
-            uint8_t nr = 0, nw = 0;
-            bool writes_pc = false;
-            if (cs_regs_access(cs, &last, reads, &nr, writes, &nw) == CS_ERR_OK)
-                for (uint8_t k = 0; k < nw; ++k)
-                    if (writes[k] == ARM_REG_PC) writes_pc = true;
-
-            if (call) {
-                // With nothing after it in the body, it is a call that does not return.
-                blk.end = b + 1 < blocks.size() ? End::Fallthrough : End::Return;
-            } else if (jump && may_fall) {
-                if (!in_body || b + 1 >= blocks.size()) { shape_ok = false; break; }
-                // cbz and cbnz carry no condition code: the test is the instruction. Dropping it and writing the comparison out as cmp rX, #0 says the same thing in a form the transition below can put a condition on, and the flags it clobbers are the last thing the block does with them.
-                const char* c = nullptr;
-                if (compare_branch) {
-                    if (a.op_count < 1 || a.operands[0].type != ARM_OP_REG) {
-                        shape_ok = false;
-                        break;
-                    }
-                    const char* rn = cs_reg_name(cs, static_cast<unsigned>(a.operands[0].reg));
-                    if (!rn) { shape_ok = false; break; }
-                    blk.compare = rn;
-                    c = (last.id == ARM_INS_CBZ) ? "eq" : "ne";
-                } else {
-                    c = cond_name(a.cc);
-                    if (!c || !inverse_of(a.cc)) { shape_ok = false; break; }
-                }
-                blk.end = End::Conditional;
-                blk.cond = c;
-                blk.taken = t;
-                if (!block_of(t, blk.taken_block)) shape_ok = false;
-            } else if (jump && in_body) {
-                blk.end = End::Uncond;
-                blk.taken = t;
-                if (!block_of(t, blk.taken_block)) shape_ok = false;
-            } else if (jump) {
-                blk.end = End::Tail;                 // a tail call, or a branch to a sibling
-            } else if (writes_pc) {
-                // A return that may not be taken runs into what follows it, and in the new layout that is some other block.
-                if (may_fall) { shape_ok = false; break; }
-                blk.end = End::Return;               // pop {pc}, bx lr, mov pc, lr
-            } else {
-                if (b + 1 >= blocks.size()) { shape_ok = false; break; }
-                blk.end = End::Fallthrough;
-            }
-
-            std::size_t kept = 0;
-            for (std::size_t i = 0; i < blk.count; ++i) {
-                const std::size_t at_i = blk.first + i;
-                kept += insn[at_i].size;
-                if (literal_at[at_i] && insn[at_i].size == 2) kept += 2;   // narrow becomes wide
-            }
-            switch (blk.end) {
-            case End::Return:      blk.bytes = kept; break;
-            case End::Tail:        blk.bytes = kept - last.size + branch_len; break;
-            case End::Uncond:      blk.bytes = kept - last.size + one_way; break;
-            case End::Fallthrough: blk.bytes = kept + one_way; break;
-            case End::Conditional:
-                blk.bytes = kept - last.size + two_way + (blk.compare.empty() ? 0 : 4);
-                break;
-            }
-        }
-        if (!shape_ok) { drop(rep.rejected_shape); continue; }
-
-        std::vector<uint32_t> states(blocks.size());
-        for (std::size_t i = 0; i < states.size(); ++i) states[i] = static_cast<uint32_t>(i + 1);
-        std::shuffle(states.begin(), states.end(), rng);
-        for (std::size_t i = 0; i < blocks.size(); ++i) blocks[i].state = states[i];
-
-        std::vector<std::size_t> order(blocks.size());
-        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::vector<std::size_t> order;
+        for (std::size_t b = 0; b < blocks.size(); ++b)
+            if (!blocks[b].joined) order.push_back(b);
+        if (order.size() < 2) { ++rep.rejected_flags; continue; }
+        const std::vector<uint32_t> states = numbers(mode, rng);
+        for (std::size_t k = 0; k < order.size(); ++k) blocks[order[k]].state = states[k];
         std::shuffle(order.begin(), order.end(), rng);
 
-        std::size_t head_bytes = 0;
-        for (std::size_t i = 0; i < head; ++i) head_bytes += insn[i].size;
+        Emitter out(w, mode, new_va, reg, blocks);
+        if (!out.write(order, kMostCopies * walk.runs.size() + 64)) { ++rep.rejected_reach; continue; }
 
-        // The head, then one transition into the dispatcher, then the dispatcher itself: one compare and one conditional branch per block, and a trap past the end for a state that cannot happen.
-        const std::size_t dispatch_at = head_bytes + one_way;
-        const std::size_t per_case = 4 + branch_len;
-        const std::size_t trap_at = dispatch_at + blocks.size() * per_case;
-        std::size_t cursor = trap_at + 4;
-        for (const std::size_t i : order) { blocks[i].at = cursor; cursor += blocks[i].bytes; }
-
-        // One copy of every word the body reads through the pc, past the last block so nothing runs into it: every block ends in a branch, a return or a tail call, so control never reaches the end of the layout.
-        std::vector<uint64_t> pool;
-        for (std::size_t i = 0; i < n; ++i)
-            if (literal_at[i] &&
-                std::find(pool.begin(), pool.end(), literal_at[i]) == pool.end())
-                pool.push_back(literal_at[i]);
-        const std::size_t blocks_end = cursor;          // what the emitter must reach exactly
-        cursor = (cursor + 3) & ~std::size_t{3};        // the pool is words, so it starts on one
-        const std::size_t pool_at = cursor;
-        cursor += pool.size() * 4;
-        const std::size_t total = cursor;
-
+        Flat flat;
+        flat.entry = &e;
+        flat.start = lo;
+        flat.new_va = new_va;
+        flat.new_size = out.bytes().size();
+        flat.mode = mode;
+        if (!arm32::trampoline(lo, new_va, mode, flat.trampoline)) { ++rep.rejected_reach; continue; }
+        for (const std::size_t b : order)
+            if (blocks[b].start >= lo + top && blocks[b].stop - blocks[b].start >= 4) flat.landings.emplace_back(blocks[b].start, blocks[b].at);
+        region.insert(region.end(), out.bytes().begin(), out.bytes().end());
         region.resize((region.size() + 15) & ~std::size_t{15}, 0);
-        const uint64_t new_va = code_va + region.size();
-        const auto where = [&](std::size_t off) { return new_va + off; };
-
-        std::vector<uint8_t> out;
-        out.reserve(total);
-        char text[96];
-
-        for (std::size_t i = 0; i < head; ++i)
-            out.insert(out.end(), body.begin() + static_cast<long>(insn[i].address - lo),
-                       body.begin() + static_cast<long>(insn[i].address - lo + insn[i].size));
-
-        // Into the dispatcher with the first block's state.
-        std::size_t entry_block = 0;
-        if (!block_of(flat_lo, entry_block)) { drop(rep.rejected_shape); continue; }
-        std::snprintf(text, sizeof(text), "mov%s %s, #%u", thumb ? ".w" : "", reg,
-                      blocks[entry_block].state);
-        shape_ok = emit(ks, text, where(out.size()), mov_len, out);
-        if (shape_ok) {
-            shape_ok = emit_branch(ks, cs, thumb ? "b.w" : "b", where(dispatch_at),
-                                   where(out.size()), branch_len, out);
-        }
-
-        for (std::size_t b = 0; b < blocks.size() && shape_ok; ++b) {
-            std::snprintf(text, sizeof(text), "cmp%s %s, #%u", thumb ? ".w" : "", reg,
-                          blocks[b].state);
-            shape_ok = emit(ks, text, where(out.size()), 4, out);
-            if (!shape_ok) break;
-            shape_ok = emit_branch(ks, cs, thumb ? "beq.w" : "beq", where(blocks[b].at),
-                                   where(out.size()), branch_len, out);
-        }
-        if (shape_ok) {
-            std::snprintf(text, sizeof(text), "udf%s #0", thumb ? ".w" : "");
-            shape_ok = emit(ks, text, where(out.size()), 4, out);
-        }
-
-        for (const std::size_t b : order) {
-            if (!shape_ok) break;
-            const Block& blk = blocks[b];
-            if (out.size() != blk.at) { shape_ok = false; break; }
-            const std::size_t keep_insns =
-                (blk.end == End::Uncond || blk.end == End::Conditional) ? blk.count - 1
-                                                                        : blk.count;
-            for (std::size_t i = 0; i < keep_insns && shape_ok; ++i) {
-                const std::size_t at_i = blk.first + i;
-                const cs_insn& in = insn[at_i];
-                if (literal_at[at_i]) {
-                    const auto it = std::find(pool.begin(), pool.end(), literal_at[at_i]);
-                    const std::size_t slot =
-                        static_cast<std::size_t>(it - pool.begin()) * 4 + pool_at;
-                    const char* rd =
-                        cs_reg_name(cs, static_cast<unsigned>(in.detail->arm.operands[0].reg));
-                    shape_ok = rd && emit_literal(ks, cs, rd, where(slot), where(out.size()),
-                                                  thumb, out);
-                    continue;
-                }
-                // A distance measured from where this used to be. What it leads to has not moved.
-                uint64_t t = 0;
-                const bool leaves = blk.end == End::Tail && i + 1 == keep_insns;
-                if ((leaves || is_call(cs, in)) && imm_target(in, t)) {
-                    shape_ok = emit_branch(ks, cs, !leaves ? in.mnemonic : thumb ? "b.w" : "b", t,
-                                           where(out.size()), branch_len, out);
-                    continue;
-                }
-                out.insert(out.end(), body.begin() + static_cast<long>(in.address - lo),
-                           body.begin() + static_cast<long>(in.address - lo + in.size));
-            }
-            const auto go = [&](uint32_t state) {
-                std::snprintf(text, sizeof(text), "mov%s %s, #%u", thumb ? ".w" : "", reg, state);
-                if (!emit(ks, text, where(out.size()), mov_len, out)) return false;
-                return emit_branch(ks, cs, thumb ? "b.w" : "b", where(dispatch_at),
-                                   where(out.size()), branch_len, out);
-            };
-            switch (blk.end) {
-            case End::Return:
-            case End::Tail:
-                break;
-            case End::Uncond:
-                shape_ok = go(blocks[blk.taken_block].state);
-                break;
-            case End::Fallthrough:
-                shape_ok = go(blocks[blk.next_block].state);
-                break;
-            case End::Conditional: {
-                // The state for the path not taken first, then the taken one under the branch's own condition. mov does not touch the flags, so the condition the block computed is still the condition the second mov is tested against.
-                std::snprintf(text, sizeof(text), "mov%s %s, #%u", thumb ? ".w" : "", reg,
-                              blocks[blk.next_block].state);
-                shape_ok = emit(ks, text, where(out.size()), mov_len, out);
-                if (shape_ok && !blk.compare.empty()) {
-                    std::snprintf(text, sizeof(text), "cmp%s %s, #0", thumb ? ".w" : "",
-                                  blk.compare.c_str());
-                    shape_ok = emit(ks, text, where(out.size()), 4, out);
-                }
-                if (shape_ok) {
-                    // The it and the instruction it covers go to keystone together. Assembled on its own a conditional Thumb instruction has no it to belong to, and keystone answers with no bytes at all rather than an error -- which is what five of the six speakers in the synthetic image were refused for.
-                    if (thumb)
-                        std::snprintf(text, sizeof(text), "it %s\nmov%s.w %s, #%u",
-                                      blk.cond.c_str(), blk.cond.c_str(), reg,
-                                      blocks[blk.taken_block].state);
-                    else
-                        std::snprintf(text, sizeof(text), "mov%s %s, #%u", blk.cond.c_str(),
-                                      reg, blocks[blk.taken_block].state);
-                    shape_ok = emit(ks, text, where(out.size()), it_len + mov_len, out);
-                }
-                if (shape_ok)
-                    shape_ok = emit_branch(ks, cs, thumb ? "b.w" : "b", where(dispatch_at),
-                                           where(out.size()), branch_len, out);
-                break;
-            }
-            }
-        }
-        if (shape_ok && out.size() != blocks_end) shape_ok = false;
-        if (shape_ok) {
-            out.resize(pool_at, 0);
-            for (const uint64_t at_word : pool) {
-                const std::size_t from = static_cast<std::size_t>(at_word - lo);
-                out.insert(out.end(), body.begin() + static_cast<long>(from),
-                           body.begin() + static_cast<long>(from + 4));
-            }
-        }
-        if (!shape_ok || out.size() != total) { drop(rep.rejected_reach); continue; }
-
-        // Read the whole thing back. Everything above was assembled one line at a time and checked only for length; this asks whether the bytes that came out decode as a body at all.
-        {
-            cs_insn* back = nullptr;
-            // Up to the pool and no further: the words past it are data, and data that happens not to decode is not a fault.
-            const std::size_t m = cs_disasm(cs, out.data(), blocks_end, new_va, 0, &back);
-            uint64_t got = 0;
-            for (std::size_t i = 0; i < m; ++i) got += back[i].size;
-            if (m) cs_free(back, m);
-            if (got != blocks_end) { drop(rep.rejected_reach); continue; }
-        }
-
-        cs_free(insn, n);
-        region.insert(region.end(), out.begin(), out.end());
-        region.resize((region.size() + 15) & ~std::size_t{15}, 0x00);
-        moves.push_back({&e, new_va, static_cast<uint64_t>(out.size()), mode});
+        done.push_back(std::move(flat));
     }
     arm32::close_decoders(dec);
 
-    {
-        const std::size_t before = moves.size();
-        moves.erase(std::remove_if(moves.begin(), moves.end(), [](const Move& m) {
-                        return arm32::trampoline_size_for(m.entry->start, m.new_va,
-                                                          m.mode) > m.entry->size;
-                    }),
-                    moves.end());
-        rep.rejected_small += before - moves.size();
-    }
-
-    if (moves.empty()) {
-        rep.error = "no body was eligible";
-        return rep;
-    }
+    if (done.empty()) { rep.error = "no function could be flattened"; return rep; }
     w.add_section(".0flat", region, /*executable=*/true);
 
     std::vector<arm32::MovedBody> described;
-    described.reserve(moves.size());
-    for (const Move& m : moves) described.push_back({m.entry, m.new_va, m.new_size});
+    described.reserve(done.size());
+    for (const Flat& f : done) described.push_back({f.entry, f.new_va, f.new_size});
     if (!arm32::rebuild_exidx(w, idx, described)) {
         rep.error = "the unwind index could not be rebuilt";
         return rep;
     }
 
-    for (const Move& m : moves) {
-        std::vector<uint8_t> tramp;
-        if (!arm32::trampoline(m.entry->start, m.new_va, m.mode, tramp)) continue;
-        if (tramp.size() > m.entry->size) continue;
-        if (w.patch(m.entry->start, tramp)) {
-            ++rep.flattened;
-            rep.moves.emplace_back(m.entry->start, m.new_va);
+    // The jump at the top, and at the head of every block that now lives somewhere else a branch to where that is: whatever still arrives in the middle goes on from there, and read from the top the old bytes are no longer the function.
+    for (const Flat& f : done) {
+        if (!w.patch(f.start, f.trampoline)) continue;
+        for (const auto& [from, to] : f.landings) {
+            uint32_t word = 0;
+            if (!arm32::jump(f.mode, from, to, word)) continue;
+            std::vector<uint8_t> bytes;
+            arm32::append(bytes, word);
+            (void)w.patch(from, bytes);
         }
+        ++rep.flattened;
+        rep.moves.emplace_back(f.start, f.new_va);
     }
 
     if (!w.save(out_path)) { rep.error = w.error(); return rep; }

@@ -222,13 +222,15 @@ A 32-bit ARM function is either ARM or Thumb, the two are not distinguishable by
 
 The usual answer is the `$a`/`$t`/`$d` mapping symbols in `.symtab`. In 30 of 32 shipping libraries `.symtab` is stripped. What survives is the low bit of a `FUNC` symbol's value in `.dynsym`, which is set for Thumb -- but `.dynsym` holds only exported symbols, and across the corpus that covers 20.7% of exidx entries.
 
-For the rest, two things stand in for the symbol before anything is read out of the bytes.
+For the rest, three things stand in for the symbol before anything is read out of the bytes.
 
-The first is the calls. `BL` and `B` keep the instruction set they were fetched in and `BLX` with a label is there to change it, so a body whose set is already settled states the set of every body it reaches directly. Spreading that from the symbols to a fixed point settles about another fifth of the entries in a stripped C++ library, and on `libpytorch_jni_lite.so` armeabi-v7a no entry was ever reached two ways that disagreed.
+The first is the calls. `BL` and `B` keep the instruction set they were fetched in and `BLX` with a label is there to change it, so a body whose set is already settled states the set of every body it reaches directly. The second is the pointers in the data: one to Thumb code is odd. What neither of them reaches lies between two functions that one of them does reach, and when those two are in the same set the one between them is as well, provided everything that runs from its first instruction, read in that set, is code a compiler could have written and comes to an end.
 
-What neither a symbol nor a call reaches is decoded both ways, and the answer is accepted only when exactly one reading consumes every byte to the last. That test alone is not enough, because it leans towards ARM: a Thumb function keeps its constants in a pool at the end of its body, a pool is not Thumb, so the Thumb reading stops short of the end and loses, while almost any four aligned bytes are some valid ARM instruction and the ARM reading of that same Thumb body runs clean to the end and wins. On that library the two readings disagree that way for 806 of the 40,192 bodies no symbol names, and before this was understood one of them was moved as ARM with an ARM branch written over Thumb code.
+Decoding the body both ways and taking the reading that works, which is what this did before, is not enough by itself. It leans towards ARM: a Thumb function keeps its constants in a pool at the end of its body, a pool is not Thumb, so the Thumb reading stops short of the end and loses, while almost any four aligned bytes are some valid ARM instruction. Over conscrypt, realm and jingle there are 34,936 functions whose set a symbol, a pointer or a call states, and for 90 of them the bytes alone gave the other answer. The neighbours together with the reading gave it for none of 35,591. A function that is told both by different sources, or that lies between two that differ, is left alone and counted under "whose instruction set could not be established".
 
-So the loser has to have failed early -- inside the first half of the body, where the failure is the other set's instructions rather than a pool at the end -- and the winner has to show a way out of the body, a return or a branch with no condition on it or a load into the pc, wherever the loser shows one and it does not. A body the two readings disagree about is left alone and counted under "whose instruction set could not be established".
+### One entry can be several functions
+
+The linker folds neighbours that unwind alike into one entry, and every engine here used to take what an entry covers for one function. A body made of three has returns in the middle and is entered in three places, so most of them were refused, for reasons that had nothing to do with what was in them. `elf/elf_arm32_functions.cpp` finds the starts inside an entry from the same three sources that say which set a function is in, and each one is moved by itself with a copy of the entry that covers it. Of the six libraries in [control-flow-flattening.md](control-flow-flattening.md#the-32-bit-arm-engine) the junk engine now takes 38,773 functions, where it took 19,702.
 
 ### A literal pool is part of the function
 
@@ -248,7 +250,7 @@ This was not the first design. The engine originally checked that the new addres
 
 ### The trampolines
 
-Two forms, four-byte aligned, in the body's own instruction set. The engine tries the short one first and uses the long one only where it does not reach.
+Two forms, in the body's own instruction set. The engine tries the short one first and uses the long one only where it does not reach.
 
 | Mode | Short, 4 bytes | Long, 12 bytes |
 |---|---|---|
@@ -257,9 +259,11 @@ Two forms, four-byte aligned, in the body's own instruction set. The engine trie
 
 Both forms carry a distance, never an address. An address is wrong in any `ET_DYN` image, which every Android `.so` is: the loader adds a bias, and a word sitting in `.text` with no relocation covering it does not get it. That was a real shipped bug, and `docs/testing.md` has the measurement that found it.
 
+A Thumb function may begin on the odd halfword. There the long form is fourteen bytes, because the distance has to be on a word and the load says `#8`; and the copy goes to an address that is odd in the same way, so that what the body loads through the pc, which is rounded down to a word, is as far away as it was.
+
 The destination's low bit still decides the instruction set. `BX IP` reads it from the register, so the long Thumb form folds it into the stored distance; the short forms are branches that stay in the set they are already in, which is the set the body is in, so there is nothing to get wrong. Getting it wrong does not fault at the jump -- the processor switches instruction set and decodes the body as the other one.
 
-`IP` is r12, the intra-procedure scratch register, which AAPCS lets a veneer destroy. That is what makes the long form usable at all: it needs a register, and this is the one no caller expects to survive.
+`IP` is r12, the intra-procedure scratch register, which AAPCS lets a veneer destroy. That is what makes the long form usable at all: it needs a register, and this is the one no caller expects to survive. A label in a table of them is not entered by a caller, and looks like a small function when nothing but the table names it. So where the jump has to be the long one, a body that reads `r12` before writing it stays where it is.
 
 ### Code the index does not describe at all
 
@@ -280,13 +284,11 @@ Measured: the 32-bit ARM corpus goes from **28 verified, 0 failing, 5 refused** 
 
 ### The index is rebuilt, not patched
 
-Every moved body needs an entry at its new address, the table has to stay sorted, and the new bodies sit above everything the image mapped. Patching in place cannot do that, so the engine writes a whole new table: every original entry, with the moved ones set to `EXIDX_CANTUNWIND` because a trampoline establishes no frame, followed by one entry per moved body in address order. Every prel31 offset is recomputed against the new table's own position, and `PT_ARM_EXIDX` is re-pointed at it.
+Every moved body needs an entry at its new address, the table has to stay sorted, and the new bodies sit above everything the image mapped. Patching in place cannot do that, so the engine writes a whole new table: every original entry as it was, followed by one entry per moved body in address order. Every prel31 offset is recomputed against the new table's own position, and `PT_ARM_EXIDX` is re-pointed at it.
 
 ### What it refuses
 
-A body is left alone if it has a personality routine in `.ARM.extab`, if its instruction set could not be established, if it names bytes outside itself through a PC-relative load, if it contains an indirect branch or a `TBB`/`TBH` label table, if a branch out of it would not re-encode and verify, if something branches into it below its first instruction, if it is not four-byte aligned, or if it is smaller than the trampoline that would replace it. Each refusal is counted and printed, on a failed run as well as a successful one -- a library where everything was refused for one reason is saying something about the compiler that built it, and that is exactly the run where the breakdown is worth reading.
-
-An interior entry is refused even though the four or twelve bytes of the trampoline are the only ones overwritten, so a branch landing past them would still run the original instructions at their original addresses. The reason is the unwinding, not the control flow: the body's index entry becomes `EXIDX_CANTUNWIND`, and a frame executing those surviving bytes would be unwound by an entry that says it cannot be.
+A body is left alone if it has a personality routine in `.ARM.extab`, if its instruction set could not be established, if it names bytes outside itself through a PC-relative load, if it contains an indirect branch or a `TBB`/`TBH` label table, if a branch out of it would not re-encode and verify, if something arrives inside the bytes the trampoline will occupy, if it runs on into the function behind it, or if it is smaller than that trampoline. Each refusal is counted and printed, on a failed run as well as a successful one -- a library where everything was refused for one reason is saying something about the compiler that built it, and that is exactly the run where the breakdown is worth reading.
 
 ### A body nothing can unwind through may be entered from anywhere
 
@@ -336,8 +338,6 @@ Each body's instruction set is settled before anything reads a branch out of it,
 
 Measured over twelve libraries before the change was written: **26,486 bodies refused for being entered below the top, of which 12,977 really are** -- just over half of that refusal was the other instruction set being misread. Over the 22-library set the engine moves **42,054 bodies where it moved 36,072**, 22 of 22 verifying, and the compiled sweep goes from 25 programs and 40 bodies to 40 and 165, every one of them throwing through a body it rewrote.
 
-Mutation-tested in the direction that matters. Reading each settled body in the *wrong* set is caught by `selftest_arm32_run.py`: `6 of 6 bodies entered from outside were moved, where 5 should be`.
-
 ### Bytes no entry covers
 
 They are still read both ways, because a PLT stub or any hand-written code the index does not describe can branch into a body. Deleting that fallback was caught by nothing when this was written, which is worth recording: the gate for it was added afterwards, not before.
@@ -352,7 +352,7 @@ One `.ARM.exidx` entry is not one function. The linker folds neighbours whose un
 
 **The junk engine cut 81 exported functions this way across 11 of 23 `armeabi-v7a` libraries, and the flattener 3 in one.** A library built to hold the shape died with `SIGSEGV` after either engine. Every structural check passed on the 23 real ones, `verify_arm32.py` included: the entry had one trampoline, one new body and one description, all correct.
 
-`arm32::head_is_shared` now asks everything that can arrive inside the bytes a jump will occupy: a branch from another function, a function symbol, and a neighbour whose symbol was stripped, which gives itself away because the first function has already left before the jump ends and what follows is neither padding nor somewhere it branches itself. It is asked about the jump that body will actually get, four bytes nearly always, rather than the twelve of the worst case, and both ARM32 engines ask it: the scan each used to carry a copy of is one piece of code now. `verify_arm32.py` and `verify_arm32_cff.py` both check for it independently.
+`arm32::head_is_shared` now asks everything that can arrive inside the bytes a jump will occupy: a branch from another function, a function symbol, and a neighbour whose symbol was stripped, which something still calls or points at. It is asked about the jump that body will actually get, four bytes nearly always, rather than the twelve of the worst case, and both ARM32 engines ask it: the scan each used to carry a copy of is one piece of code now. `verify_arm32.py` and `verify_arm32_cff.py` both check for it independently.
 
 ### What was being refused for no reason
 
@@ -385,7 +385,7 @@ The index rebuild already recomputes a `prel31` to the same `.ARM.extab` from th
 
 ### What it manages on real libraries
 
-Over the 32-bit ARM libraries in the pinned corpus -- 33 of them -- 32 are obfuscated and all 32 pass `verify_arm32.py`, with 67,066 bodies relocated out of 239,778 eligible and no verification failures.
+Before the functions inside an entry were told apart, and not measured again since: over the 32-bit ARM libraries in the pinned corpus -- 33 of them -- 32 were obfuscated and all 32 passed `verify_arm32.py`, with 67,066 bodies relocated out of 239,778 eligible and no verification failures.
 
 | Library | Relocated | Eligible |
 |---|---:|---:|
@@ -402,7 +402,7 @@ There is one refusal left, and it is about the index: `libshadowhook_nothing.so`
 
 ### Verifying the result
 
-`binary_test/verify_arm32.py` is the ARM32 counterpart of `verify_elf.py`, restated against the index this format actually has. It checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before, that every moved body has an entry at its new address, the rebuilt table is sorted, every prel31 resolves where it should, `PT_ARM_EXIDX` covers the table exactly, each vacated entry is `EXIDX_CANTUNWIND`, each trampoline decodes -- as a relative branch or as a load-and-add, whichever form the engine chose -- to the right destination with the right interworking bit, and no relocation points into a body that moved.
+`binary_test/verify_arm32.py` is the ARM32 counterpart of `verify_elf.py`, restated against the index this format actually has. It checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before, that every moved body has an entry at its new address, the rebuilt table is sorted, every prel31 resolves where it should, `PT_ARM_EXIDX` covers the table exactly, every entry the image had still says what it said, each copy is described as what it is a copy of was, each trampoline decodes -- as a relative branch or as a load-and-add, whichever form the engine chose -- to the right destination with the right interworking bit, and no relocation points into a body that moved. Nothing in the file says how long a function is that shares its entry with the next, so there the length is read off the copy: behind the body are only the constants that came along and what it takes to get to a multiple of sixteen.
 
 ## aarch64 (Android `arm64-v8a`): handler pointers eight bytes wide
 

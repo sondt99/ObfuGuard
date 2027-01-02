@@ -121,6 +121,8 @@ The runtime column only covers x86-64 ELF, because measuring runtime means runni
 
 The share taken is the limit on all of this. The flattener takes 8% to 38% of functions, and on 32-bit ARM next to nothing: 19 of 22,430, so the +300% in that row is nineteen functions and the +0.1% beside it is the honest number. A function of fewer than four blocks has nothing to flatten, and the others are refused for reasons the engine prints when it runs.
 
+**Three of these flatteners have been replaced since.** The `cff` and `obf` rows for ELF aarch64, ELF arm32 and Mach-O are of the engines before, and nothing in them has been measured again. What the new ones take is known: 19,988 of the 33,026 functions of nine arm64 Android libraries, 31,882 of the 74,990 functions of six 32-bit ones, and 8,928 bodies of the Mach-O images where it was 1,781. What they cost in time and what they do to the graphs is not.
+
 `benchmark.py` has a whole-image `cyclomatic_complexity` of its own, and it is not in the table. It is computed over the file, and every engine leaves the original bytes in place, so it counts the dead copy beside the live one. It rises by 92% for aarch64 code that was only moved.
 
 `instructions %` sits near zero on every row, which is not a bug. Neither engine adds instructions a linear read of the original sections can see: both leave the old bytes in place and put the new code in a new section. What changes is where control goes, which is what the remaining columns measure.

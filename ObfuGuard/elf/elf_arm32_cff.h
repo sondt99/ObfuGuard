@@ -10,7 +10,7 @@ namespace ObfuGuard {
 
 struct ElfArm32CffOptions {
     std::size_t max_functions = 0;   // 0 means every eligible body
-    uint64_t min_size = 48;
+    uint64_t min_size = 16;
     std::size_t min_blocks = 3;      // below this there is nothing to flatten
 };
 
@@ -19,30 +19,27 @@ struct ElfArm32CffReport {
     std::size_t flattened = 0;
     std::size_t rejected_personality = 0;
     std::size_t rejected_mode = 0;
-    std::size_t rejected_decode = 0;
-    std::size_t rejected_state_register = 0;   // nowhere to keep the state without moving SP
-    std::size_t rejected_pc_relative = 0;
-    std::size_t rejected_indirect = 0;
-    std::size_t rejected_it_block = 0;
-    std::size_t rejected_flags = 0;            // one block tests what another one compared
-    std::size_t rejected_blocks = 0;
-    std::size_t rejected_shape = 0;
-    std::size_t rejected_reach = 0;
-    std::size_t rejected_interior_entry = 0;
     std::size_t rejected_small = 0;
+    std::size_t rejected_shape = 0;
+    std::size_t rejected_interior_entry = 0;   // the jump at the top would go over something else's way in
+    std::size_t rejected_indirect = 0;         // a switch whose table could not be measured
+    std::size_t rejected_blocks = 0;
+    std::size_t rejected_register = 0;         // every register is wanted by some block
+    std::size_t rejected_flags = 0;            // fewer than two blocks can stand the compares of a dispatcher in front of them
+    std::size_t rejected_reach = 0;            // could not be laid out where it goes
     std::string error;
     std::vector<std::pair<uint64_t, uint64_t>> moves;
 };
 
-// Control-flow flattening for 32-bit ARM ELF.
+// Control-flow flattening for 32-bit ARM ELF, Thumb and ARM code alike.
 //
-// Same shape as the other three engines -- the body becomes a dispatcher loop over blocks whose order no longer says anything about the order they run in -- and it finds its functions the same way the ARM32 junk engine does, through .ARM.exidx, because that is the only place a 32-bit ARM image says where a function ends.
+// The body becomes blocks in no particular order behind one dispatcher, as in the other engines, and functions are found through .ARM.exidx, the only place a 32-bit ARM image says where one ends.
 //
-// Where a dispatcher keeps its state is the whole of the difference between the four. x86-64 has no free register and puts the state in the System V red zone. AAPCS64 has no red zone but reserves x16 and x17, and a function using neither lends both. AAPCS32 gives neither: r12 is call-clobbered, so a body that calls anything cannot keep state there, and there is no red zone to spill to. Growing the frame is not an option either, because ARM EHABI gives a function one unwind recipe with no PC dependence: there is no way to say "SP is four lower from here on", so a frame that moves part-way through a body cannot be described at all.
+// Nowhere is there room for a state that lasts. r12 does not survive a call, there is no red zone, and EHABI gives a function one unwind recipe with no pc in it, so a frame that grew on the way could not be described. So the state does not last: a block's last act is to put the number of the next into a register and go to the dispatcher, and after that the register is free again. What it takes is a register that no block reads before writing it, and that is nearly always there.
 //
-// So this engine takes the state from one of two places, and refuses the body when it can have neither. A body that calls nothing may use r12 for its whole length. A body that calls something may use a callee-saved register its own prologue already pushes and its code never touches: the push is already there, the recipe already accounts for it, and nothing about the frame changes.
+// The condition flags are the other thing that passes from block to block, and the dispatcher cannot avoid them, because r12 and lr cannot be tested any other way. A block that wants the flags of the one before is not put behind the dispatcher but written out again after every block that leads to it.
 //
-// Measured over 1518 flattenable bodies in eight armeabi-v7a libraries: 219 call nothing, 301 have a pushed register they never use, and 477 have one or the other.
+// Only what the entry provably reaches is taken apart. The old bytes stay, with a branch into the copy at the head of each block, so a switch keeps its table and anything that comes in below the top still arrives.
 [[nodiscard]] ElfArm32CffReport elf_arm32_flatten(const std::string& in_path,
                                                   const std::string& out_path,
                                                   const ElfArm32CffOptions& opts = {});

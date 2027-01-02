@@ -26,7 +26,7 @@ ObfuGuard/
 │   ├── pe/                         # pe64: VA-mapped PE, create_section, save
 │   ├── elf/                        # The ELF half: nine engines, five architectures
 │   │   ├── elf_index.*             # ELF64 sniff, e_machine, .eh_frame/FDE index
-│   │   ├── elf_writer.*            # append-only sections, PT_NOTE -> PT_LOAD, or a moved table
+│   │   ├── elf_writer.*            # append-only sections, PT_NOTE -> PT_LOAD, a moved table, or the last segment grown
 │   │   ├── elf_unwind.*            # rebuilds .eh_frame/.eh_frame_hdr for moved bodies
 │   │   ├── elf_jumptable.*         # recovers a switch table from the code around it
 │   │   ├── elf_scan.h              # is this a branch, does it leave the body, does the body run on
@@ -38,8 +38,11 @@ ObfuGuard/
 │   │   ├── elf_arm64_cff.*         # aarch64 flattening (state in a register free between blocks)
 │   │   ├── elf_arm64_junk.*        # aarch64 relocation + trampoline
 │   │   ├── elf_arm_exidx.*         # .ARM.exidx through PT_ARM_EXIDX, and its rebuild
-│   │   ├── elf_arm32.*             # 32-bit ARM instruction layer: mode, fixups, shared head
-│   │   ├── elf_arm32_cff.*         # 32-bit ARM flattening (state in r12, or a pushed callee-saved register)
+│   │   ├── elf_arm32.*             # 32-bit ARM instruction layer: fixups, trampolines, the rebuilt index
+│   │   ├── elf_arm32_flow.*        # what a 32-bit ARM instruction reads, writes and leads to; the walk over a body
+│   │   ├── elf_arm32_functions.*   # where the functions are, inside a shared index entry too, and the set of each
+│   │   ├── elf_arm32_emit.*        # the few encodings written here bit by bit
+│   │   ├── elf_arm32_cff.*         # 32-bit ARM flattening (state in a register no block reads before writing it)
 │   │   ├── elf_arm32_junk.*        # 32-bit ARM relocation + trampoline
 │   │   ├── elf_mips.*              # MIPS instruction layer: widths, delay slots, what capstone's groups miss
 │   │   ├── elf_mips_cff.*          # MIPS flattening (state in $at, which the ABI reserves)
@@ -111,7 +114,7 @@ ELF input
       │   ObfuGuard::ElfIndex      program headers, symbols, .eh_frame FDEs
       │         │                  (refuses anything with no PT_GNU_EH_FRAME)
       │         ▼
-      │   ObfuGuard::ElfWriter     append-only: new sections, PT_NOTE -> PT_LOAD, or a moved table
+      │   ObfuGuard::ElfWriter     append-only: new sections, PT_NOTE -> PT_LOAD, a moved table, or the last segment grown
       │         │
       │         ├── x86-64 ──► elf_cff / elf_junk        (+ elf_jumptable)
       │         ├── i386 ────► elf_i386_cff / elf_junk   (junk is the same engine, in its ELF32 width)
@@ -128,7 +131,7 @@ ELF input
                 ▼
           ObfuGuard::ElfWriter        the same writer, in its ELF32 width
                 │
-                └── elf_arm32_cff / _junk   (through elf_arm32: mode, fixups, shared heads)
+                └── elf_arm32_cff / _junk   (through elf_arm32_functions, elf_arm32_flow and elf_arm32)
                 │
                 ▼
           arm32::rebuild_exidx        .ARM.exidx.0, PT_ARM_EXIDX repointed

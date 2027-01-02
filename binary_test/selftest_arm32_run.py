@@ -12,6 +12,7 @@ Usage:
 """
 from __future__ import annotations
 
+import io
 import re
 import shutil
 import struct
@@ -19,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from elftools.elf.elffile import ELFFile
 
 EM_ARM = 40
 PT_LOAD, PT_NOTE, PT_ARM_EXIDX = 1, 4, 0x70000001
@@ -347,9 +350,9 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             return 1
         m = re.search(r"Flattened (\d+) of", got.stdout)
         flattened = int(m.group(1)) if m else 0
-        # Five, not six: the last index entry runs to the end of the code, so it covers _start as well, and _start calls and reads the pc. Asserting the number rather than "more than none" is what notices a gate that has quietly started refusing everything.
-        if flattened != count - 1:
-            print(f"{flattened} of {count - 1} flattenable body/bodies were flattened:\n"
+        # All six. The last index entry covers _start as well, and the engine tells the two apart by the symbol; _start is one block and there is nothing to take apart in it. Asserting the number rather than "more than none" is what notices a gate that has quietly started refusing everything.
+        if flattened != count:
+            print(f"{flattened} of {count} flattenable body/bodies were flattened:\n"
                   + "\n".join(l for l in (got.stdout + got.stderr).splitlines()
                                if "left alone" in l))
             return 1
@@ -361,7 +364,7 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
                   f"  before: rc={before.returncode} {before.stdout!r}\n"
                   f"  after:  rc={after.returncode} {after.stdout!r}")
             return 1
-        # Running it exercises the paths this image happens to take. The structural check reads every state the dispatcher tests and every state any block assigns, and says whether those two sets agree -- a block that assigns a state nothing tests is a jump into the trap, and it only shows up at run time on the input that takes that path.
+        # Running it exercises the paths this image happens to take. The reader follows both sides of every branch.
         check = subprocess.run([sys.executable,
                                 str(Path(__file__).with_name("verify_arm32_cff.py")),
                                 str(exe), str(out)], capture_output=True, text=True)
@@ -373,12 +376,12 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             print(f"{blame}:\n" + "\n".join("  " + l for l in head[:6]))
             return 1
         print(f"32-bit ARM ET_DYN image shaped for the flattener: {flattened} of "
-              f"{count - 1} body/bodies flattened, and it prints what it printed before")
+              f"{count} body/bodies flattened, and it prints what it printed before")
 
-    # The same shape again, except that every body carries a value in ip from its first block to its last. ip is where the dispatcher wants to keep its state when a body calls nothing, and a body that calls nothing may still use it -- between those two blocks sits a transition, and a transition that writes ip destroys what the body put there. Every one of these has to be refused.
+    # The same shape again, except that every body carries a value in ip from its first block to its last. ip is the first register the dispatcher asks for, and between those two blocks sits a transition that writes it. Every one of these has to be taken with some other register.
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "arm32"
-        build(exe, branchy=True, scratch_clash=True)
+        count = build(exe, branchy=True, scratch_clash=True)
         before = subprocess.run([qemu, str(exe)], capture_output=True, text=True)
         if before.returncode != 0 or before.stdout != want:
             print(f"the ip-carrying image does not work before obfuscation: "
@@ -388,18 +391,17 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
         out = exe.parent / f"{exe.name}_cff"
         m = re.search(r"Flattened (\d+) of", got.stdout)
         flattened = int(m.group(1)) if m else 0
-        if flattened or out.is_file():
-            after = (subprocess.run([qemu, str(out)], capture_output=True, text=True)
-                     if out.is_file() else None)
-            print(f"{flattened} body/bodies that carry a value in ip across a block "
-                  f"boundary were flattened; every one should have been refused"
-                  + (f"\n  the result prints {after.stdout!r} where it printed "
-                     f"{before.stdout!r}" if after else ""))
+        if flattened != count:
+            print(f"{flattened} of {count} bodies that carry a value in ip across a block boundary were flattened, and there is a register free in every one of them")
             return 1
-        print("32-bit ARM ET_DYN image whose bodies carry a value in ip across a block "
-              "boundary: all refused, as they have to be")
+        out.chmod(0o755)
+        after = subprocess.run([qemu, str(out)], capture_output=True, text=True)
+        if after.returncode != 0 or after.stdout != want:
+            print(f"the flattened ip-carrying image stopped working: rc={after.returncode} out={after.stdout!r}")
+            return 1
+        print(f"32-bit ARM ET_DYN image whose bodies carry a value in ip across a block boundary: {flattened} of {count} flattened around it, and it prints what it printed before")
 
-    # The flattener carries its own copy of the branch scan, so the branch no index entry covers has to be put in front of it too and not only in front of the junk engine further down. One fewer body than the plain branchy image: the first is branched into, and the last covers _start as it does there.
+    # The flattener carries its own copy of the branch scan, so the branch no index entry covers has to be put in front of it too and not only in front of the junk engine further down. One fewer body than the plain branchy image: the first is branched into.
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "arm32"
         count = build(exe, branchy=True, gap_caller=True)
@@ -412,8 +414,8 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
         out = exe.parent / f"{exe.name}_cff"
         m = re.search(r"Flattened (\d+) of", got.stdout)
         flattened = int(m.group(1)) if m else 0
-        if flattened != count - 2:
-            print(f"{flattened} bodies flattened, where {count - 2} should be: the one "
+        if flattened != count - 1:
+            print(f"{flattened} bodies flattened, where {count - 1} should be: the one "
                   f"branched into from before the first index entry has to be refused")
             return 1
         out.chmod(0o755)
@@ -425,7 +427,7 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
         print(f"32-bit ARM ET_DYN image with an interior branch outside the index, "
               f"flattened: {flattened} taken, that one refused")
 
-    # Nothing here is entered at its first instruction, which is the shape the junk engine used to refuse outright. Five are entered sixteen bytes in: everything past the jump it leaves behind is the code that was always there, and these entries already say EXIDX_CANTUNWIND, so moving the body takes away no unwind rule that existed. The sixth is entered two bytes in, where the jump itself will be, and no description makes that safe.
+    # Nothing here is entered at its first instruction. Five are entered sixteen bytes in and the sixth two bytes in, by calls, and where a call goes a function begins: that is where the jump has to go, and the bytes in front of it have to stay and go on running into it. A jump at the top of the sixth would put its second half where its caller arrives.
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "arm32"
         count = build(exe, interior=True)
@@ -438,10 +440,8 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
         out = exe.parent / f"{exe.name}_junk"
         m = re.search(r"Relocated (\d+) of", got.stdout + got.stderr)
         moved = int(m.group(1)) if m else 0
-        if moved != count - 1:
-            print(f"{moved} of {count} bodies entered from outside were moved, where "
-                  f"{count - 1} should be: the five entered past the jump, and not the "
-                  f"one entered inside it")
+        if moved != count:
+            print(f"{moved} functions were moved, where {count} should be: one from each place a call goes, and _start")
             return 1
         if not out.is_file():
             print("the interior-entry image produced no output at all")
@@ -452,9 +452,13 @@ def run_flattener(tool: Path, qemu: str, want: str) -> int:
             print(f"the interior-entry image stopped working: rc={after.returncode} "
                   f"out={after.stdout!r}")
             return 1
-        print(f"32-bit ARM ET_DYN image entered only below the top: {moved} of {count} "
-              f"moved, the one entered inside the jump refused, and it still prints what "
-              f"it printed before")
+        was = exe.read_bytes()
+        now = out.read_bytes()
+        first = next(s["sh_offset"] for s in ELFFile(io.BytesIO(was)).iter_sections() if s.name == ".text")
+        if now[first:first + 2] != was[first:first + 2]:
+            print("a jump was written over the two bytes in front of where the first one is entered")
+            return 1
+        print(f"32-bit ARM ET_DYN image entered only below the top: {moved} functions moved from where they are entered, and it still prints what it printed before")
 
     # The branch that refuses a body can come from code no index entry describes, and only one place in an image can hold such code: before the first entry, since an entry runs to the next one's start and the last runs to the end. _start calls every speaker at its first instruction here, so the four bytes at the front are never executed and the program prints the same thing whatever the engine decides. They are there to be read.
     #
@@ -538,11 +542,9 @@ def main() -> int:
             moved = int(m.group(1)) if m else 0
             # Every body in this image is movable by construction, so the count is exact and not a floor. "More than zero" is what this used to ask, and it passes with one body moved out of seven -- which is what removing the split that finds functions in an undescribed region looks like.
             #
-            # With blind the count is a floor of one instead. No symbol says which instruction set any of these bodies is in, so working that out from the bytes is a thing the engine may decline to do, and declining is the safe answer; what it may never do is move a body as the wrong set. The program printing what it printed and verify_arm32 reading the trampolines, both below, are what hold it to that.
-            if blind and moved == 0:
-                print(f"with {label}, nothing moved at all:\n{got.stdout}")
-                return 1
-            if not blind and moved != count:
+            # _start is one of them whether or not the index has an entry for it, because the header of the file says where the program begins and in which set. And with blind, where no symbol names any of the speakers, it is the calls in _start that say where they are and which set they are in.
+            count = len(MESSAGES) + 1
+            if moved != count:
                 print(f"with {label}, {moved} of {count} body/bodies moved; "
                       f"every one of them should have:\n{got.stdout}")
                 return 1

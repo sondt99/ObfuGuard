@@ -6,7 +6,7 @@ The linker folds neighbours whose unwinding is identical into one entry, so an e
 
 Both ARM32 engines cut such functions until this was written, 81 exported ones across eleven of 23 shipping libraries for the junk engine and 3 for the flattener, and every structural check passed on the result. So this one builds the shape, calls everything, and compares what is printed.
 
-It also holds the engines to what they should still take, because refusing everything would pass the run: a function whose address is in a pointer table, which used to be refused because the Thumb bit made the pointer look like one into its middle, and a loop entered by a branch over its own body.
+It also holds the engines to what they should still take, because refusing everything would pass the run: the functions that begin two bytes in, which the symbol names, a function whose address is in a pointer table, which used to be refused because the Thumb bit made the pointer look like one into its middle, and a loop entered by a branch over its own body.
 
 And the pointers themselves come in three encodings. A library links them as REL, RELR or Android's packed stream, and an engine that reads one of the three sees a label table in one build of a library and not in the next.
 """
@@ -112,7 +112,8 @@ def heads(path: Path, names: dict[str, int]) -> dict[str, bytes]:
     with open(path, "rb") as fh:
         text = ELFFile(fh).get_section_by_name(".text")
         base, blob = text["sh_addr"], text.data()
-    return {n: blob[a - base:a - base + 4] for n, a in names.items()}
+    # Two bytes, which is all there is of the shortest.
+    return {n: blob[a - base:a - base + 2] for n, a in names.items()}
 
 
 def exported(path: Path) -> dict[str, int]:
@@ -239,8 +240,8 @@ def main() -> int:
             return 1
 
         for choice, suffix, verifier, takes in (
-                (2, "_junk", "verify_arm32.py", ("pointed", "bottom_test", "joined")),
-                (1, "_cff", "verify_arm32_cff.py", ("pointed", "joined"))):
+                (2, "_junk", "verify_arm32.py", ("pointed", "bottom_test", "joined", "after_quiet", "second_door")),
+                (1, "_cff", "verify_arm32_cff.py", ("pointed", "joined", "after_quiet", "second_door", "labelled"))):
             image = d / "image.so"
             image.write_bytes(original)
             out = obfuscate(choice, image, suffix)
@@ -250,7 +251,8 @@ def main() -> int:
                 if n in moved:
                     bad.append(f"{suffix[1:]}: a jump was written over {n}, and another "
                                f"function begins two bytes into it")
-            if "labelled" in moved:
+            # Taken apart, a function keeps a way back in at each of its blocks. Moved whole it does not.
+            if "labelled" in moved and choice == 2:
                 bad.append(f"{suffix[1:]}: labelled moved, and a pointer into its middle did not")
             for n in takes:
                 if n not in moved:

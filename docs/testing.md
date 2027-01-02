@@ -69,7 +69,8 @@ binary_test/
 ├── selftest_arm32_synthetic.py # a hand-built ELF32 ARM image, no toolchain needed
 ├── selftest_arm32_neighbours.py # a second function beginning inside the jump over the first
 ├── selftest_arm32_cold_entry.py # a described range entered below its top, which then unwinds
-├── sweep_arm32.py              # compiler-built 32-bit ARM programs, half of them throwing
+├── selftest_arm32_shapes.py    # shapes both 32-bit ARM engines have to get right, and 46 kinds of damage
+├── sweep_arm32.py              # clang- and gcc-built 32-bit ARM programs, all of them throwing, in all three modes
 ├── selftest_elf_redzone.py     # the x86-64 dispatcher must keep its state where the body keeps nothing
 ├── selftest_i386_pic.py        # an i386 program that computes its own address, run before and after
 ├── selftest_elf_jumptable.py   # a switch must still reach every one of its cases
@@ -78,8 +79,8 @@ binary_test/
 ├── selftest_elf_aarch64.py     # both engines on aarch64, and the refusals
 ├── selftest_arm64_cff.py       # twelve shapes the aarch64 flattener has to take, and twelve kinds of damage
 ├── survey_aarch64.py           # the engines' arithmetic, before any image is read
-├── sweep_elf.py                # the ELF engines over a generated corpus
-├── sweep_aarch64.py            # sixty generated aarch64 programs, eight shapes
+├── sweep_elf.py                # both ELF engines over programs of the machine it runs on
+├── sweep_aarch64.py            # sixty generated aarch64 programs, eight shapes and an interpreter
 ├── sweep_libraries.py          # real shared libraries, flattened and then actually called into
 ├── mobile_corpus.py            # real Android libraries off Maven Central
 ├── generate_corpus.py          # build the generated ELF corpus
@@ -207,7 +208,7 @@ python3 binary_test/run_gates.py build/ObfuGuard \
   --arm64-linker  .../bin/aarch64-buildroot-linux-gnu-g++
 ```
 
-Twenty-nine gates. How long they take together was last written down when there were twenty of them and has not been measured since, so it is not restated here; `run_gates.py` prints each gate's own seconds as it goes, and `sweep_elf.py` is the long one.
+Fifty-one gates, one after another. `run_gates.py` prints each gate's own seconds as it goes. `sweep_elf.py` was the long one, seven and a half minutes of CI, because `echo`, `head`, `wc` and `sort` are one eleven-megabyte program under four names where coreutils is built that way, and it did that one four times. It tells programs apart by the file now, and puts several through at once with `--jobs`, as `sweep_arm32.py` does.
 
 A gate that cannot run says so and is counted apart, which is right on a machine missing a toolchain and wrong on CI, where the job installs everything the gate asks for first. So the workflow treats `skipped:` from those gates as a failure. That rule found its first dead gate immediately: `selftest_workflow_yaml.py` had been skipping locally for want of PyYAML, in runs that otherwise read as twenty passes.
 
@@ -337,7 +338,21 @@ Measured: lift the interior-entry gate and leave the rebuilt index saying `EXIDX
 
 ### `sweep_arm32.py`
 
-What `selftest_arm32_synthetic.py` and `selftest_arm32_run.py` cannot cover: their images are hand-encoded Thumb, so they hold the shapes somebody thought to write. A compiler emits shapes nobody chose — literal pools in the middle of functions, constants completed by adding the pc, tail calls, switch tables, `it` blocks — at four optimisation levels. Half the programs throw through the functions being moved and catch outside them, so a rebuilt `.ARM.exidx` that is well formed and wrong shows up as a wrong answer or a `terminate` rather than passing a structural check. Needs an ARM32 cross-compiler and qemu-arm, and skips rather than passing quietly without them.
+What `selftest_arm32_synthetic.py` and `selftest_arm32_run.py` cannot cover: their images are hand-encoded Thumb, so they hold the shapes somebody thought to write. A compiler emits shapes nobody chose — literal pools in the middle of functions, constants completed by adding the pc, tail calls, switch tables, `it` blocks — at four optimisation levels and in both instruction sets. Every program throws through functions being moved and catches outside them, so a rebuilt `.ARM.exidx` that is well formed and wrong shows up as a wrong answer or a `terminate` rather than passing a structural check. Each one goes through `--cff`, `--junk` and `--obfuscate`, runs under qemu, and is read by the verifier that belongs to what was done to it; the combined output is read against the flattened one, which is what the junk engine was given.
+
+Sixty programs are built by clang and every third of them by g++ as well. g++ describes a function in `.ARM.exidx` only when something could unwind through it, so of a program of arithmetic it describes nearly nothing; clang with `-funwind-tables` describes all of it, and that is what an Android library looks like. Needs an ARM32 cross-compiler and qemu-arm, and skips rather than passing quietly without them. Without clang it goes on with g++ alone and says so.
+
+Every program also has an interpreter in it: a loop over byte code that goes from one operation to the next with `goto *table[op]`. Where such a jump leads is in no instruction, and for a while this engine took it for a return, concluded that nothing the function was holding was wanted any more, and kept its state in the register the table was in. The program crashed and the verifier, which made the same assumption, had nothing to say about it. Six real libraries had been read and sixty generated programs had been run without showing it. The small interpreters show it in 10 of 40 programs in each instruction set, all of them at `-O1`.
+
+### `selftest_arm32_shapes.py`
+
+Twenty functions written by hand, assembled once as Thumb and once as ARM, and called over 24 inputs. Fifteen of them have something in them that a flattener gets wrong easily: one comparison that two branches use, a value kept in `r12` from the first block to the last, code that reads its caller's flags, a literal pool between two blocks, an address made from the pc, a constant added to its own address, a `tbb`, a cold part that comes back into the middle, a tail call, a `goto` through a table of labels. Those fifteen have to be taken apart. The other five cannot be and have to be left alone: in one every register is in use, in one every block wants the carry of the one before, in two what a label goes on using is in the only register there would be, and in one a `tbb` finds its table through `r2`. Where a `tbb` goes is measured from itself whichever register says where its table is, so a copy of one goes somewhere else. The engine took that for a jump that leaves, until `libjingle_peerconnection_so.so` was read back. The same program goes through the junk engine, and through both again with forty megabytes of nothing between its code and what they add, because from there the jump at the top of a body is a longer one that goes through `r12`.
+
+Then the output is damaged, 30 ways for the flattener and 16 for the junk engine: an arm of the dispatcher that leads to the wrong block, a branch on the opposite condition, a distance left as it was, an index entry that describes nothing, flags handed across the dispatcher. `verify_arm32_cff.py` or `verify_arm32.py` has to object to each, and where the damage can show when the program runs, it has to show, or it would prove nothing.
+
+```bash
+python3 selftest_arm32_shapes.py --tool ./build/ObfuGuard
+```
 
 ### `stress_linux.py`
 
@@ -423,7 +438,7 @@ Four properties, because three of them can hold while the feature is useless:
 python3 selftest_determinism.py ./build/ObfuGuard
 ```
 
-The seed means the same thing on both hosts, and the `fingerprint-match` job proves it: `linux-build` and `build` each obfuscate the same committed PE with the same seed, publish a SHA-256 per engine, and that job fails the build if they disagree. It is a gate rather than two numbers in two logs because the hosts disagreed twice, for unrelated reasons, and neither showed up any other way:
+The seed means the same thing on both hosts, and the `fingerprint-match` job proves it: `linux` and `build` each obfuscate the same committed PE with the same seed, publish a SHA-256 per engine, and that job fails the build if they disagree. It is a gate rather than two numbers in two logs because the hosts disagreed twice, for unrelated reasons, and neither showed up any other way:
 
 - `cfflattening` seeded a `std::default_random_engine`, which is implementation-defined. `common/rng.h` is now `std::mt19937` with its own bounded draw and Fisher-Yates shuffle, since `std::shuffle` and `std::uniform_int_distribution` are not portable either.
 - `sort_functions_by_size_desc` compared on size alone. That is not a total order, `std::sort` is not stable, and junk mode takes the first N off the list — so **which** functions got relocated depended on the standard library. 432 of 94720 bytes apart, one relocated function. Ties now break on RVA.
@@ -593,7 +608,7 @@ python3 binary_test/verify_elf.py original obfuscated
 python3 binary_test/verify_elf.py --suite --corpus <dir>
 
 # the engine over a corpus, each binary re-run AND re-read
-python3 binary_test/sweep_elf.py --tool ./build/ObfuGuard --engine junk <binaries...>
+python3 binary_test/sweep_elf.py --tool ./build/ObfuGuard --engine both --jobs 4 <binaries...>
 
 # a switch must still reach every one of its cases
 python3 binary_test/selftest_elf_jumptable.py --tool ./build/ObfuGuard
@@ -629,7 +644,7 @@ python3 binary_test/selftest_elf_aarch64.py --tool ./build/ObfuGuard
 # the shapes that decide whether a body may be flattened, run, read and then damaged
 python3 binary_test/selftest_arm64_cff.py --tool ./build/ObfuGuard
 
-# sixty generated programs across eight code shapes
+# sixty generated programs across eight code shapes, with an interpreter in each
 python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
 ```
 
@@ -783,7 +798,7 @@ A size in the working range is also no guarantee on its own. Two of the non-Linu
 
 ## What the corpus covers, and what it does not
 
-The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep: **186 obfuscated and structurally verified, 96 refused with a reason, 0 verification failures.** This line used to read 178, 104 and 0, and the 178 was wrong: the script counted every output as verified and printed the failures further down, and there were three. All three pass now, and the script counts the two apart.
+The pinned corpus is 21 artifacts, 141 libraries, 282 engine runs. The last full sweep, which is from before the two ARM flatteners were written again: **186 obfuscated and structurally verified, 96 refused with a reason, 0 verification failures.** This line used to read 178, 104 and 0, and the 178 was wrong: the script counted every output as verified and printed the failures further down, and there were three. All three pass now, and the script counts the two apart.
 
 Of those 141 libraries, 79 are built for an Android ABI. **77 of the 79 are obfuscated by at least one engine; 52 by both.** The two that no engine takes hold no executable byte between them:
 
@@ -906,20 +921,26 @@ Exit code is 0 only when every check passes.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` has six jobs and **every one of them runs on every push and pull request**. `gh workflow run ci.yml --ref <branch>` re-runs the same six by hand; it does not unlock anything extra.
-
-Four of them used to be manual, and five steps inside the Windows job were skipped on a push, so a commit's green tick and a hand-triggered green tick looked identical while covering different work — the same failure mode this suite exists to catch. Minutes are free on a public repository and the full run is about eleven minutes, so the distinction bought nothing and is gone. Fastest first.
+`.github/workflows/ci.yml` has four jobs, and every trigger runs all of them: a push to `main`, a pull request, and `gh workflow run ci.yml --ref <branch>` by hand. A commit that changes only documents starts nothing on its own. `main` takes a commit only when all four are green on exactly that commit, so a change goes to a branch first and is run there.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
-| `harness` | Linux | ~10 s | The Python tooling byte-compiles, `benchlib.py --self-test` proves the benchmark suite's corpus-discovery rules, `survey_aarch64.py --self-test` proves the aarch64 arithmetic before any image is read, `selftest_verify_pe.py` passes all **31** cases, and the empty-suite gate really fails |
-| `portable-compile` | Linux | ~10 s | `pe/` and the parts of `common/` that need no vcpkg library compile under `g++ -Wall -Wextra -Werror`, and `pe_format.h`'s layout `static_assert`s hold |
-| `fingerprint-match` | Linux | ~15 s | the same seed over the same input gives byte-identical output on both hosts, for both engines |
-| `linux-build` | Linux | ~2 min warm, ~7 min cold | the **whole tool** builds with CMake + vcpkg off Windows, refuses 67 malformed PEs, survives 47 hostile paths/stdins/limits/races, handles or cleanly refuses 14 boundary images, proves `OBFUGUARD_SEED` pins the output, chains both engines over its own output, produces structurally sound output for a PE that ships no PDB, holds up over **24 different seeds** on it, drives all three games through a real pty, proves a switch still reaches every case after its body moves, that a shared library still loads and answers the same, that an aarch64 program and library survive both engines, and that sixty generated aarch64 programs do too |
-| `sanitizers` | Linux | ~4 min | the tool is built again with address and undefined-behaviour sanitizers, and both reject suites plus three end-to-end ones are run under it. Without a sanitizer a read past the end of a mapping lands in the next mapping and the run looks fine, which is how the ELF readers carried an out-of-bounds read and a CFI walk that never terminated at the same time. Leak detection is off, because LIEF and the vcpkg libraries leak at exit by design |
-| `build` | Windows | ~8 min | the full tool builds with MSVC, refuses the same 67 malformed PEs, answers the same 14 boundary images, proves the seed means the same thing under MSVC, chains passes over three binaries, the 77 corpus programs build, both engines run over all of them, both gates judge that output, **3 further seeds** are checked structurally *and* behaviourally, both engines are chained over the whole corpus, and all three games open a real window that is still drawing |
+| `linux` | Linux | ~27 min | The scripts byte-compile and the benchmark and survey scripts pass their self-tests. The parts that need no library compile under `g++ -Wall -Wextra -Werror`. The whole tool builds with CMake and vcpkg, and `run_gates.py --require-all` runs every gate in `binary_test/`, 32-bit ARM, aarch64, MIPS and i386 under qemu included. Then 47 hostile paths, stdins, limits and races, 14 boundary images, chained passes, and a PE that ships no PDB. Then the tool is built again with the address and undefined-behaviour sanitizers, and both reject suites and three end-to-end ones go through that build. Leak detection is off, because LIEF and the vcpkg libraries leak at exit by design |
+| `build` | Windows | ~14 min | The tool builds with MSVC, the 77 corpus programs build, both engines run over all of them, and the output is read and run: exit code, stdout and stderr against the original, more seeds, both engines chained, and three games that have to open a window and draw in it. The suites of malformed and boundary images run here too |
+| `macos` | macOS | under 1 min | The Mach-O scripts against what Apple's toolchain produced a minute before: small programs are flattened, scattered, signed again and run |
+| `fingerprint-match` | Linux | ~5 s | The same seed over the same PE gives byte-identical output on both hosts. Runs when `linux` and `build` passed |
 
-No check on this repository is required to merge, and that is a decision rather than an oversight: work goes straight to `main` once every gate has passed on the machine it was written on, and a required check is a rule about pull requests. The sanitizer job runs on every push either way, which is what makes it useful; what a branch rule would add is the inability to push past a red one, and nothing here pushes past a red one.
+The times are those of one run on `main` with a warm cache. A first build of the vcpkg libraries adds about ten minutes to either of the first two; vcpkg is pinned in `VCPKG_COMMIT`, and the cache is keyed on that.
+
+Steps that do not need each other run even when one before them failed, so one red run says everything that is wrong and not only the first thing.
+
+### The Linux job, before pushing
+
+```bash
+python3 .github/ci_local.py
+```
+
+This reads the steps out of `ci.yml` and runs them in a container with the same Ubuntu and the same packages as the runner, on a clone of the last commit. Needs docker. It exists because a branch went up after every gate had passed on a machine whose 32-bit ARM compiler came with another libc: Ubuntu's `_start` is written differently, the junk engine broke it, and four steps were red. `--only <text>` runs the building steps and those with the text in their name. The macOS and the Windows job cannot be run this way.
 
 Neither job can run a Windows PE that Linux produced. That is the one question CI does not answer, and `match_check.ps1` on Windows is how it gets answered by hand; doing so once already found a defect every automated gate had passed.
 
@@ -945,8 +966,6 @@ What that does not cover is MSVC. These are mingw images, with mingw's prologues
 
 The split between the last two is deliberate. Linux can build the tool and check the *structure* of what it emits, but it cannot run a Windows PE, so it cannot answer whether the output still behaves like the original. Windows answers that. Neither job alone is sufficient and together they cover both questions.
 
-The two fast Linux jobs exist because a 15-minute feedback loop is the wrong tool for a type error. Four of the five compile blockers found while this branch was developed would have been caught by `portable-compile` in seconds.
-
 In the `build` job the obfuscation step is `continue-on-error` with a final "Obfuscation result" step that fails the job. That is deliberate: when one engine fails, the gates still run against whatever the other produced, so a red run still reports something about the output instead of stopping at the first error.
 
 Only folders holding `<name>/<name>.cpp` take part (`--with-source`), so a gate can only ever judge output of that same build, never the committed artifacts.
@@ -961,7 +980,7 @@ Only folders holding `<name>/<name>.cpp` take part (`--with-source`), so a gate 
 python3 binary_test/verify_arm32.py original obfuscated
 ```
 
-It reads the obfuscated image's `PT_ARM_EXIDX`, pairs each trampoline with the body it points to, and then checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before the move, that every moved body has an index entry at its new address, that the rebuilt table is sorted, that every prel31 offset resolves where it should when recomputed from the table's own position, that `PT_ARM_EXIDX` covers the table exactly, that each vacated entry is now `EXIDX_CANTUNWIND`, that each trampoline decodes to a load of the right destination with the interworking bit set when and only when the body is Thumb, and that no relocation writes a pointer into a body that moved.
+It reads the obfuscated image's `PT_ARM_EXIDX`, pairs each trampoline with the body it points to, and then checks that no byte of a moved body changed except inside a branch the engine was entitled to rewrite, that every direct branch still points where it pointed before the move, that every moved body has an index entry at its new address, that the rebuilt table is sorted, that every prel31 offset resolves where it should when recomputed from the table's own position, that `PT_ARM_EXIDX` covers the table exactly, that no entry the image had says anything new, that each copy is described as its original was, that each trampoline decodes to a branch or a load of the right destination with the interworking bit set when and only when the body is Thumb, and that no relocation writes a pointer into a body that moved.
 
 `mobile_corpus.py` picks the verifier by machine, so a mixed download is checked correctly without being told which library is which.
 

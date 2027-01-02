@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "elf_arm32.h"
+#include "elf_arm32_functions.h"
 
 #include <algorithm>
 #include <cstring>
@@ -39,25 +40,6 @@ void append32(std::vector<uint8_t>& v, uint32_t word) {
     v.push_back(static_cast<uint8_t>(word >> 8));
     v.push_back(static_cast<uint8_t>(word >> 16));
     v.push_back(static_cast<uint8_t>(word >> 24));
-}
-
-// Does capstone read every byte of this body, in this mode, with nothing left over and no instruction it cannot name?
-//
-// "Nothing left over" is the part that does the work. A wrong mode usually decodes a few instructions before it runs into a byte pattern that is not one, and stops short; the right mode reaches the last byte exactly.
-// How many of the body's bytes a reading gets through before it meets one it cannot decode. The whole length means it read to the end.
-std::size_t decoded_extent(csh cs, const std::vector<uint8_t>& body, uint64_t addr) {
-    if (body.empty()) return 0;
-    cs_insn* insns = nullptr;
-    const std::size_t n = cs_disasm(cs, body.data(), body.size(), addr, 0, &insns);
-    if (n == 0) return 0;
-    const std::size_t got = static_cast<std::size_t>(insns[n - 1].address + insns[n - 1].size -
-                                                     addr);
-    cs_free(insns, n);
-    return got;
-}
-
-bool decodes_cleanly(csh cs, const std::vector<uint8_t>& body, uint64_t addr) {
-    return decoded_extent(cs, body, addr) == body.size();
 }
 
 // True when this instruction's control flow leaves through something other than a label: a register, a pop into PC, a table branch. A return, not a branch. BX LR and MOV PC, LR go back to whoever called the function, and the caller's return address is not something a move touches -- so a body that ends in one is as movable as a body that ends in POP {..., PC}, which capstone does not call a branch and which this engine has always let through.
@@ -261,49 +243,6 @@ void close_decoders(Decoders& d) {
     d.ks_arm = d.ks_thumb = nullptr;
 }
 
-// True when a straight walk from the body's first byte reaches an instruction the one after it is never reached from.
-//
-// This is the evidence a clean decode does not give. A function in either instruction set returns, or branches away, somewhere inside its own extent; four bytes of a literal pool read as ARM do not.
-bool reaches_an_exit(csh cs, const std::vector<uint8_t>& body, uint64_t addr) {
-    cs_insn* insns = nullptr;
-    const std::size_t n = cs_disasm(cs, body.data(), body.size(), addr, 0, &insns);
-    bool found = false;
-    for (std::size_t i = 0; i < n && !found; ++i) found = never_falls_through(cs, insns[i]);
-    if (n) cs_free(insns, n);
-    return found;
-}
-
-Mode decide_mode(const Decoders& d, const std::vector<uint8_t>& body, uint64_t addr,
-                 Mode stated) {
-    // A symbol that says so is believed, but still has to decode: a body .dynsym calls Thumb that does not read as Thumb is a body this engine has misidentified the extent of, not one to write a trampoline into.
-    if (stated == Mode::Thumb)
-        return decodes_cleanly(d.thumb, body, addr) ? Mode::Thumb : Mode::Unknown;
-    if (stated == Mode::Arm)
-        return decodes_cleanly(d.arm, body, addr) ? Mode::Arm : Mode::Unknown;
-
-    const bool aligned = (addr % 4 == 0) && (body.size() % 4 == 0);
-    const bool as_thumb = decodes_cleanly(d.thumb, body, addr);
-    const bool as_arm = aligned && decodes_cleanly(d.arm, body, addr);
-    if (as_thumb == as_arm) return Mode::Unknown;   // both, or neither: no answer
-
-    // Which of them decodes to the end is not on its own an answer, because the test leans towards ARM. Thumb code keeps its constants in a pool at the end of the body, a pool is not Thumb, so the Thumb reading of an ordinary function stops short of the end and loses; meanwhile almost any four aligned bytes are some valid ARM instruction, conditions and all, so the ARM reading of that same Thumb body runs clean to the end and wins. On libpytorch_jni_lite.so armeabi-v7a that happened to 806 of the 40,192 bodies no symbol names, and one of them was moved as ARM with an ARM branch written over a Thumb function: anything calling it switched to ARM and ran the branch as Thumb.
-    //
-    // So the loser has to have failed for a reason, and where it failed says which. A reading that cannot get past the first few bytes has met the other set's instructions and lost outright; a reading that gets most of the way and then stops has met a pool at the end of a body that is very likely its own. Only the first of those is an answer, so the loser has to stop inside the first half of the body.
-    //
-    // Then a second reading, for the bytes that pass that: the winner has to show a way out of the body -- a return, a branch with no condition on it, a load into the pc -- wherever the loser shows one and it does not.
-    //
-    // The two together are what one of them alone could not do. The half rule keeps the bodies whose other reading decodes nothing, which is most of what moves and includes every entry point no symbol names; the way-out rule catches what the half rule lets through. On libpytorch_jni.so armeabi-v7a a Thumb body's ARM reading held an unconditional branch, so it did show a way out, and the Thumb reading stopping four bytes from the end is what says that reading means nothing.
-    const std::size_t lost_extent = as_thumb ? (aligned ? decoded_extent(d.arm, body, addr) : 0)
-                                             : decoded_extent(d.thumb, body, addr);
-    if (lost_extent * 2 >= body.size()) return Mode::Unknown;
-
-    const csh won = as_thumb ? d.thumb : d.arm;
-    const csh lost = as_thumb ? d.arm : d.thumb;
-    if (!reaches_an_exit(won, body, addr) && reaches_an_exit(lost, body, addr))
-        return Mode::Unknown;
-    return as_thumb ? Mode::Thumb : Mode::Arm;
-}
-
 // Puts one literal load back together so it reads a word at a new place.
 //
 // Same bargain as reencode_branch, and the same reason for the second step: keystone is asked for `ldr <rd>, [pc, #<disp>]` at the instruction's new address, the answer is accepted only at exactly the length it replaces, and then it is disassembled again and the address it actually computes is compared against the one it was asked for. A narrow Thumb literal load reaches 1020 bytes forward and a wide one 4095 either way, so the length test is what refuses a body whose pool copy landed out of reach instead of silently widening the instruction over the one after it.
@@ -344,98 +283,7 @@ bool reencode_literal_load(const Decoders& d, Mode mode, const cs_insn& in, uint
     return good;
 }
 
-// Where a direct call or tail call from a body in this instruction set lands, and in which set it lands.
-//
-// BL and B keep the set they were fetched in; BLX with a label is there to change it. That is the processor's own rule, so a target it names is not a guess about the body that starts there -- it is how that body will be entered.
-void calls_from(const Decoders& d, Mode mode, const std::vector<uint8_t>& body, uint64_t addr,
-                std::vector<std::pair<uint64_t, Mode>>& out) {
-    const csh cs = mode == Mode::Thumb ? d.thumb : d.arm;
-    const Mode other = mode == Mode::Thumb ? Mode::Arm : Mode::Thumb;
-    cs_insn* insns = nullptr;
-    const std::size_t n = cs_disasm(cs, body.data(), body.size(), addr, 0, &insns);
-    for (std::size_t i = 0; i < n; ++i) {
-        if (insns[i].id != ARM_INS_BL && insns[i].id != ARM_INS_BLX && insns[i].id != ARM_INS_B)
-            continue;
-        const cs_arm& a = insns[i].detail->arm;
-        for (uint8_t k = 0; k < a.op_count; ++k) {
-            if (a.operands[k].type != ARM_OP_IMM) continue;
-            out.emplace_back(static_cast<uint64_t>(a.operands[k].imm) & ~uint64_t{1},
-                             insns[i].id == ARM_INS_BLX ? other : mode);
-            break;
-        }
-    }
-    if (n) cs_free(insns, n);
-}
-
-// Which instruction set each index entry's body is in.
-//
-// Three sources, in order of how much they are worth. A .dynsym function value carries the interworking bit, and that states the set outright; in a stripped C++ library it covers about a quarter of the entries. A direct call from a body whose set is already settled states the set of the body it reaches, and spreading that from the symbols to a fixed point covers about another fifth, with no entry ever reached two ways that disagree on a shipping library. What is left falls to decide_mode, which reads the bytes and is told nothing.
-std::vector<Mode> settle_modes(const Decoders& d, const ElfWriter& w, const ArmExidxIndex& idx) {
-    const std::vector<ExidxEntry>& entries = idx.entries();
-    const std::size_t count = entries.size();
-    std::vector<Mode> modes(count, Mode::Unknown);
-
-    std::vector<std::vector<uint8_t>> bodies(count);
-    std::vector<Mode> told(count, Mode::Unknown);
-    std::unordered_map<uint64_t, std::size_t> by_start;
-    by_start.reserve(count * 2);
-    for (std::size_t i = 0; i < count; ++i) {
-        const ExidxEntry& e = entries[i];
-        if (!e.size || !w.in_primary_code(e.start, e.size)) continue;
-        std::vector<uint8_t> body = w.read(e.start, e.size);
-        if (body.size() != e.size) continue;
-        bodies[i] = std::move(body);
-        by_start.emplace(e.start, i);
-        if (e.mode_known) told[i] = e.thumb ? Mode::Thumb : Mode::Arm;
-    }
-
-    // What a symbol states still has to decode as what it says, so the first round is already a filter and not a copy.
-    for (std::size_t i = 0; i < count; ++i)
-        if (!bodies[i].empty())
-            modes[i] = decide_mode(d, bodies[i], entries[i].start, told[i]);
-
-    // Then the calls. A body only speaks once its own set is settled, and only about an entry nothing has settled yet; two settled bodies that disagree about a third silence each other, and it is left to the bytes. Four rounds reach every body a shipping library puts within reach of its symbols -- the fifth found 728 of 72,254 on libpytorch_jni_lite.so armeabi-v7a and the numbers only fall -- and the bound is what keeps a cycle of mutual tail calls from spinning.
-    std::vector<char> spoken(count, 0);
-    std::vector<std::pair<uint64_t, Mode>> reached;
-    for (int round = 0; round < 6; ++round) {
-        reached.clear();
-        for (std::size_t i = 0; i < count; ++i) {
-            if (modes[i] == Mode::Unknown || spoken[i] || bodies[i].empty()) continue;
-            spoken[i] = 1;
-            calls_from(d, modes[i], bodies[i], entries[i].start, reached);
-        }
-        if (reached.empty()) break;
-
-        std::vector<std::size_t> settled;
-        for (const auto& [target, mode] : reached) {
-            const auto it = by_start.find(target);
-            if (it == by_start.end()) continue;
-            const std::size_t j = it->second;
-            if (modes[j] != Mode::Unknown || told[j] != Mode::Unknown) continue;
-            told[j] = mode;
-            settled.push_back(j);
-        }
-        // A second reader of the same entry that wants the other set takes the entry away from both of them.
-        for (const auto& [target, mode] : reached) {
-            const auto it = by_start.find(target);
-            if (it == by_start.end()) continue;
-            const std::size_t j = it->second;
-            if (modes[j] == Mode::Unknown && told[j] != Mode::Unknown && told[j] != mode)
-                told[j] = Mode::Unknown;
-        }
-        bool moved = false;
-        for (const std::size_t j : settled) {
-            if (modes[j] != Mode::Unknown || told[j] == Mode::Unknown) continue;
-            modes[j] = decide_mode(d, bodies[j], entries[j].start, told[j]);
-            moved = moved || modes[j] != Mode::Unknown;
-        }
-        if (!moved) break;
-    }
-    return modes;
-}
-
-Entrances::Entrances(const Decoders& d, const ElfWriter& w, const ArmExidxIndex& idx,
-                     const std::vector<Mode>& modes) {
+Entrances::Entrances(const Decoders& d, const ElfWriter& w, const std::vector<Function>& functions) {
     uint64_t code_addr = 0;
     std::vector<uint8_t> code;
     if (!w.primary_code(code_addr, code)) return;
@@ -471,17 +319,15 @@ Entrances::Entrances(const Decoders& d, const ElfWriter& w, const ArmExidxIndex&
         }
     };
 
-    // A body whose set was settled is read in that set alone. Whatever no entry covers is read both ways: a PLT stub or any code the index does not describe can branch into a body, and a target missed there is a body moved out from under a live reference.
+    // A function whose set is settled is read in that set alone. Whatever else there is is read both ways: a PLT stub or any code the index does not describe can branch into a body, and a target missed there is a body moved out from under a live reference.
     std::vector<std::pair<std::size_t, std::size_t>> settled;
-    std::size_t at = 0;
-    for (const ExidxEntry& e : idx.entries()) {
-        const Mode mode = modes[at++];
-        if (mode == Mode::Unknown || e.start < code_addr) continue;
-        const std::size_t from = static_cast<std::size_t>(e.start - code_addr);
+    for (const Function& f : functions) {
+        if (f.mode == Mode::Unknown || f.start < code_addr) continue;
+        const std::size_t from = static_cast<std::size_t>(f.start - code_addr);
         if (from >= code.size()) continue;
-        const std::size_t to = std::min(code.size(), from + static_cast<std::size_t>(e.size));
+        const std::size_t to = std::min(code.size(), from + static_cast<std::size_t>(f.size));
         if (to <= from) continue;
-        read_as(mode, from, to);
+        read_as(f.mode, from, to);
         settled.emplace_back(from, to);
     }
     std::sort(settled.begin(), settled.end());
@@ -504,6 +350,14 @@ bool Entrances::from_outside(uint64_t start, uint64_t size, uint64_t reach) cons
     for (; it != targets_.end() && it->first < start + reach; ++it)
         if (it->second < start || it->second >= start + size) return true;
     return false;
+}
+
+std::vector<uint64_t> Entrances::into(uint64_t start, uint64_t size) const {
+    std::vector<uint64_t> found;
+    auto it = std::lower_bound(targets_.begin(), targets_.end(), std::make_pair(start + 1, uint64_t{0}));
+    for (; it != targets_.end() && it->first < start + size; ++it)
+        if (it->second < start || it->second >= start + size) found.push_back(it->first);
+    return found;
 }
 
 bool Entrances::from_within(uint64_t start, uint64_t size, uint64_t at) const {
@@ -542,6 +396,48 @@ namespace {
 
 // How many of the instructions after an it take their condition from it: one for each letter of the mnemonic past the first two, and one more.
 int covered_by_it(const cs_insn& in) { return in.id == ARM_INS_IT ? static_cast<int>(std::strlen(in.mnemonic)) - 1 : 0; }
+
+// Whether the address an adr put in a register is ever anything but a place to read from or an argument. glibc's _start takes the address of a constant and adds the constant to it, which was measured from there, and what comes out is the global offset table: from a copy of the two it is somewhere else. Followed down every path until something else is written to the register.
+bool address_is_counted_with(csh cs, const cs_insn* insns, std::size_t n, std::size_t adr) {
+    const int reg = insns[adr].detail->arm.operands[0].reg;
+    const bool lost_in_a_call = (reg >= ARM_REG_R0 && reg <= ARM_REG_R3) || reg == ARM_REG_R12 || reg == ARM_REG_LR;
+    std::map<uint64_t, std::size_t> at;
+    std::vector<bool> covered(n, false);
+    for (std::size_t i = 0; i < n; ++i) {
+        at[insns[i].address] = i;
+        if (insns[i].id == ARM_INS_IT)
+            for (std::size_t k = 1, by = static_cast<std::size_t>(covered_by_it(insns[i])); k <= by && i + k < n; ++k) covered[i + k] = true;
+    }
+    std::vector<bool> seen(n, false);
+    std::vector<std::size_t> todo{adr + 1};
+    while (!todo.empty()) {
+        const std::size_t i = todo.back();
+        todo.pop_back();
+        if (i >= n || seen[i]) continue;
+        seen[i] = true;
+        const cs_insn& in = insns[i];
+        const cs_arm& a = in.detail->arm;
+        const bool many = in.id == ARM_INS_LDM || in.id == ARM_INS_LDMDB || in.id == ARM_INS_LDMIB || in.id == ARM_INS_LDMDA || in.id == ARM_INS_VLDMIA || in.id == ARM_INS_VLDMDB;
+        bool written = false;
+        for (uint8_t k = 0; k < a.op_count; ++k) {
+            const cs_arm_op& op = a.operands[k];
+            if (op.type == ARM_OP_MEM && op.mem.index == reg) return true;
+            if (op.type != ARM_OP_REG) continue;
+            if (op.reg == reg && (op.access & CS_AC_READ) && !(many && k == 0)) return true;
+            if (op.shift.type >= ARM_SFT_ASR_REG && op.shift.type <= ARM_SFT_RRX_REG && static_cast<int>(op.shift.value) == reg) return true;
+            written = written || (op.reg == reg && (op.access & CS_AC_WRITE) && !(many && k == 0));
+        }
+        const bool always = !covered[i] && (a.cc == ARM_CC_AL || a.cc == ARM_CC_INVALID);
+        const bool call = cs_insn_group(cs, &in, ARM_GRP_CALL);
+        if (always && (written || (call && lost_in_a_call))) continue;
+        if (cs_insn_group(cs, &in, ARM_GRP_JUMP) && !call)
+            for (uint8_t k = 0; k < a.op_count; ++k)
+                if (a.operands[k].type == ARM_OP_IMM)
+                    if (const auto to = at.find(static_cast<uint64_t>(a.operands[k].imm)); to != at.end()) todo.push_back(to->second);
+        if (covered[i] || !never_falls_through(cs, in)) todo.push_back(i + 1);
+    }
+    return false;
+}
 
 // Whether the body can run an instruction that reading it straight through did not come across, and that a move would break.
 //
@@ -589,30 +485,6 @@ bool steps_over_a_reference(csh cs, Mode mode, const std::vector<uint8_t>& body,
 }
 
 } // namespace
-
-std::size_t padding_after(const Decoders& d, Mode mode, const std::vector<uint8_t>& body,
-                          uint64_t start) {
-    // ARM code is padded a word at a time and has to be cut there.
-    const std::size_t step = mode == Mode::Thumb ? 2 : 4;
-    std::size_t end = body.size() - body.size() % step;
-    if (end != body.size()) return 0;
-    const auto padded = [&](std::size_t at) {
-        return is_padding(body, at) && (step == 2 || is_padding(body, at + 2));
-    };
-    while (end > step && padded(end - step)) end -= step;
-    if (end == body.size()) return 0;
-
-    // Only what follows an instruction that has already left. Zeros after anything else are a literal pool, or instructions.
-    const csh cs = mode == Mode::Thumb ? d.thumb : d.arm;
-    cs_insn* insn = nullptr;
-    const std::size_t n = cs_disasm(cs, body.data(), end, start, 0, &insn);
-    if (!n) return 0;
-    const cs_insn& last = insn[n - 1];
-    const bool left = last.address + last.size == start + end && never_falls_through(cs, last) &&
-                      (n < 2 || insn[n - 2].id != ARM_INS_IT);
-    cs_free(insn, n);
-    return left ? body.size() - end : 0;
-}
 
 FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
                    std::vector<uint8_t>& body, uint64_t old_addr, uint64_t new_addr) {
@@ -755,6 +627,7 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
         if (result != FixResult::Ok) break;
         if (is_literal(insns[idx])) continue;
         if (target < lo || target >= hi) result = FixResult::PcRelative;
+        else if (address_is_counted_with(cs, insns, n, idx)) result = FixResult::PcUnresolved;
         else named_from = std::min(named_from, target);
     }
     const auto writes_into_data = [&](const cs_insn& in) {
@@ -862,7 +735,7 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
 
 bool trampoline(uint64_t at, uint64_t to, Mode mode, std::vector<uint8_t>& out) {
     if (mode == Mode::Unknown) return false;
-    if (at % 4 != 0) return false;
+    if (at % (mode == Mode::Thumb ? 2 : 4) != 0) return false;
     // The short form first: a branch that reaches needs no literal and no scratch register, and it keeps the instruction set it is already in, which is the set the body is in. It is also what nearly every body gets -- the appended region sits a few megabytes past the original code, and these branches span sixteen and thirty-two.
     if (mode == Mode::Thumb) {
         // B.W reaches an even address and stays in Thumb, so the destination's interworking bit is not encoded, it is implied.
@@ -891,16 +764,17 @@ bool trampoline(uint64_t at, uint64_t to, Mode mode, std::vector<uint8_t>& out) 
         }
     }
 
-    out.assign(trampoline_size(), 0);
+    const std::size_t pad = at % 4;             // in front of the word, so that it is one
+    out.assign(12 + pad, 0);
     if (mode == Mode::Thumb) {
-        // LDR.W IP, [PC, #4] -- the literal load's PC is Align(at + 4, 4), which is at + 4 because `at` is word-aligned, so the word read is the one at at + 8.
-        out[0] = 0xDF; out[1] = 0xF8; out[2] = 0x04; out[3] = 0xC0;
+        // LDR.W IP, [PC, #4] -- the literal load's PC is Align(at + 4, 4), so on the odd halfword it is two lower and the word two higher.
+        out[0] = 0xDF; out[1] = 0xF8; out[2] = static_cast<uint8_t>(4 + 2 * pad); out[3] = 0xC0;
         // ADD IP, PC -- this instruction sits at at + 4, and PC reads as its address plus four, so IP becomes at + 8 plus the literal.
         out[4] = 0xFC; out[5] = 0x44;
         // BX IP.
         out[6] = 0x60; out[7] = 0x47;
         // Bit 0 set so BX stays in Thumb. IP is the intra-procedure scratch register: AAPCS lets a veneer destroy it, which is exactly what this is.
-        put32(out, 8, static_cast<uint32_t>((to | 1u) - (at + 8)));
+        put32(out, 8 + pad, static_cast<uint32_t>((to | 1u) - (at + 8)));
     } else {
         put32(out, 0, 0xE59FC000u);                      // LDR IP, [PC, #0]  -> the word at at + 8
         put32(out, 4, 0xE08FF00Cu);                      // ADD PC, PC, IP    -> PC reads as at + 12

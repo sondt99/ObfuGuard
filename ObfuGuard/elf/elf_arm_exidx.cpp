@@ -208,6 +208,9 @@ bool ArmExidxIndex::parse(const std::string& path) {
                 break;
             }
         }
+        // And never past the section it starts in. The last one would otherwise take in .fini and .plt, which no function does, and a body that runs out of .text is one the engines leave alone.
+        for (const Section& s : sections_)
+            if ((s.flags & SHF_ALLOC) && (s.flags & SHF_EXECINSTR) && s.type != SHT_NOBITS && entries_[i].start >= s.addr && entries_[i].start < s.addr + s.size) next = std::min(next, s.addr + s.size);
         const uint64_t to_next = (next > entries_[i].start) ? next - entries_[i].start : 0;
         // A symbol gives a length and the table does not, so for a synthesised entry the symbol is the authority: otherwise the last one in a span would stretch to the end of the code and claim a megabyte it does not describe.
         entries_[i].size = entries_[i].from_symbol ? std::min(entries_[i].size, to_next) : to_next;

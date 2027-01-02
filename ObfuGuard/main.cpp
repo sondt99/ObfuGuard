@@ -386,20 +386,16 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     const std::string out = build_output_path(path, "_cff");
     const ObfuGuard::ElfArm32CffReport r = ObfuGuard::elf_arm32_flatten(path, out, {});
     const auto why = [&](std::ostream& o) {
-        o << "  left alone: " << r.rejected_personality << " with a personality routine, "
-          << r.rejected_state_register
-          << " with nowhere to keep the state without moving sp, "
-          << r.rejected_pc_relative << " reading the pc, "
-          << r.rejected_indirect << " with an indirect branch, "
-          << r.rejected_it_block << " holding an it block, "
-          << r.rejected_flags << " carrying a condition from one block into the next, "
-          << r.rejected_decode << " that did not decode whole, "
+        o << "  left alone: " << r.rejected_blocks << " with too few blocks, "
+          << r.rejected_small << " too small, "
+          << r.rejected_personality << " with a personality routine, "
           << r.rejected_mode << " whose instruction set could not be established, "
-          << r.rejected_blocks << " with too few blocks, "
-          << r.rejected_interior_entry << " entered below the top, "
-          << r.rejected_reach << " that would not assemble as laid out, "
-          << r.rejected_shape << " of a shape this does not emit, "
-          << r.rejected_small << " too small or misaligned.\n";
+          << r.rejected_register << " with no register free between blocks, "
+          << r.rejected_flags << " with too few blocks that can do without the flags, "
+          << r.rejected_indirect << " with a switch whose table could not be measured, "
+          << r.rejected_interior_entry << " entered where the jump at the top goes, "
+          << r.rejected_reach << " that could not be laid out, "
+          << r.rejected_shape << " of a shape this does not emit.\n";
     };
     if (r.flattened == 0) {
         std::cerr << "No function could be flattened"
@@ -409,7 +405,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible
               << " eligible function(s).\n";
-    if (r.eligible > r.flattened || r.rejected_state_register) why(std::cout);
+    why(std::cout);
     if (!r.error.empty()) {
         std::cerr << "Flattened " << r.flattened
                   << " function(s), then could not write the result: " << r.error << "\n";
@@ -458,11 +454,9 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
         ObfuGuard::elf_arm32_inject_junk(path, out, opts);
 
     const std::size_t refused = r.rejected_personality + r.rejected_mode + r.rejected_size +
-                                r.rejected_not_code + r.rejected_inner +
                                 r.rejected_interior_entry + r.rejected_undecodable +
-                                r.rejected_indirect + r.rejected_pcrel +
-                                r.rejected_pc_unresolved + r.rejected_branch_out +
-                                r.rejected_alignment;
+                                r.rejected_indirect + r.rejected_pcrel + r.rejected_register +
+                                r.rejected_pc_unresolved + r.rejected_branch_out;
     // The breakdown comes first, before the error is handled, because the run that most needs it is the one that failed. "No body was eligible" on its own says nothing a person can act on; the same run saying every body was refused for one reason says what the image is.
     if (refused) {
         std::cout << "Left alone (" << refused << "): "
@@ -473,10 +467,8 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
                   << r.rejected_indirect << " with an indirect branch or a label table, "
                   << r.rejected_undecodable << " whose decode did not hold up, "
                   << r.rejected_branch_out << " that branch outside their own body, "
-                  << r.rejected_not_code << " outside the program's own code section, "
                   << r.rejected_interior_entry << " entered below the top, "
-                  << r.rejected_inner << " holding another described range, "
-                  << r.rejected_alignment << " not four-byte aligned, "
+                  << r.rejected_register << " entered with something in r12, "
                   << r.rejected_size << " too small.\n";
     }
     if (!r.error.empty()) {
@@ -875,6 +867,27 @@ int junk_on(const std::string& probe, bool ask) {
     }
 }
 
+// A file that was there before under a name the combined mode needs for a while, which is the name `--cff` leaves its own result under. It is put back at the end, whichever way that comes.
+class SetAside {
+public:
+    explicit SetAside(std::string path) : path_(std::move(path)) {
+        std::error_code ec;
+        if (!std::filesystem::exists(path_, ec)) return;
+        for (unsigned n = 0; std::filesystem::exists(aside_ = path_ + ".kept" + std::to_string(n), ec); ++n) {}
+        std::filesystem::rename(path_, aside_, ec);
+        if (ec) aside_.clear();
+    }
+    ~SetAside() {
+        std::error_code ec;
+        if (!aside_.empty()) std::filesystem::rename(aside_, path_, ec);
+    }
+    SetAside(const SetAside&) = delete;
+    SetAside& operator=(const SetAside&) = delete;
+
+private:
+    std::string path_, aside_;
+};
+
 // Both engines over one image, in the only order that works.
 //
 // Which order was measured before this was written, because the two are not symmetric. Over forty x86-64 programs, copied, rewritten and then run and compared byte for byte against the original, flattening and then injecting left 38 behaving exactly as they had and refused the other two outright; the reverse order was refused by the flattener on all forty. The reason is visible in the counts on an arm64 library: the junk engine leaves a trampoline at a body's old address, so the prologue now ends in a branch, which is the one shape the flattener will not take -- going junk first turns 789 flattened bodies into 242, while going flattener first costs the junk engine 68 of its 3704.
@@ -889,6 +902,7 @@ int obfuscate_both(const std::string& path, bool ask) {
 
     // An output left by an earlier run would otherwise be mistaken for this one's.
     const std::string cff_out = build_output_path(path, mark + "cff");
+    const SetAside earlier_cff(cff_out);
     fs::remove(cff_out, ec);
     const bool flattened = cff_on(path) == 0 && fs::exists(cff_out, ec);
     if (!flattened)
@@ -896,6 +910,7 @@ int obfuscate_both(const std::string& path, bool ask) {
 
     const std::string into = flattened ? cff_out : path;
     const std::string junk_out = build_output_path(into, mark + "junk");
+    const SetAside earlier_junk(junk_out);
     fs::remove(junk_out, ec);
     const bool injected = junk_on(into, ask) == 0 && fs::exists(junk_out, ec);
 

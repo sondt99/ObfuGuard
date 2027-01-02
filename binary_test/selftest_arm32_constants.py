@@ -202,7 +202,7 @@ def wide_load_on_a_word(a, p):
 
 
 def adr_of_its_own_pool(a, p):
-    """The same body, reaching the same constant through a two-byte adr. Moved whole it is right; cut into blocks and shuffled it is not."""
+    """The same body, reaching the same constant through a two-byte adr. Cut into blocks and shuffled it has to go on reading the constant where it always was."""
     code, answer = wide_load_on_a_word(a, p)
     return code[:24] + thumb(0xA003, 0x6800) + code[28:], answer    # adr r0, #12 / ldr r0, [r0]
 
@@ -297,7 +297,7 @@ def calls_itself_at(a, entry):
 
 
 def calls_itself_under_the_jump(a, p):
-    """Shaped for the flattener. What it calls is the second half of the jump that goes over its first four bytes."""
+    """Shaped for the flattener. What it calls is two bytes in, so that is where a function begins, and the two bytes in front of it are left to run into it."""
     return calls_itself_at(a, a + 2)
 
 
@@ -329,14 +329,14 @@ CASES = (
     (one_load_two_adds, ARM, True, False),
     (one_load_in_and_out, ARM, False, False),
     (wide_load_on_a_word, THUMB, True, True),
-    (adr_of_its_own_pool, THUMB, True, False),
-    (load_under_a_condition, ARM, True, False),
-    (return_under_a_condition, ARM, True, False),
-    (one_comparison_two_branches, THUMB, True, False),
+    (adr_of_its_own_pool, THUMB, True, True),
+    (load_under_a_condition, ARM, True, True),
+    (return_under_a_condition, ARM, True, True),
+    (one_comparison_two_branches, THUMB, True, True),
     (calls_and_comes_back, THUMB, True, True),
     (calls_the_other_instruction_set, ARM, True, True),
     (leaves_by_a_branch, THUMB, False, True),
-    (calls_itself_under_the_jump, THUMB, True, False),
+    (calls_itself_under_the_jump, THUMB, True, True),
     (calls_itself_past_the_jump, THUMB, True, True),
 )
 
@@ -427,7 +427,8 @@ def main() -> int:
                     elif taken:
                         bad.append(f"{name}: should have been {verb}, and nothing was written")
                     continue
-                was = src.read_bytes()[a:a + 4] != out.read_bytes()[a:a + 4]
+                size = len(shape(a, a)[0])
+                was = src.read_bytes()[a:a + size] != out.read_bytes()[a:a + size]
                 moved[mode] += was
                 if was != taken:
                     bad.append(f"{name}: was {'' if was else 'not '}{verb}, and should "

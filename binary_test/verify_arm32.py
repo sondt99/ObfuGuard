@@ -24,6 +24,7 @@ Usage:
 """
 from __future__ import annotations
 
+import bisect
 import struct
 import sys
 
@@ -41,17 +42,29 @@ EXIDX_CANTUNWIND = 1
 #
 #   Thumb:  LDR.W IP, [PC, #4] / ADD IP, PC / BX IP / .word target|1 - (at + 8)
 #   ARM:    LDR IP, [PC, #0]   / ADD PC, PC, IP     / .word target - (at + 12)
-TRAMPOLINE_SIZE = 12
+TRAMPOLINE_SIZE = 14
+# A Thumb one that starts on the odd halfword keeps its distance two bytes further on, and its load says so.
 THUMB_TRAMPOLINE = bytes((0xDF, 0xF8, 0x04, 0xC0, 0xFC, 0x44, 0x60, 0x47))
+THUMB_TRAMPOLINE_ODD = bytes((0xDF, 0xF8, 0x08, 0xC0, 0xFC, 0x44, 0x60, 0x47))
 ARM_TRAMPOLINE = struct.pack("<II", 0xE59FC000, 0xE08FF00C)
 
 
 def trampoline_bytes(img, at: int):
     """As much of a trampoline as there is room for.
 
-    The long form is twelve bytes and the short one four, and the last function in a section can have fewer than twelve bytes left before its end. Asking for twelve and giving up when the read is short skips a four-byte trampoline that is perfectly correct -- which is what happened on opencv's ARMv7 build, whose last moved body sits ten bytes from the end of .text.
+    The long form is twelve bytes, or fourteen, and the short one four, and the last function in a section can have fewer than that left before its end. Asking for twelve and giving up when the read is short skips a four-byte trampoline that is perfectly correct -- which is what happened on opencv's ARMv7 build, whose last moved body sits ten bytes from the end of .text.
     """
-    return img.read(at, TRAMPOLINE_SIZE) or img.read(at, 4)
+    return img.read(at, TRAMPOLINE_SIZE) or img.read(at, 12) or img.read(at, 4)
+
+
+def far_jump(head: bytes, at: int):
+    """(where the long form goes, whether it is Thumb, how long it is), or None."""
+    if len(head) >= 12 and head[:8] == ARM_TRAMPOLINE:
+        return (at + 12 + struct.unpack_from("<i", head, 8)[0]) & 0xFFFFFFFF, False, 12
+    for pad, form in ((0, THUMB_TRAMPOLINE), (2, THUMB_TRAMPOLINE_ODD)):
+        if at % 4 == pad and len(head) >= 12 + pad and head[:8] == form:
+            return (at + 8 + struct.unpack_from("<i", head, 8 + pad)[0]) & 0xFFFFFFFF, True, 12 + pad
+    return None
 
 
 def short_branch(word: bytes, at: int, thumb: bool):
@@ -223,6 +236,37 @@ class Image:
         return out
 
 
+def rewritten(orig: Image, obf: Image, new_addrs: set[int]) -> set[int]:
+    """Where code changed and a jump to one of these addresses now stands."""
+    found = set()
+    for s in orig.alloc:
+        if not s.header.sh_flags & 0x4:
+            continue
+        base, was = s.header.sh_addr, s.data()
+        now = obf.read(base, len(was)) or was
+        end = 0
+        for page in range(0, len(was), 4096):
+            if was[page:page + 4096] == now[page:page + 4096]:
+                continue
+            for i in range(max(page, end), min(page + 4096, len(was))):
+                if i < end or was[i] == now[i]:
+                    continue
+                # Its first bytes can be what was there before.
+                for at in range(i & ~1, max(i - 12, end - 1), -2):
+                    head = now[at:at + 14]
+                    if len(head) < 4:
+                        continue
+                    goes = {t & ~1 for thumb in (True, False) if (t := short_branch(head[:4], base + at, thumb)) is not None}
+                    size = 4
+                    if (far := far_jump(head, base + at)) is not None:
+                        goes, size = {far[0] & ~1}, far[2]
+                    if goes & new_addrs and at + size > i:
+                        found.add(base + at)
+                        end = at + size
+                        break
+    return found
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print(__doc__, file=sys.stderr)
@@ -258,6 +302,11 @@ def main() -> int:
         old_max = max(s.header.sh_addr + s.header.sh_size for s in orig.alloc)
         code_end = max((s.header.sh_addr + s.header.sh_size for s in orig.alloc
                         if s.header.sh_flags & 0x4), default=old_max)
+
+        def runs_out(at: int) -> int:
+            """Where the section ends that an address is in. No function goes on into .fini or .plt."""
+            return next((s.header.sh_addr + s.header.sh_size for s in orig.alloc if s.header.sh_flags & 0x4 and s.header.sh_addr <= at < s.header.sh_addr + s.header.sh_size), code_end)
+
         by_addr = {a: (w1, at) for a, w1, at in table}
         relocated = [(a, w1, at) for a, w1, at in table if a >= old_max]
         if not relocated:
@@ -272,18 +321,16 @@ def main() -> int:
         new_addrs = {a for a, _w, _at in relocated}
 
         # Which bodies moved is read off the image, not inferred from a change of class. Inferring it misses every body that was already EXIDX_CANTUNWIND before the move, because its entry looks the same afterwards: on libc++_shared.so that was 28 of 204, and the count check below reported an engine bug that was not there.
-        # Every place a trampoline may legitimately sit: an address the original index named, or a sized function the symbol table named. The second is what lets a body inside an EXIDX_CANTUNWIND span move; without it a correct output reads as seven unexplained bytes in .text.
-        sites = sorted(set(originals) | {a for a in orig.sized_funcs if a < old_max})
+        # Every place a trampoline may sit: an address the original index named, a function the symbol table named, or any other where the code changed and a jump to a new entry now stands. One entry covers every neighbour that unwinds alike, so most functions are named by neither. What is at such a place is held to everything else below, and a byte that changed and is part of no jump is reported further down.
+        sites = sorted(set(originals) | {a for a in orig.sized_funcs if a < old_max} | rewritten(orig, obf, new_addrs))
 
         vacated = []
         for old_addr in sites:
             head = trampoline_bytes(obf, old_addr)
             if head is None or len(head) < 4:
                 continue
-            if len(head) >= 12 and head[:8] == THUMB_TRAMPOLINE:
-                dest = (old_addr + 8 + struct.unpack_from("<i", head, 8)[0]) & 0xFFFFFFFE
-            elif len(head) >= 12 and head[:8] == ARM_TRAMPOLINE:
-                dest = (old_addr + 12 + struct.unpack_from("<i", head, 8)[0]) & 0xFFFFFFFE
+            if far := far_jump(head, old_addr):
+                dest = far[0] & 0xFFFFFFFE
             else:
                 short = (short_branch(head[:4], old_addr, True) or
                          short_branch(head[:4], old_addr, False))
@@ -306,7 +353,7 @@ def main() -> int:
             was = old_by_addr.get(old_addr)
             now = by_addr.get(old_addr, (None,))[0]
             if was is None:
-                continue                  # not an address the original described
+                continue                  # described by the entry of a neighbour, which is looked at below
             same = (now == was) if (was & 0x80000000 or was == EXIDX_CANTUNWIND) else \
                    (now != EXIDX_CANTUNWIND and not (now or 0) & 0x80000000)
             if not same:
@@ -318,19 +365,11 @@ def main() -> int:
         sizes = {}
         for old_addr in vacated:
             tramp = trampoline_bytes(obf, old_addr)
-            if tramp is not None and len(tramp) >= 12 and tramp[:8] == THUMB_TRAMPOLINE:
-                dest = (old_addr + 8 + struct.unpack_from("<i", tramp, 8)[0]) & 0xFFFFFFFF
-                if not dest & 1:
-                    bad.append(f"the Thumb trampoline at {old_addr:#x} reaches "
-                               f"{dest:#x}, whose low bit is clear: the processor "
-                               "would switch to ARM on the way in")
-                target, thumb, n = dest & ~1, True, TRAMPOLINE_SIZE
-            elif tramp is not None and len(tramp) >= 12 and tramp[:8] == ARM_TRAMPOLINE:
-                dest = (old_addr + 12 + struct.unpack_from("<i", tramp, 8)[0]) & 0xFFFFFFFF
-                if dest & 1:
-                    bad.append(f"the ARM trampoline at {old_addr:#x} reaches "
-                               f"{dest:#x}, whose low bit is set")
-                target, thumb, n = dest & ~1, False, TRAMPOLINE_SIZE
+            if tramp is not None and (far := far_jump(tramp, old_addr)):
+                dest, thumb, n = far
+                if thumb != bool(dest & 1):
+                    bad.append(f"the {'Thumb' if thumb else 'ARM'} trampoline at {old_addr:#x} reaches {dest:#x}, whose low bit says the other set")
+                target = dest & ~1
             else:
                 # The four-byte relative branch. Which instruction set it is in decides how it decodes, and a body's set is already known from the index, so both are tried and the one that lands where an entry was added is the right reading.
                 t = short_branch(tramp[:4], old_addr, True)
@@ -355,10 +394,20 @@ def main() -> int:
                 continue
             pairs.append((old_addr, target, thumb))
 
+        # The copy has to be described as the original was, whichever entry did that.
+        described = sorted(originals)
+        for old_addr, new_addr, _thumb in pairs:
+            i = bisect.bisect_right(described, old_addr) - 1
+            # In front of the first entry there are no rules, which is what that one value says.
+            says = (originals[described[i]] if i >= 0 else (EXIDX_CANTUNWIND, 0), by_addr[new_addr])
+            means = [e[0] if e[0] & 0x80000000 or e[0] == EXIDX_CANTUNWIND else prel31(e[0], e[1] + 4) for e in says]
+            if means[0] != means[1]:
+                bad.append(f"the copy at {new_addr:#x} of what was at {old_addr:#x} is described differently")
+
         # The moved bytes must be the bytes that were there.
         old_sizes = {}
         for i, (a, _w, _at) in enumerate(old_table):
-            nxt = old_table[i + 1][0] if i + 1 < len(old_table) else code_end
+            nxt = min(old_table[i + 1][0] if i + 1 < len(old_table) else code_end, runs_out(a))
             old_sizes[a] = max(nxt - a, 0)
         md = {True: Cs(CS_ARCH_ARM, CS_MODE_THUMB), False: Cs(CS_ARCH_ARM, CS_MODE_ARM)}
         for dec in md.values():
@@ -417,6 +466,21 @@ def main() -> int:
                             and x.id == ARM_INS_LDR and x.operands[0].type == ARM_OP_REG):
                         lit_at[x.operands[0].reg] = x.address - addr
             return found
+
+        def counted_with(dec, blob, addr, off) -> bool:
+            """Whether the address an adr names is used for anything but reading from, in the straight line behind it. Something measured from that address is only right where it was."""
+            line = iter(dec.disasm(blob[off:], addr + off))
+            reg = next(line).operands[0].reg
+            for x in line:
+                if x.mnemonic.startswith("ldm") and x.operands[0].reg == reg:
+                    continue
+                if any(op.type == ARM_OP_REG and op.reg == reg and op.access & 1 for op in x.operands):
+                    return True
+                written = x.regs_access()[1]
+                # Nothing may be read past the last instruction of the line: what follows a pop into the pc is often the constant itself.
+                if reg in written and x.cc in (0, 15) or ARM_REG_PC in written or x.group(ARM_GRP_CALL) or x.mnemonic in ("b", "b.w", "bx"):
+                    return False
+            return False
 
         def pc_uses(dec, blob, addr, thumb):
             """Everything in a body that reaches bytes through the pc, as three lists.
@@ -478,16 +542,14 @@ def main() -> int:
                 pos += n
             return found
 
-        for old_addr, new_addr, thumb in pairs:
-            size = old_sizes.get(old_addr, 0)
-            if size < 8:
-                continue
+        def compare(old_addr, new_addr, thumb, size) -> list[str]:
+            """What is wrong with a copy of this many bytes."""
+            bad: list[str] = []
             before = orig.read(old_addr, size)
             after = obf.read(new_addr, size)
             if before is None or after is None:
-                bad.append(f"the body from {old_addr:#x} could not be read at both "
-                           "addresses")
-                continue
+                return [f"the body from {old_addr:#x} could not be read at both addresses"]
+
             def at_same_boundary(blob, base, off, isize):
                 """The one instruction occupying [off, off+isize) of the moved copy.
 
@@ -504,6 +566,10 @@ def main() -> int:
             delta = (new_addr - old_addr) & 0xFFFFFFFF
             # A pool word is four bytes that may decode as a perfectly good branch, or as a perfectly good literal load, and one the engine corrected decodes as something else afterwards. Bytes this body reads as a literal are data, whatever they disassemble to, so they are left out of both comparisons.
             reads, named, taken = pc_uses(md[thumb], before, old_addr, thumb)
+            # A body that begins by going somewhere else, as one an earlier pass took does, runs none of what is behind that. Those are old bytes with jumps written over them, and half an instruction left between two jumps decodes as anything.
+            first = next(md[thumb].disasm(before[:4], old_addr), None)
+            if first and first.mnemonic in ("b", "b.w") and not old_addr <= was[0][1] < old_addr + size:
+                taken = []
             data = set()
             for _off, at, width in reads:
                 data.update(range(at, at + width))
@@ -537,12 +603,17 @@ def main() -> int:
                                f"{before[at:at + width].hex()} and are now "
                                f"{after[at:at + width].hex()}")
             for off, target in named:
+                if off not in data and old_addr <= target < old_addr + size and counted_with(md[thumb], before, old_addr, off):
+                    bad.append(f"the adr at offset {off} of the body moved from {old_addr:#x} to {new_addr:#x} names {target:#x}, and the body counts with that address, which is another one now")
                 if off not in data and not old_addr <= target < old_addr + size:
                     bad.append(f"the adr at offset {off} of the body moved from {old_addr:#x} "
                                f"to {new_addr:#x} named {target:#x}, outside the body, and "
                                f"now names {target - old_addr + new_addr:#x}")
+            # Behind its last instruction a function can hold a constant of the next one, which nothing here runs or reads.
+            beyond = next((b for n in (4096, 1024, 256, 64) if (b := orig.read(old_addr + size, n))), b"") if taken else b""
+            lent = {t - old_addr + k for _n, t in literal_loads(md[thumb], beyond, old_addr + size, thumb).values() for k in range(4)}
             for off in taken:
-                if off not in data:
+                if off not in data | lent:
                     bad.append(f"the body moved from {old_addr:#x} to {new_addr:#x} takes the "
                                f"pc as a number at offset {off}, and nothing corrects what "
                                "it makes of it")
@@ -639,6 +710,42 @@ def main() -> int:
                                f"{old_addr:#x} to {new_addr:#x} went to {target:#x} "
                                f"and now goes to {got:#x}, {abs(got - want)} byte(s) "
                                "from where it should")
+            return bad
+
+        def lengths(old_addr, new_addr, thumb):
+            """How long the function can be, the likeliest first.
+
+            Nothing says where one ends that shares its entry with the next. The copy does: behind the body there is a word for every constant that had to come along, and then no more than it takes to get to a multiple of sixteen.
+            """
+            i = bisect.bisect_right(described, old_addr)
+            most = min(described[i] if i < len(described) else code_end, runs_out(old_addr)) - old_addr
+            k = bisect.bisect_right(copies, new_addr)
+            room = (copies[k] if k < len(copies) else new_end) - new_addr
+            fits = []
+            for size in range(min(most, room) & ~1, 2, -2):
+                before = orig.read(old_addr, size)
+                if before is None:
+                    continue
+                loads = sum(not old_addr <= t < old_addr + size for _n, t in literal_loads(md[thumb], before, old_addr, thumb).values())
+                if room - size - 4 * loads < 20:
+                    fits.append(size)
+                elif room - size - 4 * len(before) >= 20 or len(fits) > 40:
+                    break
+            known = set(described) | orig.funcs | set(old for old, _n, _t in pairs)
+            return sorted(fits, key=lambda n: (old_addr + n not in known, -n))
+
+        copies = sorted(new_addrs)
+        new_end = max(s.header.sh_addr + s.header.sh_size for s in obf.alloc if s.header.sh_flags & 0x4)
+        for old_addr, new_addr, thumb in pairs:
+            first = None
+            for size in lengths(old_addr, new_addr, thumb) or [old_sizes.get(old_addr, 0)]:
+                wrong = compare(old_addr, new_addr, thumb, size)
+                if not wrong:
+                    old_sizes[old_addr] = size
+                    first = None
+                    break
+                first = first or wrong
+            bad += first or []
 
         # Every section the original had, including the ones an earlier pass added to it. Paired by position, because the engine appends and never reorders and two sections may share a name.
         after_by_index = list(obf.elf.iter_sections())

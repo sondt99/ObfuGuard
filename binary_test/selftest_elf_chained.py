@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """An image that has been through the tool can go through it again.
 
-Two passes, in all four orders, on x86-64 and aarch64. Three things are asked of what comes out, because three things were wrong with it and only one could be seen from outside.
+Two passes, in all four orders, on x86-64 and aarch64, and a third of the junk engine behind them. Each turns a PT_NOTE into the segment that maps what it wrote, for as long as there is one, and a program has no other room for a segment. So half the programs are given a single PT_NOTE, and from the second pass on the segment that is there has to grow. Three things are asked of what comes out, because three things were wrong with it and only one could be seen from outside.
 
   * No two sections share a name. Both passes called theirs .0junk, as the sections were named then, so everything that looks a section up by name read one of the two at random -- this project's own verifier among them, which then reported a mapped address as not mapped.
   * verify_elf.py accepts it, read against the image before the second pass and against the one before the first. And it still refuses the same image once one branch is made to leave it, because a check that was taught to accept something can as easily have been taught to accept anything.
@@ -97,6 +97,19 @@ def notes(path: Path) -> int:
     return sum(1 for s in headers(path.read_bytes())[0] if s[0] == PT_NOTE)
 
 
+def keep_one_note(path: Path) -> None:
+    """Blank every PT_NOTE but the first. A toolchain that writes only one is not hard to find, and one that writes four is what this runs on."""
+    data = bytearray(path.read_bytes())
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    for i in [i for i, s in enumerate(headers(data)[0]) if s[0] == PT_NOTE][1:]:
+        struct.pack_into("<I", data, phoff + 56 * i, 0)
+    path.write_bytes(data)
+
+
+def mapped(path: Path) -> int:
+    return sum(1 for s in headers(path.read_bytes())[0] if s[0] == PT_LOAD)
+
+
 def duplicate_names(path: Path) -> list[str]:
     names = [n for n, _s in headers(path.read_bytes())[1] if n]
     return sorted({n for n in names if names.count(n) > 1})
@@ -128,7 +141,7 @@ def main() -> int:
         r = subprocess.run([args.verifier_python, str(HERE / "verify_elf.py"), str(before), str(after)], capture_output=True, text=True)
         return r.returncode, r.stdout + r.stderr
 
-    bad, written, ran = [], 0, []
+    bad, written, grown, ran = [], 0, 0, []
     for t in targets():
         lacking = [x for x in [t.compiler] + t.runner[:1] if not shutil.which(x)]
         if lacking:
@@ -144,9 +157,12 @@ def main() -> int:
                     print(f"  {t.name} {opt}: the program does not build\n{built.stderr}")
                     return 1
                 original = d / "p"
-                if notes(original) < 2:
-                    print(f"  {t.name} {opt}: the program has {notes(original)} note(s) and two passes need two")
+                if not notes(original):
+                    print(f"  {t.name} {opt}: the program has no note, and the first pass needs one")
                     return 1
+
+                if opt != args.opt[0]:
+                    keep_one_note(original)
 
                 def run(p: Path):
                     r = subprocess.run(t.runner + [str(p)], capture_output=True, text=True, timeout=60)
@@ -191,22 +207,34 @@ def main() -> int:
                     rc, said = verify(here[-2], with_a_wild_branch(last, t.wild))
                     if rc == 0 or "is not mapped" not in said:
                         bad.append(f"{label}: verify_elf.py accepts a branch that leaves the image")
-                    if notes(last) == 0:
-                        r = subprocess.run([str(tool), "--junk", str(last)], input="", capture_output=True, text=True)
-                        if last.with_name(last.name + "_junk").exists() or "no PT_NOTE to convert" not in r.stdout + r.stderr:
-                            bad.append(f"{label}: a third pass has no program header left to use and does not say so")
+                    r = subprocess.run([str(tool), "--junk", str(last)], input="", capture_output=True, text=True)
+                    third = last.with_name(last.name + "_junk")
+                    if not third.is_file():
+                        bad.append(f"{label}: a third pass wrote nothing: {(r.stdout + r.stderr).strip().splitlines()[-1][:200]}")
+                    else:
+                        third.chmod(0o755)
+                        if run(third) != want:
+                            bad.append(f"{label}: after a third pass it answers differently")
+                        rc, said = verify(last, third)
+                        if rc:
+                            bad.append(f"{label}: verify_elf.py against the second pass says {said.strip().splitlines()[-1][:300]}")
+                        if not notes(last) and mapped(third) != mapped(last):
+                            bad.append(f"{label}: with no note left the third pass found a header somewhere")
+                        grown += not notes(last)
                     if len(bad) == before:
                         print(f"  {label:<34} ok")
 
     if not ran:
         print("skipped: no compiler for either machine")
         return 0
+    if written and not grown:
+        bad.append("no segment ever had to grow, so nothing here says that it can")
     if bad:
         print(f"\n{len(bad)} FAILED:")
         for b in bad:
             print(f"  {b}")
         return 1
-    print(f"{written} image(s) that went through twice: every name its own, every frame still found, on {' and '.join(ran)}")
+    print(f"{written} image(s) that went through twice, and {grown} whose last segment grew for a third pass: every name its own, every frame still found, on {' and '.join(ran)}")
     return 0
 
 

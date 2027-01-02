@@ -24,15 +24,13 @@ struct ElfArm32JunkReport {
     std::size_t rejected_personality = 0;
     std::size_t rejected_mode = 0;
     std::size_t rejected_size = 0;
-    std::size_t rejected_not_code = 0;
-    std::size_t rejected_inner = 0;
     std::size_t rejected_interior_entry = 0;
+    std::size_t rejected_register = 0;      // entered with something in r12, which the long jump goes through
     std::size_t rejected_undecodable = 0;
     std::size_t rejected_indirect = 0;
     std::size_t rejected_pcrel = 0;
     std::size_t rejected_pc_unresolved = 0;
     std::size_t rejected_branch_out = 0;    // a branch leaving the body would not re-encode and verify
-    std::size_t rejected_alignment = 0;
     std::size_t thumb_moved = 0;
     std::size_t arm_moved = 0;
     std::vector<std::pair<uint64_t, uint64_t>> moves;

@@ -79,6 +79,21 @@ SHAPES = [
 ]
 
 
+def interpreter(i: int, r: random.Random) -> tuple[str, str]:
+    """A loop over byte code that goes from one operation to the next through a table of labels, which is how interpreters are written.
+
+    Where such a jump leads is in no instruction. An engine that takes it for a return concludes that nothing the function was holding is wanted any more, and the 32-bit ARM flattener did: it kept its state in the register the table was in.
+    """
+    steps = [f"v+={r.randint(2, 90)};", f"v-={r.randint(2, 90)};", f"v*={r.randint(3, 9)};", f"if(v>{r.randint(5, 900)})v-=x;", f"for(int k=0;k<{r.randint(2, 6)};++k)v^=k+x;"]
+    r.shuffle(steps)
+    # How many there are decides how many registers it takes, and a small one is a leaf that keeps the table where a big one keeps it in a register it has to save.
+    n = r.randint(2, 5)
+    code = "".join(str(r.randrange(n)) for _ in range(r.randint(4, 12))) + str(n)
+    labels = ",".join(f"&&l{k}" for k in range(n + 1))
+    return (f"int f{i}(int x){{static const void*const go[]={{{labels}}};const char*at=\"{code}\";int v=x;goto *go[*at-'0'];" +
+            "".join(f"l{k}:{step}goto *go[*++at-'0'];" for k, step in enumerate(steps[:n])) + f"l{n}:return v&0xffffff;}}", f"f{i}(v)")
+
+
 def run(argv: list[str], limit: int):
     """Run it, and treat never finishing as an answer rather than a crash.
 
@@ -113,6 +128,9 @@ def program(seed: int) -> str:
         body, call = make(i, r)
         funcs.append(body)
         calls.append(call)
+    body, call = interpreter(len(picks), r)
+    funcs.append(body)
+    calls.append(call)
     src = "#include <stdio.h>\n" + "\n".join(funcs) + "\n"
     src += "int main(void){long t=0;\n for(int v=-40;v<=40;++v){\n"
     for i, c in enumerate(calls):

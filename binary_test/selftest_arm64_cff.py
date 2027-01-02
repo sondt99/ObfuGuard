@@ -362,9 +362,9 @@ def forge_rules(image: reader.Image, out: Path, change) -> None:
     out.chmod(0o755)
 
 
-def run(argv: list[str]) -> str:
+def run(argv: list[str], patience: int = 60) -> str:
     try:
-        got = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        got = subprocess.run(argv, capture_output=True, text=True, timeout=patience)
     except subprocess.TimeoutExpired:
         return "it did not finish"
     return got.stdout if got.returncode == 0 else f"exit {got.returncode}"
@@ -420,6 +420,7 @@ def main() -> int:
             elif not why and name in taken:
                 bad.append(f"{name} was flattened, and it has no register to lend")
 
+        # The program is done in a twentieth of a second. One that goes round for ever once it is damaged has shown that well before five.
         forged = 0
         if not bad:
             image = made["og_flags"].after
@@ -432,7 +433,7 @@ def main() -> int:
                 forged += 1
                 if not Made(prog, broken).wrong:
                     bad.append(f"the reader did not notice {what}")
-                if shows and run([*launch, str(broken)]) == want:
+                if shows and run([*launch, str(broken)], 5) == want:
                     bad.append(f"{what} changes nothing this program prints, so it proves nothing")
 
     for line in bad:

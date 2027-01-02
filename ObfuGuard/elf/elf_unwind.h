@@ -18,7 +18,7 @@ struct MovedBody {
     // What the copy measures, when that is not what the original measured. Zero keeps the FDE's own range, which is what a body that was moved verbatim wants. Flattening makes a body longer, and the range has to say so or the unwinder stops describing it part-way through.
     uint64_t new_size = 0;
     // A rule program written for the layout the copy is in, replacing the one the FDE carries. Empty keeps the original, which is what a body copied verbatim wants: its rules are offsets from the function's start and a verbatim copy did not change any of them. A body whose blocks were dealt out again did change them, and must say so here or be described wrongly from the first reordered byte on.
-    std::vector<uint8_t> cfi;
+    std::vector<uint8_t> cfi{};
 };
 
 // Describes the moved bodies to the unwinder, and leaves the ones that did not move described as they were.

@@ -366,7 +366,9 @@ bool ElfWriter::parse() {
     }
     phoff_ = eh.phoff;
     ph_bytes_ = static_cast<uint64_t>(eh.phnum) * eh.phentsize;
-    bool says_pie = false;
+    bool says_pie = false, notes = false;
+    Phdr top{};
+    uint64_t loaded_below = 0;              // where in the file the segments under that one end
     for (uint16_t i = 0; i < eh.phnum; ++i) {
         const Phdr ph = read_phdr(
             data_.data() + eh.phoff + static_cast<uint64_t>(i) * eh.phentsize, elf64_);
@@ -375,6 +377,7 @@ bool ElfWriter::parse() {
             eh_frame_hdr_vaddr_ = ph.vaddr;
         }
         if (ph.type == PT_INTERP) interpreter_ = true;
+        if (ph.type == PT_NOTE) notes = true;
         if (ph.type == PT_DYNAMIC) {
             dynamic_ = true;
             says_pie = dynamic_flags_1(data_, ph.offset, ph.filesz, elf64_) & DF_1_PIE;
@@ -388,7 +391,14 @@ bool ElfWriter::parse() {
             error_ = "a segment runs past the end of the address space";
             return false;
         }
-        max_vaddr_ = std::max(max_vaddr_, ph.vaddr + ph.memsz);
+        if (ph.vaddr + ph.memsz > max_vaddr_) {
+            loaded_below = std::max(loaded_below, top.offset + top.filesz);
+            max_vaddr_ = ph.vaddr + ph.memsz;
+            top = ph;
+            top_load_ = i;
+        } else {
+            loaded_below = std::max(loaded_below, ph.offset + ph.filesz);
+        }
         if (is_power_of_two(ph.align) && ph.align <= MAX_LOAD_ALIGN)
             load_align_ = std::max(load_align_, ph.align);
     }
@@ -397,6 +407,12 @@ bool ElfWriter::parse() {
     if (!span_fits(max_vaddr_, 3 * load_align_, top_address())) { error_ = kNoRoomAbove; return false; }
     constexpr uint16_t ET_EXEC = 2;
     static_ = !interpreter_ && (dynamic_ ? says_pie : type_ == ET_EXEC);
+    // A linker puts what can be written on top, so code there, behind everything else in the file as well, is what this added.
+    if (!notes && !can_move_phdrs() && loaded_below && top.offset >= loaded_below && top.flags == (PF_R | PF_X) && top.filesz == top.memsz && span_fits(top.offset, top.filesz, data_.size())) {
+        stretch_ = true;
+        append_offset_ = align_up(data_.size(), load_align_);
+        append_vaddr_ = top.vaddr + (append_offset_ - top.offset);
+    }
 
     if (eh.shoff == 0 || eh.shnum == 0) { error_ = "no section headers"; return false; }
     if (!table_fits(eh.shoff, eh.shnum, eh.shentsize, data_.size()) || eh.shentsize < shdr_size(elf64_)) {
@@ -587,9 +603,14 @@ bool ElfWriter::save(const std::string& path) {
             write_phdr(out.data() + at, elf64_, ph);
             converted = true;
         }
-        if (!converted) {
-            // No note segment to spend, so the table itself moves and grows. Only for a library the dynamic loader maps, which is all four of these together: ET_DYN, a dynamic table to be mapped through, no interpreter of its own, and not a static PIE -- that last one is also an ET_DYN with no PT_INTERP, and the kernel maps it directly. See move_phdrs for why nothing the kernel maps can be told where its table went.
-            if (!relocatable() || !dynamic_ || interpreter_ || static_) {
+        if (stretch_) {
+            const uint64_t at = eh.phoff + static_cast<uint64_t>(top_load_) * eh.phentsize;
+            Phdr ph = read_phdr(out.data() + at, elf64_);
+            ph.filesz = ph.memsz = out.size() - ph.offset;
+            write_phdr(out.data() + at, elf64_, ph);
+        } else if (!converted) {
+            // No note segment to spend, so the table itself moves and grows. See move_phdrs for why nothing the kernel maps can be told where its table went.
+            if (!can_move_phdrs()) {
                 error_ = "no PT_NOTE to convert, and this is a program rather than a library: "
                          "the kernel works out where the program header table is from its file "
                          "offset alone, so a table moved anywhere else would be read at the "
@@ -717,10 +738,9 @@ void ElfWriter::collect_pointers() {
         return (elf64_ ? (info & 0xFFFFFFFFu) : (info & 0xFFu)) == relative;
     };
     const auto points_at = [&](uint64_t target) {
-        // Bit 0 of a pointer to ARM code says which instruction set it is entered in and is no part of the address. Left in, every pointer to a Thumb function reads as a pointer one byte inside it, and every function with its address taken was refused as holding a label table.
         // One per word of the file is as many as there can be. RELR asks for sixty-three with every eight bytes, and nothing stops it asking for the same sixty-three again.
-        if (pointers_.size() >= data_.size() / width) { pointers_known_ = false; return; }
-        pointers_.push_back(machine_ == EM_ARM ? target & ~uint64_t{1} : target);
+        if (stored_.size() >= data_.size() / width) { pointers_known_ = false; return; }
+        stored_.push_back(target);
     };
     // REL and RELR have no addend: the value the loader will bias is already sitting at the place the relocation names.
     const auto stored_at = [&](uint64_t where) {
@@ -771,8 +791,17 @@ void ElfWriter::collect_pointers() {
                 pointers_known_ = false;
         }
     }
-    std::sort(pointers_.begin(), pointers_.end());
-    pointers_.erase(std::unique(pointers_.begin(), pointers_.end()), pointers_.end());
+    const auto in_order = [](std::vector<uint64_t>& v) {
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    };
+    in_order(stored_);
+    // Bit 0 of a pointer to ARM code says which instruction set it is entered in and is no part of the address. Left in, every pointer to a Thumb function reads as a pointer one byte inside it, and every function with its address taken was refused as holding a label table.
+    pointers_ = stored_;
+    if (machine_ == EM_ARM) {
+        for (uint64_t& at : pointers_) at &= ~uint64_t{1};
+        in_order(pointers_);
+    }
 }
 
 bool ElfWriter::retarget_arm_exidx(uint64_t vaddr, uint64_t size) {

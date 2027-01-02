@@ -12,7 +12,7 @@ Behaviour is compared with the two copies under the SAME basename in different
 directories, because a program that prints argv[0] -- grep does -- otherwise
 reports a difference that is only its own name.
 
-    python3 sweep_elf.py --tool ./ObfuGuard <binaries...>
+    python3 sweep_elf.py --tool ./ObfuGuard --engine both --jobs 4 <binaries...>
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -116,7 +117,8 @@ def main() -> int:
     ap.add_argument("--tool", required=True)
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--keep", default="")
-    ap.add_argument("--engine", choices=("junk", "cff"), default="junk")
+    ap.add_argument("--engine", choices=("junk", "cff", "both"), default="junk", help="both: each on its own, not one after the other")
+    ap.add_argument("--jobs", type=int, default=1, help="how many to have in hand at a time")
     args = ap.parse_args()
 
     tool = Path(args.tool).resolve()
@@ -131,34 +133,37 @@ def main() -> int:
         workroot.mkdir(parents=True, exist_ok=True)
 
     failures = []
-    skipped = 0
-    unstable = 0
-    print(f"{'binary':<22} {'moved':>7}  {'behaviour':<16} structural")
-    with tempfile.TemporaryDirectory() as tmp:
-        for src in inputs:
-            workdir = workroot / src.name if workroot else Path(tmp) / src.name
-            workdir.mkdir(parents=True, exist_ok=True)
-            out, note = obfuscate(tool, src, workdir, args.engine)
-            if out is None:
-                skipped += 1
-                print(f"{src.name:<22} {'-':>7}  {note[:40]}")
-                continue
-            moved = note.split()[1] if note[:9] in ("Relocated", "Flattened") else "?"
+    skipped = unstable = 0
+    engines = ("junk", "cff") if args.engine == "both" else (args.engine,)
+    work = [(src, engine) for src in inputs for engine in engines]
 
-            ok_run, how = behaves_the_same(workdir / src.name, out, args.timeout)
-            v = subprocess.run([sys.executable, str(verifier), str(workdir / src.name),
-                                str(out), "--quiet"], capture_output=True, text=True)
-            ok_struct = v.returncode == 0
-            struct = "clean" if ok_struct else v.stdout.strip().splitlines()[-1]
-            said = "same" if ok_run else how
-            print(f"{src.name:<22} {moved:>7}  {said:<16} {struct}")
-            if ok_run is None:
-                unstable += 1
-            if ok_run is False or not ok_struct:
-                failures.append((src.name, how if ok_run is False else struct))
+    def one(src: Path, engine: str, root: Path):
+        """The line to print about one binary, and what to count it as."""
+        workdir = root / f"{src.name}-{engine}"
+        workdir.mkdir(parents=True, exist_ok=True)
+        out, note = obfuscate(tool, src, workdir, engine)
+        if out is None:
+            return f"{src.name:<22} {engine:<6} {'-':>7}  {note[:40]}", "skipped", ""
+        moved = note.split()[1] if note[:9] in ("Relocated", "Flattened") else "?"
+        ok_run, how = behaves_the_same(workdir / src.name, out, args.timeout)
+        v = subprocess.run([sys.executable, str(verifier), str(workdir / src.name), str(out), "--quiet"], capture_output=True, text=True)
+        struct = "clean" if v.returncode == 0 else v.stdout.strip().splitlines()[-1]
+        line = f"{src.name:<22} {engine:<6} {moved:>7}  {'same' if ok_run else how:<16} {struct}"
+        if ok_run is False or v.returncode:
+            return line, "failing", how if ok_run is False else struct
+        return line, "unstable" if ok_run is None else "", ""
+
+    print(f"{'binary':<22} {'engine':<6} {'taken':>7}  {'behaviour':<16} structural")
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(args.jobs) as pool:
+        for (src, engine), (line, kind, why) in zip(work, pool.map(lambda w: one(*w, workroot or Path(tmp)), work)):
+            print(line, flush=True)
+            skipped += kind == "skipped"
+            unstable += kind == "unstable"
+            if kind == "failing":
+                failures.append((f"{src.name} {engine}", why))
 
     varies = f", {unstable} the question cannot be asked of" if unstable else ""
-    print(f"\n{len(inputs)} binaries, {skipped} with nothing eligible{varies}, "
+    print(f"\n{len(inputs)} binaries through {' and '.join(engines)}, {skipped} with nothing eligible{varies}, "
           f"{len(failures)} failing.")
     for name, why in failures[:20]:
         print(f"  {name}: {why}")

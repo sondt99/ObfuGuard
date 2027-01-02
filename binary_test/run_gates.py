@@ -23,9 +23,13 @@ ROOT = HERE.parent
 
 def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[str]]:
     """Every gate, and the arguments it takes. A gate missing from this map stops the run."""
+    # The two long ones are told how many things to do at once. Four is what a hosted runner has.
+    hands = min(4, os.cpu_count() or 1)
     cross: list[str] = []
     if args.arm32_compiler:
         cross = ["--compiler", args.arm32_compiler, "--sysroot", args.arm32_sysroot]
+    # One clang does for both: it is told what to build for.
+    clang = ["--clang", args.arm64_clang] if args.arm64_clang else []
     # An unpacked Android system and the NDK's clang, neither of which a gate can download for itself: without them the bionic gate says so and does not run. docs/testing.md has the steps.
     android: list[str] = []
     if args.android_root:
@@ -77,6 +81,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
                                     "--verifier-python", args.python] + cross,
         "selftest_arm32_cold_entry.py": ["--tool", str(tool),
                                          "--verifier-python", args.python] + cross,
+        # The same for both 32-bit ARM engines, with every shape in both instruction sets.
+        "selftest_arm32_shapes.py": ["--tool", str(tool)] + cross,
         "selftest_arm32_neighbours.py": ["--tool", str(tool),
                                          "--verifier-python", args.python] + cross,
         "selftest_arm64_sdata8.py": ["--tool", str(tool),
@@ -95,9 +101,9 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         "selftest_elf_redzone.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_shared.py": ["--tool", str(tool)],
         "sweep_aarch64.py": ["--tool", str(tool), "--count", str(args.sweep_count)],
-        "sweep_arm32.py": ["--tool", str(tool), "--count", str(args.sweep_count)] + cross,
+        "sweep_arm32.py": ["--tool", str(tool), "--count", str(args.sweep_count), "--jobs", str(hands), "--verifier-python", args.python] + cross + clang,
         # These two take binaries rather than a count. sweep_seeds.py gets the same PE sample CI gives it: it re-runs the obfuscator under many seeds, and the point is the seed space, not the breadth of the corpus.
-        "sweep_elf.py": ["--tool", str(tool)] + args.elf_corpus,
+        "sweep_elf.py": ["--tool", str(tool), "--jobs", str(hands), "--engine", "both"] + args.elf_corpus,
         # Libraries rather than programs, because a library is loaded and called instead of run, and until this gate existed nothing checked that an obfuscated one still answers.
         "sweep_libraries.py": ["--tool", str(tool)] + args.library_corpus,
         "sweep_seeds.py": ["--tool", str(tool), "--seeds", str(args.seed_count),
@@ -157,7 +163,7 @@ def main() -> int:
     ap.add_argument("--mipsel-sysroot", default=os.environ.get("OBFUGUARD_MIPSEL_SYSROOT", ""),
                     help="the sysroot that compiler's output needs to run")
     ap.add_argument("--arm64-clang", default=os.environ.get("OBFUGUARD_ARM64_CLANG", ""),
-                    help="the clang++ that compiles the sdata8 gate's program")
+                    help="the clang that compiles the sdata8 gate's program and most of the 32-bit ARM sweep")
     ap.add_argument("--arm64-cxx-include", default=os.environ.get("OBFUGUARD_ARM64_INC", ""),
                     help="libstdc++ headers for that sysroot, if clang cannot find them")
     ap.add_argument("--android-root", default=os.environ.get("OBFUGUARD_ANDROID_ROOT", ""),
@@ -179,9 +185,9 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.elf_corpus is None:
-        args.elf_corpus = [p for p in ("/usr/bin/true", "/usr/bin/echo", "/usr/bin/head",
-                                       "/usr/bin/wc", "/usr/bin/sort")
-                           if pathlib.Path(p).is_file()]
+        # Told apart by what they are and not by what they are called: where coreutils is one program under a hundred names, echo, head, wc and sort are the same eleven megabytes four times, and that was seven minutes of CI.
+        files = {(q.stat().st_dev, q.stat().st_ino): str(q) for q in map(pathlib.Path, ("/usr/bin/sort", "/usr/bin/true", "/usr/bin/grep", "/usr/bin/sed", "/usr/bin/find", "/usr/bin/diff", "/usr/bin/tar")) if q.is_file()}
+        args.elf_corpus = list(files.values())
     if args.library_corpus is None:
         # Small, present on any Linux, and between them a compressor, another compressor and a parser. Globbed because the soname carries a version, and resolved because the versioned name and the one beside it are usually the same file, which would otherwise be swept twice.
         seen: dict[str, str] = {}

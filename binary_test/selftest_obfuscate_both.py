@@ -13,6 +13,8 @@ So what has to hold is not only "a file came out". It is:
     would leave the question of which to ship.
   * the intermediate is gone. It is a half-obfuscated copy of the program, and
     leaving it beside the answer is how the wrong one gets shipped.
+  * what was there before is still there. The intermediate has the name --cff
+    gives its own result, so for a long time a combined run deleted that one.
   * the program still behaves. Structural checks have passed images that did not
     run before; this one is run.
 
@@ -112,6 +114,7 @@ def main() -> int:
     ap.add_argument("--cc", default="cc")
     args = ap.parse_args()
 
+    args.tool = args.tool.resolve()
     if not args.tool.is_file():
         print(f"no tool at {args.tool}")
         return 2
@@ -165,6 +168,15 @@ def main() -> int:
             failures.append(f"the combined result behaves differently: rc {before[0]} -> "
                             f"{after[0]}, {len(before[1])} -> {len(after[1])} bytes of output")
 
+        # --- the results of earlier runs, under the names the two steps use
+        earlier = {"t_cff": b"what --cff made", "t_cff_junk": b"what --junk made of that"}
+        for name, data in earlier.items():
+            (both / name).write_bytes(data)
+        rc, _said = run_tool(args.tool, "--obfuscate", both / "t")
+        found = {p.name: p.read_bytes() for p in both.iterdir() if p.name not in ("t", "t_obf")}
+        if rc != 0 or found != earlier:
+            failures.append(f"a combined run beside the results of earlier ones exited {rc} and left {sorted(found)}, or something else in them")
+
         # --- each engine alone, which the rest of the suite depends on ----
         for option, suffix, pattern in (("--cff", "_cff", FLATTENED),
                                         ("--junk", "_junk", RELOCATED)):
@@ -190,7 +202,7 @@ def main() -> int:
         print(f"\n{len(failures)} failure(s).")
         return 1
     print("  the combined option flattens, then injects, leaves one file named for the whole job "
-          "with no intermediate beside it, and the program prints what it printed")
+          "with no intermediate beside it and no earlier result gone, and the program prints what it printed")
     print("  each engine asked for alone still writes its own output and changes nothing the "
           "program does")
     print("\n1 program checked, 0 failing.")

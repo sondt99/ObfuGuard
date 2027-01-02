@@ -4,7 +4,7 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 ## [Unreleased]
 
-> **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
+> **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
 ### Added (arm64 Mach-O, as experimental scripts)
 
@@ -29,6 +29,38 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 - **Code the compiler outlined takes things from its caller that no calling convention mentions.** Trying the flattener on libraries other than jq found it: in libavif 99 of 222 flattened bodies called outlined code that reads the caller's frame, and both libavif and harfbuzz have some that reads the caller's flags. With the frame and the flags left alone only registers remain, so what a body calls is read for the register the number would travel in, and a temporary is not taken where an import could be handed it: `_objc_retain_x10` is one.
 
 - **`binary_test/selftest_macho_engines_run.py` runs what they emit.** It applies the same two functions to an aarch64 Linux program and runs it under qemu at four optimisation levels. It then switches off five rules in turn -- leaving the flags alone, what a block needs from the last one, what callees take, what a call leaves alone, and the relocation of what counts from the pc -- and each has to break the program. The macOS job covers what this cannot: the segment, the signature, the loader, the unwinder, and arguments passed the way Darwin passes them. `--reclaim` used to give up `LC_UUID`, and only starting the result showed that dyld will not run an executable without one.
+
+### Changed (the 32-bit ARM ELF engines are new)
+
+- **The flattener takes 31,882 functions out of six Android libraries, where the old one took 35.** It wanted a register the whole body leaves alone and refused every `adr`, every `it` block and every switch. The number of the next block now travels in the first register no dispatched block reads before writing it, as on aarch64, and a block that wants the flags from the one before is written out behind it, because there is nothing in Thumb that compares without them. The frame does not change, which ARM EHABI could not have described.
+
+- **The unwind index says where unwinding changes, not where functions begin.** The linker folds neighbours that unwind alike into one entry, and both engines took an entry for a function. They look for the functions inside one now, from symbols, pointers and calls, which also say which instruction set each is in. The junk engine moves 38,773 functions of the same six files where it moved 19,702.
+
+- **`verify_arm32_cff.py` reads every flattened body against its original**, down every path, sharing no code with the engine: 2.23 million instructions over the six libraries, none wrong, and the junk and the combined output of all six pass `verify_arm32.py`. `selftest_arm32_shapes.py` writes twenty shapes by hand in both instruction sets, and damages the output in 46 ways that have to be noticed. `sweep_arm32.py` builds with clang as well as gcc, puts a small interpreter into every program, and runs all three modes. It runs under qemu; none of it has been on a phone.
+
+- **Two ways the new flattener was wrong, both before it was released.** It took every jump through a register for a return, so an interpreter built on `goto *table[op]` lost what it kept in `r12`, and crashed. And it took a `tbh` whose table another register points at for one as well, when where a `tbh` goes is measured from itself: one function of `libjingle_peerconnection_so.so`, found by reading the library back. The first is asked about now and the second refused, and both are in the gate.
+
+- **The jump to a body more than sixteen megabytes away goes through `r12`, and a body that is handed something in `r12` is left alone when it would need that one.** The junk engine did not ask.
+
+- **`--obfuscate` deleted the `_cff` file an earlier `--cff` had left.** It is put aside and put back. And an ELF program whose only note segment is spent can be processed again: the last segment this tool added is made longer instead.
+
+- **The junk engine moved glibc's `_start` and every program built with Ubuntu's cross compiler crashed before `main`.** That `_start` takes the address of a constant with a two-byte `adr` and adds the constant to it, and a copy carried along the body next to its own bytes makes that a different sum. It was never reached before, because the index entry it shares began somewhere else. A body that counts with such an address is left alone now: one function less in hermes, one in realm and three in jingle, and none in the other three. CI found it. The gates here had only ever been given one cross toolchain, with another libc; `verify_arm32.py` did not see it either, and asks now.
+
+### Changed (the Linux job can be run before anything is pushed)
+
+- **`python3 .github/ci_local.py` runs the Linux job of `ci.yml` in a container**, reading the steps out of that file, so there is no second list to keep up. Steps that do not depend on each other run even when one before them failed, where eleven used to be skipped behind the first red one, and the job that compares the two hosts is not started when one of them is red, instead of failing for want of a file.
+
+### Fixed (what the README said and what the tool does)
+
+- **The published build would have refused every MIPS image.** `release.yml` built capstone without `mips`, and so did anybody who followed the README. Both name it now.
+
+- **The README was read against the tool, line by line.** The example run was from a flattener that took 195 functions of `libconscrypt_jni.so` where the one here takes 2,505. It gave the last release credit for ELF engines that are newer than it, said that statically linked programs are refused when a static PIE is not, left out that an ELF run without `OBFUGUARD_SEED` shuffles the same way every time, and its table of results was older than four of the engines. The Windows scripts looked for the tool in `x64\Release`, where the removed Visual Studio project used to put it.
+
+### Fixed (half of the Linux job was building what it had and testing the same file four times)
+
+- **The vcpkg cache was found and never used.** A package is stored under a hash of everything that went into it, vcpkg's own scripts among them, and CI cloned whatever vcpkg was that day. The key did not say so: it matched, none of the sixteen packages did, all were built again, and nothing was saved because the key was there. Nine minutes of every run. vcpkg is pinned now and the pin is in the key.
+
+- **`sweep_elf.py` went through one program four times.** Where coreutils is one binary under many names, `echo`, `head`, `wc` and `sort` are the same eleven megabytes. Programs are told apart by the file, both engines are swept, where only the junk engine was, and several go through at once.
 
 ### Changed (the aarch64 ELF flattener is a new engine)
 

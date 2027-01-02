@@ -24,7 +24,7 @@ See [../CHANGELOG.md](../CHANGELOG.md) for exact releases.
 ### 1. Control Flow Flattening (CFF)
 
 - PE x86-64, and ELF on all five machines: x86-64, aarch64, 32-bit ARM, i386 and MIPS  
-- Builds basic blocks, shuffles them, routes execution through a **dispatcher** driven by a state the engine has to find somewhere the unwind data does not describe -- a slot below `rsp` on x86-64, `x16` on aarch64, a register the prologue already pushed on 32-bit ARM, the ABI-reserved `$at` on MIPS, and on i386 a general register that liveness shows is dead wherever any block begins  
+- Builds basic blocks, shuffles them, routes execution through a **dispatcher** driven by a state the engine has to find somewhere the unwind data does not describe -- a slot below `rsp` on x86-64, a register no block reads before writing it on aarch64 and 32-bit ARM, the ABI-reserved `$at` on MIPS, and on i386 a general register that liveness shows is dead wherever any block begins  
 - Preserves CPU flags around blocks with `pushfq` / `popfq` (full 64-bit RFLAGS)  
 - Relocates flattened code into a new section **`.0Cff`**  
 - Leaves trampoline-style `jmp` stubs at original function starts  
@@ -61,7 +61,7 @@ ELF path
   → ObfuGuard::ElfIndex      (program headers, symbol table, and the bounds:
                               .eh_frame FDEs everywhere except 32-bit ARM,
                               which reads .ARM.exidx through PT_ARM_EXIDX)
-  → ObfuGuard::ElfWriter     (append-only: new sections, PT_NOTE → PT_LOAD, or a moved table)
+  → ObfuGuard::ElfWriter     (append-only: new sections, PT_NOTE → PT_LOAD, a moved table, or the last segment grown)
   → elf_cff / elf_junk         (x86-64, and elf_i386_cff / elf_junk on i386)   or
     elf_arm64_cff / _junk      (aarch64, through the elf_arm64 instruction layer)   or
     elf_arm32_cff / _junk      (32-bit ARM, through elf_arm32 and elf_arm_exidx)   or
@@ -111,7 +111,7 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 - Not a packer or crypter  
 - Not a virtualization / VM-protect engine  
 - Not an any-architecture tool. PE is x86-64 only; ELF is x86-64, aarch64, 32-bit ARM, i386 and MIPS, with both transforms on each  
-- Not a tool for a statically linked program: with no `PT_GNU_EH_FRAME` a rebuilt unwind table would be read by nothing, so such an image is refused rather than written without a usable description  
+- Not a tool for a program linked with `-static`: with no `PT_GNU_EH_FRAME` a rebuilt unwind table would be read by nothing, so such an image is refused rather than written without a usable description. A static PIE has one, and is taken  
 - Not a whole-program transform. A body is moved or flattened only when every reference in it can be shown to still mean the same thing afterwards. On aarch64 the question that decides most of the remainder is where an indirect branch gets its address: proven to come from memory, or from a label inside the same body, it moves; unproven, it is left alone  
 - Not a Mach-O tool, beyond three experimental scripts that take arm64 code only. They refuse a function that catches an exception or cleans up as one passes, and one described by an FDE, unless told that nothing in the program unwinds. What a full one would face is counted rather than guessed at: `binary_test/survey_macho.py` reads `__unwind_info`, and across 288 real arm64 images holding 495,087 functions, 77.8% carry a compact description that could be translated into the CFI the engines already write, against the 1.4% an `.eh_frame` reader sees. Of those, the ones in an image still holding room for a load command -- the rest cannot be given any after linking -- come to 76.3%. What a moved body is described by was the open question, and it is settled. It falls outside the range `__TEXT,__unwind_info` covers, in 258 of 258 images, and that table has a median of 12 bytes spare after it. The callback a JIT registers is never reached for it: Apple's libunwind consults that only after `_dyld_find_unwind_sections` has said no, and for an address inside a segment of a loaded image dyld says yes and hands over the image's own table. So the table is what has to change, and it can: its header holds offsets, nothing keeps them inside the section, and `macho_unwind.py` points them at a new table beside the moved code. CI throws through the result on a Mac. The same job shows the other route works for code no image owns: an exception is thrown through a copy in an anonymous mapping and caught, on the strength of CFI this tree emits.  
 - Not a guarantee against skilled reverse engineers  

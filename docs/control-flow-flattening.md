@@ -17,13 +17,13 @@ The dispatcher needs somewhere to keep a state value, and on the machines that h
 | PE x86-64 | the top of the function's own stack allocation, widened by 16 | `sub rsp, N` becomes `sub rsp, N+16`, every `add rsp, N` that undoes it follows, `UWOP_ALLOC_SMALL` is rewritten to match, and so is every saved-register offset at or above the old frame. A prologue that makes no allocation, a large one, or more than one has no slot to take and is refused; a function with no prolog codes at all needs no slot, and is the 1.6% this engine could take before frame slots existed |
 | ELF x86-64 | a slot below `rsp` that the body is shown not to use | `[rsp-24, rsp-8)` where the body leaves it alone, else each slot down to the end of the red zone. `RSP` never moves, so every CFI rule stays true. A body whose use of those bytes cannot be pinned down is refused |
 | ELF aarch64 | `x16`, `x17` or one of `x10` to `x15`: whichever no block reads before writing it | Nothing. The state is written at the end of a block and used up before the next one starts, so the register only has to be nobody's in between, and the dispatcher counts down with `sub` and tests with `cbz`, which leave the flags alone. A body where all eight carry something across is refused, which is 1 in 44 of those with enough blocks |
-| ELF 32-bit ARM | `r12`, or a callee-saved register the prologue already pushes | AAPCS32 reserves nothing and has no red zone, and ARM EHABI gives a function one unwind recipe with no PC dependence, so the frame cannot grow part-way through a body. A body with nowhere to keep the state is refused |
+| ELF 32-bit ARM | the first register, `r12` first, that no block the dispatcher leads to reads before writing it | Nothing in the frame, which ARM EHABI could not describe half-way through a body. The dispatcher compares, so it costs the flags: a block that wants them from the block before is written out behind it instead of being dispatched |
 | ELF MIPS, both widths | `$at` | The ABI reserves it for the assembler, so no compiler keeps a value in it across an instruction it did not itself expand. Nothing is saved, no frame grows, no rule changes. That it is *usually* dead is still checked per block, because an assembler macro such as `lui $at, %hi(x)` followed by `lw $v0, %lo(x)($at)` does carry a value across a boundary |
 | ELF i386 | a general register that liveness shows is dead wherever any block begins, and the flags with it | There is no red zone and the ABI reserves nothing, and over 2,548 bodies of the right shape not one leaves a register untouched end to end. So the engine proves the weaker property it actually needs rather than looking for a free register. A body where no register and the flags are dead at every block entry is refused: 4,502 of them over the measured corpus |
 
 The ELF x86-64 engine used to write `[rsp-24, rsp-8)` unconditionally. Those are red-zone bytes, which System V keeps signal delivery out of — and that is exactly why a frameless leaf puts its own locals there, and why the engine prefers such leaves. Nothing about the output looked wrong: every address was mapped, every branch landed, the verifier passed, and the program returned a different number.
 
-Everywhere but on aarch64, the bytes up to and including the last unwind rule stay at their original offsets at the front of the body, so those rules keep meaning what they meant. Where that would leave too little to reorder, the rules are written again; on aarch64 they always are.
+Everywhere but on the two ARMs, the bytes up to and including the last unwind rule stay at their original offsets at the front of the body, so those rules keep meaning what they meant. Where that would leave too little to reorder, the rules are written again; on aarch64 they always are, and on 32-bit ARM there is one rule for the whole body and it says the same thing wherever the blocks are.
 
 ## Before / after (concept)
 
@@ -176,36 +176,35 @@ Over nine Android arm64 libraries -- hermes, two of sqlcipher, filament, libc++,
 
 ## The 32-bit ARM engine
 
-Where a dispatcher keeps its state is the whole of the difference between the engines, as the table at the top of this page sets out. x86-64 has no free register and takes a slot below `rsp`, out of the bytes System V keeps signal delivery away from. AAPCS64 has no red zone but eight registers a callee may overwrite, and one of them is nearly always free where one block ends and the next begins. AAPCS32 gives neither: `r12` is call-clobbered, so a body that calls anything cannot keep state there, and there is no red zone to spill into. Growing the frame is not a way out either, because ARM EHABI gives a function one unwind recipe with no PC dependence -- there is no way to say "SP is four lower from here on", so a frame that moves part-way through a body cannot be described at all.
+This one took 35 functions out of six Android libraries. It looked for a register the whole body leaves alone, refused every `adr`, every `it` block and every switch, and saw one function where the unwind index had folded several into one entry. It was written again around what the aarch64 engine had shown, and now takes **31,882** from the same six files. Four things are different here.
 
-So the ARM32 engine takes the state from one of two places and refuses the body when it can have neither. A body that calls nothing uses `r12` for its whole length. A body that calls something uses a callee-saved register its own prologue already pushes and its code never touches: the push is already there, the recipe already accounts for it, and nothing about the frame changes.
+**The dispatcher destroys the flags.** There is no `cbz` on a high register in Thumb and none at all in ARM, so an arm of the dispatcher is `cmp.w R, #state` and `beq.w`. Whatever the flags held is gone, and a compiler that compares once and branches twice wants them in the second block. Such a block is not dispatched: it is written out again behind each block that leads to it, and so is a block that only passes the flags on. What is left over is a function where every block but one wants the flags from before it, a long addition for instance, and that one is refused.
 
-Calling nothing frees `r12` from the ABI, not from the function. A leaf may use `r12` as a scratch register, and if it carries a value in one from one block to another, the transition that sits between them writes the state there and destroys it. So `r12` is taken only when the body never touches it.
+**What a body reaches through the pc is reached again from where it is now.** A literal is copied into a pool behind the block that loads it, and the load is written in its wide form so that its length never depends on the distance. `add rX, pc`, which is how position-independent code names its data, is kept and followed by subtractions that take the distance of the move off again without touching the flags, and an `adr` becomes the same thing. Inside an `it` block every instruction stays one instruction, so the `it` goes on covering what it covered. A `tbb`, a `tbh` or an `add pc, pc, rX, lsl #2` stays at the address it had, where its table still measures from, and the cases it leads to branch back into the copy. One that finds its table through another register is not followed, and its function is left alone.
 
-A literal the body reads from inside itself travels with it: the word is copied into a pool past the last block, and the load is re-encoded in the wide form to reach the copy. Always the wide form, because a narrow Thumb literal load is two bytes and reaches 1020 bytes forward only, and letting keystone choose would decide how long a block is after the block had been placed.
+**The index does not say where every function is.** The linker folds neighbours that unwind alike into one entry, and in these six files 74,990 functions stand behind 63,206 entries. `elf/elf_arm32_functions.cpp` takes what the symbols name, what a pointer in the data leads to and what a `bl` or `blx` calls, each of which also says which instruction set it is in, and follows the calls from there until nothing new turns up. A start nobody names takes the set of the functions on either side of it, when those two agree and it reads as code in that set from the first instruction to the last. Decoding the bytes both ways and seeing which one works, which is what both engines did before, gave the wrong answer for 90 of 34,936 functions whose set is known; this gave it for none of 35,591.
 
-Over 28 `armeabi-v7a` libraries the engine flattens **971 bodies**, and every one passes `verify_arm32_cff.py`. That is a figure worth reading twice: the same 28 libraries gave the build before this batch 994 flattened bodies, of which the verifier -- once it was taught to check the condition flags, the calls and the wide constants -- called **733 wrong**. Fewer bodies, and the ones that are left are the ones that work. What still refuses most bodies, in order of how much:
+**A jump through a register can be anything.** `bx r3` at the end of a body is usually a tail call, and then nothing the function was holding matters any more except what the calling convention says. It is also how `goto *table[op]` ends, and then the next instruction to run is a label of the same function, which goes on using what was in `r12`. The first version of this engine took every such jump for a return, and a small interpreter it had flattened crashed. Now the function is asked what a label in it could want: everywhere a pointer in the data or a branch leads, every place the walk did not come to, and for a register any instruction among those that reads it. The exceptions are the jumps that cannot be one: where the return address has just come off the stack again, and the four instructions a linker writes to reach further than a branch. A label is often taken for a function of its own, because all that is known of it is an odd pointer in a table, so the question covers everything between two places the index or a symbol names.
 
-| Refused for | Bodies |
+The state is in the first register, `r12` first and `r0` last, that no block the dispatcher leads to reads before writing it. The code a body calls is asked as well, and so is whatever it leaves for. A callee-saved register counts as free once the prologue has put it away and until the epilogue takes it back. The frame never changes, which is as well, because ARM EHABI gives a function one recipe for unwinding and no way to say that half of it stands four bytes lower.
+
+A call that does not come back is worth knowing about: the compiler puts the literal pool straight behind it, and walking on into that reads constants as instructions. `bl` followed by a constant, by another function or by what the linker fills gaps with ends the block.
+
+Six libraries, hermes, conscrypt, realm, LiteCore, jingle and the image transcoder of fresco: **31,882 functions**, and `verify_arm32_cff.py` follows 2.23 million instructions through both versions and finds none of them wrong. What the engine leaves:
+
+| Refused for | Functions |
 |---|---:|
-| smaller than 48 bytes, or not word-aligned | 131,454 |
-| a personality routine | 117,868 |
-| an `adr`, or an `add rX, pc` completing an address, which needs the constant adjusted by the distance that particular block moved | 63,157 |
-| an instruction set that could not be established | 31,257 |
-| an `it` block | 19,245 |
-| nowhere to keep the state | 14,246 |
-| an indirect branch | 11,443 |
-| something else beginning inside the jump | 2,882 |
+| fewer than three blocks | 20,396 |
+| smaller than sixteen bytes | 11,252 |
+| an exception handler, whose table of landing pads counts from where the body was | 7,080 |
+| no register free between blocks | 2,028 |
+| an instruction set nothing settles | 869 |
+| flags wanted by all but one block | 687 |
+| another function beginning inside the jump | 346 |
+| a switch whose table could not be measured | 271 |
+| anything else | 179 |
 
-It was 404 bodies across 12 libraries before three refusals that protected nothing were taken out. A branch from outside into the middle of a body used to refuse it, on the grounds that flattening rewrites the interior; it writes a new body elsewhere and leaves the old one where it was, all but the jump, so that branch still runs what it always ran. A Thumb function of an odd number of halfwords is followed by a `nop`, inside the extent its index entry gives it, and that `nop` read as a block that goes nowhere. And a pointer to a Thumb function was taken for a pointer into its middle; [junk-code-injection.md](junk-code-injection.md#another-function-inside-the-jump) has that one, with the check on neighbours that both engines share.
-
-### What the emitter learned the hard way
-
-Keystone is not consistent about what the immediate after a branch means. Assembling at `0x200c`, `b.w #0x2046` lands on `0x2046` and `beq.w #0x2046` lands on `0x4056`: the first took the number as an address, the second as a displacement from the Thumb reading of PC. Nothing in the result says which happened.
-
-The first emitter checked that each encoding came out the length the layout was computed from, which both of those satisfy. It flattened five of five bodies in the synthetic image and produced a program that died with `SIGSEGV`. Every branch is now written in all four plausible spellings, disassembled, and kept only when the target it decodes to is the one that was asked for. `binary_test/selftest_arm32_run.py` builds an image shaped for the flattener and runs it under `qemu-arm`; removing the target check makes that step fail with signal 11 and no output.
-
-A conditional Thumb instruction also has to be assembled together with the `it` that covers it. On its own, keystone answers `moveq.w r12, #5` with no bytes at all rather than an error, which is what five of the six speakers were refused for before the two lines were sent as one.
+`verify_arm32_cff.py` works as the aarch64 one does, side by side from the jump at the top, and asks besides that no block behind the dispatcher reads the flags before setting them. `selftest_arm32_shapes.py` holds it to noticing fifteen kinds of damage in each instruction set, and the engine to taking fifteen shapes that go wrong easily; `sweep_arm32.py` builds sixty programs with clang and twenty of them with gcc as well, each with a small interpreter in it, flattens them and runs them. All of that runs under qemu and none of it on a phone.
 
 ## The MIPS engine
 
@@ -440,7 +439,8 @@ The one aarch64 library that did not agree is a measurement artifact rather than
 | `ObfuGuard/common/eligibility.*` | The four structural gates, and the report saying what each refused |
 | `ObfuGuard/elf/elf_cff.*` | ELF x86-64 flattening — state in a slot below `rsp` the body is shown not to use, `RSP` never moves |
 | `ObfuGuard/elf/elf_arm64_cff.*` | aarch64 flattening — state in a register no block reads before writing it, flags and SP untouched |
-| `ObfuGuard/elf/elf_arm32_cff.*` | 32-bit ARM flattening — state in `r12`, or in a callee-saved register the prologue already pushes |
+| `ObfuGuard/elf/elf_arm32_cff.*` | 32-bit ARM flattening — state in a register no block reads before writing it, blocks that want the flags written out behind their predecessors |
+| `ObfuGuard/elf/elf_arm32_flow.*`, `elf_arm32_functions.*`, `elf_arm32_emit.*` | What an instruction reads, writes and leads to; where the functions are and which instruction set each is in; and the encodings written here bit by bit |
 | `ObfuGuard/elf/elf_mips_cff.*` | MIPS flattening at both widths — state in `$at`, which the ABI reserves, and a dispatcher of subtractions because MIPS has no flags |
 | `ObfuGuard/elf/elf_i386_cff.*` | i386 flattening — state in a general register backward liveness shows is dead wherever any block begins |
 | `ObfuGuard/elf/elf_mips.*`, `ObfuGuard/elf/elf_i386.*` | What each machine's two engines both need: MIPS instruction classification, and the i386 idiom that reads the program counter |

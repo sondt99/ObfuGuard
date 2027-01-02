@@ -33,6 +33,8 @@ constexpr const char* kSectionUnwindHeader = ".eh_frame_hdr";
 //
 // A library built by musl's toolchain or by a BSD one has no PT_NOTE to spend, and there is no slack after the table either -- every linker measured starts the first section at the byte the table ends on. For those, save() copies the whole table into the appended region and adds its entries there, which costs one more thing moving: e_phoff. The bytes of the old table are left where they were. move_phdrs says what that takes.
 //
+// A program has neither way left once it has been through here and its only PT_NOTE is the segment this added. That segment is on top of everything and holds nothing but code, so the second time it grows over the rest of the file and what comes after: a few hundred bytes of old section headers are mapped along with it and nobody reads them. Before that the junk engine could add nothing to a program the flattener had been over, and --obfuscate said so and wrote the flattened program alone.
+//
 // The section header table and .shstrtab are not allocated at run time, so they are rewritten at the end of the file to name the new section. That changes no address either.
 class ElfWriter {
 public:
@@ -80,6 +82,9 @@ public:
     //
     // What it does not see: the same table in a program that is not position independent, where the addresses are written into the file and no relocation describes them. Finding those would mean reading the table, which means knowing which bytes are one -- the problem this avoids by asking the loader's own record instead. A shared library, which is what this engine is aimed at, always has that record.
     [[nodiscard]] bool relative_pointer_inside(uint64_t lo, uint64_t hi) const;
+
+    // The same pointers, sorted, as the loader writes them: on 32-bit ARM one to a Thumb function is odd.
+    [[nodiscard]] const std::vector<uint64_t>& relative_pointers() const noexcept { return stored_; }
 
     // Whether there is a PT_GNU_EH_FRAME to point anywhere, asked before any work is done rather than after.
     [[nodiscard]] bool has_eh_frame_hdr() const noexcept { return has_eh_frame_hdr_; }
@@ -134,6 +139,9 @@ private:
 
     [[nodiscard]] bool file_offset_of(uint64_t vaddr, uint64_t size, uint64_t& out) const;
 
+    // A library the dynamic loader maps, which is all four of these together: ET_DYN, a dynamic table to be mapped through, no interpreter of its own, and not a static PIE -- that last one is also an ET_DYN with no PT_INTERP, and the kernel maps it directly.
+    [[nodiscard]] bool can_move_phdrs() const noexcept { return relocatable() && dynamic_ && !interpreter_ && !static_; }
+
     // The name a new section gets: the one asked for, or when the image has a section called that already, that name with .1 after it, then .2, until one is free. An image that comes through twice has .text.cold and .text.cold.1. Nothing in the format requires names to differ, and everything that looks a section up by name expects them to.
     //
     // This counted on the name holding a digit 0 to put the number in until the names stopped holding one. A suffix works whatever the name is, which is the point: what a section is called is now free to be chosen for how it reads.
@@ -151,11 +159,14 @@ private:
     std::vector<SectionRec> sections_;
     SectionMap mapped_;                 // where the original sections' bytes are, by address
     std::vector<std::pair<uint64_t, uint64_t>> occupied_;   // what every section covers, as [first, last] and merged
-    std::vector<uint64_t> pointers_;    // what collect_pointers found, sorted
+    std::vector<uint64_t> stored_;      // what collect_pointers found, sorted
+    std::vector<uint64_t> pointers_;    // and as addresses, without the bit that is no part of one
     bool pointers_known_ = false;       // false when the machine or a packed stream is not one this reads
     std::vector<uint8_t> appended_;     // new content, page-aligned after the file
     uint64_t append_vaddr_ = 0;         // where appended_ will be mapped
     uint64_t append_offset_ = 0;        // and where it starts in the file
+    uint16_t top_load_ = 0;             // the PT_LOAD nothing is mapped above
+    bool stretch_ = false;              // and whether that one is to hold the new code as well
     uint64_t entry_ = 0;
     uint64_t max_vaddr_ = 0;
     uint64_t phoff_ = 0;
