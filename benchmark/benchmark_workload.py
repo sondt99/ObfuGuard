@@ -258,16 +258,13 @@ def main() -> int:
         # ELF on the measuring host. They are on the row because paper_table.py groups
         # by them and would otherwise put every measurement under "?".
         #
-        # runtime_diff(%) repeats work_diff(%), but only where the difference cleared
-        # the noise floor. paper_table.py takes a median across a group, and a median
-        # that counts drift as a measurement is a median of drift.
+        # runtime_diff(%) is work_diff(%) under the name paper_table.py reads, for every row and not only those that cleared the noise floor. Leaving the quiet ones out was tried and is wrong: a median over the programs that slowed down measurably says how much those slowed down, not what obfuscation costs, and it read +106.5% for flattening where all twelve give +57.4%.
         fh.write("Original,Variant,Type,Format,Arch,work_orig_ms,work_variant_ms,"
                  "work_diff(%),runtime_diff(%),start_orig_ms,start_variant_ms,"
                  "work_minus_start_diff(%),noise_floor(%),verdict\n")
         for r in rows:
-            measured = r[-1] == "measured"
             fh.write(",".join(r[:3] + ["elf", "x86-64"] + r[3:6]
-                              + [r[5] if measured else ""] + r[6:]) + "\n")
+                              + [r[5]] + r[6:]) + "\n")
     print(f"\n{len(rows)} comparison(s) -> {out}")
     return 0
 
