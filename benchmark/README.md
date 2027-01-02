@@ -29,13 +29,14 @@ python boxplot_tech.py --csv elf_static.csv --format elf
 
 ### What counts as a pair
 
-Discovery is in `benchlib.py` and goes by the file's first four bytes, not its name — a Linux executable usually has no extension, so an extension filter cannot see one. An **original** is any PE or ELF image whose stem does not already end in an obfuscation suffix; it is paired with whichever variants exist beside it:
+Discovery is in `benchlib.py` and goes by the file's first four bytes, not its name — a Linux executable usually has no extension, so an extension filter cannot see one. An **original** is any PE, ELF or arm64 Mach-O image whose stem does not already end in an obfuscation suffix; it is paired with whichever variants exist beside it:
 
 | Container | Original | Variants |
 |---|---|---|
 | PE | `prog.exe` | `prog.obf.exe`, `prog.cff.exe`, `prog.junk.exe` |
 | ELF executable | `prog` | `prog_obf`, `prog_cff`, `prog_junk` |
 | ELF library | `libfoo.so` | `libfoo_obf.so`, `libfoo_cff.so`, `libfoo_junk.so` |
+| Mach-O | `prog`, `libfoo.dylib` | `prog_obf`, `libfoo_obf.dylib`, and the same for `_cff` and `_junk` |
 
 `obf` is what the tool's one menu option writes, and it is the row to quote: both engines over one image, flattened first and then injected. It is not the sum of the `cff` and `junk` rows and must not be read as one. Running the flattener first is what the ordering was measured to require, and it costs the junk engine some of the bodies it would otherwise have moved, so `obf` is smaller than `cff` plus `junk` by a margin that is itself a property of the image. The other two rows exist because each engine can still be asked for by name, which is how a regression is attributed to one of them.
 
@@ -60,44 +61,53 @@ Every row carries `Format` and `Arch`, and the plotters refuse to draw one box o
 * **Machines with no engine** — ppc64, ppc64le, riscv64, s390x, loongarch64 and sparc are all present in the pinned mobile corpus and none of them is obfuscated, so none of them produces a pair. They never reach this suite, and `--arch` does not offer them.
 * **PE** — the naming rules are exercised, the analysis path is unchanged from the version that produced the original results, but the corpus is built by MSVC and is not committed, so the numbers come from a Windows host.
 
+* **Mach-O arm64** — the variants come from the scripts in `binary_test/`, not from the tool, and the measuring host cannot run them, so there is no runtime for them.
+
 ## Per-function complexity
 
 `benchmark.py` gives one number per binary, which answers "how much did this image change" and cannot answer "what happened to this function". A library is not read whole; it is read one function at a time, and a technique that collapses four hundred functions while leaving nine thousand alone is a different thing from one that adds a little to every one. A whole-binary mean hides which of the two you are holding.
 
-`benchmark_functions.py` matches functions **by name** across the pair, because every address moves. Each row carries a `recovery` column, and it is the first one to read:
+`benchmark_functions.py` matches functions **by address**. Every engine leaves the original bytes where they were and writes the new code after them, so a function's old address is still its entry in the variant, and a stripped program can be measured like any other. What is at that address afterwards is one jump. **The jump is followed**, and the shape measured is the shape of what can be reached from there. Each row carries a `recovery` column, and it is the first one to read:
 
 | `recovery` | What it means |
 |---|---|
-| `untouched` | Same blocks, same edges, same size: the engine passed over this body, for one of the reasons it states when it runs. Says nothing about the technique. |
-| `intact` | The body changed and the graph still came back whole. The complexity number means what it says. |
-| `degraded` | The graph came back with fewer blocks than it went in with. |
+| `untouched` | Nothing at the function's address leads into code the original did not have: the engine passed over this body, for one of the reasons it states when it runs. Says nothing about the technique. |
+| `intact` | The engine took the body and the graph came back whole. The complexity number means what it says. |
+| `degraded` | The engine took the body and clearly fewer blocks came back than went in. The analysis lost its way, and the number describes that and not the code. |
 
-`degraded` is the one that matters, and it is also the one a reader will misread. A flattened function's measured complexity goes **down**, sometimes by two thirds — not because the code got simpler but because the dispatcher is an indirect jump through a state variable, angr cannot resolve it, and the recovered graph stops at the first switch. The function did not get simpler; the analysis gave up. That is the effect being measured, so the count of `degraded` bodies is the headline and their complexity numbers are never averaged with the rest.
+They are three populations and `--summary` prints them apart. Pooling them is how a technique that changes a fifth of a library comes out with a median change of zero.
 
-The first version of this script had only `intact` and `degraded`. Over eleven functions of which the flattener took three, it reported a median change of zero — the eight it had not touched — next to −67% for the three it had. Neither number was the answer on its own, which is why there are three populations and why `--summary` prints them apart.
-
-A whole-binary `cyclomatic_complexity` that **rises** while per-function recovery collapses is not a contradiction. The blocks the dispatcher sprays into the new section are recovered as functions of their own, so the image gains nodes and edges while each named function loses them. The two columns answer different questions and a table should carry both.
+**This measurement was wrong until now, and the direction it was wrong in matters.** The first version matched by name and measured what the name pointed at, which for every function an engine had taken was the jump left behind: one block, complexity 1. It reported that flattening made complexity *fall* by two thirds and that 84.7% to 97.2% of the changed functions had defeated recovery, and this page explained the fall by saying that angr stops at the dispatcher. It does not stop there. Of the rows behind those percentages 99% were the one jump.
 
 ### The table
 
-48 distinct images: 5 x86-64 ELF programs, 9 aarch64 and 6 armeabi-v7a Android shared libraries, 28 Windows PE. Each was put through both engines separately and then through the combined mode, which makes 140 whole-image measurements; two of the armeabi-v7a libraries gave an output only in the combined mode. By name there are 25,114 functions in them, compared once per technique.
+67 distinct images: 5 x86-64 ELF programs, 9 aarch64 and 6 armeabi-v7a Android shared libraries, 28 Windows PE, and 19 arm64 Mach-O, which are jq and the libraries of one Pillow wheel. Each was put through both engines separately and then through the combined mode. That makes 194 variants, because two of the armeabi-v7a libraries gave an output only in the combined mode and the flattener found nothing it could take in three of the Mach-O. They hold 174,861 functions, compared once per technique.
 
-| format | arch | technique | n | size % | instructions % | branch density % | cyclomatic % | runtime % | bodies changed | recovery lost |
-|---|---|---|---|---|---|---|---|---|---|---|
-| elf | aarch64 | cff | 9 | +14.8 (+8.9..+21.4) | +0.0 (+0.0..+0.0) | +1.1 (+0.4..+2.5) | +19.6 (+8.7..+60.5) | -- | 521 | 100% |
-| elf | aarch64 | junk | 9 | +59.9 (+51.8..+68.4) | +0.0 (+0.0..+0.0) | +5.8 (+5.2..+6.5) | +92.1 (+86.2..+107.2) | -- | 3991 | 86% |
-| elf | aarch64 | obf | 9 | +73.5 (+67.8..+88.0) | +0.0 (+0.0..+0.0) | +5.8 (+5.2..+6.5) | +107.9 (+96.3..+167.7) | -- | 3983 | 86% |
-| elf | arm32 | cff | 4 | +3.3 (+3.0..+3.7) | +0.0 (-0.0..+0.0) | +0.0 (+0.0..+0.0) | +0.1 (+0.0..+0.4) | -- | 0 | -- |
-| elf | arm32 | junk | 4 | +15.8 (+14.0..+17.1) | -0.3 (-0.3..-0.2) | +1.9 (+1.6..+2.1) | +14.7 (+12.6..+16.0) | -- | 2619 | 79% |
-| elf | arm32 | obf | 6 | +20.6 (+19.6..+21.5) | -0.3 (-0.3..-0.2) | +2.1 (+1.9..+2.4) | +16.3 (+15.3..+18.4) | -- | 2646 | 79% |
-| elf | x86-64 | cff | 5 | +40.0 (+29.7..+62.8) | -0.2 (-0.2..-0.2) | +1.2 (+0.8..+1.4) | +20.3 (+16.8..+43.2) | +57.4 (+0.2..+302.9) | 4 | 100% |
-| elf | x86-64 | junk | 5 | +56.0 (+47.0..+64.3) | -0.5 (-0.5..-0.4) | +3.2 (+3.0..+3.5) | +78.4 (+76.3..+86.8) | -2.5 (-6.7..+3.7) | 11 | 64% |
-| elf | x86-64 | obf | 5 | +107.5 (+93.9..+120.8) | -0.5 (-0.5..-0.4) | +3.2 (+3.0..+3.5) | +103.4 (+96.9..+121.1) | +65.5 (+11.1..+308.6) | 11 | 64% |
-| pe | x86-64 | cff | 28 | +60.1 (+38.2..+67.8) | -0.0 (-0.1..-0.0) | +2.6 (+1.4..+3.6) | +56.9 (+39.6..+91.8) | -- | 672 | 95% |
-| pe | x86-64 | junk | 28 | +19.7 (+16.5..+26.7) | -0.1 (-0.2..-0.0) | +3.7 (+2.6..+5.4) | +57.4 (+42.0..+79.5) | -- | 830 | 95% |
-| pe | x86-64 | obf | 28 | +71.5 (+50.2..+82.8) | -0.1 (-0.2..-0.0) | +3.7 (+2.6..+5.4) | +86.0 (+54.7..+113.3) | -- | 804 | 95% |
+| format | arch | technique | n | size % | instructions % | branch density % | runtime % | bodies changed | complexity of a changed body % | complexity of the image % | recovery lost |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| elf | aarch64 | cff | 9 | +14.8 (+8.9..+21.4) | +0.0 (+0.0..+0.0) | +1.1 (+0.4..+2.5) | -- | 6831 of 34334 (20%) | +160.0 (+136.0..+200.0) | +17.5 (+10.6..+54.4) | 0.0% |
+| elf | aarch64 | junk | 9 | +59.9 (+51.8..+68.4) | +0.0 (+0.0..+0.0) | +5.8 (+5.2..+6.5) | -- | 26730 of 34334 (78%) | +0.0 (+0.0..+0.0) | +0.0 (+0.0..+0.0) | 0.2% |
+| elf | aarch64 | obf | 9 | +73.5 (+67.8..+88.0) | +0.0 (+0.0..+0.0) | +5.8 (+5.2..+6.5) | -- | 26597 of 34334 (77%) | +0.0 (+0.0..+100.0) | +17.5 (+10.6..+54.4) | 0.1% |
+| elf | arm32 | cff | 4 | +3.3 (+3.0..+3.7) | +0.0 (-0.0..+0.0) | +0.0 (+0.0..+0.0) | -- | 19 of 22430 (0%) | +300.0 (+240.0..+300.0) | +0.1 (+0.0..+0.3) | 0.0% |
+| elf | arm32 | junk | 4 | +15.8 (+14.0..+17.1) | -0.3 (-0.3..-0.2) | +1.9 (+1.6..+2.1) | -- | 5834 of 22431 (26%) | +0.0 (+0.0..+0.0) | +0.0 (-0.3..+0.0) | 1.2% |
+| elf | arm32 | obf | 6 | +20.6 (+19.6..+21.5) | -0.3 (-0.3..-0.2) | +2.1 (+1.9..+2.4) | -- | 14834 of 49486 (30%) | +0.0 (+0.0..+0.0) | +0.0 (-0.0..+0.1) | 1.5% |
+| elf | x86-64 | cff | 5 | +40.0 (+29.7..+62.8) | -0.2 (-0.2..-0.2) | +1.2 (+0.8..+1.4) | +57.4 (+0.2..+302.9) | 9137 of 24090 (38%) | +200.0 (+166.7..+233.3) | +21.5 (+18.4..+57.2) | 0.0% |
+| elf | x86-64 | junk | 5 | +56.0 (+47.0..+64.3) | -0.5 (-0.5..-0.4) | +3.2 (+3.0..+3.5) | -2.5 (-6.7..+3.7) | 20052 of 24081 (83%) | +0.0 (+0.0..+0.0) | +0.0 (+0.0..+0.0) | 0.4% |
+| elf | x86-64 | obf | 5 | +107.5 (+93.9..+120.8) | -0.5 (-0.5..-0.4) | +3.2 (+3.0..+3.5) | +65.5 (+11.1..+308.6) | 20040 of 24081 (83%) | +0.0 (+0.0..+200.0) | +21.5 (+18.4..+57.2) | 0.3% |
+| macho | aarch64 | cff | 16 | +24.5 (+16.2..+31.7) | +0.0 (+0.0..+0.0) | +0.8 (+0.5..+1.0) | -- | 1780 of 21688 (8%) | +171.4 (+150.0..+200.0) | +34.0 (+27.4..+42.4) | 0.1% |
+| macho | aarch64 | junk | 19 | +45.8 (+31.2..+56.5) | +0.0 (+0.0..+0.0) | +5.0 (+3.9..+5.6) | -- | 16489 of 21771 (76%) | +0.0 (+0.0..+0.0) | +0.0 (+0.0..+0.0) | 0.0% |
+| macho | aarch64 | obf | 19 | +58.4 (+39.0..+63.2) | +0.0 (+0.0..+0.0) | +5.0 (+3.9..+5.7) | -- | 16502 of 21768 (76%) | +0.0 (+0.0..+0.0) | +30.4 (+12.2..+39.9) | 0.0% |
+| pe | x86-64 | cff | 28 | +60.1 (+38.2..+67.8) | -0.0 (-0.1..-0.0) | +2.6 (+1.4..+3.6) | -- | 5546 of 45192 (12%) | +163.6 (+133.3..+200.0) | +35.9 (+20.8..+58.2) | 0.0% |
+| pe | x86-64 | junk | 28 | +19.7 (+16.5..+26.7) | -0.1 (-0.2..-0.0) | +3.7 (+2.6..+5.4) | -- | 15411 of 45192 (34%) | +0.0 (+0.0..+0.0) | +0.0 (+0.0..+0.0) | 0.1% |
+| pe | x86-64 | obf | 28 | +71.5 (+50.2..+82.8) | -0.1 (-0.2..-0.0) | +3.7 (+2.6..+5.4) | -- | 15412 of 45192 (34%) | +0.0 (+0.0..+140.0) | +35.9 (+20.8..+58.2) | 0.0% |
 
-Median (interquartile range) over the corpus, by container, machine and technique. obf is both engines over one image, flattened first and then injected; it is the output of the tool's one menu option and is not the sum of the cff and junk rows.
+Median (interquartile range) over the corpus, by container, machine and technique. obf is both engines over one image, flattened first and then injected; it is the output of the tool's one menu option and is not the sum of the cff and junk rows. Complexity is cyclomatic complexity of what can be reached from a function's entry: over the functions the technique changed, and over every function of the image.
+
+**Flattening changed 23,313 of 147,734 functions, and 23,306 of the 23,308 whose graph came back whole are more complex than they were.** None is simpler. The median goes from 4 to 10 and the sum from 149,577 to 408,533, which is 2.73 times as much. The median change is between +160% and +300% on every container and machine.
+
+**The junk engine does not raise cyclomatic complexity, and is not meant to.** It moves a body and joins the pieces with unconditional jumps, and a jump that is always taken adds as many edges as blocks. Of the 84,315 functions it took whose graph came back, 84,279 have exactly the complexity they had. What it costs a reader is elsewhere: the code is not where the symbol says, and it is not in order. Anyone choosing it for a complexity number has chosen the wrong engine.
+
+**The combined mode gives both**: 23,328 functions come out flattened with the same median, 4 to 10, and about 70,000 more are moved. Its median per changed body is near zero only because most of what it changes is moved and not flattened, which is why the next column is there.
 
 Two things about the shape of that corpus are worth saying before the numbers are read.
 
@@ -105,15 +115,13 @@ The x86-64 row is five programs, not the eighteen first measured. Fourteen of th
 
 The runtime column only covers x86-64 ELF, because measuring runtime means running the binary, and this host cannot run an Android library or a Windows DLL. It is the median over all twelve timed programs, including those whose difference did not clear its noise floor. Leaving those out was the first version of this column, and it answered a different question: +106.5% for flattening is how much the eight programs that slowed down measurably slowed down, and +57.4% is the median program. For the junk engine the same change takes +6.8% to -2.5%, which is to say nothing this can tell from noise. Eight of the twelve are one multi-call binary on eight code paths, so this is five binaries and not twelve.
 
-### The last two columns are the point
+### Reading the last four columns
 
-`bodies changed` counts the functions an engine actually rewrote or moved, matched by name between the two images. `recovery lost` is the share of those whose control-flow graph angr could no longer recover. Per technique, over every distinct image: **flattening changed 1,197 of 24,845 functions and 1,163 of those -- 97.2% -- defeated recovery; the junk engine changed 7,451 of 24,873 and 6,314 -- 84.7% -- did; both together changed 7,444 of 25,086 and 6,306 -- 84.7% -- did.** An earlier version of this paragraph added the three up and called the sum functions.
+`bodies changed` is how many functions the engine took, out of all it could be asked about. `complexity of a changed body` is the median over those, and `complexity of the image` is the change in the sum over every function of the image, taken or not, which is what the technique did to the library as a whole. `recovery lost` is the share of changed bodies whose graph angr could not follow to the end.
 
-That is the number the whole exercise is for, and it is the one a whole-image average cannot express. An engine that adds a little to every function and one that makes a fifth of them unreadable produce similar medians and are not similar things.
+The share taken is the limit on all of this. The flattener takes 8% to 38% of functions, and on 32-bit ARM next to nothing: 19 of 22,430, so the +300% in that row is nineteen functions and the +0.1% beside it is the honest number. A function of fewer than four blocks has nothing to flatten, and the others are refused for reasons the engine prints when it runs.
 
-Flattening loses recovery on 100% of what it touches on aarch64 and x86-64, and 95% on PE. The junk engine is lower -- 86%, 79%, 64% -- which is the honest ordering: a trampoline moves a body, and a moved body is still a body; a flattened one is a dispatcher loop.
-
-Two rows need their small numbers explained rather than read as results. `elf/arm32/cff` shows 0 bodies changed because the flattener took almost nothing there, which the +0.1% cyclomatic column says too. `elf/x86-64` shows 4 and 11 because those programs are stripped: the matching is by name, and a name that is in neither image cannot be matched in both. The aarch64 and PE rows, where symbols survive, carry the weight of the per-function result.
+`benchmark.py` has a whole-image `cyclomatic_complexity` of its own, and it is not in the table. It is computed over the file, and every engine leaves the original bytes in place, so it counts the dead copy beside the live one. It rises by 92% for aarch64 code that was only moved.
 
 `instructions %` sits near zero on every row, which is not a bug. Neither engine adds instructions a linear read of the original sections can see: both leave the old bytes in place and put the new code in a new section. What changes is where control goes, which is what the remaining columns measure.
 
@@ -151,11 +159,9 @@ That spread is the point. Neither engine has one cost; the cost depends on wheth
 
 One residue worth naming rather than smoothing over: `sha256sum` comes out 3.5% faster under the junk engine against a 2.1% floor. Inserting code does not make a program faster, so that is either a floor still slightly too generous or a code-layout effect -- moved bodies land on different cache lines. It is small, it is reproducible, and it is not explained here.
 
-## Two decompilers, because one tool giving up is not a property of the code
+## Two decompilers, because one tool is a fact about that tool
 
-angr's number falls, and the paragraph above explains why: its CFG recovery stops at the dispatcher's indirect jump. That explanation is true and it is still the wrong number to lead with, because a reader who sees -66.7% under a heading that says "complexity" has been told the opposite of what happened.
-
-So the complexity claim rests on decompilers that do not stop there. Ghidra and IDA Pro both decompile the dispatcher loop into C, so their numbers move in the direction the code actually moved. They are run over the same pairs and write the same JSON, field for field -- `binary_test/ida/OgMeasureIda.py` imports the Ghidra driver's aggregation rather than restating it -- so the two can be put in one table without quietly measuring different things.
+angr's number is over machine code: blocks and jumps. What an analyst reads is usually a decompiler's output, and a decompiler is entitled to see through a dispatcher and give back something simple. So the same pairs go through Ghidra and IDA Pro as well, and neither does. They write the same JSON, field for field -- `binary_test/ida/OgMeasureIda.py` imports the Ghidra driver's aggregation rather than restating it -- so the two can be put in one table without quietly measuring different things.
 
 Ghidra, pooled over a static-PIE x86-64 ELF and a Windows PE:
 
@@ -170,7 +176,7 @@ Ghidra, pooled over a static-PIE x86-64 ELF and a Windows PE:
 
 IDA Pro over the static-PIE x86-64 pair: median C lines 45.0 to 61.0, median cyclomatic 4.0 to 8.0, functions found 1,105 to 2,406, decompile time 44.1s to 73.2s.
 
-The two disagree on magnitude and agree on direction, which is the point of running both: a number only one tool produces is a fact about that tool.
+All three disagree on magnitude and agree on direction, which is the point of running more than one.
 
 Three things about driving IDA headless are written down in `measure_ida.py` because each one silently produces a wrong answer rather than an error: IDAPython does not load without its libpython preloaded and IDA still exits 0; `-L` leaves the previous run's log in place when a run dies early, so a stale success line reads as a fresh one; and IDA asks a Hex-Rays server about the functions it is looking at, which the driver refuses to let happen.
 

@@ -48,11 +48,13 @@ __all__ = [
 
 MAGIC_PE = b"MZ"
 MAGIC_ELF = b"\x7fELF"
+MAGIC_MACHO = b"\xcf\xfa\xed\xfe"     # 64-bit little-endian, the only kind the Mach-O scripts write; a fat file is not one image
 
 
 class Format:
     PE = "pe"
     ELF = "elf"
+    MACHO = "macho"
 
 
 # main.cpp builds every output with build_output_path(), which splices the suffix between stem and extension -- so foo.exe becomes foo.cff.exe and libfoo.so becomes libfoo_cff.so. The two engines disagree only on the separator: the PE path passes ".cff"/".junk"/".obf", the ELF path "_cff"/"_junk"/"_obf".
@@ -61,6 +63,7 @@ class Format:
 VARIANT_SUFFIXES = {
     Format.PE: ((".cff", "cff"), (".junk", "junk"), (".obf", "obf")),
     Format.ELF: (("_cff", "cff"), ("_junk", "junk"), ("_obf", "obf")),
+    Format.MACHO: (("_cff", "cff"), ("_junk", "junk"), ("_obf", "obf")),
 }
 
 
@@ -71,11 +74,11 @@ class Pair:
     original: str
     variant: str
     kind: str          # "cff" or "junk"
-    fmt: str           # Format.PE or Format.ELF
+    fmt: str           # one of Format
 
 
 def sniff_format(path: str) -> Optional[str]:
-    """PE, ELF, or None for anything that is not an executable image.
+    """PE, ELF, Mach-O, or None for anything that is not an executable image.
 
     Reads the magic rather than trusting the extension: a Linux executable
     usually has no extension at all, so an extension filter cannot see one.
@@ -89,6 +92,8 @@ def sniff_format(path: str) -> Optional[str]:
         return Format.ELF
     if magic.startswith(MAGIC_PE):
         return Format.PE
+    if magic == MAGIC_MACHO:
+        return Format.MACHO
     return None
 
 
@@ -104,6 +109,10 @@ _PE_MACHINE = {
 }
 
 
+# Mach-O cputype, from mach/machine.h.
+_MACHO_CPU = {0x01000007: "x86-64", 0x0100000C: "aarch64"}
+
+
 def sniff_arch(path: str) -> Optional[str]:
     """The machine a file's own header names, or None if nothing here reads it.
 
@@ -117,6 +126,9 @@ def sniff_arch(path: str) -> Optional[str]:
             head = handle.read(0x40)
     except OSError:
         return None
+
+    if fmt == Format.MACHO:
+        return _MACHO_CPU.get(struct.unpack_from("<I", head, 4)[0]) if len(head) >= 8 else None
 
     if fmt == Format.ELF:
         if len(head) < 20 or head[5] != 1:     # little-endian only, as the engines are
@@ -146,9 +158,9 @@ def _is_variant(stem: str, fmt: str) -> bool:
 
 
 def find_pairs(root: str) -> Iterator[Pair]:
-    """Every (original, variant) pair under `root`, both formats.
+    """Every (original, variant) pair under `root`, all formats.
 
-    An original is any PE or ELF image whose stem does not already end in an
+    An original is any PE, ELF or Mach-O image whose stem does not already end in an
     obfuscation suffix. A hand-written ELF named `foo_junk` would therefore be
     mistaken for a variant of `foo` and skipped; nothing in the corpus is
     named that way, and the alternative -- pairing by content -- costs a load
@@ -181,7 +193,7 @@ def require_pairs(root: str) -> list[Pair]:
         raise SystemExit(
             f"No obfuscated pairs under {os.path.abspath(root)}.\n"
             "  Expected PE   <name>.exe beside <name>.obf.exe / <name>.cff.exe / <name>.junk.exe,\n"
-            "        or ELF  <name>     beside <name>_obf     / <name>_cff     / <name>_junk.\n"
+            "        or ELF or Mach-O  <name>  beside <name>_obf / <name>_cff / <name>_junk.\n"
             "  Build the corpus and run ObfuGuard over it first; a run with no\n"
             "  input produces an empty CSV, which is not a measurement."
         )
@@ -203,8 +215,9 @@ def discard_empty(*paths: str) -> None:
 
 
 def text_section(project):
+    # Mach-O calls it __text, and an image the scripts have been over has a second one of that name in __OBFU. The linker's comes first, and it is the one both images have.
     return next(
-        (s for s in project.loader.main_object.sections if s.name == ".text"), None
+        (s for s in project.loader.main_object.sections if s.name in (".text", "__text")), None
     )
 
 
@@ -483,7 +496,7 @@ def load_results(csv_path: str):
 def add_plot_arguments(parser, default_csv: str):
     parser.add_argument("--csv", default=default_csv,
                         help=f"results to plot (default: {default_csv})")
-    parser.add_argument("--format", choices=("pe", "elf"), default=None,
+    parser.add_argument("--format", choices=("pe", "elf", "macho"), default=None,
                         help="which container's rows to draw; required when the "
                              "CSV holds both")
     parser.add_argument("--arch", choices=ARCH_LABELS, default=None,
@@ -565,7 +578,7 @@ def _self_test() -> int:
         if got != want:
             failures.append(f"{name}\n    got  {got}\n    want {want}")
 
-    pe, elf = b"MZ\x90\x00", b"\x7fELF\x02\x01\x01"
+    pe, elf, macho = b"MZ\x90\x00", b"\x7fELF\x02\x01\x01", MAGIC_MACHO + struct.pack("<I", 0x0100000C)
 
     with tempfile.TemporaryDirectory() as root:
         def put(rel, magic):
@@ -583,6 +596,8 @@ def _self_test() -> int:
         put("lib/libfoo.so", elf); put("lib/libfoo_junk.so", elf)
         # An ELF that happens to be named .exe still takes the ELF suffixes.
         put("odd.exe", elf); put("odd_cff.exe", elf)
+        # Mach-O takes the ELF suffixes, before .dylib as before .so.
+        put("lib/libbar.dylib", macho); put("lib/libbar_obf.dylib", macho)
         # No variant beside it, and not a binary at all.
         put("lonely.exe", pe); put("notes.txt", b"just t")
 
@@ -593,6 +608,7 @@ def _self_test() -> int:
             for p in find_pairs(root)
         )
         check("pairs found", pairs, [
+            ("lib/libbar.dylib", "lib/libbar_obf.dylib", "obf", "macho"),
             ("lib/libfoo.so", "lib/libfoo_junk.so", "junk", "elf"),
             ("odd.exe", "odd_cff.exe", "cff", "elf"),
             ("prog.exe", "prog.cff.exe", "cff", "pe"),
@@ -605,6 +621,7 @@ def _self_test() -> int:
         # The combined output is itself an obfuscated image, so it must never be taken for an original and paired with anything. Miss this and prog.obf.exe acquires variants of its own, and the corpus grows rows that compare obfuscated code against obfuscated code.
         check("a combined output is not an original",
               [p for p in pairs if p[0].endswith(("obf", "obf.exe"))], [])
+        check("sniff_arch on a Mach-O", sniff_arch(os.path.join(root, "lib/libbar.dylib")), "aarch64")
         check("text file is not a binary", sniff_format(os.path.join(root, "notes.txt")), None)
 
     # An empty corpus must stop the run, not produce a header and a tick.

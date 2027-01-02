@@ -30,6 +30,8 @@ It will not pool architectures, it will not pool formats, and it will not put
 and `obf` is not the sum of the other two, because running the flattener first
 costs the junk engine bodies it would otherwise have moved.
 
+It will not print `benchmark.py`'s whole-image cyclomatic number either. Every engine leaves the original bytes where they were, and a CFG recovered over the whole file counts that dead copy beside the live one, so the number rises by about as much for code that was only moved as for code that was flattened. The complexity columns come from `benchmark_functions.py`, which starts at each function's entry and counts what can be reached.
+
 It will also not invent a column. If a CSV does not carry runtime, the runtime
 columns are absent rather than empty: a table with a blank column invites the
 reader to assume the measurement was zero or failed, when in fact it was never
@@ -53,7 +55,8 @@ from collections import defaultdict
 # Printed as the table's own caption, so the number a reader quotes arrives with the one sentence that says what it is.
 CAPTION = ("Median (interquartile range) over the corpus, by container, machine and technique. "
            "obf is both engines over one image, flattened first and then injected; it is the "
-           "output of the tool's one menu option and is not the sum of the cff and junk rows.")
+           "output of the tool's one menu option and is not the sum of the cff and junk rows. "
+           "Complexity is cyclomatic complexity of what can be reached from a function's entry: over the functions the technique changed, and over every function of the image.")
 
 
 def parse_args():
@@ -108,6 +111,17 @@ def med_iqr(values: list[float]) -> str:
     return f"{m:+.1f} ({q[0]:+.1f}..{q[2]:+.1f})"
 
 
+def whole_image(fn: list[dict]) -> list[float]:
+    """For each variant, the change in summed complexity over all its functions, in percent. A function whose graph came back short is left out of both sides, because its number describes the analysis."""
+    sums: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
+    for r in fn:
+        before, after = num(r, "cyclomatic_orig"), num(r, "cyclomatic_variant")
+        if r.get("recovery") != "degraded" and before is not None and after is not None:
+            sums[r.get("Variant", "?")][0] += before
+            sums[r.get("Variant", "?")][1] += after
+    return [100.0 * (after - before) / before for before, after in sums.values() if before]
+
+
 def group_key(row: dict) -> tuple[str, str, str]:
     return (row.get("Format", "?"), row.get("Arch", "?"), row.get("Type", "?"))
 
@@ -129,11 +143,11 @@ def build(args) -> tuple[list[str], list[list[str]]]:
             recovery[group_key(row)].append(row)
 
     header = ["format", "arch", "technique", "n",
-              "size %", "instructions %", "branch density %", "cyclomatic %"]
+              "size %", "instructions %", "branch density %"]
     if args.runtime:
         header.append("runtime %")
     if args.functions:
-        header += ["bodies changed", "recovery lost"]
+        header += ["bodies changed", "complexity of a changed body %", "complexity of the image %", "recovery lost"]
 
     body: list[list[str]] = []
     for key in sorted(groups):
@@ -142,8 +156,7 @@ def build(args) -> tuple[list[str], list[list[str]]]:
         line = [fmt, arch, kind, str(len(rows)),
                 med_iqr([num(r, "file_size_diff(%)") for r in rows]),
                 med_iqr([num(r, "instructions_diff(%)") for r in rows]),
-                med_iqr([num(r, "branch_density_diff(%)") for r in rows]),
-                med_iqr([num(r, "cyclomatic_complexity_diff(%)") for r in rows])]
+                med_iqr([num(r, "branch_density_diff(%)") for r in rows])]
         if args.runtime:
             rt = runtime.get(key, [])
             line.append(med_iqr([num(r, "runtime_diff(%)") for r in rt]))
@@ -151,9 +164,11 @@ def build(args) -> tuple[list[str], list[list[str]]]:
             fn = recovery.get(key, [])
             touched = [r for r in fn if r.get("recovery") != "untouched"]
             lost = [r for r in touched if r.get("recovery") == "degraded"]
-            # Share of the bodies the engine actually changed whose graph the analyst's tool then failed to recover. The headline of the whole exercise: it is not a cost, it is the effect.
-            line.append(str(len(touched)) if fn else "--")
-            line.append(f"{100.0 * len(lost) / len(touched):.0f}%" if touched else "--")
+            # The effect, over the bodies the engine changed and nothing else: a median that counts the ones it passed over is a median of untouched code. A body whose graph came back short has a complexity that describes the analysis, so it is left out of the median and counted in the last column instead.
+            line.append(f"{len(touched)} of {len(fn)} ({100.0 * len(touched) / len(fn):.0f}%)" if fn else "--")
+            line.append(med_iqr([num(r, "cyclomatic_diff(%)") for r in touched if r.get("recovery") != "degraded"]))
+            line.append(med_iqr(whole_image(fn)))
+            line.append(f"{100.0 * len(lost) / len(touched):.1f}%" if touched else "--")
         body.append(line)
     return header, body
 
@@ -228,6 +243,13 @@ def _self_test() -> int:
     check("two containers are never one row",
           group_key(rows[0]) != group_key(rows[3]), True)
     check("obf is never pooled with cff", group_key(rows[0]) != group_key(rows[2]), True)
+
+    # Two images, one of them with a body whose graph came back short: 10 to 15 is half as much again, and 4 to 4 is nothing.
+    fn = [{"Variant": "a", "recovery": "untouched", "cyclomatic_orig": "5", "cyclomatic_variant": "5"},
+          {"Variant": "a", "recovery": "intact", "cyclomatic_orig": "5", "cyclomatic_variant": "10"},
+          {"Variant": "a", "recovery": "degraded", "cyclomatic_orig": "90", "cyclomatic_variant": "1"},
+          {"Variant": "b", "recovery": "intact", "cyclomatic_orig": "4", "cyclomatic_variant": "4"}]
+    check("complexity summed over an image", sorted(whole_image(fn)), [0.0, 50.0])
 
     for line in failures:
         print(f"  FAIL  {line}")
