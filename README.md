@@ -6,7 +6,7 @@
 [![Release](https://github.com/sondt99/ObfuGuard/actions/workflows/release.yml/badge.svg)](https://github.com/sondt99/ObfuGuard/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](CMakeLists.txt)
-[![Version](https://img.shields.io/badge/version-4.2.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.0.0-informational.svg)](CHANGELOG.md)
 
 ObfuGuard rewrites machine code inside an already-linked binary so that static analysis and decompilation cost more, while the program keeps doing what it did. It takes an executable or a shared library, not source. It runs on Windows and on Linux, and either host writes both formats.
 
@@ -70,20 +70,25 @@ A matching **PDB** is optional for PE. With one, functions keep their real names
 
 ### Prebuilt
 
-Build output is not committed. Each tagged release carries `ObfuGuard-<tag>-win-x64.zip` (tool, runtime DLLs, `blacklist_default.txt`) and `SHA256SUMS.txt`, produced by [`release.yml`](.github/workflows/release.yml). Download from **Releases**, then verify the checksum.
+From 5.0.0 on, a [release](https://github.com/sondt99/ObfuGuard/releases) carries two archives and `SHA256SUMS.txt`, built by [`release.yml`](.github/workflows/release.yml). The releases before it have no files, and none of them has the ELF engines.
 
-The last one, v4.2.0, is from before the ELF engines and takes PE only. For everything else on this page, build from source.
+| Archive | Runs on |
+|---|---|
+| `ObfuGuard-<version>-win-x64.zip` | Windows 10 or later, x86-64. Everything it needs is in it, Microsoft's C++ runtime included |
+| `ObfuGuard-<version>-linux-x86_64.tar.gz` | Linux on x86-64 with glibc 2.34 and the libstdc++ of GCC 12, or later: Ubuntu 22.04, Debian 12, and newer |
+
+Unpack it and run the tool where it is. Either archive takes both formats. What the libraries in it are licensed under is in `THIRD-PARTY-NOTICES.txt`.
 
 ### Build from source
 
-Dependencies come from [vcpkg](https://github.com/microsoft/vcpkg): Capstone, Keystone, LIEF, AsmJit, Zydis. DbgHelp, used only for PDB symbols, ships with the Windows SDK and is excluded elsewhere.
+Dependencies come from [vcpkg](https://github.com/microsoft/vcpkg): Capstone, LIEF, AsmJit, Zydis. DbgHelp, used only for PDB symbols, ships with the Windows SDK and is excluded elsewhere.
 
 **Linux**
 
 ```bash
 git clone https://github.com/sondt99/ObfuGuard.git && cd ObfuGuard
 git clone --depth 1 https://github.com/microsoft/vcpkg.git && ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
-./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64,mips]' keystone lief asmjit zydis
+./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64,mips]' lief asmjit zydis
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
 cmake --build build -j"$(nproc)"
@@ -96,7 +101,7 @@ No part of `capstone[core,x86,arm,arm64,mips]` is optional. The port has no defa
 ```powershell
 git clone https://github.com/sondt99/ObfuGuard.git; cd ObfuGuard
 git clone --depth 1 https://github.com/microsoft/vcpkg.git; ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
-./vcpkg/vcpkg.exe install 'capstone[core,x86,arm,arm64,mips]:x64-windows' keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+./vcpkg/vcpkg.exe install 'capstone[core,x86,arm,arm64,mips]:x64-windows' lief:x64-windows asmjit:x64-windows zydis:x64-windows
 cmake -B build -S . -A x64 -DCMAKE_TOOLCHAIN_FILE="$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake"
 cmake --build build --config Release --parallel
 ```
@@ -109,7 +114,6 @@ The tool is `build/ObfuGuard` on Linux and `build\Release\ObfuGuard.exe` on Wind
 ./build/ObfuGuard --obfuscate /path/to/libnative.so   # flatten, then inject junk
 ./build/ObfuGuard --cff       /path/to/libnative.so   # control flow flattening alone
 ./build/ObfuGuard --junk      /path/to/libnative.so   # junk + trampoline alone
-printf '1\n' | ./build/ObfuGuard --junk /path/to/target.exe   # a PE, picking functions automatically
 ```
 
 The output is written beside the input.
@@ -120,7 +124,7 @@ The output is written beside the input.
 | `--cff` | `libnative_cff.so` | `target.cff.exe` |
 | `--junk` | `libnative_junk.so` | `target.junk.exe` |
 
-`--junk` on a PE asks whether to pick functions automatically or by hand; nothing else asks anything. Without an argument the tool shows a menu with the combined run in it and asks for the path.
+`--junk` on a PE asks whether to pick functions automatically or by hand, and takes them all when there is no input to read; nothing else asks anything. Without an argument the tool shows a menu with the combined run in it and asks for the path.
 
 `--obfuscate` is the one to use. The order is fixed: after the junk engine has been through a file the flattener refuses it, because there is a jump where each function began.
 
@@ -272,6 +276,7 @@ ObfuGuard/
 ├── benchmark/              size, running time and complexity measurement
 ├── docs/                   full documentation
 ├── PoC/                    screenshots
+├── packaging/              what a release is packed and tried with
 ├── .github/                the CI workflows, and ci_local.py to run one here
 └── CMakeLists.txt          the build, for both hosts
 ```
@@ -302,4 +307,4 @@ Reporting a vulnerability: [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT — Copyright (c) 2025 Thai Son Dinh (**sondt**), [github.com/sondt99](https://github.com/sondt99). See [LICENSE](LICENSE).
+MIT — Copyright (c) 2025 Thai Son Dinh (**sondt**), [github.com/sondt99](https://github.com/sondt99). See [LICENSE](LICENSE). The libraries it is built with have their own licences, all of them permissive; a release lists them in `THIRD-PARTY-NOTICES.txt`.

@@ -921,7 +921,7 @@ Exit code is 0 only when every check passes.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` has four jobs, and every trigger runs all of them: a push to `main`, a pull request, and `gh workflow run ci.yml --ref <branch>` by hand. A commit that changes only documents starts nothing on its own. `main` takes a commit only when all four are green on exactly that commit, so a change goes to a branch first and is run there.
+`.github/workflows/ci.yml` has four jobs, and every trigger runs all of them: a push to `main`, a pull request, and `gh workflow run ci.yml --ref <branch>` by hand. `main` takes a commit only when all four are green on exactly that commit in a pull request; a run started by hand on a branch does not count towards that. A push to `main` that changes only documents starts nothing.
 
 | Job | Runner | Time | What it proves |
 |-----|--------|------|----------------|
@@ -955,7 +955,7 @@ for /d %d in (binary_test\*) do x86_64-w64-mingw32-g++ -std=c++20 -O2 -o %d\%~nd
 
 # on Linux: both engines over every one of them, then read what came out
 ./ObfuGuard --cff  <path>.exe                  # flattening
-printf '1\n' | ./ObfuGuard --junk <path>.exe   # junk injection, auto mode
+./ObfuGuard --junk <path>.exe < /dev/null      # junk injection, every function
 python3 binary_test/verify_pe.py --suite --corpus <dir>
 
 # back on Windows: does it still behave

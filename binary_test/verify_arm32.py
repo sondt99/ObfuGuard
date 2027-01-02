@@ -149,8 +149,8 @@ def stepped_over(dec, blob: bytes, addr: int):
                 yield x
             jump = x.group(ARM_GRP_JUMP)
             if jump or x.group(ARM_GRP_CALL):
-                todo += [op.imm - addr for op in x.operands
-                         if op.type == ARM_OP_IMM and addr <= op.imm < addr + len(blob)]
+                todo += [(op.imm & 0xFFFFFFFF) - addr for op in x.operands
+                         if op.type == ARM_OP_IMM and addr <= op.imm & 0xFFFFFFFF < addr + len(blob)]
             goes = (x.cc in (0, 15) and x.id not in (ARM_INS_CBZ, ARM_INS_CBNZ) and not x.group(ARM_GRP_CALL)
                     and (jump or ARM_REG_PC in x.regs_access()[1]))
             if goes and not covered:
@@ -622,7 +622,7 @@ def main() -> int:
                 off = x.address - old_addr
                 branches_out = [op.imm & 0xFFFFFFFF for op in x.operands if op.type == ARM_OP_IMM
                                 and (x.group(ARM_GRP_JUMP) or x.group(ARM_GRP_CALL))
-                                and not old_addr <= op.imm < old_addr + size]
+                                and not old_addr <= op.imm & 0xFFFFFFFF < old_addr + size]
                 for target in branches_out:
                     now = at_same_boundary(after, new_addr, off, x.size)
                     if now is None or target not in [op.imm & 0xFFFFFFFF for op in now.operands

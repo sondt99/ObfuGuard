@@ -27,7 +27,7 @@ constexpr uint8_t DW_EH_PE_pcrel_sdata8 = 0x1C;
 // How many blocks one body may be cut into. The arms are a chain of subtractions and every state has to be a distinct number the chain can step through with a signed 16-bit immediate, so the ceiling is where the states would stop fitting -- see state_ids below -- rather than anything about the dispatcher's shape.
 constexpr std::size_t kMaxBlocks = 1000;
 
-// The instructions this engine writes. MIPS has one instruction length and three formats, so these are built rather than assembled: keystone is not needed and neither is a check that what came back is what was asked for.
+// The instructions this engine writes. MIPS has one instruction length and three formats, so these are built rather than assembled.
 [[nodiscard]] uint32_t op_ori(unsigned rt, unsigned rs, uint16_t imm) {
     return (0x0Du << 26) | (rs << 21) | (rt << 16) | imm;
 }

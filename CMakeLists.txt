@@ -5,7 +5,7 @@
 #
 # ObfuGuard targets Windows PE binaries, but almost nothing about parsing and
 # rewriting them is Windows-specific: PE layouts are a file format (see
-# common/pe_format.h), and Zydis, Capstone, Keystone, LIEF and asmjit are all
+# common/pe_format.h), and Zydis, Capstone, LIEF and asmjit are all
 # cross-platform. The single genuinely Windows-only dependency is DbgHelp, used
 # by pdbparser to read PDBs -- so that one translation unit is excluded off
 # Windows and function discovery falls back to the exception directory
@@ -19,7 +19,7 @@
 # beside it with a list of its own, and a gate to keep the two in step; both are gone.
 
 cmake_minimum_required(VERSION 3.21)
-project(ObfuGuard VERSION 4.2.0 LANGUAGES CXX)
+project(ObfuGuard VERSION 5.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -76,15 +76,17 @@ endif()
 
 add_executable(ObfuGuard ${OBFUGUARD_SOURCES})
 target_include_directories(ObfuGuard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# What --version prints. The number is written down in project() above and nowhere else in the sources.
+target_compile_definitions(ObfuGuard PRIVATE OBFUGUARD_VERSION="${PROJECT_VERSION}")
 
 find_package(Zydis CONFIG REQUIRED)
 find_package(LIEF CONFIG REQUIRED)
 find_package(asmjit CONFIG REQUIRED)
 target_link_libraries(ObfuGuard PRIVATE Zydis::Zydis LIEF::LIEF asmjit::asmjit)
 
-# Capstone and Keystone ship inconsistent CMake packages across distributions
-# and vcpkg versions, so look for a config package first and fall back to a
-# plain search rather than failing on a naming difference.
+# Capstone ships inconsistent CMake packages across distributions and vcpkg
+# versions, so look for a config package first and fall back to a plain search
+# rather than failing on a naming difference.
 find_package(capstone CONFIG QUIET)
 if(capstone_FOUND)
     target_link_libraries(ObfuGuard PRIVATE capstone::capstone)
@@ -93,16 +95,6 @@ else()
     find_library(CAPSTONE_LIBRARY NAMES capstone REQUIRED)
     target_include_directories(ObfuGuard PRIVATE ${CAPSTONE_INCLUDE_DIR})
     target_link_libraries(ObfuGuard PRIVATE ${CAPSTONE_LIBRARY})
-endif()
-
-find_package(keystone CONFIG QUIET)
-if(keystone_FOUND)
-    target_link_libraries(ObfuGuard PRIVATE keystone::keystone)
-else()
-    find_path(KEYSTONE_INCLUDE_DIR keystone/keystone.h REQUIRED)
-    find_library(KEYSTONE_LIBRARY NAMES keystone REQUIRED)
-    target_include_directories(ObfuGuard PRIVATE ${KEYSTONE_INCLUDE_DIR})
-    target_link_libraries(ObfuGuard PRIVATE ${KEYSTONE_LIBRARY})
 endif()
 
 if(MSVC)

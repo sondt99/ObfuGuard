@@ -117,7 +117,7 @@ Likewise: `ObfuGuard --junk <file>`.
 
 1. Run `ObfuGuard --junk <file>`.  
 2. The path is a 64-bit PE, or an ELF for x86-64, aarch64, 32-bit ARM, i386 or MIPS at either width.  
-3. On a PE, choose sub-mode. This is the one question left, and it is why `--junk` still reads standard input; an ELF never reaches it:
+3. On a PE, choose which functions. A script can answer on standard input; with nothing there to read, every eligible function is taken. An ELF never reaches the question:
 
 ```
 Select injection mode:

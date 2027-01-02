@@ -75,7 +75,7 @@ A few are left because nothing says whether they are ARM or Thumb. The `$a`/`$t`
 - Unwind data that cannot be honoured at the new address, and no frame slot to take instead  
 - Something else in the image referring to a byte inside the body rather than to its entry  
 - A branch leaving the body that has no long form to widen into  
-- Filter after discovery (v4.x no longer flattens every PDB symbol)  
+- Filter after discovery (since v4.0 not every PDB symbol is flattened)  
 
 ### Why is the `.0Cff` section not always 10 MB?
 
@@ -129,7 +129,7 @@ A filter treated **any** underscore as dangerous. That is fixed: only **leading*
 cd path\to\vcpkg
 .\bootstrap-vcpkg.bat
 .\vcpkg integrate install
-.\vcpkg install "capstone[core,x86,arm,arm64,mips]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+.\vcpkg install "capstone[core,x86,arm,arm64,mips]:x64-windows" lief:x64-windows asmjit:x64-windows zydis:x64-windows
 ```
 
 ### Missing headers / link errors
@@ -140,7 +140,7 @@ cd path\to\vcpkg
 
 ### Missing DLLs at runtime
 
-Copy Capstone, Keystone, LIEF, AsmJit, Zydis (and fmt/spdlog if needed) next to `ObfuGuard.exe`.
+Copy Capstone, LIEF, AsmJit, Zydis (and fmt/spdlog if needed) next to `ObfuGuard.exe`.
 
 ### “PDB not found”
 

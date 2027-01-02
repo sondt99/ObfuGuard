@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 
 #include "elf_arm32.h"
+#include "elf_arm32_emit.h"
 #include "elf_arm32_functions.h"
 
 #include <algorithm>
@@ -21,6 +22,9 @@ void put16(std::vector<uint8_t>& v, std::size_t at, uint16_t h) {
     v[at] = static_cast<uint8_t>(h & 0xFF);
     v[at + 1] = static_cast<uint8_t>(h >> 8);
 }
+
+// Where a branch goes. Capstone gives it as a signed number, so one in the upper half of the address space comes back negative.
+uint64_t address_of(const cs_arm_op& op) noexcept { return static_cast<uint32_t>(op.imm); }
 
 uint32_t rd32le(const std::vector<uint8_t>& v, std::size_t at) {
     return static_cast<uint32_t>(v[at]) | (static_cast<uint32_t>(v[at + 1]) << 8) |
@@ -155,42 +159,31 @@ int pic_base(const cs_insn& in) {
     return pcs == 1 ? other : 0;
 }
 
-// Puts one direct branch back together for a new address.
+// Writes the distance in a branch or a load again, so that from `at` it leads to `target`.
 //
-// keystone is asked for `<mnemonic> #<target>` assembled at `at`, and the answer is only accepted when it is exactly as many bytes as the instruction it replaces -- a narrow branch that grew into a wide one would run off the end of the slot and over whatever follows.
-//
-// Then it is disassembled again and the immediate compared against the target it was asked for. That second step is the one that matters: it does not trust that capstone's text and keystone's parser agree about syntax, about which encoding to pick, or about what PC means for this instruction. They nearly always do. When they do not, this returns false and the body is refused, which is the difference between an engine that is right and one that has been lucky.
-bool reencode_branch(const Decoders& d, Mode mode, const cs_insn& in, uint64_t at,
-                     uint64_t target, std::vector<uint8_t>& out) {
-    ks_engine* ks = (mode == Mode::Thumb) ? d.ks_thumb : d.ks_arm;
-    const csh cs = (mode == Mode::Thumb) ? d.thumb : d.arm;
+// Only the number is changed: the same form at the same length, because a narrow branch that grew into a wide one would run off the end of its slot and over whatever follows. What came out is disassembled and compared with what was asked for, so a form read wrongly here refuses the body instead of sending it somewhere.
+bool aim(const Decoders& d, Mode mode, const cs_insn& in, uint64_t at, uint64_t target, std::vector<uint8_t>& out) {
+    out.assign(in.bytes, in.bytes + in.size);
+    const bool load = in.id == ARM_INS_LDR;
+    if (!(load ? aim_load(mode, out, at, target) : aim_branch(mode, out, at, target))) return false;
 
-    char text[64];
-    const int written = std::snprintf(text, sizeof(text), "%s #0x%llx", in.mnemonic,
-                                      static_cast<unsigned long long>(target));
-    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(text)) return false;
-
-    unsigned char* enc = nullptr;
-    std::size_t len = 0, count = 0;
-    if (ks_asm(ks, text, at, &enc, &len, &count) != KS_ERR_OK) return false;
-    const bool right_size = (count == 1) && (len == in.size);
-    if (!right_size) { ks_free(enc); return false; }
-
-    // Read it back and insist it points where it was asked to.
     cs_insn* check = nullptr;
-    const std::size_t n = cs_disasm(cs, enc, len, at, 0, &check);
+    const std::size_t n = cs_disasm(mode == Mode::Thumb ? d.thumb : d.arm, out.data(), out.size(), at, 0, &check);
     bool good = false;
     if (n == 1 && check[0].size == in.size && check[0].id == in.id) {
         const cs_arm& a = check[0].detail->arm;
-        for (uint8_t k = 0; k < a.op_count; ++k) {
-            if (a.operands[k].type != ARM_OP_IMM) continue;
-            good = static_cast<uint64_t>(a.operands[k].imm) == target;
-            break;
+        uint64_t got = 0;
+        if (load) {
+            good = a.operands[0].reg == in.detail->arm.operands[0].reg && reads_pc(check[0], mode, got, good) && good && got == target;
+        } else {
+            for (uint8_t k = 0; k < a.op_count; ++k) {
+                if (a.operands[k].type != ARM_OP_IMM) continue;
+                good = address_of(a.operands[k]) == target && a.cc == in.detail->arm.cc;
+                break;
+            }
         }
     }
     if (n) cs_free(check, n);
-    if (good) out.assign(enc, enc + len);
-    ks_free(enc);
     return good;
 }
 
@@ -228,59 +221,13 @@ bool open_decoders(Decoders& d) {
     }
     cs_option(d.arm, CS_OPT_DETAIL, CS_OPT_ON);
     cs_option(d.thumb, CS_OPT_DETAIL, CS_OPT_ON);
-    if (ks_open(KS_ARCH_ARM, KS_MODE_ARM, &d.ks_arm) != KS_ERR_OK) { d.ks_arm = nullptr; }
-    if (ks_open(KS_ARCH_ARM, KS_MODE_THUMB, &d.ks_thumb) != KS_ERR_OK) { d.ks_thumb = nullptr; }
-    if (!d.ks_arm || !d.ks_thumb) { close_decoders(d); return false; }
     return true;
 }
 
 void close_decoders(Decoders& d) {
     if (d.arm) cs_close(&d.arm);
     if (d.thumb) cs_close(&d.thumb);
-    if (d.ks_arm) ks_close(d.ks_arm);
-    if (d.ks_thumb) ks_close(d.ks_thumb);
     d.arm = d.thumb = 0;
-    d.ks_arm = d.ks_thumb = nullptr;
-}
-
-// Puts one literal load back together so it reads a word at a new place.
-//
-// Same bargain as reencode_branch, and the same reason for the second step: keystone is asked for `ldr <rd>, [pc, #<disp>]` at the instruction's new address, the answer is accepted only at exactly the length it replaces, and then it is disassembled again and the address it actually computes is compared against the one it was asked for. A narrow Thumb literal load reaches 1020 bytes forward and a wide one 4095 either way, so the length test is what refuses a body whose pool copy landed out of reach instead of silently widening the instruction over the one after it.
-bool reencode_literal_load(const Decoders& d, Mode mode, const cs_insn& in, uint64_t at,
-                           uint64_t target, std::vector<uint8_t>& out) {
-    ks_engine* ks = (mode == Mode::Thumb) ? d.ks_thumb : d.ks_arm;
-    const csh cs = (mode == Mode::Thumb) ? d.thumb : d.arm;
-
-    const cs_arm& a = in.detail->arm;
-    if (a.op_count < 1 || a.operands[0].type != ARM_OP_REG) return false;
-    const char* rd = cs_reg_name(cs, static_cast<unsigned>(a.operands[0].reg));
-    if (!rd) return false;
-
-    const uint64_t pc = (at + (mode == Mode::Thumb ? 4u : 8u)) & ~uint64_t{3};
-    const int64_t disp = static_cast<int64_t>(target) - static_cast<int64_t>(pc);
-
-    char text[64];
-    const int written = std::snprintf(text, sizeof(text), "ldr %s, [pc, #%lld]", rd,
-                                      static_cast<long long>(disp));
-    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(text)) return false;
-
-    unsigned char* enc = nullptr;
-    std::size_t len = 0, count = 0;
-    if (ks_asm(ks, text, at, &enc, &len, &count) != KS_ERR_OK) return false;
-    if (count != 1 || len != in.size) { ks_free(enc); return false; }
-
-    cs_insn* check = nullptr;
-    const std::size_t n = cs_disasm(cs, enc, len, at, 0, &check);
-    bool good = false;
-    if (n == 1 && check[0].size == in.size && check[0].id == in.id) {
-        uint64_t got = 0;
-        bool have = false;
-        if (reads_pc(check[0], mode, got, have) && have) good = got == target;
-    }
-    if (n) cs_free(check, n);
-    if (good) out.assign(enc, enc + len);
-    ks_free(enc);
-    return good;
 }
 
 Entrances::Entrances(const Decoders& d, const ElfWriter& w, const std::vector<Function>& functions) {
@@ -303,7 +250,7 @@ Entrances::Entrances(const Decoders& d, const ElfWriter& w, const std::vector<Fu
                 const cs_arm& a = all[i].detail->arm;
                 for (uint8_t k = 0; k < a.op_count; ++k) {
                     if (a.operands[k].type != ARM_OP_IMM) continue;
-                    targets_.emplace_back(static_cast<uint64_t>(a.operands[k].imm),
+                    targets_.emplace_back(address_of(a.operands[k]),
                                           all[i].address);
                     break;
                 }
@@ -433,7 +380,7 @@ bool address_is_counted_with(csh cs, const cs_insn* insns, std::size_t n, std::s
         if (cs_insn_group(cs, &in, ARM_GRP_JUMP) && !call)
             for (uint8_t k = 0; k < a.op_count; ++k)
                 if (a.operands[k].type == ARM_OP_IMM)
-                    if (const auto to = at.find(static_cast<uint64_t>(a.operands[k].imm)); to != at.end()) todo.push_back(to->second);
+                    if (const auto to = at.find(address_of(a.operands[k])); to != at.end()) todo.push_back(to->second);
         if (covered[i] || !never_falls_through(cs, in)) todo.push_back(i + 1);
     }
     return false;
@@ -470,7 +417,7 @@ bool steps_over_a_reference(csh cs, Mode mode, const std::vector<uint8_t>& body,
             if (cs_insn_group(cs, one, ARM_GRP_JUMP) || cs_insn_group(cs, one, ARM_GRP_CALL))
                 for (uint8_t k = 0; k < a.op_count; ++k) {
                     if (a.operands[k].type != ARM_OP_IMM) continue;
-                    target = static_cast<uint64_t>(a.operands[k].imm);
+                    target = address_of(a.operands[k]);
                     if (target >= start && target < start + body.size()) todo.push_back(target);
                     else if (missed) found = true;
                 }
@@ -599,12 +546,12 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
             const cs_arm& a = in.detail->arm;
             for (uint8_t k = 0; k < a.op_count; ++k) {
                 if (a.operands[k].type != ARM_OP_IMM) continue;
-                const uint64_t target = static_cast<uint64_t>(a.operands[k].imm);
+                const uint64_t target = address_of(a.operands[k]);
                 if (target >= lo && target < hi) {
                     inner_branch_targets.push_back(target);
                     break;                                   // stays inside, moves with it
                 }
-                // A conditional branch inside an IT block takes its condition from the IT, and writing it again from capstone's text would re-encode it as a standalone conditional. The whole body is refused rather than work out which branches are covered.
+                // A conditional branch inside an IT block takes its condition from the IT. The whole body is refused rather than work out which branches are covered.
                 if (in_it_block) { result = FixResult::OutOfRange; break; }
                 branch_patches.emplace_back(i, target);
                 break;
@@ -638,7 +585,7 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
         const cs_insn& in = insns[idx];
         std::vector<uint8_t> patch;
         if (writes_into_data(in) ||
-            !reencode_branch(d, mode, in, in.address - old_addr + new_addr, target, patch)) {
+            !aim(d, mode, in, in.address - old_addr + new_addr, target, patch)) {
             result = FixResult::OutOfRange;
             break;
         }
@@ -715,8 +662,7 @@ FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
                 put32(body, at, rd32le(body, at) - adjustment.at({target, idx}));
             }
             std::vector<uint8_t> patch;
-            if (!reencode_literal_load(d, mode, in, in.address - old_addr + new_addr,
-                                       to, patch)) {
+            if (!aim(d, mode, in, in.address - old_addr + new_addr, to, patch)) {
                 result = FixResult::PcRelative;
                 break;
             }

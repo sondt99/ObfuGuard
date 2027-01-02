@@ -4,7 +4,7 @@ The corpus sweeps that exist run programs. A shared library cannot be run, so wh
 
 This does. For each library it flattens a copy, then loads the original and the flattened copy in turn and calls every exported function in both, each call in a child of its own so that a crash is a result rather than the end of the sweep. The two are compared call for call.
 
-Calling an arbitrary function with zero arguments is usually wrong, and that is fine: the question is never whether a call succeeds, only whether the two copies answer alike. A function that takes a pointer and is handed a null one dies the same way in both, and a disagreement is therefore a real difference the engine introduced. Functions that do not agree with the ORIGINAL run twice are dropped first, the same way sweep_elf.py drops programs that print the time.
+Calling an arbitrary function with every argument zero is usually wrong, and that is fine: the question is never whether a call succeeds, only whether the two copies answer alike. A function that takes a pointer and is handed a null one dies the same way in both, and a disagreement is therefore a real difference the engine introduced. Functions that do not agree with the ORIGINAL run twice are dropped first, the same way sweep_elf.py drops programs that print the time.
 
     python3 sweep_libraries.py --tool ./ObfuGuard --runner qemu-aarch64 --sysroot <dir> --cc <cross g++> <libraries...>
 
@@ -32,7 +32,11 @@ DRIVER = r"""
 #include <sys/wait.h>
 #include <sys/mman.h>
 
-typedef long (*fn_t)(long, long, long);
+/* Every argument a function could look for, on every machine: the registers for integers, the registers for floating point, and a stretch of the stack. With three of them passed, a function of eight read what the call before it had left behind: deflateInit2_ follows its seventh, and answered with an error code or died of it, in the original as in the copy. */
+#define L8 long, long, long, long, long, long, long, long
+#define D8 double, double, double, double, double, double, double, double
+#define Z8 0, 0, 0, 0, 0, 0, 0, 0
+typedef long (*fn_t)(L8, D8, L8);
 
 int main(int argc, char** argv) {
     /* Taking a block first moves everything mapped and allocated after it. Running twice with this set and unset is how a function that answers with an address gives itself away, since the obfuscated library is larger and would shift such an answer for a reason that is not a defect. */
@@ -61,7 +65,7 @@ int main(int argc, char** argv) {
             alarm(2);
             if (freopen("/dev/null", "w", stdout) == NULL) _exit(99);
             if (freopen("/dev/null", "w", stderr) == NULL) _exit(99);
-            long r = ((fn_t)p)(0, 0, 0);
+            long r = ((fn_t)p)(Z8, Z8, Z8);
             ssize_t ignored = write(fds[1], &r, sizeof r);
             (void)ignored;
             _exit(0);

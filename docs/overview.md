@@ -10,7 +10,7 @@ Typical use: research, malware analysis education, and legitimate software prote
 
 ## Version context
 
-Documentation describes the **v4.x** codebase:
+Documentation describes the **v5.x** codebase:
 
 - Shared `common/` discovery and filtering for both modes  
 - Named constants, safer PE/PDB handling  
@@ -102,7 +102,6 @@ Both PE engines rebuild the exception directory after writing the output, so rel
 | [Zydis](https://github.com/zyantific/zydis) | PE CFF disassembly |
 | [AsmJit](https://github.com/asmjit/asmjit) | CFF-related codegen support |
 | [Capstone](https://github.com/capstone-engine/capstone) | PE junk disasm / reloc, and all nine ELF engines (x86-64 and i386, aarch64, 32-bit ARM, MIPS) |
-| [Keystone](https://github.com/keystone-engine/keystone) | Junk assembly |
 | [LIEF](https://github.com/lief-project/LIEF) | Junk PE rewrite |
 | DbgHelp (Windows SDK) | PDB enumeration |
 

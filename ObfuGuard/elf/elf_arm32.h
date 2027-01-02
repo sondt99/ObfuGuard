@@ -7,7 +7,6 @@
 #include <vector>
 
 #include <capstone/capstone.h>
-#include <keystone/keystone.h>
 
 #include "elf_arm_exidx.h"
 
@@ -26,13 +25,11 @@ enum class Mode : uint8_t { Unknown = 0, Arm, Thumb };
 
 [[nodiscard]] const char* to_string(Mode m) noexcept;
 
-// Capstone twice, because an image holds both sets and capstone's is fixed at open time; keystone twice alongside it, to put a branch back together at the address the body is moving to.
+// Capstone twice, because an image holds both sets and capstone's is fixed at open time.
 struct Decoders {
     csh arm = 0;
     csh thumb = 0;
-    ks_engine* ks_arm = nullptr;
-    ks_engine* ks_thumb = nullptr;
-    [[nodiscard]] bool ok() const noexcept { return arm && thumb && ks_arm && ks_thumb; }
+    [[nodiscard]] bool ok() const noexcept { return arm && thumb; }
 };
 
 [[nodiscard]] bool open_decoders(Decoders& d);
@@ -84,7 +81,7 @@ enum class FixResult : uint8_t {
 //
 // ARM32 keeps its constants in literal pools inside the function, so a reference from the body to its own pool means the same thing after the whole body moves as one piece. That is why most of a body needs no work at all.
 //
-// What does need work is every direct branch that leaves the body. Its immediate is relative to PC, so the same bytes at a new address name a different place -- the old target plus the distance moved. Each one is assembled again for the new address with keystone and written back, and the result is then disassembled and compared against the target it was supposed to get. Anything that will not re-encode to exactly the same number of bytes, or does not come back pointing where it was asked to, refuses the body rather than guessing.
+// What does need work is every direct branch that leaves the body. Its immediate is relative to PC, so the same bytes at a new address name a different place -- the old target plus the distance moved. The number in each one is written again for the new address, in the form and at the length it has, and the result is disassembled and compared against the target it was supposed to get. Anything out of reach, or that does not come back pointing where it was asked to, refuses the body rather than guessing.
 // The body may come back longer than it went in: a literal it reads from a pool outside itself gets a copy on the end, and the load is pointed at the copy. The caller must lay the body out at its returned size.
 [[nodiscard]] FixResult fix_body(const Decoders& d, const ElfWriter& w, Mode mode,
                                  std::vector<uint8_t>& body, uint64_t old_addr,

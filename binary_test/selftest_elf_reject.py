@@ -426,6 +426,8 @@ def cases(m: Machine):
         yield case("control_twice_last_function_first", TWICE,
                    lambda: Image(m, notes=2, frames=lambda f, funcs: plain_frames(f, funcs[::-1])))
     yield case("control_at_a_high_address", TAKE, lambda: Image(m, base=0x40000000))
+    if not wide:                            # where an address is negative to anything that reads it as a signed number
+        yield case("control_in_the_upper_half", TAKE, lambda: Image(m, base=0x90000000))
     yield case("load_size_huge", Refuse("address space"), lambda: Image(m).ph(0, memsz=top - 1))
     yield case("load_alignment_not_a_power_of_two", SURVIVE, lambda: Image(m).ph(0, align=0x1234))
     yield case("dynamic_segment_wraps", SURVIVE, lambda: Image(m).ph(3, offset=far, filesz=64))

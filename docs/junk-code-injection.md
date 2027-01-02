@@ -105,7 +105,7 @@ Auto/smart inject takes the top N functions that fit.
 | **2** | **Single** LIEF `Builder::build()` to assign final section VAs |
 | **3** | Re-relocate with real VAs, write content, install trampolines |
 
-Capstone and Keystone engines are **reused** for the whole injector lifetime.
+One Capstone engine is **reused** for the whole injector lifetime.
 
 ### 5. Relocation details
 
@@ -240,11 +240,11 @@ Deciding which is which means computing where the load reads from, and the archi
 
 ### A branch out of the body is written again, not copied
 
-The immediate in a `B` or a `BL` is relative to PC, so the same bytes at a new address name a different place: the old target plus the distance the body moved. A branch that stays inside the body is fine, because both ends travelled together. A branch that leaves has to be re-encoded, and the engine does that with keystone, assembling `<mnemonic> #<target>` at the address the instruction will occupy.
+The immediate in a `B` or a `BL` is relative to PC, so the same bytes at a new address name a different place: the old target plus the distance the body moved. A branch that stays inside the body is fine, because both ends travelled together. A branch that leaves gets a new number, written into the instruction that is there: the form, the length and the condition stay what they were. `elf_arm32_emit.cpp` knows the forms and their reach.
 
-The result is then disassembled again and its immediate compared against the target it was asked for. That second step is what makes it safe: it assumes nothing about capstone's text and keystone's parser agreeing on syntax, on which encoding to choose, or on what PC means for a given instruction. A re-encoding that comes back pointing anywhere else, or that is not exactly as many bytes as the instruction it replaces, refuses the body.
+The result is then disassembled and its target compared with the one that was asked for, so a form this reads wrongly refuses the body instead of sending it somewhere. Keystone used to do the writing, and was compared with this over every distance each form can hold before it went: 131,326,434 in all. Capstone reads every one as what was asked for. Keystone writes the same bytes for 116,646,338 of them. For `b<c>.w`, the other 14,680,064, it aims four bytes too far, so a body that leaves through one used to be refused; that form was compared with GNU `as` in 293,664 places instead, and none differs. In the last 32 Keystone picks a wider form or gives no answer.
 
-A conditional branch inside an `IT` block is refused outright. Its condition comes from the `IT`, not from its own encoding, and writing it again from capstone's text would produce a standalone conditional branch that means something different.
+A conditional branch inside an `IT` block is refused outright. Its condition comes from the `IT` and not from its own encoding.
 
 This was not the first design. The engine originally checked that the new address could still reach the old target and then copied the bytes anyway -- a check that establishes the branch *could* be re-encoded and does not re-encode it. The cost of finding that out is in [testing.md](testing.md).
 
