@@ -60,7 +60,7 @@ Executables and shared libraries both, on either host. Between them the engines 
 
 Flattening on 32-bit ARM reads `.ARM.exidx` rather than `.eh_frame`; the i386 and MIPS flatteners read `.eh_frame` like the 64-bit ones.
 
-**Experimental, and not in the `ObfuGuard` binary:** arm64 Mach-O, through `binary_test/macho_cff.py` and `binary_test/macho_junk.py`. Neither can move a function the unwinder describes without leaving it undescribed, and Apple's linker describes nearly every function, so by default they refuse almost everything; `--move-unwinding` goes ahead, and is only right for a program in which nothing ever unwinds -- C, or Rust built with `panic=abort`. The output has to be re-signed.
+**Experimental, and not in the `ObfuGuard` binary:** arm64 Mach-O, through `binary_test/macho_obf.py`, which flattens and then scatters as the tool does for ELF and PE, or `binary_test/macho_cff.py` and `binary_test/macho_junk.py` for one engine at a time. None of them can move a function the unwinder describes without leaving it undescribed, and Apple's linker describes nearly every function, so by default they refuse almost everything; `--move-unwinding` goes ahead, and is only right for a program in which nothing ever unwinds -- C, or Rust built with `panic=abort`. The output has to be re-signed.
 
 **Not supported, deliberately:** statically linked images, which have no `PT_GNU_EH_FRAME` for a rebuilt unwind table to be found through, and are named and refused rather than written without a usable description.
 

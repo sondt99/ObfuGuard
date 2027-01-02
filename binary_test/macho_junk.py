@@ -167,6 +167,33 @@ def encoding_at(ranges, offset: int) -> int:
     return ranges[i][1] if i >= 0 else 0
 
 
+def why_not_move(ranges, offset: int) -> str | None:
+    """What moving the function at this offset would cost the unwinder, or None when it describes nothing there."""
+    enc = encoding_at(ranges, offset)
+    if not enc:
+        return None
+    if enc & (UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK):
+        return "catches or has cleanups, and would lose its unwind info"
+    if enc & MODE_MASK == MODE_DWARF:
+        return "unwinds through an FDE, which does not follow the body"
+    return "unwinding passes through it"
+
+
+def install(data: bytes, payload: bytes, base: int, trampolines, reclaim: bool) -> bytes:
+    """The image with payload in __OBFU and each (file offset, branch) written over a function's first instruction."""
+    out = bytearray(seg.add_segment(data, payload, b"__OBFU", reclaim=reclaim))
+    placed = None
+    for cmd, _size, off in seg.commands(bytes(out)):
+        if cmd == seg.LC_SEGMENT_64 and out[off + 8:off + 24].rstrip(b"\0") == b"__OBFU":
+            placed = struct.unpack_from("<Q", out, off + 24)[0]
+    # Every branch in the payload was computed for base, so a segment anywhere else makes all of them wrong by the difference.
+    if placed != base:
+        raise Refused(f"segment landed at {placed}, the payload was built for {base:#x}")
+    for off, reach in trampolines:
+        struct.pack_into("<I", out, off, reach)
+    return bytes(out)
+
+
 def text_of(data: bytes):
     secs, text_vmaddr = sections(data)
     if ("__TEXT", "__text") not in secs:
@@ -300,17 +327,9 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
     for addr, off, n in found:
         if limit and len(moved) >= limit:
             break
-        enc = encoding_at(unwind, addr - vmaddr)
-        if enc:
-            if enc & (UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK):
-                refused["catches or has cleanups, and would lose its unwind info"] = \
-                    refused.get("catches or has cleanups, and would lose its unwind info", 0) + 1
-                continue
-            if enc & MODE_MASK == MODE_DWARF:
-                refused["unwinds through an FDE, which does not follow the body"] = \
-                    refused.get("unwinds through an FDE, which does not follow the body", 0) + 1
-                continue
-            refused["unwinding passes through it"] = refused.get("unwinding passes through it", 0) + 1
+        why = why_not_move(unwind, addr - vmaddr)
+        if why:
+            refused[why] = refused.get(why, 0) + 1
             continue
         new_addr = base + len(payload)
         blob, placed, why = relocate(data[off:off + n], addr, new_addr, md, rng, chunks)
@@ -327,20 +346,7 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
     if not moved:
         raise Refused(f"nothing could be moved: {refused}")
 
-    out = bytearray(seg.add_segment(data, bytes(payload), b"__OBFU", reclaim=reclaim))
-    # The payload was laid out against planned_vmaddr, so if the writer put the segment anywhere
-    # else every branch just computed is wrong by the difference. It asserts the same thing from
-    # its side; this is the check that the two sides agreed about the image actually written.
-    placed_at = None
-    for cmd, _size, off in seg.commands(bytes(out)):
-        if cmd == seg.LC_SEGMENT_64 and out[off + 8:off + 24].rstrip(b"\0") == b"__OBFU":
-            placed_at = struct.unpack_from("<Q", out, off + 24)[0]
-    if placed_at != base:
-        raise Refused(f"segment landed at {placed_at:#x}, payload was built for {base:#x}")
-
-    for _addr, off, _placed, reach in moved:
-        struct.pack_into("<I", out, off, reach)
-    out_path.write_bytes(bytes(out))
+    out_path.write_bytes(install(data, bytes(payload), base, [(off, reach) for _a, off, _p, reach in moved], reclaim))
 
     if map_path is not None:
         # Where each instruction of each moved body ended up. The checker reads this to know

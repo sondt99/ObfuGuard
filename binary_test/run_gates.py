@@ -118,6 +118,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         # bodies, checks every block against the original through the disassembler, and then
         # breaks the dispatcher three ways to confirm the check notices.
         "selftest_macho_cff.py": ["--self-test"],
+        # Both engines over one image, checked by each engine's own checker in turn.
+        "selftest_macho_obf.py": ["--self-test"],
         # Applies both Mach-O engines to an aarch64 Linux program and runs it under qemu, so it skips where there is no cross compiler or no qemu.
         "selftest_macho_engines_run.py": [],
         "selftest_verify_pe.py": [],

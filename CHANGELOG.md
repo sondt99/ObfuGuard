@@ -6,9 +6,11 @@ All notable changes to ObfuGuard are documented in this file. Format follows [Se
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
 
-### Added (arm64 Mach-O, as two experimental scripts)
+### Added (arm64 Mach-O, as experimental scripts)
 
 - **`binary_test/macho_junk.py` scatters a body and `binary_test/macho_cff.py` flattens one.** Both take function starts from `LC_FUNCTION_STARTS`, write the new code into an `__OBFU` segment, and overwrite only the first instruction of the original, so anything that jumps into the middle of a body still finds it. The flattener keeps its block number in sixteen bytes added to the function's own frame, because no register both survives a call and is free to take.
+
+- **`binary_test/macho_obf.py` is both engines over one image, joined per function rather than run in turn.** Run in turn, the second script finds each flattened function's entry already replaced by a branch and scatters the dead original behind it, and it wants a second segment command out of header padding that is scarce enough for one. Here the flattener's output for a function is what the other engine scatters, in one segment. With `--move-unwinding`, jq has 481 bodies flattened and scattered and 984 scattered only, and fd 552 and 2,163. `selftest_macho_obf.py` checks the scattering against the flattened code and the flattened code against the original, each with that engine's own checker.
 
 - **By default they refuse nearly everything, and that is the correct answer.** `__unwind_info` is a table of address ranges, and code in a new segment is in none of them, so an exception thrown through a moved body ends the process: the macOS job shows one doing it. Apple's linker describes nearly every function. Of the 1,535 eligible bodies in jq none is undescribed, and in fd one is. `--move-unwinding` goes ahead for programs in which nothing unwinds. With it, **jq has 1,464 bodies scattered or 481 flattened, and fd 2,707 or 552**; fd is Rust and unwinds its panics, so its output is right only until the first one. ripgrep cannot be written at all: with the `LC_UUID` dyld insists on it is 24 bytes short of room for a segment command.
 

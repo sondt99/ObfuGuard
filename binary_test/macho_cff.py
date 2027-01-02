@@ -39,8 +39,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
-from macho_junk import (FORMS, UNWIND_HAS_LSDA, UNWIND_PERSONALITY_MASK, classify, encoding_at,
-                        retarget, target_of, text_of, bodies, unwinding, write_imm)
+from macho_junk import (FORMS, classify, install, retarget, target_of, text_of, bodies, unwinding,
+                        why_not_move, write_imm)
 
 try:
     import capstone
@@ -417,10 +417,9 @@ def run(path: Path, out_path: Path, seed: int, smallest: int, largest: int, limi
     for addr, off, n in found:
         if limit and len(done) >= limit:
             break
-        enc = encoding_at(unwind, addr - vmaddr)
-        if enc:
-            no("the unwinder describes it" if not (enc & (UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK))
-               else "it catches or has cleanups")
+        why = why_not_move(unwind, addr - vmaddr)
+        if why:
+            no(why)
             continue
         blob, plan, why = flatten(data[off:off + n], addr, base + len(payload), md, rng)
         if blob is None:
@@ -437,16 +436,7 @@ def run(path: Path, out_path: Path, seed: int, smallest: int, largest: int, limi
     if not done:
         raise Refused(f"nothing could be flattened: {refused}")
 
-    out = bytearray(seg.add_segment(data, bytes(payload), b"__OBFU", reclaim=reclaim))
-    placed = None
-    for cmd, _size, off in seg.commands(bytes(out)):
-        if cmd == seg.LC_SEGMENT_64 and out[off + 8:off + 24].rstrip(b"\0") == b"__OBFU":
-            placed = struct.unpack_from("<Q", out, off + 24)[0]
-    if placed != base:
-        raise Refused(f"segment landed at {placed:#x}, the payload was built for {base:#x}")
-    for plan, reach in done:
-        struct.pack_into("<I", out, plan["off"], reach)
-    out_path.write_bytes(bytes(out))
+    out_path.write_bytes(install(data, bytes(payload), base, [(plan["off"], reach) for plan, reach in done], reclaim))
 
     if map_path is not None:
         map_path.write_text(json.dumps({"segment": {"vmaddr": base, "bytes": len(payload)},

@@ -30,6 +30,7 @@ except ImportError as missing:
 
 import macho_cff
 import macho_junk
+import macho_obf
 
 GCC, QEMU = "aarch64-linux-gnu-gcc", "qemu-aarch64"
 
@@ -85,8 +86,8 @@ int main(void) {
 """
 
 
-def transform(path: pathlib.Path, out: pathlib.Path, how: str, seed: int) -> dict[str, str]:
-    """Rewrite every og_ function that `how` accepts. Returns {name: why not} for the others."""
+def transform(path: pathlib.Path, out: pathlib.Path, how: str, seed: int) -> tuple[int, int, dict[str, str]]:
+    """Rewrite every og_ function that `how` accepts. Returns how many were, how many of those `both` flattened before scattering, and {name: why not} for the rest."""
     data = bytearray(path.read_bytes())
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
@@ -99,12 +100,15 @@ def transform(path: pathlib.Path, out: pathlib.Path, how: str, seed: int) -> dic
     def off(a):
         return next(o + a - v for v, o, n in loads if v <= a < v + n)
 
-    rng, at, refused = random.Random(seed), syms.pop("og_space")[0], {}
+    rng, at, refused, flattened = random.Random(seed), syms.pop("og_space")[0], {}, 0
     for name, (addr, size) in sorted(syms.items()):
         body = bytes(data[off(addr):off(addr) + size])
         if how == "cff":
             blob, plan, why = macho_cff.flatten(body, addr, at, md, rng)
             entry = plan["entry"] if blob else None
+        elif how == "both":
+            blob, entry, record, why = macho_obf.both(body, addr, at, md, rng, 4)
+            flattened += bool(blob and record["plan"])
         else:
             blob, placed, why = macho_junk.relocate(body, addr, at, md, rng, 4)
             entry = placed[0] if blob else None
@@ -116,8 +120,7 @@ def transform(path: pathlib.Path, out: pathlib.Path, how: str, seed: int) -> dic
         at += len(blob)
     out.write_bytes(data)
     out.chmod(0o755)
-    refused["__done__"] = str(len(syms) - len(refused))
-    return refused
+    return len(syms) - len(refused), flattened, refused
 
 
 def run(path: pathlib.Path) -> str:
@@ -134,7 +137,7 @@ def main() -> int:
             print(f"skipped: no {tool}")
             return 0
     bad = 0
-    totals = {"cff": 0, "junk": 0}
+    totals, joined = {"cff": 0, "junk": 0, "both": 0}, 0
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
         (work / "p.c").write_text(SOURCE)
@@ -149,15 +152,15 @@ def main() -> int:
             if want.count("\n") != 13:
                 print(f"  {opt}: the untouched program said {want[:80]!r}")
                 return 1
-            for how in ("cff", "junk"):
+            for how in totals:
                 for seed in range(3):
-                    refused = transform(exe, work / "t", how, seed)
-                    done = int(refused.pop("__done__"))
+                    done, flattened, refused = transform(exe, work / "t", how, seed)
                     got = run(work / "t")
                     if got != want:
                         bad += 1
                         print(f"  {opt} {how} seed {seed}: {done} functions rewritten and the output changed: {got[:80]!r}")
                 totals[how] += done
+                joined += flattened
                 if how == "cff":
                     print(f"  {opt}: {done} flattened; refused " + "; ".join(f"{k[3:]}: {v}" for k, v in sorted(refused.items())))
                     for name in ("og_flags", "og_scratch"):
@@ -183,8 +186,11 @@ def main() -> int:
     if totals["cff"] < 12:
         bad += 1
         print(f"  only {totals['cff']} functions were flattened over four optimisation levels, which is too few to mean anything")
+    if joined != totals["cff"]:
+        bad += 1
+        print(f"  the combined mode flattened {joined} functions and the flattener alone {totals['cff']}")
     print(f"{bad} thing(s) wrong" if bad else
-          f"{totals['cff']} flattened and {totals['junk']} scattered functions over four optimisation levels, three seeds each, "
+          f"{totals['cff']} functions flattened, {totals['junk']} scattered, and in the combined mode {joined} flattened then scattered with {totals['both'] - joined} scattered only, over four optimisation levels, three seeds each, "
           "ran under qemu and printed what the untouched program printed; each of three rules, switched off, broke it")
     return 1 if bad else 0
 
