@@ -642,10 +642,32 @@ jobs:
               return 0;
           }
           CCODE
+          cat > build-macho/throws.cpp <<'CPP'
+          #include <cstdio>
+          #include <cstring>
+          #include <stdexcept>
+          #define NI __attribute__((noinline))
+          NI static long thrower(long n) {
+              if (n % 5 == 0) throw std::runtime_error("five");
+              return n;
+          }
+          NI static long through(long n) { return thrower(n) + thrower(n + 1); }
+          NI static long leafish(long a, long b) { return a * b + (a ^ b); }
+          int main(void) {
+              long acc = 0, caught = 0;
+              for (int i = 0; i < 25; ++i) {
+                  try { acc += through(i); }
+                  catch (const std::exception &why) { caught += (long)std::strlen(why.what()); }
+              }
+              acc += leafish(acc, 7);
+              std::printf("acc=%ld caught=%ld\n", acc, caught);
+              return 0;
+          }
+          CPP
           clang -std=c11 -O2 -g -fno-exceptions -arch arm64 \
             -Wl,-headerpad_max_install_names -o build-macho/plain build-macho/plain.c
           clang++ -std=c++17 -O2 -g -fexceptions -arch arm64 \
-            -Wl,-headerpad_max_install_names -o build-macho/throws build-macho/shapes-main.cpp
+            -Wl,-headerpad_max_install_names -o build-macho/throws build-macho/throws.cpp
 
           check () {
             who="$1"; least="$2"; shift 2
