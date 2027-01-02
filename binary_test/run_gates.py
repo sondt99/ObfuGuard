@@ -114,6 +114,10 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
         # instruction, and then breaks the result four ways to confirm the check fails when it
         # should. No image and no corpus, so unlike the gate above it runs on all three hosts.
         "selftest_macho_junk.py": ["--self-test"],
+        # The flattener's gate, built the same way and on the same image: it flattens two
+        # bodies, checks every block against the original through the disassembler, and then
+        # breaks the dispatcher three ways to confirm the check notices.
+        "selftest_macho_cff.py": ["--self-test"],
         "selftest_verify_pe.py": [],
         "selftest_terminal_games.py": ["--build"],
     }

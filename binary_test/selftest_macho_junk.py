@@ -193,7 +193,7 @@ def self_test() -> int:
         print("capstone is not installed, so the engine cannot be exercised")
         return 2
     bad = 0
-    data, _want = build_image()
+    data = build_image()
     with tempfile.TemporaryDirectory() as tmp:
         src, out, mp = Path(tmp) / "synthetic", Path(tmp) / "junk", Path(tmp) / "map.json"
         src.write_bytes(data)

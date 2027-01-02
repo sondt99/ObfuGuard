@@ -355,103 +355,9 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
     return len(moved)
 
 
-# --------------------------------------------------------------------------------------
-# A self-test that needs no Mach-O image, so this gate runs on every host the project does.
-#
-# The three real images live outside the repository and two of the three CI hosts cannot even
-# execute them. A gate that only runs where someone remembered to download something is a gate
-# that stops running. So this builds an arm64 image from nothing: a header, the two segments
-# the writer insists on, and a __text section holding bodies whose shapes are the ones this
-# engine has to get right or get out of the way of.
-
-MH_EXECUTE = 2
-TEXT_VMADDR = 0x100000000
-TEXT_OFF = 0x4000
-
-RET = 0xD65F03C0
-NOP_W = 0xD503201F
-UDF = 0x00000000
-BR_X0 = 0xD61F0000
-
-
-def _b(delta: int) -> int:
-    return 0x14000000 | ((delta // 4) & 0x03FFFFFF)
-
-
-def _bl(delta: int) -> int:
-    return 0x94000000 | ((delta // 4) & 0x03FFFFFF)
-
-
-def _cbz(delta: int) -> int:
-    return 0xB4000000 | (((delta // 4) & 0x7FFFF) << 5)
-
-
-def _adrp(pages: int) -> int:
-    raw = pages & 0x1FFFFF
-    return 0x90000000 | ((raw >> 2) << 5) | ((raw & 3) << 29)
-
-
-SHAPES = [
-    # (name, words, expected to move)
-    ("leaf", [0xAA0103E0, 0x91000400, RET], True),
-    ("forward branch inside the body",
-     [0xAA0103E0, _cbz(12), 0x91000400, 0x91000400, RET], True),
-    ("backward branch inside the body",
-     [0xAA0103E0, 0x91000400, _cbz(8), _b(-8), RET], True),
-    ("call out of the body", [0xA9BF7BFD, _bl(0x2000), 0xA8C17BFD, RET], True),
-    ("adrp and a load", [_adrp(4), 0xF9400000, RET], True),
-    ("branch out of the body", [0xAA0103E0, _b(0x400), RET], True),
-    ("indirect branch", [0xAA0103E0, BR_X0, RET], False),
-    ("udf where data sits in __text", [0xAA0103E0, UDF, RET], False),
-]
-
-
-def build_image() -> tuple[bytes, list]:
-    """A minimal arm64 Mach-O whose __text holds one body per shape above."""
-    bodies_, text = [], bytearray()
-    for name, words, expect in SHAPES:
-        bodies_.append((TEXT_VMADDR + TEXT_OFF + len(text), len(words), name, expect))
-        text += struct.pack(f"<{len(words)}I", *words)
-    while len(text) % 16:
-        text += struct.pack("<I", NOP_W)
-
-    starts, prev = bytearray(), 0
-    for addr, _n, _name, _e in bodies_:
-        delta = addr - TEXT_VMADDR - prev
-        prev = addr - TEXT_VMADDR
-        while True:                                   # uleb128
-            byte = delta & 0x7F
-            delta >>= 7
-            starts.append(byte | (0x80 if delta else 0))
-            if not delta:
-                break
-    starts += b"\0" * (-len(starts) % 8)
-
-    text_size = 0x8000
-    link_off = text_size
-    cmds = bytearray()
-    cmds += struct.pack("<2I16s4Q4i", seg.LC_SEGMENT_64, 72 + 80, b"__TEXT".ljust(16, b"\0"),
-                        TEXT_VMADDR, text_size, 0, text_size, 5, 5, 1, 0)
-    cmds += struct.pack("<16s16s2Q8I", b"__text".ljust(16, b"\0"), b"__TEXT".ljust(16, b"\0"),
-                        TEXT_VMADDR + TEXT_OFF, len(text), TEXT_OFF, 4, 0, 0,
-                        0x80000400, 0, 0, 0)
-    cmds += struct.pack("<2I16s4Q4i", seg.LC_SEGMENT_64, 72, b"__LINKEDIT".ljust(16, b"\0"),
-                        TEXT_VMADDR + text_size, 0x1000, link_off, len(starts), 1, 3, 0, 0)
-    cmds += struct.pack("<4I", 0x26, 16, link_off, len(starts))       # LC_FUNCTION_STARTS
-
-    header = struct.pack("<7I", 0xFEEDFACF & 0xFFFFFFFF, 0, 0, 0, 0, 0, 0)
-    out = bytearray(seg.MH_MAGIC_64)
-    out += struct.pack("<iiI", seg.CPU_TYPE_ARM64, 0, MH_EXECUTE)
-    out += struct.pack("<3I", 3, len(cmds), 0)
-    out += b"\0" * 4
-    assert len(out) == 32, len(out)
-    out += cmds
-    out += b"\0" * (TEXT_OFF - len(out))
-    out += text
-    out += b"\0" * (text_size - len(out))
-    out += starts
-    del header
-    return bytes(out), bodies_
+# The image these gates work on is built by macho_selftest_image, which both engines' gates
+# share: one description of what a body can look like, rather than two that drift apart.
+from macho_selftest_image import SHAPES, build as build_image, bodies_expected   # noqa: E402
 
 
 def self_test() -> int:
@@ -460,7 +366,8 @@ def self_test() -> int:
         return 2
     import tempfile
     bad = 0
-    data, want = build_image()
+    data = build_image()
+    want = bodies_expected()
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "synthetic"
         src.write_bytes(data)
@@ -473,13 +380,13 @@ def self_test() -> int:
             print(f"the engine refused the whole synthetic image: {exc}")
             return 1
 
-        expect = sum(1 for _a, _n, _name, e in want if e)
+        expect = sum(1 for _a, _name, e, _f in want if e)
         if moved != expect:
             print(f"moved {moved} bodies, expected {expect}")
             bad += 1
         plan = json.loads(mp.read_text())
         got = {b["addr"] for b in plan["bodies"]}
-        for addr, _n, name, e in want:
+        for addr, name, e, _f in want:
             if e and addr not in got:
                 print(f"the body for {name!r} at {addr:#x} should have moved and did not")
                 bad += 1

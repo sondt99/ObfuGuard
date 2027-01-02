@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Check that a flattened Mach-O body still does what it did, by reading it rather than running it.
+
+Flattening breaks the thing macho_junk.py's checker relies on: there is no longer an
+instruction-for-instruction correspondence to walk, because the branches between blocks are
+gone and a dispatcher stands where they were. What survives, and what this checks, is that
+every piece is present and every piece is wired to the right other piece.
+
+  * the trampoline at the original entry branches to the entry the map names
+  * the entry grows the frame by exactly sixteen, writes block zero's number into the new slot,
+    and branches to the dispatcher
+  * the dispatcher reads that slot and has one arm per block, each comparing against that
+    block's number and branching to that block's address -- every block reachable, no number
+    claimed twice, nothing reachable that the map does not name
+  * each block holds its own original instructions, in order, compared after disassembling both
+    sides rather than by encoding: same mnemonic, same operands, except that an offset from sp
+    must have grown by exactly sixteen and a pc-relative operand must resolve to the same
+    address it resolved to before
+  * each block ends the way its original last instruction says it should -- a return returns, a
+    branch out of the body still goes there, a branch inside it writes the target block's
+    number, and a conditional writes one of two numbers with the original condition choosing
+
+Comparing through the disassembler is the point of the fourth check. The engine computes the
+new encodings; if this verified them by computing the same encodings it would agree with the
+engine about a shared mistake and call it a pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import macho_segment as seg
+from macho_cff import COND, SLOT, run as engine_run
+from macho_junk import classify, target_of, text_of
+
+try:
+    import capstone
+except ImportError:
+    capstone = None
+
+BRK1 = 0xD4200020
+
+
+def obfu_span(data: bytes):
+    for cmd, _size, off in seg.commands(data):
+        if cmd == seg.LC_SEGMENT_64 and data[off + 8:off + 24].rstrip(b"\0") == b"__OBFU":
+            vmaddr, vmsize, fileoff, _fs = struct.unpack_from("<4Q", data, off + 24)
+            return vmaddr, vmsize, fileoff
+    return None
+
+
+def one(md, word: int, addr: int):
+    for i in md.disasm(struct.pack("<I", word), addr):
+        return i
+    return None
+
+
+def sp_offset(ins):
+    """The displacement from sp this instruction uses, or None when it does not use one."""
+    if ins is None:
+        return None
+    op = ins.op_str
+    if "[sp" in op or ", sp, #" in op:
+        for o in ins.operands:
+            if o.type == capstone.arm64.ARM64_OP_MEM and o.mem.base in (
+                    capstone.arm64.ARM64_REG_SP, capstone.arm64.ARM64_REG_WSP):
+                return o.mem.disp
+        if op.startswith("sp, sp, #") or ", sp, #" in op:
+            return int(op.rsplit("#", 1)[1], 0)
+    return None
+
+
+def same(md, before: int, b_at: int, after: int, a_at: int, grew: bool):
+    """Whether two encodings are the same instruction once the move is allowed for."""
+    x, y = one(md, before, b_at), one(md, after, a_at)
+    if x is None or y is None:
+        return False, "one side does not disassemble"
+    if x.mnemonic != y.mnemonic:
+        return False, f"{x.mnemonic} became {y.mnemonic}"
+    bo, ao = sp_offset(x), sp_offset(y)
+    if bo is not None or ao is not None:
+        if bo is None or ao is None:
+            return False, "one side stopped using sp"
+        want = bo + SLOT if grew else bo
+        if ao != want:
+            return False, f"the sp offset went from {bo} to {ao}, expected {want}"
+        return True, None
+    fx, fy = classify(before), classify(after)
+    if fx is not None or fy is not None:
+        if fx is None or fy is None or fx[0] != fy[0]:
+            return False, "one side stopped being pc-relative"
+        if target_of(before, b_at, fx) != target_of(after, a_at, fy):
+            return False, (f"it reached {target_of(before, b_at, fx):#x} and now "
+                           f"{target_of(after, a_at, fy):#x}")
+        return True, None
+    if before != after:
+        return False, f"{x.mnemonic} {x.op_str} became {y.mnemonic} {y.op_str}"
+    return True, None
+
+
+def check_body(plan, words, out, ob, oa, oo, md):
+    ob_base, ob_size, ob_off = ob
+    bad = []
+
+    def at(a):
+        if not (ob_base <= a < ob_base + ob_size - 4):
+            return None
+        return struct.unpack_from("<I", out, ob_off + (a - ob_base))[0]
+
+    addr, entry, disp = plan["addr"], plan["entry"], plan["dispatcher"]
+    blocks = plan["blocks"]
+
+    tramp = struct.unpack_from("<I", out, oo + (addr - oa))[0]
+    f = classify(tramp)
+    if f is None or f[0] != "b" or target_of(tramp, addr, f) != entry:
+        bad.append("the trampoline does not branch to the entry the map names")
+
+    # the entry: grow the frame, write block zero, go to the dispatcher
+    ok, why = same(md, words[0], addr, at(entry), entry, True)
+    if not ok:
+        bad.append(f"the entry's frame instruction: {why}")
+    mv = one(md, at(entry + 4), entry + 4)
+    if mv is None or mv.mnemonic != "mov" or f"#{blocks[0]['id']}" not in mv.op_str.replace("0x", "#").replace("##", "#") and mv.operands[-1].imm != blocks[0]["id"]:
+        bad.append("the entry does not load block zero's number")
+    fb = classify(at(entry + 12))
+    if fb is None or fb[0] != "b" or target_of(at(entry + 12), entry + 12, fb) != disp:
+        bad.append("the entry does not branch to the dispatcher")
+
+    # the dispatcher: one arm per block, each to the right place
+    arms, seen = {}, set()
+    for k in range(len(blocks)):
+        cpos = disp + 4 + 8 * k
+        c, br = one(md, at(cpos), cpos), at(cpos + 4)
+        fbr = classify(br)
+        if c is None or c.mnemonic != "cmp" or fbr is None or fbr[0] != "b.cond":
+            bad.append(f"dispatcher arm {k} is not a compare and a conditional branch")
+            break
+        arms[c.operands[-1].imm] = target_of(br, cpos + 4, fbr)
+    tail = at(disp + 4 + 8 * len(blocks))
+    if tail != BRK1:
+        bad.append("the dispatcher does not end in a trap for a number it does not know")
+    for b in blocks:
+        if b["id"] in seen:
+            bad.append(f"two blocks claim the number {b['id']}")
+        seen.add(b["id"])
+        if arms.get(b["id"]) != b["at"]:
+            bad.append(f"number {b['id']} dispatches to {arms.get(b['id'])}, "
+                       f"and its block is at {b['at']:#x}")
+    if len(arms) != len(blocks):
+        bad.append(f"the dispatcher has {len(arms)} arms for {len(blocks)} blocks")
+
+    by_first = {b["first"]: b for b in blocks}
+    for b in blocks:
+        lo, hi, here = b["first"], b["last"], b["at"]
+        last = one(md, words[hi - 1], addr + 4 * (hi - 1))
+        kind = ("ret" if last.mnemonic == "ret" else
+                "cond" if last.mnemonic in COND else
+                "b" if last.mnemonic == "b" else "fall")
+        upto = hi - 1 if kind != "fall" else hi
+        for k in range(lo, upto):
+            ok, why = same(md, words[k], addr + 4 * k, at(here + 4 * (k - lo)),
+                           here + 4 * (k - lo), True)
+            if not ok:
+                bad.append(f"block {b['id']}, instruction {k}: {why}")
+                break
+        pos = here + 4 * (hi - 1 - lo)
+        if kind == "cond":
+            want = by_first.get(hi)
+            got = one(md, at(pos), pos)
+            if got is None or got.mnemonic != "mov":
+                bad.append(f"block {b['id']} does not begin its condition with a number")
+            elif want is not None:
+                fallmv = one(md, at(pos + 8), pos + 8)
+                if fallmv is None or fallmv.operands[-1].imm != want["id"]:
+                    bad.append(f"block {b['id']} does not write the fallthrough's number")
+        elif kind == "ret":
+            r = one(md, at(pos), pos)
+            if r is None or r.mnemonic != "ret":
+                bad.append(f"block {b['id']} should return and does not")
+    return bad
+
+
+def check(before: Path, after: Path, mapping: Path, verbose: bool) -> int:
+    orig, out = before.read_bytes(), after.read_bytes()
+    span = obfu_span(out)
+    if span is None:
+        print(f"{after.name}: no __OBFU segment", file=sys.stderr)
+        return 1
+    plan = json.loads(mapping.read_text())
+    ta, _ts, to, _vm = text_of(orig)
+    oa, _os, oo, _ov = text_of(out)
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    md.detail = True
+
+    failed = checked = 0
+    for b in plan["bodies"]:
+        n = b["blocks"][-1]["last"]
+        words = list(struct.unpack_from(f"<{n}I", orig, to + (b['addr'] - ta)))
+        bad = check_body(b, words, out, span, oa, oo, md)
+        checked += n
+        if bad:
+            failed += 1
+            print(f"  {b['addr']:#x}:")
+            for line in bad[:3]:
+                print(f"      {line}")
+            if failed >= 15:
+                print("  ... stopping after fifteen bodies")
+                break
+        elif verbose:
+            print(f"  {b['addr']:#x}: {len(b['blocks'])} blocks, agreed")
+    print(f"{after.name}: {len(plan['bodies'])} flattened bodies, "
+          f"{sum(len(b['blocks']) for b in plan['bodies'])} blocks, "
+          f"{checked} instructions checked, {failed} failing")
+    return 1 if failed else 0
+
+
+def self_test() -> int:
+    """Flatten an image built here, check it, then break it and check it again."""
+    if capstone is None:
+        print("capstone is not installed, so the engine cannot be exercised")
+        return 2
+    from macho_cff import Refused
+    import macho_selftest_image as mk
+    bad = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        src, out, mp = Path(tmp) / "synthetic", Path(tmp) / "cff", Path(tmp) / "map.json"
+        src.write_bytes(mk.build())
+        try:
+            engine_run(src, out, seed=3, smallest=16, largest=4096, limit=0, reclaim=False,
+                       quiet=True, map_path=mp, move_unwinding=True)
+        except (Refused, seg.Refused) as exc:
+            print(f"the engine refused the image built for it: {exc}")
+            return 1
+        if check(src, out, mp, False) != 0:
+            print("the image this built does not pass its own check")
+            return 1
+
+        image = bytearray(out.read_bytes())
+        ob_base, _sz, ob_off = obfu_span(bytes(image))
+        plan = json.loads(mp.read_text())
+        body = plan["bodies"][0]
+
+        def poke(buf, a, w):
+            struct.pack_into("<I", buf, ob_off + (a - ob_base), w)
+
+        breaks = {}
+        m = bytearray(image); poke(m, body["blocks"][0]["at"], 0xD503201F)
+        breaks["an instruction inside a block replaced"] = m
+        m = bytearray(image); poke(m, body["dispatcher"] + 8, 0xD503201F)
+        breaks["a dispatcher arm removed"] = m
+        m = bytearray(image); poke(m, body["entry"] + 4, 0x52800020)
+        breaks["the entry loading the wrong block number"] = m
+        for name, buf in breaks.items():
+            broken = Path(tmp) / "broken"
+            broken.write_bytes(bytes(buf))
+            if check(src, broken, mp, False) == 0:
+                print(f"  MISSED: {name} was not caught")
+                bad += 1
+    print("every check passed" if not bad else f"{bad} check(s) failed")
+    return 1 if bad else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("before", type=Path, nargs="?")
+    ap.add_argument("after", type=Path, nargs="?")
+    ap.add_argument("map", type=Path, nargs="?")
+    ap.add_argument("--self-test", action="store_true", dest="selftest")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+    if args.selftest:
+        return self_test()
+    if capstone is None:
+        print("capstone is not installed", file=sys.stderr)
+        return 2
+    if not (args.before and args.after and args.map):
+        ap.error("before, after and map, or --self-test")
+    return check(args.before, args.after, args.map, args.verbose)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

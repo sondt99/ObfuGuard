@@ -725,6 +725,30 @@ jobs:
           fi
           echo "throws: forced to move, it dies as expected -- $(tail -1 build-macho/stderr)"
 
+          # And the flattener, on the same C program. Every basic block of a flattened body is
+          # reached through one dispatcher reading a number out of sixteen bytes added to the
+          # function's own frame, so this is where the frame arithmetic is either right or the
+          # program returns to the wrong place.
+          want="$(./build-macho/plain)"
+          python binary_test/macho_cff.py build-macho/plain --move-unwinding \
+            --map build-macho/plain-cff.json --out build-macho/plain_cff
+          python binary_test/selftest_macho_cff.py build-macho/plain \
+            build-macho/plain_cff build-macho/plain-cff.json
+          flat="$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d["bodies"]), sum(len(b["blocks"]) for b in d["bodies"]))' build-macho/plain-cff.json)"
+          set -- $flat
+          if [ "$1" -lt 2 ]; then
+            echo "::error::only $1 bodies flattened, which proves next to nothing"
+            exit 1
+          fi
+          chmod +x build-macho/plain_cff
+          codesign -s - -f build-macho/plain_cff
+          got="$(./build-macho/plain_cff)"
+          if [ "$want" != "$got" ]; then
+            echo "::error::flattened plain printed [$got], and before [$want]"
+            exit 1
+          fi
+          echo "plain: $1 bodies flattened into $2 dispatched blocks, output unchanged -- $got"
+
       - name: The reader's own self-test, which reads no image
         run: python binary_test/survey_macho.py --self-test
 
