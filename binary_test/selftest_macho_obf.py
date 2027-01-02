@@ -30,6 +30,7 @@ def check(before: Path, after: Path, mapping: Path) -> int:
     (ta, _, to, _), (oa, _, oo, _) = text_of(orig), text_of(out)
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
+    read = flattening.reader(orig)
     taken, failed, flat, instructions = set(), 0, 0, 0
     bodies = json.loads(mapping.read_text())["bodies"]
     for b in bodies:
@@ -53,7 +54,7 @@ def check(before: Path, after: Path, mapping: Path) -> int:
             whole[ob_off + at - ob_base:ob_off + at - ob_base + len(raw)] = raw
             struct.pack_into("<I", whole, oo + addr - oa, write_imm(0x14000000, FORMS[0], at - addr))
             n = plan["blocks"][-1]["last"]
-            bad += flattening.check_body(plan, list(struct.unpack_from(f"<{n}I", orig, to + addr - ta)), whole, span, oa, oo, md)
+            bad += flattening.check_body(plan, list(struct.unpack_from(f"<{n}I", orig, to + addr - ta)), whole, span, oa, oo, md, read)
         instructions += len(words)
         if bad:
             failed += 1

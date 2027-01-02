@@ -73,6 +73,10 @@ def ldr_x_sp(rt, off):
     return 0xF94003E0 | ((off // 8) << 10) | rt
 
 
+def ldr_x(rt, rn, off):
+    return 0xF9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+
 def add_imm(rd, rn, n):
     return 0x91000000 | ((n & 0xFFF) << 10) | (rn << 5) | rd
 
@@ -80,6 +84,8 @@ def add_imm(rd, rn, n):
 def cmp_imm(rn, n):
     return 0xF100001F | ((n & 0xFFF) << 10) | (rn << 5)
 
+
+CSET_X0_EQ = 0x9A9F17E0
 
 # Each body: (name, words, moves under the junk engine, flattens under the flattener)
 SHAPES = [
@@ -125,6 +131,14 @@ SHAPES = [
                                           add_imm(0, 0, 2), add_sp(32), RET], True, False),
     ("framed, x16 live across blocks", [sub_sp(32), add_imm(16, 0, 1), cbz(0, 8), add_imm(0, 0, 1), cbz(1, 8),
                                         add_imm(0, 0, 2), add_imm(0, 16, 0), add_sp(32), RET], True, False),
+    # What a larger frame would move. The first argument it passes on the stack is at [sp] and has to stay there; its own ninth argument is at the far side of the frame and has to be found sixteen bytes further on.
+    ("framed, arguments in and out on the stack", [sub_sp(32), ldr_x_sp(8, 32), str_x_sp(8, 0), cbz(0, 8), bl(0x3000), cbz(1, 8), add_imm(0, 0, 1),
+                                                   add_sp(32), RET], True, True),
+    ("framed, a stack argument found through x29", [sub_sp(32), add_imm(29, 31, 16), cbz(0, 8), ldr_x(8, 29, 16), cbz(1, 8), add_imm(0, 0, 1),
+                                                    add_sp(32), RET], True, False),
+    ("framed, leaves without popping", [sub_sp(32), cbz(0, 8), add_imm(0, 0, 1), cbz(1, 8), add_imm(0, 0, 1), RET], True, False),
+    ("framed, calls code that takes its flags", [sub_sp(32), cmp_imm(0, 5), cbz(1, 8), bl(20), cbz(1, 8), add_imm(0, 0, 1), add_sp(32), RET], True, False),
+    ("outlined, reads its caller's flags", [NOP, CSET_X0_EQ, RET], True, False),
 ]
 
 

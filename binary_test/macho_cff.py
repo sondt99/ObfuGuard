@@ -14,12 +14,11 @@ back, and every register that does not survive is clobbered by the call -- inclu
 x17, which the dyld stub for any external call uses to get there. Measuring jq bears that out:
 of the bodies worth flattening at all, not one of them calls nothing.
 
-So it lives on the stack, in sixteen bytes taken by growing the frame the function already
-makes. `sub sp, sp, #N` becomes `sub sp, sp, #N+16`, the matching `add` grows to match, and
-every `[sp, #k]` in the body becomes `[sp, #k+16]` so that everything the function stored
-where it expected to find it is still there. The new sixteen bytes are below all of it, at
-`[sp]`, and nothing but the dispatcher touches them. x16 is still used, but only to carry the
-number from a `str` to the `ldr` a few instructions later, which is what a scratch register is.
+So it lives on the stack, in sixteen bytes taken by growing the frame the function already makes. `sub sp, sp, #N` becomes `sub sp, sp, #N+16`, the matching `add` grows to match, and the number goes at `[sp, #N]`: above everything the function keeps in its frame and below everything its caller keeps. Nothing counted from the bottom of the frame moves, and that matters because this function is not the only code that counts from there. An argument passed on the stack is stored at `[sp]` and the callee looks for it there, which on Darwin is every variadic argument, and code the compiler outlined reads the frame of whoever called it. An offset of N or more is the caller's frame and grows by sixteen.
+
+The first version put the number at `[sp]` and moved everything else up. Every instruction it wrote was right and sixteen of the 481 bodies it took from jq handed printf the dispatcher's block number.
+
+x16 is still used, but only to carry the number from a `str` to the `ldr` a few instructions later, which is what a scratch register is.
 
 That restricts this to bodies whose frame is a constant `sub sp` and whose every use of sp is
 one this can shift. It refuses anything else by name rather than guessing, and it refuses what
@@ -46,11 +45,14 @@ try:
     import capstone
 except ImportError:
     capstone = None
+else:
+    from capstone.arm64 import ARM64_REG_SP as SP, ARM64_REG_W16, ARM64_REG_W17, ARM64_REG_X16, ARM64_REG_X17, ARM64_REG_X29 as X29
+    SCRATCH = {ARM64_REG_W16, ARM64_REG_W17, ARM64_REG_X16, ARM64_REG_X17}
 
 B_OPC = 0x14000000
 BRK1 = 0xD4200020
-STR_W16_SP = 0xB90003F0          # str w16, [sp]
-LDR_W16_SP = 0xB94003F0          # ldr w16, [sp]
+STR_W16_SP = 0xB90003F0          # str w16, [sp, #0]; slot_at() puts the offset in
+LDR_W16_SP = 0xB94003F0          # ldr w16, [sp, #0]
 SLOT = 16                        # bytes added to the frame, keeping sp sixteen-byte aligned
 
 NUM = r"(?:0x[0-9a-f]+|-?\d+)"
@@ -62,6 +64,7 @@ COND = ("b.eq", "b.ne", "b.hs", "b.lo", "b.mi", "b.pl", "b.vs", "b.vc",
 
 READS_FLAGS = {"csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg", "ccmp", "ccmn",
                "fcsel", "fccmp", "fccmpe", "adc", "adcs", "sbc", "sbcs", "ngc", "ngcs", "mrs"}
+COMPARES = {"cmp", "cmn", "tst", "ccmp", "ccmn"}
 SETS_FLAGS = {"cmp", "cmn", "tst", "adds", "subs", "ands", "bics", "negs", "fcmp", "fcmpe", "bl", "blr"}
 
 
@@ -82,6 +85,126 @@ def needs_flags(block) -> bool:
 def uses_scratch(ins) -> bool:
     """Whether an instruction touches x16 or x17. The dispatcher carries block numbers in x16, so neither may hold anything between blocks."""
     return re.search(r"\b[xw]1[67]\b", ins.op_str) is not None
+
+
+class Callees:
+    """What the code a body calls takes from it that the calling convention does not mention.
+
+    A function takes its arguments and nothing else. Code the compiler outlined -- a sequence two functions had in common, made into one and called from both -- goes on using whatever its callers had in hand: the flags, x16, an address counted from their sp or from their x29.
+
+    Outlined code is a straight line, because it is cut from inside one basic block, and opens no frame, except that it may push x30 to make a call of its own. So reading stops at the first conditional and at the first frame: what comes after either is an ordinary function.
+    """
+
+    def __init__(self, read, md):
+        self.read, self.md, self.known = read, md, {}
+
+    def wants(self, at: int):
+        """(flags, x16 or x17, highest offset from its caller's sp, highest from its caller's x29), or None when it pops its caller's frame."""
+        if at not in self.known:
+            self.known[at] = (False, False, -1, -1)         # for a cycle of calls, which adds nothing to what its first pass finds
+            self.known[at] = self.follow(at)
+        return self.known[at]
+
+    def follow(self, at: int):
+        flags = scratch = flags_set = scratch_set = own_x29 = False
+        above_sp, above_x29, pushed, hops = -1, -1, 0, 0
+        code = iter(list(self.md.disasm(self.read(at, 256), at)))
+        while (i := next(code, None)) is not None:
+            m, op = i.mnemonic, i.op_str
+            if not flags_set and (m.startswith("b.") or m in READS_FLAGS):
+                flags = True
+            reads, writes = (set(regs) for regs in i.regs_access())
+            if m in COMPARES:                               # capstone lists the first operand of one as written, and not as read
+                reads |= writes & (SCRATCH | {SP})
+                writes -= SCRATCH | {SP}
+            scratch = scratch or bool(reads & SCRATCH and not scratch_set)
+            if m in COND or m in ("ret", "br", "brk", "udf"):
+                break
+            if op == "x30, [sp, #-0x10]!":
+                pushed += 16
+                continue
+            if op == "x30, [sp], #0x10":
+                pushed -= 16
+                continue
+            if SP in writes:
+                if m == "sub" or "[sp, #-" in op:
+                    break
+                return None
+            for o in i.operands:
+                if o.type == capstone.arm64.ARM64_OP_MEM and o.mem.base == SP:
+                    above_sp = max(above_sp, o.mem.disp - pushed)
+                elif o.type == capstone.arm64.ARM64_OP_MEM and o.mem.base == X29 and not own_x29:
+                    above_x29 = max(above_x29, o.mem.disp)
+            taken = re.match(rf"^x\d+, (sp|x29)(?:, #({NUM}))?$", op) if m in ("add", "mov") else None
+            if taken and taken[1] == "sp":
+                above_sp = max(above_sp, int(taken[2] or "0", 0) - pushed)
+            elif taken and not own_x29:
+                above_x29 = max(above_x29, int(taken[2] or "0", 0))
+            if m == "bl":
+                inner = self.wants(i.operands[0].imm)
+                if inner is None:
+                    return None
+                flags, scratch = flags or inner[0] and not flags_set, scratch or inner[1] and not scratch_set
+                above_sp, above_x29 = max(above_sp, inner[2] - pushed), max(above_x29, -1 if own_x29 else inner[3])
+            own_x29 = own_x29 or X29 in writes
+            scratch_set = scratch_set or bool(writes & SCRATCH) or m in ("bl", "blr")
+            flags_set = flags_set or m in SETS_FLAGS
+            if m == "b":
+                hops += 1
+                to = i.operands[0].imm
+                code = iter(list(self.md.disasm(self.read(to, 256), to)) if hops < 8 else [])
+        return flags, scratch, above_sp, above_x29
+
+
+def callees_of(data: bytes, text_addr: int, text_size: int, text_off: int, md) -> Callees:
+    def read(at, n):
+        return data[text_off + at - text_addr:text_off + min(at + n - text_addr, text_size)] if text_addr <= at < text_addr + text_size else b""
+    return Callees(read, md)
+
+
+def callee_objects(ins, addr: int, size: int, frame: int, callees: Callees) -> str | None:
+    """Why what this body calls would notice that the body was flattened, or None."""
+    x29 = x29_of(ins)
+    for i in ins:
+        if i.mnemonic not in ("bl", "b") or addr <= i.operands[-1].imm < addr + size:
+            continue
+        wants = callees.wants(i.operands[-1].imm)
+        if wants is None:
+            return "it calls code that moves its sp"
+        if wants[0] or wants[1]:
+            return "it calls code that takes its flags, x16 or x17"
+        if i.mnemonic == "bl" and (wants[2] >= frame or x29 is not None and wants[3] >= 0 and x29 + wants[3] >= frame):
+            return "it calls code that reaches past its frame"
+    return None
+
+
+def x29_of(ins) -> int | None:
+    """Where x29 points, counted from sp, when the body makes it a frame pointer."""
+    for i in ins:
+        found = re.match(rf"^x29, sp(?:, #({NUM}))?$", i.op_str)
+        if found and i.mnemonic in ("add", "mov"):
+            return int(found[1] or "0", 0)
+    return None
+
+
+def past_frame(ins, frame: int) -> str | None:
+    """Whether the body reaches its caller's frame through x29. Those arguments are sixteen bytes further from it afterwards."""
+    x29 = x29_of(ins)
+    if x29 is None:
+        return None
+    for i in ins:
+        for o in i.operands:
+            if o.type == capstone.arm64.ARM64_OP_MEM and o.mem.base == X29 and (o.mem.index or x29 + o.mem.disp >= frame):
+                return "it reaches past its frame through x29"
+        found = re.match(rf"^x\d+, x29(?:, #({NUM}))?$", i.op_str)
+        if found and i.mnemonic in ("add", "mov") and x29 + int(found[1] or "0", 0) >= frame:
+            return "it reaches past its frame through x29"
+    return None
+
+
+def slot_at(word: int, frame: int) -> int:
+    """str or ldr w16, [sp, #frame]. The field counts in fours."""
+    return word | (frame // 4) << 10
 
 
 def movz_w(reg: int, value: int) -> int:
@@ -118,63 +241,66 @@ def frame_of(ins) -> int:
     return int(ins[0].op_str.rsplit("#", 1)[1], 0)
 
 
-def shift_sp(word: int, ins, frame: int):
-    """The instruction with its sp offset moved up by SLOT, or (None, why)."""
+def shift_sp(word: int, ins, frame: int, popped: bool = False):
+    """The instruction as it has to read once the frame is SLOT larger at the top, or (None, why)."""
     op, m = ins.op_str, ins.mnemonic
     if op.startswith("sp, sp, #"):
         if m == "add" and int(op.rsplit("#", 1)[1], 0) == frame:
             return word + (SLOT << 10), None          # add sp, sp, #frame+SLOT
         return None, "an sp adjustment that is not the frame"
+    if op.startswith("sp,"):
+        return None, "sp set from a register"
+    if popped:
+        return word, None                             # sp is the caller's again, and so is every offset from it
     if m == "mov" and op.endswith(", sp"):
-        return None, "sp copied to a register"
+        return word, None
     mm = ADD_SP.match(op)
     if mm:
-        if int(mm.group(2), 0) + SLOT > 0xFFF:
-            return None, "the address has no room for the slot"
-        return word + (SLOT << 10), None              # add xN, sp, #k+SLOT
+        # The address just past the frame is the end of an array at the top of it or the first stack argument, and the instruction does not say which.
+        return (word, None) if int(mm.group(2), 0) < frame else (None, "an address at or past the top of its frame")
     if "[sp" in op:
-        if "!" in op:
+        if "!" in op or "]," in op:
             return None, "writeback on sp"
         found = SP_MEM.search(op)
         if not found:
             return None, f"sp addressing this cannot shift: {m}"
+        at = int(found.group(1) or "0", 0)
+        # Nothing one instruction moves is wider than sixty-four bytes.
+        if at + 64 <= frame:
+            return word, None
         if m in ("stp", "ldp"):
-            # Signed seven-bit field, scaled by the size of one register of the pair: four for
-            # w and s, eight for x and d, sixteen for q. Reading q as eight moved the offset by
-            # thirty-two where sixteen was meant, which is a vector spilled onto the slot this
-            # just made and the caller's frame read back shifted.
+            # Signed seven-bit field, scaled by the size of one register of the pair: four for w and s, eight for x and d, sixteen for q.
             scale = 16 if op.startswith("q") else 4 if op.startswith(("w", "s")) else 8
+            if at + 2 * scale <= frame:
+                return word, None
             raw = (word >> 15) & 0x7F
-            raw = raw - 128 if raw >> 6 else raw
-            new = raw + SLOT // scale
-            if not (-64 <= new < 64):
+            new = (raw - 128 if raw >> 6 else raw) + SLOT // scale
+            if at < frame or not (-64 <= new < 64):
                 return None, "the pair offset has no room for the slot"
             return (word & ~(0x7F << 15)) | ((new & 0x7F) << 15), None
+        # The scale is the access size, and for one case the size field does not say it: a 128-bit vector has size 00 and is told apart by the vector bit with opc above one.
+        size, vector, opc = (word >> 30) & 3, (word >> 26) & 1, (word >> 22) & 3
+        scale = 16 if (vector and size == 0 and opc >= 2) else 1 << size
         if (word & 0x3B000000) == 0x39000000:         # ldr/str, unsigned scaled offset
-            # The scale is the access size, and for one case the size field does not say it:
-            # a 128-bit vector load has size 00 and is told apart by the vector bit with opc
-            # above one. Reading that as a byte access multiplied the shift by sixteen.
-            size, vector, opc = (word >> 30) & 3, (word >> 26) & 1, (word >> 22) & 3
-            scale = 16 if (vector and size == 0 and opc >= 2) else 1 << size
-            raw = (word >> 10) & 0xFFF
-            new = raw + SLOT // scale
-            if new > 0xFFF:
+            if at + scale <= frame:
+                return word, None
+            new = ((word >> 10) & 0xFFF) + SLOT // scale
+            if at < frame or new > 0xFFF:
                 return None, "the offset has no room for the slot"
             return (word & ~(0xFFF << 10)) | (new << 10), None
         if (word & 0x3B200C00) == 0x38000000:         # ldur/stur, signed nine-bit
-            raw = (word >> 12) & 0x1FF
-            raw = raw - 512 if raw >> 8 else raw
-            new = raw + SLOT
-            if not (-256 <= new < 256):
+            if at + scale <= frame:
+                return word, None
+            if at < frame or at + SLOT >= 256:
                 return None, "the unscaled offset has no room for the slot"
-            return (word & ~(0x1FF << 12)) | ((new & 0x1FF) << 12), None
+            return (word & ~(0x1FF << 12)) | (((at + SLOT) & 0x1FF) << 12), None
         return None, f"an sp access this cannot shift: {m}"
     if re.search(r"\bsp\b", op):
         return None, f"another use of sp: {m}"
     return word, None
 
 
-def flatten(body: bytes, addr: int, base: int, md, rng):
+def flatten(body: bytes, addr: int, base: int, md, rng, callees: Callees):
     """(bytes, placement, why). placement records what the checker needs to look at."""
     n = len(body) // 4
     words = list(struct.unpack_from(f"<{n}I", body, 0))
@@ -202,14 +328,19 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
     if len(heads) < 4:
         return None, None, "fewer than four basic blocks, so there is nothing to flatten"
 
-    # every instruction, with its sp offsets already moved up
-    shifted = []
-    for k, i in enumerate(ins):
-        w, why = (words[k], None) if k == 0 else shift_sp(words[k], i, frame)
+    why = past_frame(ins, frame) or callee_objects(ins, addr, len(body), frame, callees)
+    if why:
+        return None, None, why
+
+    # Every instruction as it has to read in the larger frame. A pop hands sp back for the rest of its block, and no block goes on to another after one.
+    shifted, popped = [words[0] + (SLOT << 10)], False         # sub sp, sp, #frame+SLOT
+    for k in range(1, n):
+        popped = popped and ins[k].address not in heads
+        w, why = shift_sp(words[k], ins[k], frame, popped)
         if w is None:
             return None, None, why
+        popped = popped or ins[k].op_str.startswith("sp, sp, #")
         shifted.append(w)
-    shifted[0] = words[0] + (SLOT << 10)              # sub sp, sp, #frame+SLOT
 
     blocks = []                                        # (first index, last index)
     for b, head in enumerate(heads):
@@ -229,8 +360,11 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
         if needs_flags(ins[lo:hi]):
             return None, None, "the flags are live into a block, and the dispatcher sets them"
         leaves = last.mnemonic == "ret" or (last.mnemonic == "b" and not addr <= t < addr + 4 * n)
-        if not leaves and any(i.op_str.startswith("sp, sp, #") and i.mnemonic == "add" for i in ins[lo:hi]):
+        pops = sum(i.op_str.startswith("sp, sp, #") and i.mnemonic == "add" for i in ins[lo:hi])
+        if pops and not leaves:
             return None, None, "it goes on after popping its frame, where the slot is the caller's"
+        if leaves and pops != 1:
+            return None, None, "it leaves with its frame still there, for something else to pop"
 
     def first_of(b):
         """Where a block's instructions start once the entry has taken the prologue.
@@ -260,10 +394,10 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
         return "fall", hi - lo + 3                # the instruction stays, then mov, str, b
 
     ids = rng.sample(range(1, 4000), len(blocks))
-    by_index = {lo: ids[b] for b, (lo, _hi) in enumerate(blocks)}
 
     # Block zero keeps the prologue, because the slot it writes does not exist until sp moves.
-    entry = [shifted[0], movz_w(16, ids[0]), STR_W16_SP, 0]    # last is the branch, filled later
+    store = slot_at(STR_W16_SP, frame)
+    entry = [shifted[0], movz_w(16, ids[0]), store, 0]    # last is the branch, filled later
     order = list(range(len(blocks)))
     rng.shuffle(order)
 
@@ -280,7 +414,7 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
     # Now emit, knowing every address.
     def dispatch_to(block_index, here):
         d = write_imm(B_OPC, FORMS[0], disp_at - here)
-        return [movz_w(16, ids[block_index]), STR_W16_SP, d] if d is not None else None
+        return [movz_w(16, ids[block_index]), store, d] if d is not None else None
 
     out_blocks = {}
     for b in order:
@@ -313,7 +447,7 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
             d = write_imm(B_OPC, FORMS[0], disp_at - (pos + 8))
             if d is None:
                 return None, None, "the dispatcher is out of reach"
-            seq += [movz_w(16, ids[nxt]), STR_W16_SP, d]
+            seq += [movz_w(16, ids[nxt]), store, d]
         elif kind == "cond":
             t = last.operands[-1].imm
             taken = block_at((t - addr) // 4) if addr <= t < addr + 4 * n else None
@@ -327,7 +461,7 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
             d = write_imm(B_OPC, FORMS[0], disp_at - (pos + 16))
             if cond is None or d is None:
                 return None, None, "the condition or the dispatcher is out of reach"
-            seq += [movz_w(16, ids[taken]), cond, movz_w(16, ids[fall]), STR_W16_SP, d]
+            seq += [movz_w(16, ids[taken]), cond, movz_w(16, ids[fall]), store, d]
         else:                                            # falls into whatever comes next
             fall = block_at(hi)
             if fall is None:
@@ -341,7 +475,7 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
                 d = write_imm(B_OPC, FORMS[0], disp_at - (pos + 12))
                 if d is None:
                     return None, None, "the dispatcher is out of reach"
-                seq += [movz_w(16, ids[fall]), STR_W16_SP, d]
+                seq += [movz_w(16, ids[fall]), store, d]
         if len(seq) != tail_shape(b)[1]:
             return None, None, "a block came out a different length than it was given"
         out_blocks[b] = seq
@@ -350,7 +484,7 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
     if entry[3] is None:
         return None, None, "the dispatcher is out of reach from the entry"
 
-    disp = [LDR_W16_SP]
+    disp = [slot_at(LDR_W16_SP, frame)]
     for b in order:
         pos = disp_at + 4 * len(disp)
         disp.append(cmp_w16(ids[b]))
@@ -407,6 +541,7 @@ def run(path: Path, out_path: Path, seed: int, smallest: int, largest: int, limi
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
     rng = random.Random(seed)
+    callees = callees_of(data, text_addr, text_size, text_off, md)
     unwind = [] if move_unwinding else unwinding(data)
     if unwind is None:
         raise Refused("__unwind_info is there and cannot be read; --move-unwinding goes ahead anyway")
@@ -421,7 +556,7 @@ def run(path: Path, out_path: Path, seed: int, smallest: int, largest: int, limi
         if why:
             no(why)
             continue
-        blob, plan, why = flatten(data[off:off + n], addr, base + len(payload), md, rng)
+        blob, plan, why = flatten(data[off:off + n], addr, base + len(payload), md, rng, callees)
         if blob is None:
             no(why)
             continue

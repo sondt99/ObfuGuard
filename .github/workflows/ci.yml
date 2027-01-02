@@ -631,7 +631,19 @@ jobs:
               for (int i = 1; i < 12; ++i) { b *= (double)i; a += x / b; }
               return a;
           }
+          /* Every variadic argument is passed on the stack here, unlike on Linux, so this is where a frame that moved would show. */
+          NI static long worded(long n) {
+              char line[120]; long r = 7;
+              for (long i = 0; i < n; ++i) {
+                  if (i % 3 == 0) snprintf(line, sizeof line, "%ld|%s|%ld|%.3f", i, "three", n - i, i / 7.0);
+                  else if (i % 3 == 1) snprintf(line, sizeof line, "%s:%ld", "one", i * n);
+                  else snprintf(line, sizeof line, "%ld.%ld.%ld.%ld.%ld", i, i + 1, i * 2, r & 255, n);
+                  for (const char *p = line; *p; ++p) r = r * 33 + (unsigned char)*p;
+              }
+              return r;
+          }
           int main(void) {
+              printf("worded=%ld\n", worded(20));
               long acc = bits(0x5a5a5a5a) + strish("obfuguard") + nested(50, 3) + chain(41) + deep(400);
               long (*fns[2])(long, long) = { add, mul };
               for (int i = 0; i < 2; ++i) acc = fns[i](acc, 3);
@@ -725,51 +737,50 @@ jobs:
           fi
           echo "throws: forced to move, it dies as expected -- $(tail -1 build-macho/stderr)"
 
-          # And the flattener, on the same C source at -O0. At -O2 these functions keep everything in registers and none has the constant frame the flattener needs, so the first version of this step refused the whole program and ran nothing; unoptimised, each keeps its locals on the stack, which is also where the slot goes.
-          clang -std=c11 -O0 -fno-exceptions -arch arm64 \
-            -Wl,-headerpad_max_install_names -o build-macho/flat build-macho/plain.c
-          # Every basic block of a flattened body is
-          # reached through one dispatcher reading a number out of sixteen bytes added to the
-          # function's own frame, so this is where the frame arithmetic is either right or the
-          # program returns to the wrong place.
-          want="$(./build-macho/flat)"
-          python binary_test/macho_cff.py build-macho/flat --move-unwinding \
-            --map build-macho/flat.json --out build-macho/flat_cff
-          python binary_test/selftest_macho_cff.py build-macho/flat \
-            build-macho/flat_cff build-macho/flat.json
-          flat="$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d["bodies"]), sum(len(b["blocks"]) for b in d["bodies"]))' build-macho/flat.json)"
-          set -- $flat
-          if [ "$1" -lt 3 ]; then
-            echo "::error::only $1 bodies flattened, which proves next to nothing"
+          # And the flattener, alone and then followed by the other engine, which is what the tool does to an ELF or a PE. At -O2 these functions keep nearly everything in registers and few have the constant frame it needs, so the same source is built at -O0, where each keeps its locals on the stack, and at -Oz, where clang outlines what functions have in common and the outlined code reads its caller's frame.
+          count() { python -c 'import json,sys; d=json.load(open(sys.argv[1]))["bodies"]; print(sum("dispatcher" in (b.get("plan") or b) for b in d), len(d))' "$1"; }
+          for opt in O0 Oz; do
+            clang -std=c11 "-$opt" -fno-exceptions -arch arm64 \
+              -Wl,-headerpad_max_install_names -o "build-macho/flat-$opt" build-macho/plain.c
+            want="$("./build-macho/flat-$opt")"
+            least=3
+            if [ "$opt" = Oz ]; then least=1; fi
+            for how in cff obf; do
+              out="build-macho/flat-$opt-$how"
+              python "binary_test/macho_$how.py" "build-macho/flat-$opt" --move-unwinding --map "$out.json" --out "$out"
+              python "binary_test/selftest_macho_$how.py" "build-macho/flat-$opt" "$out" "$out.json"
+              set -- $(count "$out.json")
+              if [ "$1" -lt "$least" ]; then
+                echo "::error::$opt: only $1 bodies flattened, which proves next to nothing"
+                exit 1
+              fi
+              chmod +x "$out"
+              codesign -s - -f "$out"
+              got="$("./$out")"
+              if [ "$want" != "$got" ]; then
+                echo "::error::$out printed [$got], and the original [$want]"
+                exit 1
+              fi
+              echo "$out: $2 bodies moved, $1 of them flattened, output unchanged -- $(echo $got)"
+            done
+          done
+          # Whether the program above would notice. The number used to be kept at the bottom of the frame, where an argument passed on the stack goes; put back there, it has to be seen.
+          python - <<'PYCODE'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "binary_test")
+          import macho_cff
+          macho_cff.slot_at = lambda word, frame: word
+          macho_cff.run(Path("build-macho/flat-O0"), Path("build-macho/flat-bottom"), 0, 16, 8192, 0, False, True, None, True)
+          PYCODE
+          chmod +x build-macho/flat-bottom
+          codesign -s - -f build-macho/flat-bottom
+          got="$(./build-macho/flat-bottom 2>&1 || echo "it died")"
+          if [ "$got" = "$(./build-macho/flat-O0)" ]; then
+            echo "::error::with the number back at the bottom of the frame the program still printed the right answer, so it does not test where the number goes"
             exit 1
           fi
-          chmod +x build-macho/flat_cff
-          codesign -s - -f build-macho/flat_cff
-          got="$(./build-macho/flat_cff)"
-          if [ "$want" != "$got" ]; then
-            echo "::error::the flattened program printed [$got], and before [$want]"
-            exit 1
-          fi
-          echo "flat: $1 bodies flattened into $2 dispatched blocks, output unchanged -- $got"
-          # Both engines over one image, which is what the tool does to an ELF or a PE: what the flattener emits is scattered in its turn, so a block is reached through the dispatcher and then through the branches that join its pieces.
-          python binary_test/macho_obf.py build-macho/flat --move-unwinding \
-            --map build-macho/obf.json --out build-macho/flat_obf
-          python binary_test/selftest_macho_obf.py build-macho/flat \
-            build-macho/flat_obf build-macho/obf.json
-          both="$(python -c 'import json,sys; d=json.load(open(sys.argv[1]))["bodies"]; print(sum(bool(b["plan"]) for b in d), len(d))' build-macho/obf.json)"
-          set -- $both
-          if [ "$1" -lt 3 ]; then
-            echo "::error::only $1 bodies were both flattened and scattered, which proves next to nothing"
-            exit 1
-          fi
-          chmod +x build-macho/flat_obf
-          codesign -s - -f build-macho/flat_obf
-          got="$(./build-macho/flat_obf)"
-          if [ "$want" != "$got" ]; then
-            echo "::error::the program both engines had been over printed [$got], and before [$want]"
-            exit 1
-          fi
-          echo "both: $2 bodies moved, $1 of them flattened first, output unchanged -- $got"
+          echo "flat-bottom: breaks, as it has to -- $(echo $got | cut -c1-100)"
 
       - name: The reader's own self-test, which reads no image
         run: python binary_test/survey_macho.py --self-test
