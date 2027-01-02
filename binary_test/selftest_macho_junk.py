@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 import struct
 import sys
 from pathlib import Path
@@ -36,7 +37,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
-from macho_junk import classify, target_of, text_of
+from macho_junk import build_image, classify, run as engine_run, target_of, text_of
 
 try:
     import capstone
@@ -181,17 +182,85 @@ def check(before: Path, after: Path, mapping: Path, verbose: bool) -> int:
     return 1 if failed else 0
 
 
+def self_test() -> int:
+    """Obfuscate an image built here, check it, then break it four ways and check it again.
+
+    The point of the second half is that "nothing failed" is only worth something from a check
+    that fails when it should. Each mutation is one of the four things this verifies -- the
+    instruction, the reference out, the reference in, the chain -- and each has to be caught.
+    """
+    if capstone is None:
+        print("capstone is not installed, so the engine cannot be exercised")
+        return 2
+    bad = 0
+    data, _want = build_image()
+    with tempfile.TemporaryDirectory() as tmp:
+        src, out, mp = Path(tmp) / "synthetic", Path(tmp) / "junk", Path(tmp) / "map.json"
+        src.write_bytes(data)
+        engine_run(src, out, chunks=3, seed=1, smallest=8, largest=4096,
+                   limit=0, reclaim=False, quiet=True, map_path=mp)
+        if check(src, out, mp, False) != 0:
+            print("the image this built does not pass its own check")
+            return 1
+
+        image = bytearray(out.read_bytes())
+        span = obfu_span(bytes(image))
+        ob_base, _ob_size, ob_off = span
+        plan = json.loads(mp.read_text())
+        body = next(b for b in plan["bodies"] if len(b["placed"]) >= 3)
+        split = next((k for k in range(len(body["placed"]) - 1)
+                      if body["placed"][k + 1] != body["placed"][k] + 4), None)
+        oa, _os2, oo, _ov = text_of(bytes(image))
+
+        def poke(buf, addr, word):
+            struct.pack_into("<I", buf, ob_off + (addr - ob_base), word)
+
+        breaks = {}
+        m = bytearray(image); poke(m, body["placed"][1], NOP)
+        breaks["an instruction replaced"] = m
+        m = bytearray(image)
+        struct.pack_into("<I", m, oo + (body["addr"] - oa), 0x14000001)
+        breaks["the trampoline sent elsewhere"] = m
+        if split is not None:
+            m = bytearray(image); poke(m, body["placed"][split] + 4, NOP)
+            breaks["the chain broken"] = m
+        for b2 in plan["bodies"]:
+            k = next((k for k, a in enumerate(b2["placed"])
+                      if classify(struct.unpack_from("<I", image, ob_off + (a - ob_base))[0])), None)
+            if k is not None:
+                m = bytearray(image)
+                w = struct.unpack_from("<I", m, ob_off + (b2["placed"][k] - ob_base))[0]
+                poke(m, b2["placed"][k], w ^ 0x20)
+                breaks["a reference pointed somewhere else"] = m
+                break
+
+        for name, buf in breaks.items():
+            broken = Path(tmp) / "broken"
+            broken.write_bytes(bytes(buf))
+            if check(src, broken, mp, False) == 0:
+                print(f"  MISSED: {name} was not caught")
+                bad += 1
+    print("every check passed" if not bad else f"{bad} check(s) failed")
+    return 1 if bad else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("before", type=Path)
-    ap.add_argument("after", type=Path)
-    ap.add_argument("map", type=Path)
+    ap.add_argument("before", type=Path, nargs="?")
+    ap.add_argument("after", type=Path, nargs="?")
+    ap.add_argument("map", type=Path, nargs="?")
+    ap.add_argument("--self-test", action="store_true", dest="selftest",
+                    help="build an image, put it through the engine and check it, with no files")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
+    if args.selftest:
+        return self_test()
     if capstone is None:
         print("capstone is not installed", file=sys.stderr)
         return 2
+    if not (args.before and args.after and args.map):
+        ap.error("before, after and map, or --self-test")
     return check(args.before, args.after, args.map, args.verbose)
 
 

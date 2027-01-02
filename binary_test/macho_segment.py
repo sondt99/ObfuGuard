@@ -64,9 +64,25 @@ RECLAIMABLE = {
     0x1D: "LC_CODE_SIGNATURE",    # 16: every byte written here invalidates it anyway, and re-signing writes a new one
     0x26: "LC_FUNCTION_STARTS",   # 16: a debugger aid; the data stays in __LINKEDIT with nothing pointing at it
     0x29: "LC_DATA_IN_CODE",      # 16: likewise
-    0x1B: "LC_UUID",              # 24: the link from this image to its dSYM
     0x2A: "LC_SOURCE_VERSION",    # 16: metadata
 }
+
+# LC_UUID reads like metadata too -- it is the link from an image to its dSYM -- and giving it
+# up frees twenty-four bytes of exactly the header padding a new segment needs. For a library
+# that is free. For a main executable it is not: dyld refuses to start one without a UUID,
+# "missing LC_UUID load command", which is a crash at launch rather than a warning, and no
+# amount of reading the image shows it. The macOS job runs what it writes, which is how this
+# was found, and the cost of keeping it is real -- ripgrep has 64 bytes of padding and needs
+# 152, so with its UUID kept it is an image this cannot write.
+MH_EXECUTE = 2
+UUID_COMMAND = {0x1B: "LC_UUID"}
+
+
+def reclaimable_for(data: bytes) -> dict[int, str]:
+    filetype = struct.unpack_from("<I", data, 12)[0]
+    if filetype == MH_EXECUTE:
+        return RECLAIMABLE
+    return {**RECLAIMABLE, **UUID_COMMAND}
 
 
 class Refused(Exception):
@@ -140,7 +156,7 @@ def add_segment(data: bytes, payload: bytes, name: bytes = b"__OBFU",
                 reclaim: bool = False) -> bytes:
     """The image with `payload` in a new executable segment placed just below __LINKEDIT."""
     if reclaim:
-        data, _gone = drop_commands(data, RECLAIMABLE)
+        data, _gone = drop_commands(data, reclaimable_for(data))
     if data[:4] != MH_MAGIC_64:
         raise Refused("not a 64-bit little-endian Mach-O")
     if struct.unpack_from("<i", data, 4)[0] != CPU_TYPE_ARM64:

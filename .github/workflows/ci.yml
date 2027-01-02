@@ -591,6 +591,140 @@ jobs:
           ls -l build-macho/*.dylib
         shell: bash
 
+      - name: Obfuscate a program, re-sign it, and check it still prints what it printed
+        # Everything else about the Mach-O engine is established by reading the image, because the host that writes these cannot run them. This is the one place in the project where a moved arm64 body executes, and it has already earned its keep twice: it found that --reclaim was giving up the LC_UUID dyld refuses to start an executable without, and it found that a body moved out of __TEXT loses the unwind information that describes it, so a throw inside one reached no catch and killed the process.
+        #
+        # So there are two programs here, because there are two things to show.
+        #
+        # The C one cannot unwind -- no exceptions, and nothing in it throws -- so --move-unwinding is safe and says so. It is the capability test: bodies move, it is re-signed, and it prints what it printed.
+        #
+        # The C++ one throws through several frames and is obfuscated with the default, which refuses any body the unwinder describes. It is the safety test: the engine is supposed to leave those alone, and the proof that it does is that the program still catches what it throws. Run it with --move-unwinding and it terminates, which is how the rule was found.
+        #
+        # codesign is not optional either way. Apple Silicon refuses an arm64 binary whose signature does not cover its pages, and every image here has just had a segment added.
+        run: |
+          set -euo pipefail
+          cat > build-macho/plain.c <<'CCODE'
+          #include <stdio.h>
+          #include <string.h>
+          #define NI __attribute__((noinline))
+          NI static long bits(long n) {
+              long r = 0;
+              for (int i = 0; i < 64; ++i) if (n & (1L << i)) r += i * i;
+              return r;
+          }
+          NI static long strish(const char *s) {
+              long r = 0;
+              while (*s) { r = r * 31 + (unsigned char)*s; ++s; }
+              return r;
+          }
+          NI static long nested(long a, long b) {
+              long acc = 0;
+              for (long i = 0; i < a; ++i) { if (i % 3 == 0) acc += b; else if (i % 3 == 1) acc ^= i; else acc -= 1; }
+              return acc;
+          }
+          NI static long chain(long n) { return n <= 0 ? 0 : n + chain(n - 2); }
+          NI static long deep(long n) { return n <= 1 ? 1 : n + deep(n - 1); }
+          NI static long add(long a, long b) { return a + b; }
+          NI static long mul(long a, long b) { return a * b; }
+          NI static double floaty(double x) {
+              double a = x, b = 1.0;
+              for (int i = 1; i < 12; ++i) { b *= (double)i; a += x / b; }
+              return a;
+          }
+          int main(void) {
+              long acc = bits(0x5a5a5a5a) + strish("obfuguard") + nested(50, 3) + chain(41) + deep(400);
+              long (*fns[2])(long, long) = { add, mul };
+              for (int i = 0; i < 2; ++i) acc = fns[i](acc, 3);
+              acc += (long)floaty(1.5);
+              volatile long hot = 0;
+              for (long i = 0; i < 4000000; ++i) hot += (i ^ acc) & 7;
+              printf("acc=%ld hot=%ld\n", acc, (long)hot);
+              return 0;
+          }
+          CCODE
+          cat > build-macho/throws.cpp <<'CPP'
+          #include <cstdio>
+          #include <cstring>
+          #include <stdexcept>
+          #define NI __attribute__((noinline))
+          NI static long thrower(long n) {
+              if (n % 5 == 0) throw std::runtime_error("five");
+              return n;
+          }
+          NI static long through(long n) { return thrower(n) + thrower(n + 1); }
+          NI static long leafish(long a, long b) { return a * b + (a ^ b); }
+          int main(void) {
+              long acc = 0, caught = 0;
+              for (int i = 0; i < 25; ++i) {
+                  try { acc += through(i); }
+                  catch (const std::exception &why) { caught += (long)std::strlen(why.what()); }
+              }
+              acc += leafish(acc, 7);
+              std::printf("acc=%ld caught=%ld\n", acc, caught);
+              return 0;
+          }
+          CPP
+          clang -std=c11 -O2 -g -fno-exceptions -arch arm64 \
+            -Wl,-headerpad_max_install_names -o build-macho/plain build-macho/plain.c
+          clang++ -std=c++17 -O2 -g -fexceptions -arch arm64 \
+            -Wl,-headerpad_max_install_names -o build-macho/throws build-macho/throws.cpp
+
+          check () {
+            who="$1"; least="$2"; shift 2
+            want="$(./build-macho/$who)"
+            python binary_test/macho_junk.py "build-macho/$who" "$@" \
+              --map "build-macho/$who.json" --out "build-macho/${who}_junk"
+            python binary_test/selftest_macho_junk.py "build-macho/$who" \
+              "build-macho/${who}_junk" "build-macho/$who.json"
+            moved="$(python -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["bodies"]))' "build-macho/$who.json")"
+            if [ "$moved" -lt "$least" ]; then
+              echo "::error::$who moved $moved bodies, fewer than the $least this is meant to exercise"
+              exit 1
+            fi
+            chmod +x "build-macho/${who}_junk"
+            codesign -s - -f "build-macho/${who}_junk"
+            got="$(./build-macho/${who}_junk)"
+            if [ "$want" != "$got" ]; then
+              echo "::error::$who printed [$got], and before obfuscation [$want]"
+              exit 1
+            fi
+            echo "$who: $moved bodies moved, output unchanged -- $got"
+          }
+
+          # Nothing in this one unwinds, so moving the bodies the unwinder describes is safe.
+          check plain 6 --move-unwinding
+
+          # The C++ program is the other half, and it is shown by two runs rather than one.
+          #
+          # With the default the engine must refuse every body: all four are described by
+          # __unwind_info, two because they catch or have cleanups and two because an
+          # exception crosses them. Refusing everything means writing nothing and exiting
+          # non-zero, which is the engine declining to damage the program, so the check here
+          # is that it declines and says why.
+          if python binary_test/macho_junk.py build-macho/throws \
+               --map build-macho/throws.json --out build-macho/throws_junk 2>build-macho/why; then
+            echo "::error::the engine moved bodies in a program that unwinds through all of them"
+            exit 1
+          fi
+          grep -q "unwind" build-macho/why || {
+            echo "::error::it refused for some other reason: $(cat build-macho/why)"; exit 1; }
+          echo "throws: refused, $(cat build-macho/why)"
+
+          # And with --move-unwinding it must break, because that is the whole argument for the
+          # rule above. A program whose throw no longer reaches its catch does not exit 0.
+          want="$(./build-macho/throws)"
+          python binary_test/macho_junk.py build-macho/throws --move-unwinding \
+            --map build-macho/throws.json --out build-macho/throws_forced --quiet
+          python binary_test/selftest_macho_junk.py build-macho/throws \
+            build-macho/throws_forced build-macho/throws.json
+          chmod +x build-macho/throws_forced
+          codesign -s - -f build-macho/throws_forced
+          if got="$(./build-macho/throws_forced 2>build-macho/stderr)" && [ "$got" = "$want" ]; then
+            echo "::error::forcing the unwinding bodies to move did no harm, so the rule refusing them is too strict"
+            exit 1
+          fi
+          echo "throws: forced to move, it dies as expected -- $(tail -1 build-macho/stderr)"
+
       - name: The reader's own self-test, which reads no image
         run: python binary_test/survey_macho.py --self-test
 

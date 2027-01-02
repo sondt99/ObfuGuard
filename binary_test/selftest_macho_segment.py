@@ -286,9 +286,13 @@ def main() -> int:
         bad.append("an image with no header padding was written without reclaiming anything")
     except M.Refused:
         pass
-    stripped, gone = M.drop_commands(tight, M.RECLAIMABLE)
-    if sorted(gone) != sorted(M.RECLAIMABLE.values()):
-        bad.append(f"reclaim gave up {gone}, not the five commands it names")
+    # What the writer would give up on *this* image, which is a dylib. A main executable keeps
+    # its LC_UUID because dyld will not start one without it, so asking the policy rather than
+    # the set is the difference between testing the writer and testing a constant.
+    policy = M.reclaimable_for(tight)
+    stripped, gone = M.drop_commands(tight, policy)
+    if sorted(gone) != sorted(policy.values()):
+        bad.append(f"reclaim gave up {gone}, not the {len(policy)} commands it names")
     before_n, before_size = struct.unpack_from("<2I", tight, 16)
     after_n, after_size = struct.unpack_from("<2I", stripped, 16)
     if (before_n - after_n, before_size - after_size) != (5, 88):
@@ -296,7 +300,7 @@ def main() -> int:
                    f"{before_size - after_size} bytes, not 5 worth 88")
     if len(stripped) != len(tight):
         bad.append("reclaim changed the length of the image, so section content moved")
-    for cmd in M.RECLAIMABLE:
+    for cmd in policy:
         if any(c == cmd for c, _s, _o in M.commands(stripped)):
             bad.append(f"{cmd:#x} survived the reclaim")
     try:
