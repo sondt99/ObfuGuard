@@ -691,11 +691,39 @@ jobs:
             echo "$who: $moved bodies moved, output unchanged -- $got"
           }
 
-          # Nothing here unwinds, so moving the bodies the unwinder describes is safe.
+          # Nothing in this one unwinds, so moving the bodies the unwinder describes is safe.
           check plain 6 --move-unwinding
-          # This one does, so the engine has to leave those bodies where they are. It still
-          # moves something -- a leaf with no unwind entry -- and it still catches its throw.
-          check throws 1
+
+          # The C++ program is the other half, and it is shown by two runs rather than one.
+          #
+          # With the default the engine must refuse every body: all four are described by
+          # __unwind_info, two because they catch or have cleanups and two because an
+          # exception crosses them. Refusing everything means writing nothing and exiting
+          # non-zero, which is the engine declining to damage the program, so the check here
+          # is that it declines and says why.
+          if python binary_test/macho_junk.py build-macho/throws \
+               --map build-macho/throws.json --out build-macho/throws_junk 2>build-macho/why; then
+            echo "::error::the engine moved bodies in a program that unwinds through all of them"
+            exit 1
+          fi
+          grep -q "unwind" build-macho/why || {
+            echo "::error::it refused for some other reason: $(cat build-macho/why)"; exit 1; }
+          echo "throws: refused, $(cat build-macho/why)"
+
+          # And with --move-unwinding it must break, because that is the whole argument for the
+          # rule above. A program whose throw no longer reaches its catch does not exit 0.
+          want="$(./build-macho/throws)"
+          python binary_test/macho_junk.py build-macho/throws --move-unwinding \
+            --map build-macho/throws.json --out build-macho/throws_forced --quiet
+          python binary_test/selftest_macho_junk.py build-macho/throws \
+            build-macho/throws_forced build-macho/throws.json
+          chmod +x build-macho/throws_forced
+          codesign -s - -f build-macho/throws_forced
+          if got="$(./build-macho/throws_forced 2>build-macho/stderr)" && [ "$got" = "$want" ]; then
+            echo "::error::forcing the unwinding bodies to move did no harm, so the rule refusing them is too strict"
+            exit 1
+          fi
+          echo "throws: forced to move, it dies as expected -- $(tail -1 build-macho/stderr)"
 
       - name: The reader's own self-test, which reads no image
         run: python binary_test/survey_macho.py --self-test
