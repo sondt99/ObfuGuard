@@ -60,7 +60,6 @@ jobs:
         run: |
           ./vcpkg/vcpkg.exe install `
             capstone[x86,arm,arm64,mips]:x64-windows `
-            keystone:x64-windows `
             lief:x64-windows `
             asmjit:x64-windows `
             zydis:x64-windows

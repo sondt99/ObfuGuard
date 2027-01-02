@@ -8,7 +8,7 @@ ObfuGuard builds and runs on **Windows and Linux**, and targets two formats: a W
 |-------------|---------|-------|
 | Toolchain | Visual Studio 2022, MSVC v143, C++20 | g++ 11+ or clang 14+, C++20 |
 | Build system | CMake 3.21+ | CMake 3.21+ |
-| Libraries | Zydis, Capstone (x86, arm, arm64 and mips), Keystone, LIEF, asmjit — via vcpkg | the same five, via vcpkg |
+| Libraries | Zydis, Capstone (x86, arm, arm64 and mips), LIEF, asmjit — via vcpkg | the same four, via vcpkg |
 | PDB reading | DbgHelp, from the Windows SDK | **not available** — see below |
 
 ### The one real difference: function names
@@ -27,7 +27,7 @@ This also means a binary that ships **no PDB at all** can be processed on either
 git clone --depth 1 https://github.com/microsoft/vcpkg.git
 ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
 ./vcpkg/vcpkg install --triplet x64-linux \
-    'capstone[core,x86,arm,arm64,mips]' keystone lief asmjit zydis
+    'capstone[core,x86,arm,arm64,mips]' lief asmjit zydis
 
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
@@ -42,14 +42,14 @@ If capstone is already installed with the wrong features, `vcpkg install` will n
 
 ```bash
 ./vcpkg/vcpkg remove capstone --triplet x64-linux --recurse
-./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64,mips]' keystone lief asmjit zydis
+./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64,mips]' lief asmjit zydis
 ```
 
 CI builds at one commit of vcpkg, `VCPKG_COMMIT` in `.github/workflows/ci.yml`. To have the same versions of the libraries, check that commit out before bootstrapping.
 
 ### Compiling just the portable modules (no libraries needed)
 
-A full build needs the five vcpkg libraries, which take minutes to install the first time. The PE machinery and the safety gates need none of them, so when you are changing anything under `pe/` or `common/` you can get a compiler's opinion in seconds instead:
+A full build needs the four vcpkg libraries, which take minutes to install the first time. The PE machinery and the safety gates need none of them, so when you are changing anything under `pe/` or `common/` you can get a compiler's opinion in seconds instead:
 
 ```bash
 g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -I. \
@@ -91,7 +91,6 @@ git clone --depth 1 https://github.com/microsoft/vcpkg.git
 ```powershell
 cd vcpkg
 .\vcpkg install "capstone[core,x86,arm,arm64,mips]:x64-windows"   # see the note above
-.\vcpkg install keystone:x64-windows
 .\vcpkg install lief:x64-windows
 .\vcpkg install asmjit:x64-windows
 .\vcpkg install zydis:x64-windows
@@ -103,7 +102,7 @@ Transitive packages (e.g. `fmt`, `spdlog`) may appear under `vcpkg list`.
 Confirm:
 
 ```powershell
-.\vcpkg\vcpkg list | findstr /i "capstone keystone lief asmjit zydis"
+.\vcpkg\vcpkg list | findstr /i "capstone lief asmjit zydis"
 ```
 
 ### Build
@@ -128,7 +127,6 @@ Keep these next to `ObfuGuard.exe` (vcpkg often copies them via app-local on bui
 | DLL | Origin |
 |-----|--------|
 | `capstone.dll` | vcpkg |
-| `keystone.dll` | vcpkg |
 | `LIEF.dll` | vcpkg |
 | `asmjit.dll` | vcpkg |
 | `Zydis.dll` | vcpkg |
@@ -188,7 +186,7 @@ $env:OBFUGUARD_EXE = "D:\path\to\ObfuGuard.exe"
 
 | Symptom | Fix |
 |---------|-----|
-| Missing headers (Zydis, LIEF, …) | Install all five packages with `:x64-windows`, and pass the vcpkg toolchain file to CMake |
+| Missing headers (Zydis, LIEF, …) | Install all four packages with `:x64-windows`, and pass the vcpkg toolchain file to CMake |
 | Unresolved external symbols | Match **x64** platform to vcpkg triplet; rebuild `Release\|x64` |
 | Missing DLL at run time | Copy vcpkg app-local DLLs next to `ObfuGuard.exe` |
 | PDB not found | The run goes on without names. To have them, put `name.pdb` beside the target, built with `/Zi` |

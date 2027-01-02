@@ -10,7 +10,7 @@ namespace ObfuGuard::arm32 {
 
 // The instructions the flattener writes itself, one word each in the order the bytes go into the file: in Thumb the first halfword is the low one.
 //
-// Written out bit by bit and not handed to an assembler. Everything here has one length, which is decided before anything is placed, and keystone picks lengths, reads the number behind a branch as an address for one mnemonic and a distance for the next, and answers some lines with no bytes at all.
+// Written out bit by bit and not handed to an assembler, which would pick lengths of its own. Everything here has one length, and it is decided before anything is placed.
 
 // A condition as an instruction holds it, eq 0 to le 13. The opposite of one differs in the lowest bit.
 constexpr unsigned kAlways = 14;
@@ -38,6 +38,11 @@ void append_trap(Mode mode, std::vector<uint8_t>& out);
 [[nodiscard]] bool jump_if(Mode mode, unsigned cond, uint64_t at, uint64_t to, uint32_t& word) noexcept;
 // bl, or the blx that changes the instruction set on the way.
 [[nodiscard]] bool call(Mode mode, unsigned cond, bool exchange, uint64_t at, uint64_t to, uint32_t& word) noexcept;
+
+// The distance in an instruction that is already there, written again so that from `at` it leads to `to`. The form and the length stay. False when `to` is out of reach, and for a form this does not know.
+[[nodiscard]] bool aim_branch(Mode mode, std::vector<uint8_t>& insn, uint64_t at, uint64_t to) noexcept;
+// The same for an ldr of a whole word from beside the pc.
+[[nodiscard]] bool aim_load(Mode mode, std::vector<uint8_t>& insn, uint64_t at, uint64_t to) noexcept;
 
 // rD minus a distance, in as many instructions as it takes and without touching the flags. False past 256 MB in Thumb.
 [[nodiscard]] bool append_subtract(Mode mode, unsigned cond, unsigned rd, uint32_t by, std::vector<uint8_t>& out);

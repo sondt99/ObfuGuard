@@ -48,6 +48,8 @@ constexpr bool within(int64_t off, int64_t reach, int64_t step) noexcept { retur
 
 int64_t from_to(uint64_t from, uint64_t to) noexcept { return static_cast<int64_t>(to) - static_cast<int64_t>(from); }
 
+uint32_t half_at(const std::vector<uint8_t>& bytes, std::size_t at) noexcept { return bytes[at] | uint32_t{bytes[at + 1]} << 8; }
+
 // sub rD, rN, #number. Thumb has a second form for twelve plain bits.
 uint32_t subtract(Mode mode, unsigned cond, unsigned rd, unsigned rn, uint32_t number) noexcept {
     uint32_t field = 0;
@@ -149,6 +151,67 @@ bool call(Mode mode, unsigned cond, bool exchange, uint64_t at, uint64_t to, uin
     if (!within(off, int64_t{1} << 25, exchange ? 2 : 4)) return false;
     const uint32_t u = static_cast<uint32_t>(off);
     word = (exchange ? 0xFA000000u | (u >> 1 & 1) << 24 : cond << 28 | 0x0B000000u) | (u >> 2 & 0x00FFFFFFu);
+    return true;
+}
+
+bool aim_branch(Mode mode, std::vector<uint8_t>& insn, uint64_t at, uint64_t to) noexcept {
+    if (insn.size() == 2) {
+        const int64_t off = from_to(at + 4, to);
+        const uint32_t was = half_at(insn, 0), u = static_cast<uint32_t>(off);
+        uint32_t now = 0;
+        if ((was & 0xF800u) == 0xE000u && within(off, 2048, 2)) now = 0xE000u | (u >> 1 & 0x7FFu);
+        else if ((was & 0xF000u) == 0xD000u && (was >> 8 & 15) < kAlways && within(off, 256, 2)) now = (was & 0xFF00u) | (u >> 1 & 0xFFu);
+        // cbz and cbnz, which only go forwards.
+        else if ((was & 0xF500u) == 0xB100u && off >= 0 && within(off, 128, 2)) now = (was & 0xFD07u) | (u >> 6 & 1) << 9 | (u >> 1 & 0x1Fu) << 3;
+        else return false;
+        insn[0] = static_cast<uint8_t>(now);
+        insn[1] = static_cast<uint8_t>(now >> 8);
+        return true;
+    }
+    if (insn.size() != 4) return false;
+    uint32_t word = half_at(insn, 0) | half_at(insn, 2) << 16;
+    bool reaches = false;
+    if (mode == Mode::Arm) {
+        const unsigned cond = word >> 28;
+        if ((word >> 25 & 7) != 5) return false;
+        if (cond == 15) reaches = call(mode, kAlways, /*exchange=*/true, at, to, word);
+        else if (word >> 24 & 1) reaches = call(mode, cond, /*exchange=*/false, at, to, word);
+        else reaches = jump_if(mode, cond, at, to, word);
+    } else {
+        if ((word & 0x8000F800u) != 0x8000F000u) return false;
+        switch (word >> 28 & 5) {
+            case 0: {
+                const unsigned cond = word >> 6 & 15;
+                reaches = cond < kAlways && jump_if(mode, cond, at, to, word);
+                break;
+            }
+            case 1: reaches = jump(mode, at, to, word); break;
+            case 4: reaches = call(mode, kAlways, /*exchange=*/true, at, to, word); break;
+            default: reaches = call(mode, kAlways, /*exchange=*/false, at, to, word); break;
+        }
+    }
+    if (reaches) replace(insn, 0, word);
+    return reaches;
+}
+
+bool aim_load(Mode mode, std::vector<uint8_t>& insn, uint64_t at, uint64_t to) noexcept {
+    const int64_t off = from_to((at + (mode == Mode::Thumb ? 4 : 8)) & ~uint64_t{3}, to);
+    if (insn.size() == 2) {
+        if ((half_at(insn, 0) & 0xF800u) != 0x4800u || off < 0 || !within(off, 1024, 4)) return false;
+        insn[0] = static_cast<uint8_t>(off / 4);
+        return true;
+    }
+    if (insn.size() != 4 || off <= -4096 || off >= 4096) return false;
+    const uint32_t far_off = static_cast<uint32_t>(off < 0 ? -off : off), up = off < 0 ? 0u : 1u;
+    uint32_t word = half_at(insn, 0) | half_at(insn, 2) << 16;
+    if (mode == Mode::Thumb) {
+        if ((word & 0xFF7Fu) != 0xF85Fu) return false;
+        word = (word & 0xF000FF7Fu) | up << 7 | far_off << 16;
+    } else {
+        if ((word & 0x0F7F0000u) != 0x051F0000u) return false;
+        word = (word & 0xFF7FF000u) | up << 23 | far_off;
+    }
+    replace(insn, 0, word);
     return true;
 }
 

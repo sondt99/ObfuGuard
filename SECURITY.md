@@ -73,7 +73,6 @@ ObfuGuard depends on several third-party libraries. Security issues in these dep
 | Library | Repository |
 |---------|-----------|
 | Capstone | [github.com/capstone-engine/capstone](https://github.com/capstone-engine/capstone) |
-| Keystone | [github.com/keystone-engine/keystone](https://github.com/keystone-engine/keystone) |
 | LIEF | [github.com/lief-project/LIEF](https://github.com/lief-project/LIEF) |
 | AsmJit | [github.com/asmjit/asmjit](https://github.com/asmjit/asmjit) |
 | Zydis | [github.com/zyantific/zydis](https://github.com/zyantific/zydis) |
