@@ -22,16 +22,15 @@ import macho_unwind
 from macho_junk import FORMS, Refused, bodies, capstone, describe, install, text_of, unwind_table, write_imm
 
 
-def both(body: bytes, addr: int, at: int, md, rng, chunks: int, callees, encoding: int = 0):
+def both(body: bytes, addr: int, at: int, md, rng, chunks: int, callees):
     """(bytes, entry, record, None) for one function, or (None, None, None, why not)."""
-    flat, plan, why_flat = macho_cff.flatten(body, addr, at, md, rng, callees, encoding)
+    flat, plan, why_flat = macho_cff.flatten(body, addr, at, md, rng, callees)
     source, lives_at = (flat, at) if flat else (body, addr)
     blob, placed, why = macho_junk.relocate(source, lives_at, at, md, rng, chunks)
     if blob is None:
         return None, None, None, why
     record = {"addr": addr, "lives_at": lives_at, "placed": [placed[k] for k in sorted(placed)],
-              "plan": plan if flat else None, "flat": flat.hex() if flat else None, "why_not_flat": why_flat,
-              "encoding": plan["encoding"] if flat else encoding}
+              "plan": plan if flat else None, "flat": flat.hex() if flat else None, "why_not_flat": why_flat}
     return blob, placed[0], record, None
 
 
@@ -56,13 +55,13 @@ def run(path: Path, out_path: Path, seed: int = 0, chunks: int = 4, smallest: in
         if move_unwinding and why:
             encoding, why = 0, None
         if not why:
-            blob, entry, record, why = both(data[off:off + n], addr, base + len(payload), md, rng, chunks, callees, encoding)
+            blob, entry, record, why = both(data[off:off + n], addr, base + len(payload), md, rng, chunks, callees)
         reach = None if why else write_imm(0x14000000, FORMS[0], entry - addr)
         if why or reach is None:
             key = (why or "the trampoline cannot reach").split(" at ")[0]
             refused[key] = refused.get(key, 0) + 1
             continue
-        described.append((base + len(payload), base + len(payload) + len(blob), record["encoding"]))
+        described.append((base + len(payload), base + len(payload) + len(blob), encoding))
         payload += blob
         records.append(record)
         trampolines.append((off, reach))

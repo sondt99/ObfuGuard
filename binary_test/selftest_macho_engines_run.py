@@ -34,7 +34,7 @@ import macho_obf
 
 GCC, QEMU = "aarch64-linux-gnu-gcc", "qemu-aarch64"
 
-# The big arrays are there for the frame: below about five hundred bytes gcc opens one with a pre-indexed store, which the flattener refuses, and above it with the constant sub sp it needs. og_dirty does what the stub of any external call is allowed to do to x16, x17 and the flags.
+# og_dirty does what the stub of any external call is allowed to do to x16, x17 and the flags. The big arrays date from a flattener that wanted a constant sub sp, and give some functions that frame while others open theirs with a pre-indexed store.
 SOURCE = r"""
 #include <stdio.h>
 #include <string.h>
@@ -80,6 +80,10 @@ L og_lends(L, L);
 L og_ninth(L, L, L, L, L, L, L, L, L);
 L og_below(L, L);
 L og_chain(L, L);
+L og_within(L, L);
+L og_tests(L, L);
+L og_hands(L, L);
+L og_full(L, L);
 /* Hand-written, because a compiler emits these shapes when it feels like it and a gate needs them every time. */
 __asm__(
 ".text\n.globl og_flags\n.type og_flags,%function\nog_flags:\n sub sp, sp, #32\n cmp x0, #5\n b.lt 1f\n b.eq 2f\n mov x0, #300\n b 3f\n"
@@ -99,11 +103,21 @@ __asm__(
 "1: cbz x1, 2f\n ldur x9, [x29, #-24]\n add x0, x0, x9, lsl #4\n2: sub x9, x29, #8\n ldr x9, [x9]\n add x0, x0, x9, lsl #8\n ldp x29, x30, [sp, #32]\n add sp, sp, #48\n ret\n.size og_below, .-og_below\n"
 ".globl og_chain\n.type og_chain,%function\nog_chain:\n sub sp, sp, #48\n stp x29, x30, [sp, #32]\n add x29, sp, #32\n cbz x0, 1f\n bl hp_walk\n"
 "1: cbz x1, 2f\n add x0, x0, #1\n2: ldp x29, x30, [sp, #32]\n add sp, sp, #48\n ret\n.size og_chain, .-og_chain\n"
+".globl og_within\n.type og_within,%function\nog_within:\n str x30, [sp, #-16]!\n cbz x0, 1f\n add x16, x0, #7\n cmp x0, #5\n bl hp_both\n"
+"1: cbz x1, 2f\n add x17, x1, #1\n add x0, x0, x17\n2: ldr x30, [sp], #16\n ret\n.size og_within, .-og_within\n"
+"hp_both: cset x9, lt\n add x0, x16, x9, lsl #5\n ret\n"
+".globl og_tests\n.type og_tests,%function\nog_tests:\n cbz x1, 1f\n add x0, x0, #1\n1: and x16, x0, #2\n cbz x16, 2f\n add x0, x0, #40\n2: cbz x1, 3f\n add x0, x0, #3\n3: ret\n.size og_tests, .-og_tests\n"
+/* x15 is read by what it calls, and x14 by itself after a call that leaves it alone. Then a function with every register the number could travel in live from end to end. */
+".globl og_hands\n.type og_hands,%function\nog_hands:\n str x30, [sp, #-16]!\n add x14, x0, #4\n add x15, x0, #3\n add x16, x0, #2\n add x17, x0, #1\n cbz x1, 1f\n add x0, x0, #9\n"
+"1: add x0, x0, x16\n add x0, x0, x17, lsl #1\n bl hp_fifteen\n add x0, x0, x14, lsl #3\n cbz x1, 2f\n add x0, x0, #1\n2: ldr x30, [sp], #16\n ret\n.size og_hands, .-og_hands\n"
+"hp_fifteen: add x0, x0, x15, lsl #2\n ret\n"
+".globl og_full\n.type og_full,%function\nog_full:\n add x10, x0, #1\n add x11, x0, #2\n add x12, x0, #3\n add x13, x0, #4\n add x14, x0, #5\n add x15, x0, #6\n add x16, x0, #7\n add x17, x0, #8\n cbz x1, 1f\n add x0, x0, #1\n"
+"1: cbz x0, 2f\n add x0, x0, #2\n2: add x0, x0, x10\n add x0, x0, x11\n add x0, x0, x12\n add x0, x0, x13\n add x0, x0, x14\n add x0, x0, x15\n add x0, x0, x16\n add x0, x0, x17\n ret\n.size og_full, .-og_full\n"
 "hp_walk: stp x29, x30, [sp, #-16]!\n mov x29, sp\n ldr x9, [x29]\n ldr x0, [x9, #8]\n ldp x29, x30, [sp], #16\n ret\n"
 ".section .text.ogspace,\"ax\",%progbits\n.globl og_space\n.balign 4096\nog_space:\n .space 1048576\n.text\n");
 int main(void) {
     S s[20]; for (int i = 0; i < 20; ++i) for (int k = 0; k < 6; ++k) s[i].w[k] = i * 17 + k * 5 + (i ^ k);
-    for (L n = 0; n < 12; ++n) printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", og_below(n, n & 3), og_chain(n, n & 1), og_passes(n), og_borrows(n, n & 3), og_lends(n, n & 1), og_ninth(n, n & 1, 3, 4, 5, 6, 7, 8, 1000 + n), og_calls(n), og_recurse(n), og_stackargs(n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 + n), og_flags(n), og_scratch(n, n & 1));
+    for (L n = 0; n < 12; ++n) printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld\n", og_hands(n, n & 1), og_full(n, n & 1), og_within(n, n & 1), og_tests(n, n & 1), og_below(n, n & 3), og_chain(n, n & 1), og_passes(n), og_borrows(n, n & 3), og_lends(n, n & 1), og_ninth(n, n & 1, 3, 4, 5, 6, 7, 8, 1000 + n), og_calls(n), og_recurse(n), og_stackargs(n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 + n), og_flags(n), og_scratch(n, n & 1));
     printf("%ld %.9f %ld\n", og_vectors(s, 20), og_floats(9.5), og_string("the quick brown fox, jumped over 13 lazy dogs"));
     return 0;
 }
@@ -191,26 +205,26 @@ def main() -> int:
                 joined += flattened
                 if how == "cff":
                     print(f"  {opt}: {done} flattened; refused " + "; ".join(f"{k[3:]}: {v}" for k, v in sorted(refused.items())))
-                    for name in ("og_flags", "og_scratch", "og_lends"):
-                        if name not in refused:
-                            bad += 1
-                            print(f"  {opt}: {name} was flattened, and it relies on something that changes")
+                    if "og_full" not in refused:
+                        bad += 1
+                        print(f"  {opt}: og_full was flattened, and it has no register to lend")
                     for name, what in (("og_borrows", "has a callee that reads its frame"), ("og_ninth", "finds an argument through x29"),
-                                       ("og_below", "finds a local through x29"), ("og_chain", "is walked through")):
+                                       ("og_below", "finds a local through x29"), ("og_chain", "is walked through"), ("og_within", "hands x16 and the flags over inside a block"),
+                                       ("og_flags", "compares once and branches twice"), ("og_lends", "calls code that reads flags set a block earlier"),
+                                       ("og_scratch", "keeps x16 from one block to another"), ("og_tests", "branches on x16"), ("og_hands", "has a callee that reads x15"),
+                                       ("og_fill", "opens its frame with a pre-indexed store")):
                         if name in refused:
                             bad += 1
                             print(f"  {opt}: {name} was refused, so nothing here {what}")
 
         exe = work / "p-O1"
-        want, shifted = run(exe), macho_cff.moved_offset
+        want, count_down, sets = run(exe), macho_cff.count_down, macho_cff.sets
         for what, name, stand_in in (
-                ("the flags rule", "needs_flags", lambda block: False),
-                ("the x16 rule", "uses_scratch", lambda ins: False),
-                ("the sp shift", "shift_sp", lambda word, ins, frame, slot, x29, popped=False: (word, None)),
-                ("the rule about callees", "callee_objects", lambda ins, addr, size, slot, callees: None),
-                ("the shift of what is found from x29", "moved_offset", lambda word, ins, at, slot, by: shifted(word, ins, at, slot, by) if by > 0 else (word, None)),
-                ("the rule that keeps saved registers together", "slot_for", lambda ins, frame, encoding: (frame, None)),
-                ("the slot above the locals", "slot_at", lambda word, slot: word)):
+                ("a dispatcher that leaves the flags alone", "count_down", lambda r, by: count_down(r, by) | 0x20000000),
+                ("the rule about what a block needs", "needs", lambda block, r, callees: False),
+                ("what callees take", "Callees", type("Nothing", (macho_cff.Callees,), {"want": lambda self, i, r: False})),
+                ("the rule that a call leaves a temporary alone", "sets", lambda i, r: i.mnemonic in ("bl", "blr") or sets(i, r)),
+                ("the relocation of what counts from the pc", "relocate_one", lambda word, ins, addr, n, pos: word)):
             kept = getattr(macho_cff, name)
             setattr(macho_cff, name, stand_in)
             try:
@@ -228,7 +242,7 @@ def main() -> int:
         print(f"  the combined mode flattened {joined} functions and the flattener alone {totals['cff']}")
     print(f"{bad} thing(s) wrong" if bad else
           f"{totals['cff']} functions flattened, {totals['junk']} scattered, and in the combined mode {joined} flattened then scattered with {totals['both'] - joined} scattered only, over four optimisation levels, three seeds each, "
-          "ran under qemu and printed what the untouched program printed; each of seven rules, switched off, broke it")
+          "ran under qemu and printed what the untouched program printed; each of five rules, switched off, broke it")
     return 1 if bad else 0
 
 

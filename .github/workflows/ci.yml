@@ -758,34 +758,35 @@ jobs:
               fi
               echo "$exe-$how: output unchanged -- $got"
             done
-            python - "$exe" "$exe-junk-before-signing" "$exe-old-table" "$exe-among-saved" <<'PYCODE'
+            python - "$exe" "$exe-junk-before-signing" "$exe-old-table" "$exe-deaf" <<'PYCODE'
           import sys
           from pathlib import Path
           sys.path.insert(0, "binary_test")
           import macho_cff, macho_unwind
-          exe, moved, old_table, among = map(Path, sys.argv[1:])
+          exe, moved, old_table, deaf = map(Path, sys.argv[1:])
           was, now = exe.read_bytes(), bytearray(moved.read_bytes())
           at = macho_unwind.read(was).file_offset
           now[at:at + 28] = was[at:at + 28]
           old_table.write_bytes(now)
-          macho_cff.slot_for = lambda ins, frame, encoding: (frame, None)
-          macho_cff.run(exe, among, 0, 32, 8192, 0, False, True, None, False)
+          # A dispatcher that recognises no number. If the program survives this, the flattened code is not what has been running.
+          right = macho_cff.count_down
+          macho_cff.count_down = lambda register, by: right(register, 0)
+          macho_cff.run(exe, deaf, 0, 32, 8192, 0, False, True, None, False)
           PYCODE
             dies "$exe-old-table" "$want" "so nothing was thrown through what moved"
-            dies "$exe-among-saved" "$want" "so nothing was thrown through what was flattened"
+            dies "$exe-deaf" "$want" "so nothing that was flattened ever ran"
             # What catches is refused by default. Moved anyway it cannot be described, and has to show it.
             python binary_test/macho_junk.py "$exe" --move-unwinding --out "$exe-forced" --quiet
             dies "$exe-forced" "$want" "so the rule refusing what catches is too strict"
           done
 
-          # And the flattener, alone and then followed by the other engine, which is what the tool does to an ELF or a PE. At -O2 these functions keep nearly everything in registers and few have the constant frame it needs, so the same source is built at -O0, where each keeps its locals on the stack, and at -Oz, where clang outlines what functions have in common and the outlined code reads its caller's frame.
+          # And the flattener, alone and then followed by the other engine, which is what the tool does to an ELF or a PE. At -O0 every local is on the stack, at -O2 nearly everything is in registers, and at -Oz clang outlines what functions have in common, so that what is called goes on using its caller's registers and flags.
           count() { python -c 'import json,sys; d=json.load(open(sys.argv[1]))["bodies"]; print(sum("dispatcher" in (b.get("plan") or b) for b in d), len(d))' "$1"; }
-          for opt in O0 Oz; do
+          for opt in O0 O2 Oz; do
             clang -std=c11 "-$opt" -fno-exceptions -arch arm64 \
               -Wl,-headerpad_max_install_names -o "build-macho/flat-$opt" build-macho/plain.c
             want="$("./build-macho/flat-$opt")"
-            least=3
-            if [ "$opt" = Oz ]; then least=1; fi
+            case "$opt" in O0) least=7;; O2) least=4;; *) least=3;; esac
             for how in cff obf; do
               out="build-macho/flat-$opt-$how"
               python "binary_test/macho_$how.py" "build-macho/flat-$opt" --move-unwinding --map "$out.json" --out "$out"
@@ -805,23 +806,6 @@ jobs:
               echo "$out: $2 bodies moved, $1 of them flattened, output unchanged -- $(echo $got)"
             done
           done
-          # Whether the program above would notice. The number used to be kept at the bottom of the frame, where an argument passed on the stack goes; put back there, it has to be seen.
-          python - <<'PYCODE'
-          import sys
-          from pathlib import Path
-          sys.path.insert(0, "binary_test")
-          import macho_cff
-          macho_cff.slot_at = lambda word, frame: word
-          macho_cff.run(Path("build-macho/flat-O0"), Path("build-macho/flat-bottom"), 0, 16, 8192, 0, False, True, None, True)
-          PYCODE
-          chmod +x build-macho/flat-bottom
-          codesign -s - -f build-macho/flat-bottom
-          got="$(./build-macho/flat-bottom 2>&1 || echo "it died")"
-          if [ "$got" = "$(./build-macho/flat-O0)" ]; then
-            echo "::error::with the number back at the bottom of the frame the program still printed the right answer, so it does not test where the number goes"
-            exit 1
-          fi
-          echo "flat-bottom: breaks, as it has to -- $(echo $got | cut -c1-100)"
 
       - name: The reader's own self-test, which reads no image
         run: python binary_test/survey_macho.py --self-test

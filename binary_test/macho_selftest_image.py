@@ -99,8 +99,9 @@ CSET_X0_EQ = 0x9A9F17E0
 SHAPES = [
     ("leaf", [add_imm(0, 1, 3), RET], True, False),
     ("forward branch", [add_imm(0, 0, 1), cbz(0, 12), add_imm(0, 0, 1), add_imm(0, 0, 1), RET],
-     True, False),
-    ("backward branch", [add_imm(0, 0, 1), cbz(0, 8), b(-8), RET], True, False),
+     True, True),
+    ("backward branch", [add_imm(0, 0, 1), cbz(0, 8), b(-8), RET], True, True),
+    ("two blocks", [add_imm(0, 0, 1), cbz(0, 8), add_imm(0, 0, 1)], True, False),
     ("a call out", [sub_sp(16), bl(0x3000), add_sp(16), RET], True, False),
     ("adrp and a load", [adrp(0, 4), ldr_x_sp(1, 8), RET], True, False),
     ("indirect branch", [add_imm(0, 1, 1), BR_X0, RET], False, False),
@@ -134,17 +135,21 @@ SHAPES = [
         add_sp(48),
         RET,
     ], True, True),
-    # Both have the flattener's shape and neither may be flattened: the dispatcher would overwrite what one block left for the next.
+    # What one block leaves for the next: the flags, which the dispatcher does not touch, and x16, which makes it use another register.
     ("framed, flags live across blocks", [sub_sp(32), cmp_imm(0, 5), bcond(0xB, 12), bcond(0x0, 8), add_imm(0, 0, 1),
-                                          add_imm(0, 0, 2), add_sp(32), RET], True, False),
+                                          add_imm(0, 0, 2), add_sp(32), RET], True, True),
     ("framed, x16 live across blocks", [sub_sp(32), add_imm(16, 0, 1), cbz(0, 8), add_imm(0, 0, 1), cbz(1, 8),
-                                        add_imm(0, 0, 2), add_imm(0, 16, 0), add_sp(32), RET], True, False),
-    # What a larger frame would move. The first argument it passes on the stack is at [sp] and has to stay there; its own ninth argument is at the far side of the frame and has to be found sixteen bytes further on.
+                                        add_imm(0, 0, 2), add_imm(0, 16, 0), add_sp(32), RET], True, True),
+    ("every register it could use live across blocks", [add_imm(k, 0, k) for k in range(10, 18)] + [cbz(0, 8), add_imm(0, 0, 1)] + [add_imm(k - 9, k, 0) for k in range(10, 18)] + [RET], True, False),
+    # Everything a frame can be used for, which a flattener that touched the frame would have to get right and this one has to leave alone.
     ("framed, arguments in and out on the stack", [sub_sp(32), ldr_x_sp(8, 32), str_x_sp(8, 0), cbz(0, 8), bl(0x3000), cbz(1, 8), add_imm(0, 0, 1),
                                                    add_sp(32), RET], True, True),
     ("framed, x29 set and not saved at the top", [sub_sp(32), add_imm(29, 31, 16), cbz(0, 8), ldr_x(8, 29, 16), cbz(1, 8), add_imm(0, 0, 1),
-                                                    add_sp(32), RET], True, False),
-    ("framed, leaves without popping", [sub_sp(32), cbz(0, 8), add_imm(0, 0, 1), cbz(1, 8), add_imm(0, 0, 1), RET], True, False),
+                                                    add_sp(32), RET], True, True),
+    ("framed, leaves without popping", [sub_sp(32), cbz(0, 8), add_imm(0, 0, 1), cbz(1, 8), add_imm(0, 0, 1), RET], True, True),
+    ("no frame at all", [cbz(0, 8), add_imm(0, 0, 1), cbz(1, 8), add_imm(0, 0, 2), RET], True, True),
+    ("x16 used and done with inside a block", [cbz(0, 8), add_imm(0, 0, 1), cbz(1, 16), add_imm(16, 0, 1), add_imm(0, 16, 2), add_imm(1, 16, 0), RET], True, True),
+    ("a last branch that tests x16", [cbz(0, 8), add_imm(0, 0, 1), add_imm(16, 0, 1), cbz(16, 8), add_imm(0, 0, 2), RET], True, True),
     # What clang writes for Darwin: saved registers at the top of the frame with x29 pointing at the last of them, locals below found from sp and from x29, and a stack argument above found from x29.
     ("frame pointer, locals on both sides", [
         sub_sp(64), pair_sp(False, 20, 19, 32), pair_sp(False, 29, 30, 48), add_imm(29, 31, 48), str_x_sp(0, 8), unscaled_x29(False, 1, -32),
@@ -152,8 +157,9 @@ SHAPES = [
         pair_sp(True, 29, 30, 48), pair_sp(True, 20, 19, 32), add_sp(64), RET], True, True),
     ("framed, catches what is thrown under it", [sub_sp(32), cbz(0, 8), bl(0x3000), cbz(1, 8), add_imm(0, 0, 1), add_sp(32), RET], True, True),
     ("framed, described by an FDE", [sub_sp(32), cbz(0, 8), bl(0x3000), cbz(1, 8), add_imm(0, 0, 1), add_sp(32), RET], True, True),
-    # These two stay last and together: one calls the other by distance, and the padding after the text belongs to whatever is last.
-    ("framed, calls code that takes its flags", [sub_sp(32), cmp_imm(0, 5), cbz(1, 8), bl(20), cbz(1, 8), add_imm(0, 0, 1), add_sp(32), RET], True, False),
+    # These three stay last and together: two call the third by distance, and the padding after the text belongs to whatever is last.
+    ("hands its flags over inside one block", [sub_sp(32), cbz(1, 12), cmp_imm(0, 5), bl(52), cbz(1, 8), add_imm(0, 0, 1), add_sp(32), RET], True, True),
+    ("hands over flags from the block before", [sub_sp(32), cmp_imm(0, 5), cbz(1, 8), bl(20), cbz(1, 8), add_imm(0, 0, 1), add_sp(32), RET], True, True),
     ("outlined, reads its caller's flags", [NOP, CSET_X0_EQ, RET], True, False),
 ]
 

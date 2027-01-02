@@ -1,41 +1,23 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
 """Check that a flattened Mach-O body still does what it did, by reading it rather than running it.
 
-Flattening breaks the thing macho_junk.py's checker relies on: there is no longer an
-instruction-for-instruction correspondence to walk, because the branches between blocks are
-gone and a dispatcher stands where they were. What survives, and what this checks, is that
-every piece is present and every piece is wired to the right other piece.
+Flattening breaks the thing macho_junk.py's checker relies on: there is no longer an instruction-for-instruction correspondence to walk, because the branches between blocks are gone and a dispatcher stands where they were. What survives, and what this checks, is that every piece is present and every piece is wired to the right other piece.
 
-  * the trampoline at the original entry branches to the entry the map names
-  * the entry grows the frame by exactly sixteen, writes block zero's number into the new slot,
-    which is between the body's locals and the registers it saved, and branches to the dispatcher
-  * the dispatcher reads that slot and has one arm per block, each comparing against that
-    block's number and branching to that block's address -- every block reachable, no number
-    claimed twice, nothing reachable that the map does not name
-  * each block holds its own original instructions, in order, compared after disassembling both
-    sides rather than by encoding: same mnemonic, same operands, except that an offset from sp
-    or from x29 must have changed by sixteen when the new bytes are in between and not at all when
-    they are not, and a pc-relative operand must resolve to the address it did before
-  * each block ends the way its original last instruction says it should -- a return returns, a
-    branch out of the body still goes there, a branch inside it writes the target block's
-    number, and a conditional writes one of two numbers with the original condition choosing
+  * the trampoline at the original entry branches to the entry the map names, which writes block zero's number and goes to the dispatcher
+  * the dispatcher has one arm per block, each comparing against that block's number and branching to that block's address: every block reachable, no number claimed twice, and a trap for a number it does not know
+  * each block holds its own original instructions, in order and to the bit, except that a pc-relative one must resolve to the address it did before
+  * each block ends the way its original last instruction says it should: a return returns, a branch out of the body still goes there, a branch inside it writes the target block's number, and a conditional writes one of two numbers with the original condition choosing
+  * nothing the body relies on is lost at the dispatcher: it sets no flag, and no block wants what another left in the register the number travels in, for itself or for code it calls
+  * the unwinder finds every address of the new body, described as the old one was
 
-  * nothing the body relies on is lost at the dispatcher or moved by the larger frame: no flag or
-    x16 wanted from another block, no callee that takes flags or x16, counts from its caller's x29
-    or reaches past its caller's locals, no way out that leaves the frame behind
-  * the unwinder finds every address of the new body, and what it is told still says where the
-    saved registers are
-
-Comparing through the disassembler is the point of the fourth check. The engine computes the
-new encodings; if this verified them by computing the same encodings it would agree with the
-engine about a shared mistake and call it a pass.
+The engine decides and this reads, and the two do not share a helper that decides anything. That separation is the only reason a mistake in the engine's own idea of what it built can show up.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import struct
 import sys
 import tempfile
@@ -45,11 +27,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
 import macho_unwind
-from macho_cff import COND, SLOT, run as engine_run
+from macho_cff import COND, run as engine_run
 from macho_junk import classify, target_of, text_of
 from selftest_macho_junk import imm_mask
-from selftest_macho_unwind import complaints, lookup
-from survey_macho import PAIR_BITS, sections
+from selftest_macho_unwind import complaints
 
 try:
     import capstone
@@ -58,9 +39,7 @@ except ImportError:
 
 BRK1 = 0xD4200020
 if capstone is not None:
-    from capstone.arm64 import ARM64_REG_NZCV as NZCV, ARM64_REG_W16, ARM64_REG_W17, ARM64_REG_X16, ARM64_REG_X17
-    from capstone.arm64 import ARM64_REG_SP as SPR, ARM64_REG_X29 as FP
-    SCRATCH = {ARM64_REG_W16, ARM64_REG_W17, ARM64_REG_X16, ARM64_REG_X17}
+    from capstone import arm64
 
 
 def obfu_span(data: bytes):
@@ -77,126 +56,55 @@ def one(md, word: int, addr: int):
     return None
 
 
-WIDTHS = {"b": 1, "h": 2, "w": 4, "s": 4, "x": 8, "d": 8, "q": 16}
-
-
-def width(ins) -> int:
-    """How many bytes a load or store moves, or 64, which is more than any other one does."""
-    m = ins.mnemonic
-    if m in ("stp", "ldp"):
-        return 2 * WIDTHS[ins.op_str[0]]
-    if m in ("str", "ldr", "stur", "ldur"):
-        return WIDTHS[ins.op_str[0]]
-    return {"b": 1, "h": 2, "w": 4}.get(m[-1], 64) if m.startswith(("str", "ldr", "stur", "ldur")) else 64
-
-
-def stack_use(ins, x29):
-    """(how it is used, offset from the old sp, offset as written, the rest of the instruction, whether it counts from x29) when it addresses the frame, or None."""
-    rest = re.sub(r"(, )?#-?(0x)?[0-9a-f]+", "", ins.op_str)
-    for o in ins.operands:
-        if o.type == capstone.arm64.ARM64_OP_MEM and (o.mem.base == SPR or o.mem.base == FP and x29 is not None):
-            return "access", o.mem.disp + (x29 if o.mem.base == FP else 0), o.mem.disp, rest, o.mem.base == FP
-    if ins.mnemonic in ("add", "sub", "mov") and len(ins.operands) > 1 and ins.operands[1].type == capstone.arm64.ARM64_OP_REG \
-            and (ins.operands[1].reg == SPR or ins.operands[1].reg == FP and x29 is not None) and not (len(ins.operands) > 2 and ins.operands[2].type != capstone.arm64.ARM64_OP_IMM):
-        d = ins.operands[2].imm if len(ins.operands) > 2 else 0
-        d = -d if ins.mnemonic == "sub" else d
-        kind = "frame" if ins.operands[0].reg == SPR else "x29" if ins.operands[0].reg == FP else "address"
-        return kind, d + (x29 if ins.operands[1].reg == FP else 0), d, rest, ins.operands[1].reg == FP
-    return None
-
-
-def same(md, before: int, b_at: int, after: int, a_at: int, frame: int, slot: int, x29, popped: bool = False):
-    """Whether two encodings are the same instruction, when SLOT bytes appeared at [sp, #slot] and x29 stayed with what is above them."""
-    x, y = one(md, before, b_at), one(md, after, a_at)
-    if x is None or y is None:
-        return False, "one side does not disassemble"
-    b, a = stack_use(x, x29), stack_use(y, x29)
-    if b is not None or a is not None:
-        if b is None or a is None or b[0] != a[0] or b[3:] != a[3:] or x.mnemonic != y.mnemonic and not {x.mnemonic, y.mnemonic} <= {"add", "mov"}:
-            return False, f"{x.mnemonic} {x.op_str} became {y.mnemonic} {y.op_str}"
-        kind, at, was, _rest, from_x29 = b
-        if popped:
-            by = 0
-        elif kind == "frame":
-            by = SLOT if was > 0 else -SLOT
-        elif kind == "x29":
-            by = SLOT
-        else:
-            above = at >= slot if kind == "access" else at > slot or at == slot == frame
-            if kind == "access" and at < slot < at + width(x):
-                return False, f"{x.mnemonic} {x.op_str} reaches across the new bytes"
-            if kind == "address" and slot < at < frame or kind == "address" and at == slot == frame:
-                return False, f"{x.mnemonic} {x.op_str} takes an address this cannot place"
-            by = (0 if above else -SLOT) if from_x29 else (SLOT if above else 0)
-        if a[2] != was + by:
-            return False, f"{x.mnemonic} {x.op_str} became {y.mnemonic} {y.op_str}, and its offset should have changed by {by}"
-        return True, None
-    if x.mnemonic != y.mnemonic:
-        return False, f"{x.mnemonic} became {y.mnemonic}"
+def same(md, before: int, b_at: int, after: int | None, a_at: int):
+    """(whether two encodings are the same instruction at two addresses, why not)."""
+    if after is None:
+        return False, "it is outside the segment"
     fx, fy = classify(before), classify(after)
-    if fx is not None or fy is not None:
-        if fx is None or fy is None or fx[0] != fy[0]:
-            return False, "one side stopped being pc-relative"
-        if target_of(before, b_at, fx) != target_of(after, a_at, fy):
-            return False, (f"it reached {target_of(before, b_at, fx):#x} and now "
-                           f"{target_of(after, a_at, fy):#x}")
-        return True, None
-    if before != after:
-        return False, f"{x.mnemonic} {x.op_str} became {y.mnemonic} {y.op_str}"
-    return True, None
+    if fx is None and fy is None:
+        x, y = one(md, before, b_at), one(md, after, a_at)
+        return before == after, f"{x.mnemonic} {x.op_str} became {y.mnemonic + ' ' + y.op_str if y else 'nothing that decodes'}"
+    if fx is None or fy is None or fx[0] != fy[0] or (before ^ after) & imm_mask(fx):
+        return False, "a pc-relative instruction became another one"
+    was, now = target_of(before, b_at, fx), target_of(after, a_at, fy)
+    return was == now, f"it reached {was:#x} and now {now:#x}"
 
 
-def lent(read, md, at: int):
-    """({"flags", "x16", "x29", "sp"} as code called at this address takes them from its caller, how far past its caller's sp it reaches).
+def takes(read, md, code, r: int, seen=frozenset()) -> bool:
+    """Whether a run of instructions reads x<r> before it sets it, going on into what it calls and where it branches.
 
-    Only code cut out of the middle of a block does this, so it is read up to the first conditional, or the first frame that is more than a saved x30.
+    Asked of the disassembler's own register lists, not of the engine's list of mnemonics. Those lists have faults, each found by believing them: the first operand of a comparison is given as written and not as read, the destination of a constant shift, an extension or a field extraction is given as read, umov out of lane zero is given as touching nothing, and a call is not given as destroying anything.
     """
-    takes, sp, pushed, written = set(), -1, 0, set()
-    MEM, LINK = capstone.arm64.ARM64_OP_MEM, capstone.arm64.ARM64_REG_X30
-    for _hop in range(8):
-        onward = None
-        for i in md.disasm(read(at, 256), at):
-            reads, writes = (set(r) for r in i.regs_access())
-            if i.mnemonic in ("cmp", "cmn", "tst", "ccmp", "ccmn"):
-                # Capstone lists the first operand of a comparison as written, and not as read.
-                mistaken = writes - {NZCV}
-                reads, writes = reads | mistaken, writes - mistaken
-            if NZCV in reads - written and i.mnemonic not in ("cbz", "cbnz"):
-                takes.add("flags")
-            if reads & SCRATCH and not written & SCRATCH:
-                takes.add("x16")
-            if i.mnemonic in COND or i.mnemonic in ("ret", "br", "brk", "udf"):
-                break
-            mem = next((o.mem for o in i.operands if o.type == MEM), None)
-            if SPR in writes:
-                if len(i.operands) < 4 and i.operands[0].reg == LINK and i.mnemonic in ("str", "ldr"):
-                    pushed += 16 if i.mnemonic == "str" else -16
-                    written |= writes
-                    continue
-                if i.mnemonic not in ("sub", "stp", "str"):
-                    takes.add("sp")
-                break
-            if mem is not None and mem.base == SPR:
-                sp = max(sp, mem.disp - pushed)
-            if FP in reads - written:
-                takes.add("x29")
-            if i.mnemonic in ("add", "mov") and len(i.operands) > 1 and i.operands[1].reg == SPR:
-                sp = max(sp, (i.operands[2].imm if len(i.operands) > 2 else 0) - pushed)
-            if i.mnemonic == "bl" and i.operands[0].imm != at:
-                more, sp2 = lent(read, md, i.operands[0].imm)
-                takes |= {t for t in more if t == "sp" or not written & {"flags": {NZCV}, "x16": SCRATCH, "x29": {FP}}[t]}
-                sp = max(sp, sp2 - pushed)
-            written |= writes | ({NZCV} | SCRATCH if i.mnemonic in ("bl", "blr") else set())
-            if i.mnemonic == "b":
-                onward = i.operands[0].imm
-                break
-        if onward is None:
-            break
-        at = onward
-    return takes, sp
+    same_register = {getattr(arm64, f"ARM64_REG_W{r}"), getattr(arm64, f"ARM64_REG_X{r}")}
+    for i in code:
+        reads, writes = (set(x) for x in i.regs_access())
+        if i.mnemonic in ("cmp", "cmn", "tst", "ccmp", "ccmn"):
+            reads, writes = reads | writes, set()
+        elif i.mnemonic in ("lsl", "lsr", "asr", "ror", "ubfx", "sbfx", "ubfiz", "sbfiz", "sxtb", "sxth", "sxtw", "uxtb", "uxth", "uxtw", "umov", "smov"):
+            reads = {i.operands[k].reg for k in range(1, len(i.operands)) if i.operands[k].type == arm64.ARM64_OP_REG}
+            writes = {i.operands[0].reg}
+        if reads & same_register:
+            return True
+        if i.mnemonic == "blr" and r < 16:
+            return True                              # somewhere that cannot be read from here, and x10 to x15 are only free by convention
+        if i.mnemonic in ("bl", "b") and i.operands[0].imm not in seen:
+            to = i.operands[0].imm
+            if not read(to, 4) and r < 16 or len(seen) < 40 and takes(read, md, straight(read, md, to), r, seen | {to}):
+                return True
+        if writes & same_register or r > 15 and i.mnemonic in ("bl", "blr"):
+            return False
+    return False
 
 
-def check_body(plan, words, out, ob, oa, oo, md, read, encoding):
+def straight(read, md, at: int):
+    """The instructions from an address up to the first that may go elsewhere."""
+    for i in md.disasm(read(at, 256), at):
+        yield i
+        if i.mnemonic in COND or i.mnemonic in ("b", "ret", "br", "brk", "udf"):
+            return
+
+
+def check_body(plan, words, out, ob, oa, oo, md, read):
     ob_base, ob_size, ob_off = ob
     bad = []
 
@@ -205,156 +113,80 @@ def check_body(plan, words, out, ob, oa, oo, md, read, encoding):
             return None
         return struct.unpack_from("<I", out, ob_off + (a - ob_base))[0]
 
-    addr, entry, disp = plan["addr"], plan["entry"], plan["dispatcher"]
-    blocks = plan["blocks"]
-    first = one(md, words[0], addr)
-    if first.mnemonic != "sub" or not first.op_str.startswith("sp, sp, #"):
-        return ["the body does not open a constant frame"]
-    frame = first.operands[2].imm
+    def goes_to(a, where=at):
+        """Where the unconditional branch at `a` goes, or None when there is none."""
+        w = where(a)
+        f = classify(w) if w is not None else None
+        return target_of(w, a, f) if f is not None and f[0] == "b" and w >> 26 == 5 else None
 
-    def kept_at(a, what):
-        """Where the str or ldr of w16 at `a` keeps the block number, counted from sp, or None when it is no such thing."""
-        i = one(md, at(a), a) if at(a) is not None else None
-        good = i is not None and i.mnemonic == what and i.operands[0].reg == ARM64_REG_W16 and i.operands[1].mem.base == SPR and not i.operands[1].mem.index
-        return i.operands[1].mem.disp if good else None
+    addr, entry, disp, blocks, r = plan["addr"], plan["entry"], plan["dispatcher"], plan["blocks"], plan["register"]
+    if r not in range(8, 18):
+        return [f"x{r} is not one the convention gives to nobody"]
+    end = addr + 4 * len(words)
+    if [b["first"] for b in blocks] != [0] + [b["last"] for b in blocks][:-1] or blocks[-1]["last"] != len(words):
+        return ["the blocks do not cover the body once each, in order"]
+    number_of = {b["first"]: b["id"] for b in blocks}
 
-    x29 = None
-    for k, w in enumerate(words):
-        i = one(md, w, addr + 4 * k)
-        if i.op_str.startswith("x29, sp") and i.mnemonic in ("add", "mov"):
-            x29 = i.operands[2].imm if len(i.operands) > 2 else 0
-    slot = kept_at(entry + 8, "str")
-    if slot is None or slot % 16 or not 0 <= slot <= frame:
-        return [f"the entry keeps the block number at {slot}, in a frame of {frame}"]
-    # x29 and the registers below it move together only if the new bytes are below all of them, which the description says where to find.
-    if slot > frame - 16 * (x29 is not None) - 16 * sum(bool(encoding & bit) for bit in PAIR_BITS) * (not macho_unwind.objection(encoding)):
-        bad.append(f"the new bytes at {slot} are in among the registers saved at the top of a frame of {frame}")
+    def writes_number(a, head):
+        """Whether `a` holds `mov wR, #id` for the block that starts at original instruction `head`."""
+        got = one(md, at(a), a) if at(a) is not None else None
+        return got is not None and got.mnemonic == "mov" and got.op_str.startswith(f"w{r}, #") and head in number_of and got.operands[-1].imm == number_of[head]
 
-    tramp = struct.unpack_from("<I", out, oo + (addr - oa))[0]
-    f = classify(tramp)
-    if f is None or f[0] != "b" or target_of(tramp, addr, f) != entry:
+    if goes_to(addr, lambda a: struct.unpack_from("<I", out, oo + (a - oa))[0]) != entry:
         bad.append("the trampoline does not branch to the entry the map names")
+    if not writes_number(entry, 0) or goes_to(entry + 4) != disp:
+        bad.append("the entry does not write block zero's number and go to the dispatcher")
 
-    # the entry: grow the frame, write block zero, go to the dispatcher
-    ok, why = same(md, words[0], addr, at(entry), entry, frame, slot, x29)
-    if not ok:
-        bad.append(f"the entry's frame instruction: {why}")
-    mv = one(md, at(entry + 4), entry + 4)
-    if mv is None or mv.mnemonic != "mov" or f"#{blocks[0]['id']}" not in mv.op_str.replace("0x", "#").replace("##", "#") and mv.operands[-1].imm != blocks[0]["id"]:
-        bad.append("the entry does not load block zero's number")
-    if kept_at(disp, "ldr") != slot:
-        bad.append("the dispatcher does not load the number from where the entry stores it")
-    fb = classify(at(entry + 12))
-    if fb is None or fb[0] != "b" or target_of(at(entry + 12), entry + 12, fb) != disp:
-        bad.append("the entry does not branch to the dispatcher")
-
-    # the dispatcher: one arm per block, each to the right place
-    arms, seen = {}, set()
+    # the dispatcher: one arm per block, each to the right place. It counts down, so the number an arm answers to is everything taken off so far.
+    arms, gone = {}, 0
     for k in range(len(blocks)):
-        cpos = disp + 4 + 8 * k
-        c, br = one(md, at(cpos), cpos), at(cpos + 4)
-        fbr = classify(br)
-        if c is None or c.mnemonic != "cmp" or fbr is None or fbr[0] != "b.cond":
-            bad.append(f"dispatcher arm {k} is not a compare and a conditional branch")
+        cpos = disp + 8 * k
+        c, z = one(md, at(cpos), cpos), one(md, at(cpos + 4), cpos + 4)
+        if c is None or z is None or c.mnemonic not in ("sub", "add") or not c.op_str.startswith(f"w{r}, w{r}, #") or z.mnemonic != "cbz" or not z.op_str.startswith(f"w{r}, "):
+            bad.append(f"dispatcher arm {k} is not a step down and a branch if zero")
             break
-        arms[c.operands[-1].imm] = target_of(br, cpos + 4, fbr)
-    tail = at(disp + 4 + 8 * len(blocks))
-    if tail != BRK1:
+        gone += c.operands[2].imm if c.mnemonic == "sub" else -c.operands[2].imm
+        arms[gone] = z.operands[1].imm
+    if at(disp + 8 * len(blocks)) != BRK1:
         bad.append("the dispatcher does not end in a trap for a number it does not know")
-    for b in blocks:
-        if b["id"] in seen:
-            bad.append(f"two blocks claim the number {b['id']}")
-        seen.add(b["id"])
-        if arms.get(b["id"]) != b["at"]:
-            bad.append(f"number {b['id']} dispatches to {arms.get(b['id'])}, "
-                       f"and its block is at {b['at']:#x}")
-    if len(arms) != len(blocks):
+    if len(arms) != len(blocks) or len({b["id"] for b in blocks}) != len(blocks):
         bad.append(f"the dispatcher has {len(arms)} arms for {len(blocks)} blocks")
+    for b in blocks:
+        if arms.get(b["id"]) != b["at"]:
+            bad.append(f"number {b['id']} dispatches to {arms.get(b['id'])}, and its block is at {b['at']:#x}")
 
-    # Block zero starts at instruction one, its prologue having been taken by the entry, but it is still the block headed by instruction zero.
-    by_head = {(0 if k == 0 else b["first"]): b["id"] for k, b in enumerate(blocks)}
     for b in blocks:
         lo, hi, here = b["first"], b["last"], b["at"]
-        last = one(md, words[hi - 1], addr + 4 * (hi - 1))
-        kind = ("ret" if last.mnemonic == "ret" else
-                "cond" if last.mnemonic in COND else
-                "b" if last.mnemonic == "b" else "fall")
-        upto = hi - 1 if kind != "fall" else hi
-        pops = 0
-        for k in range(lo, upto):
-            ok, why = same(md, words[k], addr + 4 * k, at(here + 4 * (k - lo)),
-                           here + 4 * (k - lo), frame, slot, x29, pops > 0)
+        code = [one(md, words[k], addr + 4 * k) for k in range(lo, hi)]
+        last, pos = code[-1], here + 4 * (hi - 1 - lo)
+        target = last.operands[-1].imm if last.mnemonic in COND or last.mnemonic == "b" else None
+        inside = target is not None and addr <= target < end
+        # Everything up to the last instruction is as it was, and so is the last one unless it chose between blocks.
+        for k in range(lo, hi if target is None or not inside else hi - 1):
+            ok, why = same(md, words[k], addr + 4 * k, at(here + 4 * (k - lo)), here + 4 * (k - lo))
             if not ok:
                 bad.append(f"block {b['id']}, instruction {k}: {why}")
                 break
-            i = one(md, words[k], addr + 4 * k)
-            pops += i.mnemonic == "add" and i.op_str.startswith("sp, sp, #")
-        pos = here + 4 * (hi - 1 - lo)
-        end = addr + 4 * len(words)
-        target = last.operands[-1].imm if kind in ("b", "cond") else None
-        if pops != (kind == "ret" or kind == "b" and not addr <= target < end):
-            bad.append(f"block {b['id']} pops its frame {pops} time(s) on the way {'out' if kind in ('ret', 'b') else 'on'}")
-
-        def number(a, head, what):
-            """a must hold `mov w16, #id` for the block starting at original instruction `head`."""
-            want, got = by_head.get(head), one(md, at(a), a)
-            if want is None or got is None or got.mnemonic != "mov" or not got.op_str.startswith("w16, ") \
-                    or got.operands[-1].imm != want:
-                bad.append(f"block {b['id']} does not write the number of its {what}")
-
-        def dispatches(a):
-            f = classify(at(a + 4))
-            if kept_at(a, "str") != slot or f is None or f[0] != "b" or target_of(at(a + 4), a + 4, f) != disp:
-                bad.append(f"block {b['id']} does not store its number and go to the dispatcher")
-
-        if kind == "cond":
-            number(pos, (target - addr) // 4, "taken branch")
+        if last.mnemonic in COND:
             f, g = classify(words[hi - 1]), classify(at(pos + 4))
-            if g is None or f[0] != g[0] or (at(pos + 4) ^ words[hi - 1]) & imm_mask(f) \
-                    or target_of(at(pos + 4), pos + 4, g) != pos + 12:
-                bad.append(f"block {b['id']} does not choose with its original condition")
-            number(pos + 8, hi, "fallthrough")
-            dispatches(pos + 12)
-        elif kind == "b" and addr <= target < end:
-            number(pos, (target - addr) // 4, "branch")
-            dispatches(pos + 4)
-        elif kind in ("ret", "b"):
-            ok, why = same(md, words[hi - 1], addr + 4 * (hi - 1), at(pos), pos, frame, slot, x29, pops > 0)
-            if not ok:
-                bad.append(f"block {b['id']} does not leave the way it did: {why}")
-        elif hi < len(words):
-            number(pos + 4, hi, "successor")
-            dispatches(pos + 8)
-        else:
-            f = classify(at(pos + 4))
-            if f is None or f[0] != "b" or target_of(at(pos + 4), pos + 4, f) != end:
+            if not inside or hi not in number_of:
+                bad.append(f"block {b['id']} ends in a conditional that leaves the body")
+            elif not (writes_number(pos, (target - addr) // 4) and g is not None and f[0] == g[0] and not (at(pos + 4) ^ words[hi - 1]) & imm_mask(f)
+                      and target_of(at(pos + 4), pos + 4, g) == pos + 12 and writes_number(pos + 8, hi) and goes_to(pos + 12) == disp):
+                bad.append(f"block {b['id']} does not choose between its two successors with its original condition")
+            elif last.op_str.startswith((f"w{r},", f"x{r},")):
+                bad.append(f"block {b['id']} tests x{r} after writing a number to it")
+        elif inside:
+            if not writes_number(pos, (target - addr) // 4) or goes_to(pos + 4) != disp:
+                bad.append(f"block {b['id']} does not go on to the block its branch named")
+        elif target is None and last.mnemonic not in ("ret", "retaa", "retab"):
+            if hi < len(words):
+                if not writes_number(pos + 4, hi) or goes_to(pos + 8) != disp:
+                    bad.append(f"block {b['id']} does not go on to the one after it")
+            elif goes_to(pos + 4) != end:
                 bad.append(f"block {b['id']} ran on past the body and no longer does")
-
-        # What the dispatcher overwrites must not be wanted on the other side of it. Asked of the disassembler's own register lists, not of the engine's list of mnemonics.
-        written = set()
-        for k in range(lo, hi):
-            reads, writes = one(md, words[k], addr + 4 * k).regs_access()
-            # Capstone lists the flags among what cbz and cbnz read. They compare a register with zero and neither read nor set a flag, and believing it failed 79 correct bodies in jq.
-            if NZCV in reads and NZCV not in written and one(md, words[k], 0).mnemonic not in ("cbz", "cbnz"):
-                bad.append(f"block {b['id']}, instruction {k} needs flags from before the dispatcher")
-                break
-            if (set(reads) | set(writes)) & SCRATCH:
-                bad.append(f"block {b['id']}, instruction {k} uses x16 or x17, which the dispatcher overwrites")
-                break
-            written |= set(writes)
-            if one(md, words[k], 0).mnemonic in ("bl", "blr"):
-                # What a call leaves in the flags it left there itself: outlined code returns a comparison that way. Whether it also took them from here is asked below.
-                written |= {NZCV}
-
-    for k, w in enumerate(words):
-        i = one(md, w, addr + 4 * k)
-        if i.mnemonic in ("bl", "b") and not addr <= i.operands[-1].imm < addr + 4 * len(words):
-            takes, past = lent(read, md, i.operands[-1].imm)
-            takes -= {"x29"} if i.mnemonic == "b" or x29 is None else set()
-            if takes:
-                bad.append(f"instruction {k} calls code that takes its caller's {' and '.join(sorted(takes))}")
-            elif i.mnemonic == "bl" and past >= slot:
-                bad.append(f"instruction {k} calls code that reaches past this body's locals")
+        if takes(read, md, code, r):
+            bad.append(f"block {b['id']} needs x{r} from before the dispatcher")
     return bad
 
 
@@ -377,13 +209,13 @@ def check(before: Path, after: Path, mapping: Path, verbose: bool) -> int:
     md.detail = True
 
     failed = checked = 0
-    read, vm, moved = reader(orig), sections(orig)[1], []
+    read, moved = reader(orig), []
     for b in plan["bodies"]:
         n = b["blocks"][-1]["last"]
         words = list(struct.unpack_from(f"<{n}I", orig, to + (b['addr'] - ta)))
-        bad = check_body(b, words, out, span, oa, oo, md, read, (lookup(orig, b["addr"] - vm) or (0,))[0])
+        bad = check_body(b, words, out, span, oa, oo, md, read)
         last = max(x["at"] + 4 * (x["last"] - x["first"]) for x in b["blocks"])
-        moved.append((b["addr"], range(b["entry"], last, 4), SLOT))
+        moved.append((b["addr"], range(b["entry"], last, 4)))
         checked += n
         if bad:
             failed += 1
@@ -443,12 +275,10 @@ def self_test() -> int:
         breaks = {}
         m = bytearray(image); poke(m, body["blocks"][0]["at"], 0xD503201F)
         breaks["an instruction inside a block replaced"] = m
-        m = bytearray(image); poke(m, body["dispatcher"] + 8, 0xD503201F)
+        m = bytearray(image); poke(m, body["dispatcher"] + 4, 0xD503201F)
         breaks["a dispatcher arm removed"] = m
-        m = bytearray(image); poke(m, body["entry"] + 4, 0x52800020)
+        m = bytearray(image); poke(m, body["entry"], 0x52800020 | body["register"])
         breaks["the entry loading the wrong block number"] = m
-        m = bytearray(image); poke(m, body["entry"] + 8, 0xB90003F0)
-        breaks["the number stored at the bottom of the frame, where an argument goes"] = m
         table = macho_unwind.read(src.read_bytes())
         m = bytearray(image); m[table.file_offset:table.file_offset + 28] = src.read_bytes()[table.file_offset:table.file_offset + 28]
         breaks["the linker's own unwind table put back"] = m

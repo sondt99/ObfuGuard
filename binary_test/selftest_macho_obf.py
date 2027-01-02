@@ -17,8 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import selftest_macho_cff as flattening
 import selftest_macho_junk as scattering
-from selftest_macho_unwind import complaints, lookup
-from survey_macho import sections
+from selftest_macho_unwind import complaints
 from macho_junk import FORMS, capstone, classify, target_of, text_of, write_imm
 
 
@@ -32,7 +31,7 @@ def check(before: Path, after: Path, mapping: Path) -> int:
     (ta, _, to, _), (oa, _, oo, _) = text_of(orig), text_of(out)
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
-    read, vm, moved = flattening.reader(orig), sections(orig)[1], []
+    read, moved = flattening.reader(orig), []
     taken, failed, flat, instructions = set(), 0, 0, 0
     bodies = json.loads(mapping.read_text())["bodies"]
     for b in bodies:
@@ -56,9 +55,9 @@ def check(before: Path, after: Path, mapping: Path) -> int:
             whole[ob_off + at - ob_base:ob_off + at - ob_base + len(raw)] = raw
             struct.pack_into("<I", whole, oo + addr - oa, write_imm(0x14000000, FORMS[0], at - addr))
             n = plan["blocks"][-1]["last"]
-            bad += flattening.check_body(plan, list(struct.unpack_from(f"<{n}I", orig, to + addr - ta)), whole, span, oa, oo, md, read, (lookup(orig, addr - vm) or (0,))[0])
+            bad += flattening.check_body(plan, list(struct.unpack_from(f"<{n}I", orig, to + addr - ta)), whole, span, oa, oo, md, read)
         instructions += len(words)
-        moved.append((addr, placed, flattening.SLOT if plan else 0))
+        moved.append((addr, placed))
         if bad:
             failed += 1
             if failed <= 10:
@@ -97,7 +96,7 @@ def self_test() -> int:
             print("  MISSED: an instruction of the dispatcher replaced in the image")
             bad += 1
         # And the other half: an image and a map that agree with each other about code that is not the original function.
-        k = 1
+        k = 0
         struct.pack_into("<I", wrong := bytearray(out.read_bytes()), ob_off + body["placed"][k] - ob_base, 0x52800030)
         flat = bytearray.fromhex(body["flat"])
         struct.pack_into("<I", flat, 4 * k, 0x52800030)

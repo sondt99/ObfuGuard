@@ -112,17 +112,8 @@ def file_offset(data: bytes, at: int) -> int:
     raise ValueError(f"{at:#x} is in no segment")
 
 
-def expected(encoding: int, grew: int) -> int:
-    """What a moved body should be described as: as it was, with its stack size grown, or not at all when it catches or relies on an FDE."""
-    if macho_unwind.objection(encoding):
-        return 0
-    if encoding & 0x0F000000 == 0x02000000:
-        return encoding + (grew // 16 << 12)
-    return encoding
-
-
 def complaints(before: bytes, after: bytes, moved) -> list[str]:
-    """moved is [(original address, [addresses of its instructions now], bytes its frame grew by)], absolute."""
+    """moved is [(original address, [addresses of its instructions now])], absolute. A moved body is described as it was, or not at all when it catches or relies on an FDE."""
     table = macho_unwind.read(before)
     if table is None:
         return [] if sections(after)[0].get(("__TEXT", "__unwind_info"), (0, 0, 0))[1] == 0 else ["a table appeared where there was none"]
@@ -134,8 +125,9 @@ def complaints(before: bytes, after: bytes, moved) -> list[str]:
             same = was == now if was and was[0] & macho_unwind.HAS_LSDA else (was or (0,))[0] == (now or (0,))[0]
             if not same:
                 bad.append(f"{at:#x} was described as {was} and is now described as {now}")
-    for addr, places, grew in moved:
-        want = expected((lookup(before, addr - vm) or (0,))[0], grew)
+    for addr, places in moved:
+        want = (lookup(before, addr - vm) or (0,))[0]
+        want = 0 if macho_unwind.objection(want) else want
         for at in places:
             got = (lookup(after, at - vm) or (0,))[0]
             if got != want:

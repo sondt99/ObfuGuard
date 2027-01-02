@@ -4,7 +4,7 @@
 
 A body in a new segment is in no range of the linker's table, so an exception thrown through it finds no description and the process ends. The table cannot grow where it is: the median image has twelve bytes to spare after it. It does not have to. The section is a header of seven words, and everything else in it -- the encodings, the personalities, the index, the pages -- is found through thirty-two-bit offsets counted from the section's own start. Nothing says those have to stay inside the section. So a whole new table goes in the new segment, and the seven words at the old address are rewritten to point at it. No section moves, no load command is added, and dyld hands the unwinder the same address it always did.
 
-What can be described this way is a body whose compact encoding says everything: a frame pointer or a constant stack size, and which registers were saved. That says nothing about where in the body the program counter is, so every piece of a scattered body has the encoding the whole one had. A body with a language-specific data area is another matter. Its table of landing pads is counted from the function's start, and the function no longer has one.
+What can be described this way is a body whose compact encoding says everything: a frame pointer or a constant stack size, and which registers were saved. That says nothing about where in the body the program counter is, so every piece of a scattered body, and every block of a flattened one, has the encoding the whole one had. A body with a language-specific data area is another matter. Its table of landing pads is counted from the function's start, and the function no longer has one.
 """
 from __future__ import annotations
 
@@ -18,10 +18,8 @@ HEADER = struct.Struct("<7I")
 PAGE_ENTRIES = 511                      # what the linker puts in a page of 4096 bytes: eight of header and eight for each
 
 MODE_MASK = 0x0F000000
-MODE_FRAMELESS, MODE_DWARF, MODE_FRAME = 0x02000000, 0x03000000, 0x04000000
+MODE_DWARF = 0x03000000
 HAS_LSDA, PERSONALITY_MASK = 0x40000000, 0x30000000
-SAVED_PAIRS = 0xF1F
-FRAMELESS_SIZE = 0x00FFF000             # the stack size, in units of sixteen bytes
 
 
 @dataclass(frozen=True)
@@ -57,22 +55,6 @@ def read(data: bytes) -> Table | None:
     return Table(addr - vmaddr, off, tuple(sorted(unwind_entries(data, off, 0))),
                  tuple(struct.unpack_from("<2I", data, off + at) for at in range(first, last, 8)),
                  struct.unpack_from(f"<{p_count}I", data, off + p_off), index[-1][0])
-
-
-def saved_bytes(encoding: int) -> int:
-    """How much of the top of its frame a body keeps saved registers in, x29 and x30 included when it has a frame pointer."""
-    return 16 * ((encoding & SAVED_PAIRS).bit_count() + (encoding & MODE_MASK == MODE_FRAME))
-
-
-def grown(encoding: int, by: int) -> int | None:
-    """The encoding of the same body with `by` more bytes of frame between its locals and its saved registers, or None when it cannot say so.
-
-    With a frame pointer there is nothing to change: everything is found from x29. Without one the stack size is written down.
-    """
-    if encoding & MODE_MASK != MODE_FRAMELESS:
-        return encoding
-    size = (encoding & FRAMELESS_SIZE) + (by // 16 << 12)
-    return encoding & ~FRAMELESS_SIZE | size if size <= FRAMELESS_SIZE else None
 
 
 def objection(encoding: int) -> str | None:

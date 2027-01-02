@@ -179,7 +179,7 @@ def check(before: Path, after: Path, mapping: Path, verbose: bool) -> int:
         elif verbose:
             print(f"  {addr:#x}: {n} instructions, agreed")
 
-    lost = complaints(orig, out, [(b["addr"], b["placed"], 0) for b in plan["bodies"]])
+    lost = complaints(orig, out, [(b["addr"], b["placed"]) for b in plan["bodies"]])
     for line in lost[:5]:
         print(f"  unwinding: {line}")
     failed += bool(lost)
