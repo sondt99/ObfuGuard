@@ -54,6 +54,7 @@ binary_test/
 ├── selftest_terminal_games.py  # the games' terminal interface, through a pty
 ├── verify_elf.py               # structural verifier, ELF (x86-64, aarch64)
 ├── verify_arm32.py             # structural verifier, 32-bit ARM (.ARM.exidx)
+├── verify_arm64_cff.py         # walks a flattened aarch64 body and its original side by side
 ├── verify_arm32_cff.py         # the same for flattened 32-bit ARM output
 ├── verify_mips.py              # structural verifier, MIPS at both widths
 ├── verify_mips_cff.py          # the same for flattened MIPS output
@@ -75,6 +76,7 @@ binary_test/
 ├── selftest_elf_scan.py        # branches past data in .text, and the memory finding them takes
 ├── selftest_elf_shared.py      # a .so must still dlopen and answer the same
 ├── selftest_elf_aarch64.py     # both engines on aarch64, and the refusals
+├── selftest_arm64_cff.py       # twelve shapes the aarch64 flattener has to take, and twelve kinds of damage
 ├── survey_aarch64.py           # the engines' arithmetic, before any image is read
 ├── sweep_elf.py                # the ELF engines over a generated corpus
 ├── sweep_aarch64.py            # sixty generated aarch64 programs, eight shapes
@@ -624,23 +626,24 @@ python3 binary_test/survey_aarch64.py --self-test
 # refusals: ten assembled instructions' worth of answers, then real ones
 python3 binary_test/selftest_elf_aarch64.py --tool ./build/ObfuGuard
 
+# the shapes that decide whether a body may be flattened, run, read and then damaged
+python3 binary_test/selftest_arm64_cff.py --tool ./build/ObfuGuard
+
 # sixty generated programs across eight code shapes
 python3 binary_test/sweep_aarch64.py --tool ./build/ObfuGuard --count 60
 ```
 
-Each skips cleanly, and says so, when `aarch64-linux-gnu-gcc` and `qemu-aarch64` are not installed. `survey_aarch64.py --self-test` needs neither, which is why it runs in the Python harness job on every pull request while the other two run only where the tool is built.
+Each skips cleanly, and says so, when `aarch64-linux-gnu-gcc` and `qemu-aarch64` are not installed. `survey_aarch64.py --self-test` needs neither, which is why it runs in the Python harness job on every pull request while the others run only where the tool is built.
 
 Three of these checks exist because a gate that had quietly stopped detecting anything still printed a green result:
 
 - **`verify_elf.py` knew only the x86 `jmp rel32`.** On aarch64 it recovered no moved bodies and checked nothing, while reporting `0 failing`. It reads the aarch64 trampoline now, including the BTI landing pad in front of it.
-- **Running and verifying both pass on a body that was merely copied.** The self-test counts `msr nzcv, x17` in the output and requires at least one per function the tool said it flattened.
+- **Running and verifying both pass on a body that was merely copied.** The self-test has `verify_arm64_cff.py` read the output, and requires it to find as many bodies behind a dispatcher as the tool said it flattened.
 - **Each engine must show it did something.** Verified by making the flattener report zero and watching the run fail.
 
-One of these checks could not be written in C at all. The indirect branch an engine must refuse -- a switch whose table holds offsets from the table rather than from a byte inside the function -- is a shape neither gcc nor clang emits on aarch64, so no generated program contains one. It is written by hand in assembly inside `selftest_elf_aarch64.py`, and both engines have to leave it alone and say an indirect branch is why.
+One of these checks could not be written in C at all. A switch whose table holds offsets from the table rather than from a byte inside the function is a shape neither gcc nor clang emits on aarch64, so no generated program contains one. It is written by hand in assembly inside `selftest_elf_aarch64.py`. The junk engine moves a body whole and has to leave this one alone, and say an indirect branch is why. The flattener has to take it: it does not move the cases, it leaves them where the table says they are.
 
-Without it the engines could trust every indirect branch and the suite would not notice: forging exactly that passes every other check. The reason is worth knowing. An engine that moves a body leaves the original bytes where they were, so even a stale jump table lands on code that still works. What it does not leave behind is the FDE, so that code is no longer described to any unwinder. The damage is to unwinding, not to the answer, which is why only a test aimed at the gate itself can see it.
-
-`sweep_aarch64.py` exists because variety is what finds a bad encoder, and the measurement says so rather than the argument. Turning every `msr nzcv, x17` into a nop -- the dispatcher forgetting to put the flags back before entering a block -- changes the answer in 12 of 38 generated programs. It changed nothing at all in the self-test's single program until that program was given a dense switch, which is what every one of those twelve had.
+`sweep_aarch64.py` exists because variety is what finds a bad encoder, and the measurement says so rather than the argument. A dispatcher that counts down with `subs` instead of `sub`, and so destroys the flags one block hands to the next, changes the answer in 26 of the 60 generated programs. Each output is also read by `verify_arm64_cff.py`, which covers the paths the 81 inputs do not take.
 
 ## Real libraries off the shelf
 

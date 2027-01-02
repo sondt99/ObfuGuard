@@ -17,12 +17,13 @@ each compared instruction for instruction by running it.
 Every program prints its whole answer over a 81-value input range and exits
 with a code derived from the total, so a difference anywhere shows up.
 
-How much that variety buys, measured rather than assumed: turning every
-`msr nzcv, x17` in a flattened program into a nop -- which is the dispatcher
-forgetting to put the flags back -- changes the answer in 12 of 38 generated
-programs, and in none of the four optimisation levels of the one program
-selftest_elf_aarch64.py builds. A whole half of the dispatcher is untested
-without this.
+How much that variety buys, measured rather than assumed: a dispatcher that
+counts down with subs instead of sub, and so loses the flags a block hands to
+the next one, changes the answer in 26 of the 60 programs.
+
+Every flattened program is also read: verify_arm64_cff.py walks each body and
+its copy side by side, which says something about the paths 81 inputs did not
+take.
 
 Needs an aarch64 cross-compiler and qemu-aarch64; without them it skips
 rather than reporting a pass it did not earn.
@@ -38,6 +39,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
 SYSROOT = "/usr/aarch64-linux-gnu"
 ENGINES = [("--junk", "_junk", "Relocated"), ("--cff", "_cff", "Flattened")]
 
@@ -90,6 +92,17 @@ def run(argv: list[str], limit: int):
         return subprocess.run(argv, capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
         return None
+
+
+def unread(prog: Path, out: Path, told) -> str:
+    """What verify_arm64_cff.py has against a flattened program, or nothing."""
+    got = run([sys.executable, str(HERE / "verify_arm64_cff.py"), str(prog), str(out)], 300)
+    if got is None or got.returncode != 0:
+        return "it runs, and the reader objects: " + (got.stdout + got.stderr).strip()[:300] if got else "the reader never finished"
+    read = re.search(r"(\d+) bodies taken apart", got.stdout)
+    if not told or not read or read.group(1) != told.group(1):
+        return f"the tool says it flattened {told.group(1) if told else 'nothing'} and the reader found {read.group(1) if read else 'nothing'}"
+    return ""
 
 
 def program(seed: int) -> str:
@@ -176,6 +189,9 @@ def main() -> int:
                                f"{got.returncode}" +
                                (f", first difference on line {first + 1}" if first is not None
                                 else ", output is the same length and matches"))
+                elif suffix == "_cff" and (why := unread(prog, out, m)):
+                    tally[suffix][2] += 1
+                    bad.append(f"p{s:03d}{suffix} ({opt}): {why}")
                 else:
                     continue
                 if args.keep:

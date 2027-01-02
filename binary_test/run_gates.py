@@ -83,6 +83,8 @@ def how_to_run(tool: pathlib.Path, args: argparse.Namespace) -> dict[str, list[s
                                      "--verifier-python", args.python] + a64,
         "selftest_android_bionic.py": ["--tool", str(tool)] + android,
         "selftest_elf_aarch64.py": ["--tool", str(tool)],
+        # The shapes a compiler only writes now and then, each of which has to be taken apart and still run, and the damage its reader has to notice.
+        "selftest_arm64_cff.py": ["--tool", str(tool)],
         "selftest_elf_chained.py": ["--tool", str(tool), "--verifier-python", args.python],
         "selftest_elf_jumptable.py": ["--tool", str(tool)],
         "selftest_elf_opaque_state.py": ["--tool", str(tool)],

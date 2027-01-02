@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <utility>
 #include <vector>
 
 #include "elf_writer.h"
@@ -83,35 +85,43 @@ enum class FixResult {
 
 // --------------------------------------------------------------------------- Flattening: what the dispatcher costs on this machine.
 //
-// The x86-64 flattener has nowhere free to keep the state and the flags, so it writes them into the red zone -- the 128 bytes below RSP that System V requires signal delivery to leave alone. AAPCS64 has no red zone. The bytes below SP belong to nobody, and a signal handler may land on them.
+// A block ends by writing the number of the next one into a register and branching to the dispatcher, and the dispatcher counts that number down and branches where it reaches zero. There is no call between the two, so the register only has to be nobody's for that long: it does not matter that a call would destroy it, and inside a block it is the function's again. What rules a register out is a block that reads it before writing it, because that block wants what another one left there.
 //
-// What it has instead is better. x16 and x17 are IP0 and IP1, reserved for the veneers a linker inserts between a call and its target, and a function that uses neither hands over two whole registers for nothing: x16 carries the dispatcher state, x17 the saved NZCV. No stack, no store, no CFI rule changes, and SP never moves -- so every rule the original FDE set is still true at every point in the flattened body.
+//   leaving a block    movz wR, #state
+//                      b dispatcher
+//   dispatcher arm     sub wR, wR, #step     or add, when the next state is the smaller one
+//                      cbz wR, block
 //
-// Measured over 11212 bodies in seven real Android aarch64 libraries, 90.3% leave both free. binary_test/survey_aarch64.py prints that number.
+// None of the four touches the flags or the stack, so a comparison in one block is still good in the next, and every rule the FDE set is still true at every instruction.
 //
-//   transition      mrs x17, nzcv      the flags, which a b.cond may still need
-//                   movz w16, #state
-//                   b dispatcher
-//   dispatcher arm  cmp w16, #state    clobbers the flags, which is why x17
-//                   b.ne next_arm
-//                   msr nzcv, x17
-//                   b block
-constexpr std::size_t kTransitionLen = 12;
-constexpr std::size_t kArmLen = 16;
+// This used to compare, which clobbers the flags, and so kept them in x17 with mrs and msr and refused every function that used x16 or x17 anywhere. It was twice the code for the same dispatcher.
 
-// cmp takes a 12-bit unsigned immediate, so that is as many blocks as one instruction can tell apart. Nothing this emits comes near it.
+// The registers worth trying, in order. x16 and x17 belong to the linker's veneers, so no argument travels in them and nobody keeps anything there for long. The temporaries below them are only taken where no call could be handed one; x9 is left out because that is where code that does hand one over most often puts it.
+constexpr unsigned kCarriers[] = {16, 17, 15, 14, 13, 12, 11, 10};
+
+// sub and add take a 12-bit immediate, and two states are never further apart than the largest of them.
 constexpr uint32_t kMaxState = 0xFFF;
 
-// Writes the three instructions that leave a block, at `at`, landing on the dispatcher. False when the dispatcher is out of reach of a `b`.
-[[nodiscard]] bool transition(uint64_t at, uint32_t state, uint64_t dispatch,
-                              std::vector<uint8_t>& out);
+// movz wR, #state
+[[nodiscard]] uint32_t put_state(unsigned reg, uint32_t state) noexcept;
 
-// Writes the four instructions that test one state and enter its block. `next` is the arm to fall to when the state does not match.
-[[nodiscard]] bool dispatch_arm(uint64_t at, uint32_t state, uint64_t next, uint64_t block,
-                                std::vector<uint8_t>& out);
+// sub wR, wR, #by, or the add that a negative `by` is.
+[[nodiscard]] uint32_t count_down(unsigned reg, int64_t by) noexcept;
 
-// True when this instruction reads or writes x16 or x17 in any width, so the function cannot lend them to a dispatcher.
-[[nodiscard]] bool uses_scratch(csh cs, const cs_insn& in) noexcept;
+// cbz wR, to. False when `to` is more than 1 MB from `at`.
+[[nodiscard]] bool branch_if_zero(unsigned reg, uint64_t at, uint64_t to, uint32_t& word) noexcept;
+
+// b to. False when `to` is more than 128 MB from `at`.
+[[nodiscard]] bool branch_to(uint64_t at, uint64_t to, uint32_t& word) noexcept;
+
+// The two instructions that put an address in xR from anywhere within 4 GB: adrp, then the add that an adr did not need. False when it is further than that.
+[[nodiscard]] bool address_pair(unsigned reg, uint64_t at, uint64_t to, uint32_t& page, uint32_t& low) noexcept;
+
+// Whether an instruction reads register number `reg` in either width. When in doubt it says yes, which costs a register and never a program.
+[[nodiscard]] bool reads_register(const cs_insn& in, unsigned reg) noexcept;
+
+// Whether what register number `reg` held is certainly gone after an instruction that does not read it. A call is not enough: one to code the compiler outlined leaves the temporaries alone, and its caller goes on using them.
+[[nodiscard]] bool writes_register(const cs_insn& in, unsigned reg) noexcept;
 
 // What a branch at `at` does, as the flattener needs to know it.
 enum class Branch {
@@ -121,6 +131,38 @@ enum class Branch {
     Conditional,   // b.cond, cbz, cbnz, tbz, tbnz -- two successors
     Return,        // ret, and anything else that ends a block without a target
     Indirect,      // br: refused
+};
+
+// What the code a body calls takes from it that the calling convention does not mention.
+//
+// A function takes its arguments and nothing else. Code the compiler outlined -- a sequence two functions had in common, made into one and called from both -- goes on using whatever its callers had in hand. It is cut from inside one basic block, so it is a straight line, and reading stops at the first conditional.
+class Callees {
+public:
+    // `starts` is where every function of the image begins, in order. A body that ends in a call is one whose last call does not return, and without knowing that the next address belongs to somebody else the reading would go on into the next function, and the one after it.
+    Callees(csh cs, const ElfWriter& w, std::vector<uint64_t> starts) : cs_(cs), w_(w), starts_(std::move(starts)) {}
+
+    // Whether what `in` calls reads register number `reg` before writing it.
+    [[nodiscard]] bool want(const cs_insn& in, unsigned reg);
+
+    // The same, for a function that is at a known address.
+    [[nodiscard]] bool want_called(uint64_t at, unsigned reg);
+
+    // Whether what register number `reg` holds may still be read by code that is branched to, not called. That is either another function, which takes nothing there, or a part of this one that was split off and goes on with everything in hand; which of the two is not written down anywhere, so every path is followed until it writes the register or leaves for somewhere only known at run time.
+    [[nodiscard]] bool want_at(uint64_t at, unsigned reg);
+
+private:
+    [[nodiscard]] bool called(uint64_t at, unsigned reg);
+
+    // Whether an instruction is a call with somebody else's function right behind it, which makes it one that does not return.
+    [[nodiscard]] bool ends_in_a_call(const cs_insn& in, Branch b) const;
+
+    // Up to this many instructions from `at`, ending sooner where the image or the code does.
+    [[nodiscard]] std::size_t decode(uint64_t at, std::size_t count, cs_insn** out) const;
+
+    csh cs_;
+    const ElfWriter& w_;
+    std::vector<uint64_t> starts_;
+    std::map<std::pair<uint64_t, unsigned>, bool> calls_, jumps_;
 };
 
 // Classifies `in` and, for everything but None/Return/Indirect, hands back the address it names.

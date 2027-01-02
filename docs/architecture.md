@@ -35,7 +35,7 @@ ObfuGuard/
 │   │   ├── elf_i386.*              # i386 instruction layer: the get_pc_thunk idiom both engines read
 │   │   ├── elf_i386_cff.*          # i386 flattening (state in a register dead wherever a block begins)
 │   │   ├── elf_arm64.*             # aarch64 instruction layer: branches, adrp, BTI
-│   │   ├── elf_arm64_cff.*         # aarch64 flattening (state in x16, NZCV in x17)
+│   │   ├── elf_arm64_cff.*         # aarch64 flattening (state in a register free between blocks)
 │   │   ├── elf_arm64_junk.*        # aarch64 relocation + trampoline
 │   │   ├── elf_arm_exidx.*         # .ARM.exidx through PT_ARM_EXIDX, and its rebuild
 │   │   ├── elf_arm32.*             # 32-bit ARM instruction layer: mode, fixups, shared head

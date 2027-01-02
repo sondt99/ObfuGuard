@@ -357,17 +357,13 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
     // Written once and used for both outcomes: a run that flattened most of a library is exactly when someone wants to know what happened to the rest, and printing it only on total failure hides it precisely then.
     const auto why = [&](std::ostream& o) {
         o << "  left alone: " << r.rejected_handler << " with an exception handler, "
-          << r.rejected_scratch << " using x16 or x17 themselves, "
-          << r.rejected_indirect << " reached through an indirect jump, "
-          << r.rejected_cfi_depth << " whose unwind rules reach too far in, "
-          << r.rejected_cfi_shape << " whose blocks do not agree about the frame, "
-          << r.rejected_prologue_branch << " branching out of the prologue, "
+          << r.rejected_small << " too short, "
           << r.rejected_blocks << " with too few blocks, "
-          << r.rejected_interior_entry << " entered below the top, "
-          << r.rejected_inner_reference << " naming their own bytes, "
-          << r.rejected_literal_pool << " holding data among the instructions, "
+          << r.rejected_register << " with no register free between blocks, "
+          << r.rejected_rules << " whose unwind rules could not be written again, "
+          << r.rejected_top << " entered under the jump at the top, "
+          << r.rejected_data << " loading their own instructions, "
           << r.rejected_reach << " with a reference that could not reach, "
-          << r.rejected_emit << " that would not assemble as laid out, "
           << r.rejected_shape << " of a shape this does not emit.\n";
     };
     if (r.flattened == 0) {
@@ -377,10 +373,7 @@ void mirror_execute_bits(const std::string& in_path, const std::string& out_path
         return 1;
     }
     std::cout << "Flattened " << r.flattened << " of " << r.eligible << " eligible function(s).\n";
-    if (r.regenerated)
-        std::cout << "  " << r.regenerated
-                  << " of them only because their unwind rules were written again for the new layout.\n";
-    if (r.eligible > r.flattened || r.rejected_scratch || r.rejected_handler) why(std::cout);
+    why(std::cout);
     if (!r.error.empty()) {
         std::cerr << "Flattened " << r.flattened
                   << " function(s), then could not write the result: " << r.error << "\n";

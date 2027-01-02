@@ -36,9 +36,6 @@ ENGINES = [("--junk", "_junk", "Relocated"), ("--cff", "_cff", "Flattened")]
 # The tool refusing because no function qualified, as opposed to failing.
 NOTHING_ELIGIBLE = re.compile(r"No function could be flattened|no body was eligible")
 
-# msr nzcv, x17 -- the last instruction of a dispatcher arm before it enters its block. One per block, and nothing else in ordinary code emits it.
-MSR_NZCV_X17 = bytes((0x11, 0x42, 0x1B, 0xD5))
-
 SOURCE = r"""
 #include <stdio.h>
 #include <stdint.h>
@@ -88,12 +85,9 @@ int bucket(int v) {
 }
 
 /* A dense switch over a value forced into range, each arm doing real work.
-   This is here for one reason: without it the dispatcher's flag handling is
-   not tested at all. Turning every `msr nzcv, x17` into a nop -- the
-   dispatcher forgetting to put NZCV back -- changed nothing in this program
-   at any optimisation level until this function was added, and changes the
-   answer at -O1 and -O2 now. Every one of the twelve generated programs that
-   caught the same forging had a switch of this shape in it. */
+   This is here for one reason: without it nothing in this program minds a
+   dispatcher that destroys the flags, which one block here sets and the next
+   one reads. */
 int spread(int x) {
     int acc = 0;
     for (int k = 0; k < 9; ++k) {
@@ -198,12 +192,9 @@ int run(int seed, int rounds) {
 }
 
 /* A dense switch over a value forced into range, each arm doing real work.
-   This is here for one reason: without it the dispatcher's flag handling is
-   not tested at all. Turning every `msr nzcv, x17` into a nop -- the
-   dispatcher forgetting to put NZCV back -- changed nothing in this program
-   at any optimisation level until this function was added, and changes the
-   answer at -O1 and -O2 now. Every one of the twelve generated programs that
-   caught the same forging had a switch of this shape in it. */
+   This is here for one reason: without it nothing in this program minds a
+   dispatcher that destroys the flags, which one block here sets and the next
+   one reads. */
 int spread(int x) {
     int acc = 0;
     for (int k = 0; k < 9; ++k) {
@@ -268,10 +259,10 @@ int main(int argc, char** argv) {
 
 # A switch whose table holds offsets from THE TABLE rather than from a byte inside the function. Moving the body leaves the table where it was while every case moves with the code, so the sum names the wrong instruction.
 #
-# Neither gcc nor clang emits this shape on aarch64 -- both pick a base inside the function, which is why moving their switches is safe and why this one has to be written by hand. Without it the engine could trust every indirect branch and no test here would notice: forging exactly that passes the whole suite, because an engine that leaves the original bytes in place makes even a stale table land on code that still works. What it does not leave behind is the FDE, so the landing site is no longer described to any unwinder. That is the damage, and refusing is what prevents it.
-# The indirect branch an engine may keep. Its address is read out of memory, so where the blocks end up changes nothing about where it goes -- unlike the one in DANGEROUS_ASM, whose address is an offset from a label inside the body.
+# Neither gcc nor clang emits this shape on aarch64 -- both pick a base inside the function, which is why moving their switches is safe and why this one has to be written by hand. The junk engine moves a body whole and refuses it. The flattener takes it: the table goes on naming the old bytes, which are still there and still described, and a branch in them leads back into the copy. So the second has to be seen to take it, and both have to leave the program right.
+# The indirect branch either engine may keep. Its address is read out of memory, so where the blocks end up changes nothing about where it goes -- unlike the one in DANGEROUS_ASM, whose address is an offset from a label inside the body.
 #
-# Written by hand because this toolchain will not produce it: gcc compiles an indirect tail call to "mov x16, x1; br x16", and x16 is the register the dispatcher needs, so every such body is refused for that instead. The Android NDK's clang emits the shape below, and over the mobile corpus it is 827 bodies in 23 libraries -- every one of which the engine admitted and then dropped at the last moment, because the code that writes a block out met the br and gave up.
+# The Android NDK's clang emits the shape below, and over the mobile corpus it is 827 bodies in 23 libraries. An earlier flattener admitted every one and then dropped it at the last moment, because the code that writes a block out met the br and gave up.
 SAFE_INDIRECT_ASM = """
     .arch armv8-a
     .text
@@ -542,13 +533,14 @@ def main() -> int:
                           f"so it checked nothing")
                     failures += 1
                     continue
-                # Running and verifying would both pass on a body that was merely copied. Flattening has to have happened, and the dispatcher is what says so: one restore per block, and no block without one.
+                # Running and verifying would both pass on a body that was merely copied. Flattening has to have happened, and a reader that finds every block behind a dispatcher is what says so.
                 if suffix == "_cff":
-                    arms = obf.read_bytes().count(MSR_NZCV_X17)
-                    want = int(m.group(1)) if m else 0
-                    if arms < want:
-                        print(f"  {name:<10} FAIL  {want} function(s) reported flattened but "
-                              f"only {arms} dispatcher arm(s) in the file")
+                    read = subprocess.run([sys.executable, str(HERE / "verify_arm64_cff.py"), str(prog), str(obf)],
+                                          capture_output=True, text=True, timeout=900)
+                    found = re.search(r"(\d+) bodies taken apart", read.stdout)
+                    if read.returncode != 0 or not m or not found or found.group(1) != m.group(1):
+                        print(f"  {name:<10} FAIL  {m.group(0) if m else 'nothing flattened'}, and the reader says: "
+                              f"{(read.stdout + read.stderr).strip()[-300:]}")
                         failures += 1
                         continue
                 print(f"  {name:<10} ok    {m.group(0) if m else ''} | "
@@ -640,14 +632,14 @@ def main() -> int:
                     print(f"  {name:<10} ok    refused, and said why")
                     checked += 1
 
-        # The indirect branch an engine must not trust. Both engines have to leave this one alone, and say that an indirect branch is why.
+        # The switch that cannot simply be moved. The junk engine has to leave it alone and say that an indirect branch is why, and the flattener has to take it, by leaving its cases where the table says they are.
         (d / "bad.S").write_text(DANGEROUS_ASM)
         (d / "baddrv.c").write_text(DANGEROUS_DRIVER)
         bad = d / "bad"
         if subprocess.run([cc, "-O2", "-o", str(bad), str(d / "baddrv.c"), str(d / "bad.S")],
                           capture_output=True).returncode == 0:
             before = run([qemu, "-L", args.sysroot, str(bad)])
-            for flag, suffix, _ in ENGINES:
+            for flag, suffix, verb in ENGINES:
                 name = f"unsafe br {suffix.lstrip('_')[0]}"
                 out = bad.with_name(bad.name + suffix)
                 if out.exists():
@@ -656,27 +648,27 @@ def main() -> int:
                                       capture_output=True, text=True, timeout=900,
                                       cwd=str(args.tool.parent))
                 log = proc.stdout + proc.stderr
-                refused = re.search(r"(\d+) (?:with an indirect branch|"
-                                    r"reached through an indirect jump)", log)
-                if not refused or int(refused.group(1)) < 1:
-                    print(f"  {name:<10} FAIL  the engine did not refuse a single "
-                          f"indirect branch in a program written to need refusing")
+                takes = suffix == "_cff"
+                said = re.search(verb + r" (\d+) of" if takes else r"(\d+) with an indirect branch", log)
+                if not said or int(said.group(1)) < 1:
+                    print(f"  {name:<10} FAIL  the engine did not "
+                          f"{'take the only body here with enough blocks' if takes else 'refuse a single indirect branch in a program written to need refusing'}")
                     failures += 1
                     continue
-                # Refusing is not enough on its own: it has to still work.
+                # Neither is enough on its own: it has to still work.
                 if out.is_file():
                     out.chmod(0o755)
                     after = run([qemu, "-L", args.sysroot, str(out)])
                     if before is None or after is None or \
                             after.returncode != before.returncode or \
                             after.stdout != before.stdout:
-                        print(f"  {name:<10} FAIL  refused the branch and broke the "
-                              f"program anyway")
+                        print(f"  {name:<10} FAIL  {'took' if takes else 'refused'} the branch and broke the "
+                              f"program")
                         failures += 1
                         continue
                 checked += 1
-                print(f"  {name:<10} ok    left {refused.group(1)} alone, "
-                      f"and the rest still runs")
+                print(f"  {name:<10} ok    {'took' if takes else 'left'} {said.group(1)}{'' if takes else ' alone'}, "
+                      f"and the program still answers the same")
         else:
             print("  unsafe br  skip  this toolchain would not assemble it")
 

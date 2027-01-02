@@ -2,7 +2,7 @@
 
 ## Overview
 
-Control Flow Flattening rewrites a function so natural edges between basic blocks disappear. Blocks are **shuffled** and reconnected only through a **central dispatcher** driven by a state variable (`eax` / low part of `rax` on x86-64; `x16` on aarch64). Decompilers then show nested `while`/`if` state checks instead of clean if/else structure.
+Control Flow Flattening rewrites a function so natural edges between basic blocks disappear. Blocks are **shuffled** and reconnected only through a **central dispatcher** driven by a state variable (`eax` / low part of `rax` on x86-64; `x16`, or another temporary, on aarch64). Decompilers then show nested `while`/`if` state checks instead of clean if/else structure.
 
 **Support:** this page documents the **PE (x86-64)** engine — `obfuscatecff/` + `cfflattening/`, section **`.0Cff`**.
 
@@ -16,14 +16,14 @@ The dispatcher needs somewhere to keep a state value, and on the machines that h
 |---|---|---|
 | PE x86-64 | the top of the function's own stack allocation, widened by 16 | `sub rsp, N` becomes `sub rsp, N+16`, every `add rsp, N` that undoes it follows, `UWOP_ALLOC_SMALL` is rewritten to match, and so is every saved-register offset at or above the old frame. A prologue that makes no allocation, a large one, or more than one has no slot to take and is refused; a function with no prolog codes at all needs no slot, and is the 1.6% this engine could take before frame slots existed |
 | ELF x86-64 | a slot below `rsp` that the body is shown not to use | `[rsp-24, rsp-8)` where the body leaves it alone, else each slot down to the end of the red zone. `RSP` never moves, so every CFI rule stays true. A body whose use of those bytes cannot be pinned down is refused |
-| ELF aarch64 | `x16` and `x17` | AAPCS64 has no red zone — the bytes below SP belong to nobody and a signal handler may land on them — but it reserves these two for a linker's veneers. A body that uses either is refused |
+| ELF aarch64 | `x16`, `x17` or one of `x10` to `x15`: whichever no block reads before writing it | Nothing. The state is written at the end of a block and used up before the next one starts, so the register only has to be nobody's in between, and the dispatcher counts down with `sub` and tests with `cbz`, which leave the flags alone. A body where all eight carry something across is refused, which is 1 in 44 of those with enough blocks |
 | ELF 32-bit ARM | `r12`, or a callee-saved register the prologue already pushes | AAPCS32 reserves nothing and has no red zone, and ARM EHABI gives a function one unwind recipe with no PC dependence, so the frame cannot grow part-way through a body. A body with nowhere to keep the state is refused |
 | ELF MIPS, both widths | `$at` | The ABI reserves it for the assembler, so no compiler keeps a value in it across an instruction it did not itself expand. Nothing is saved, no frame grows, no rule changes. That it is *usually* dead is still checked per block, because an assembler macro such as `lui $at, %hi(x)` followed by `lw $v0, %lo(x)($at)` does carry a value across a boundary |
 | ELF i386 | a general register that liveness shows is dead wherever any block begins, and the flags with it | There is no red zone and the ABI reserves nothing, and over 2,548 bodies of the right shape not one leaves a register untouched end to end. So the engine proves the weaker property it actually needs rather than looking for a free register. A body where no register and the flags are dead at every block entry is refused: 4,502 of them over the measured corpus |
 
 The ELF x86-64 engine used to write `[rsp-24, rsp-8)` unconditionally. Those are red-zone bytes, which System V keeps signal delivery out of — and that is exactly why a frameless leaf puts its own locals there, and why the engine prefers such leaves. Nothing about the output looked wrong: every address was mapped, every branch landed, the verifier passed, and the program returned a different number.
 
-Whatever the machine, the bytes up to and including the last unwind rule stay at their original offsets at the front of the body, so those rules keep meaning what they meant.
+Everywhere but on aarch64, the bytes up to and including the last unwind rule stay at their original offsets at the front of the body, so those rules keep meaning what they meant. Where that would leave too little to reorder, the rules are written again; on aarch64 they always are.
 
 ## Before / after (concept)
 
@@ -150,9 +150,33 @@ Because no gcc on a Linux build host produces the clang shape, ten library build
 
 The rebuilt switch tables sit past the code, each ending in a zero word. Nothing in a table's entries says how many there are -- the count lives in a guard branch the dispatcher moved elsewhere -- so packed back to back the tables would not be self-delimiting, and a reader walking one would run into the next and measure its first entry from the wrong base. A delta of zero points at the table itself, which is never inside the function, so a walk stops where the table does.
 
+## The aarch64 engine
+
+It used to keep the state in `x16` and the flags in `x17`, and took a fifth of the functions in real Android libraries: 6,831 of 33,026 in the nine measured below. Most of what it refused had nothing to do with either register. Three things it believed were wrong.
+
+**A state does not have to survive anything.** A block ends by writing the number of the next one and branching to the dispatcher, and there is no call and no other instruction in between. So the question is not whether a body uses `x16` but whether some block reads it before writing it, and when one does there are seven more registers to ask about. What a body *calls* is asked too: code the compiler outlined goes on using whatever its caller had in hand, and a tail call or a branch into a part that was split off is followed until the register is written. The flags need no saving either, because nothing the engine writes touches them.
+
+**A function does not have to end in a return.** With a stack protector the last instruction is `bl __stack_chk_fail`, and in `libsqlcipher.so` 5,648 of 5,896 functions end like that. Refusing them as running off their end left 148 flattened. Whatever the walk from the entry cannot follow, or follows past the end, is sent back to the address it had.
+
+**A switch does not have to be rebuilt.** The old bytes stay where they were, all but the jump at the top and a branch at the start of each block that something may still arrive at. A table therefore goes on naming the old addresses, the case found there runs, and at the next block it meets a branch back into the copy. The same covers a cold part jumping back into the function it was split from. The cost is that such a case is still readable as it was written; a rebuilt table would hide it and is not done here.
+
+What is left of the prologue goes too. Blocks are dealt out by the frame they start with and each frame has a dispatcher of its own, so the rules can be written again for the whole body and nothing stays verbatim at the front.
+
+Over nine Android arm64 libraries -- hermes, two of sqlcipher, filament, libc++, datadog, native-filters and two of shadowhook -- the engine now takes **19,988**, which is 98% of those with three blocks or more, sixteen bytes or more and no exception handler. Every one agrees with its original under `verify_arm64_cff.py`, which followed 1.6 million instructions through both. What it leaves:
+
+| Refused for | Bodies |
+|---|---:|
+| fewer than three blocks | 4,997 |
+| smaller than sixteen bytes | 4,393 |
+| an exception handler, whose table of landing pads counts from where the body was | 3,177 |
+| no register free between blocks | 465 |
+| another function's entry inside it, or a first instruction that does not decode | 6 |
+
+`verify_arm64_cff.py` shares no code with the engine and needs no map from it. It starts at the jump, walks the old body and the new one side by side down every path, and wants the same instruction on both sides at every step, a dispatcher that knows every state sent to it, nobody reading the register after a dispatcher has had it, and the same unwind rules at every instruction. `selftest_arm64_cff.py` damages an output in twelve ways and wants each of them noticed.
+
 ## The 32-bit ARM engine
 
-Where a dispatcher keeps its state is the whole of the difference between the engines, as the table at the top of this page sets out. x86-64 has no free register and takes a slot below `rsp`, out of the bytes System V keeps signal delivery away from. AAPCS64 has no red zone but reserves `x16` and `x17`, and a function using neither lends both. AAPCS32 gives neither: `r12` is call-clobbered, so a body that calls anything cannot keep state there, and there is no red zone to spill into. Growing the frame is not a way out either, because ARM EHABI gives a function one unwind recipe with no PC dependence -- there is no way to say "SP is four lower from here on", so a frame that moves part-way through a body cannot be described at all.
+Where a dispatcher keeps its state is the whole of the difference between the engines, as the table at the top of this page sets out. x86-64 has no free register and takes a slot below `rsp`, out of the bytes System V keeps signal delivery away from. AAPCS64 has no red zone but eight registers a callee may overwrite, and one of them is nearly always free where one block ends and the next begins. AAPCS32 gives neither: `r12` is call-clobbered, so a body that calls anything cannot keep state there, and there is no red zone to spill into. Growing the frame is not a way out either, because ARM EHABI gives a function one unwind recipe with no PC dependence -- there is no way to say "SP is four lower from here on", so a frame that moves part-way through a body cannot be described at all.
 
 So the ARM32 engine takes the state from one of two places and refuses the body when it can have neither. A body that calls nothing uses `r12` for its whole length. A body that calls something uses a callee-saved register its own prologue already pushes and its code never touches: the push is already there, the recipe already accounts for it, and nothing about the frame changes.
 
@@ -227,7 +251,7 @@ Regeneration is only attempted for bodies that would otherwise be refused outrig
 
 `elf/elf_cff.cpp` does the same thing with the same three functions; only the pieces differ, because an x86-64 body has a dispatcher that saves a register in the red zone and may have jump-table stubs appended, and those are engine-written bytes that take the shared frame like any transition. On the tool's own binary that is **2,373 bodies against 624**, 1,749 of them regenerated, 61 refused because their blocks disagree.
 
-`elf/elf_arm64_cff.cpp` and `elf/elf_mips_cff.cpp` follow, and the only thing either adds is which bytes of the copy came from which bytes of the original. On aarch64 an unconditional branch is simply dropped, so a block's kept run is one instruction short and the frame the transition needs is the one in force *at* the branch. On MIPS the branch goes and its delay slot stays, so the kept bytes are two runs rather than one and the frame the transition needs is the one *after* the slot. Over 250 aarch64 libraries that is **46,241 bodies against 40,671**, and the libraries the engine can do anything with go from 28 to **129**. Over 250 little-endian MIPS libraries it is **4,633 against 640**, in 42 libraries rather than 23.
+`elf/elf_arm64_cff.cpp` and `elf/elf_mips_cff.cpp` followed, and the only thing either added was which bytes of the copy came from which bytes of the original. On aarch64 an unconditional branch is simply dropped, so a block's kept run is one instruction short and the frame the transition needs is the one in force *at* the branch. (That engine has been written again since, and keeps no prologue at all; [above](#the-aarch64-engine).) On MIPS the branch goes and its delay slot stays, so the kept bytes are two runs rather than one and the frame the transition needs is the one *after* the slot. Over 250 aarch64 libraries that is **46,241 bodies against 40,671**, and the libraries the engine can do anything with go from 28 to **129**. Over 250 little-endian MIPS libraries it is **4,633 against 640**, in 42 libraries rather than 23.
 
 Reading rules written for a machine the author did not have turned up one thing worth stating plainly. A MIPS CIE from gcc opens with `DW_CFA_def_cfa_register r29` and nothing before it -- half a rule, whose other half is the zero an unwinder starts from. Refusing that, which is what a strict reading of the opcode says to do, refused every MIPS body there is; `cfi_read_rows` now reads either half of a CFA on an undefined one as the half it names over a zero, and refuses only when the CFA is an expression, where there is no half to change.
 
@@ -415,7 +439,7 @@ The one aarch64 library that did not agree is a measurement artifact rather than
 | `ObfuGuard/common/frame_slot.*` | Can the dispatcher borrow 16 bytes of the function's own frame? |
 | `ObfuGuard/common/eligibility.*` | The four structural gates, and the report saying what each refused |
 | `ObfuGuard/elf/elf_cff.*` | ELF x86-64 flattening — state in a slot below `rsp` the body is shown not to use, `RSP` never moves |
-| `ObfuGuard/elf/elf_arm64_cff.*` | aarch64 flattening — state in `x16`, saved NZCV in `x17`, SP never moves |
+| `ObfuGuard/elf/elf_arm64_cff.*` | aarch64 flattening — state in a register no block reads before writing it, flags and SP untouched |
 | `ObfuGuard/elf/elf_arm32_cff.*` | 32-bit ARM flattening — state in `r12`, or in a callee-saved register the prologue already pushes |
 | `ObfuGuard/elf/elf_mips_cff.*` | MIPS flattening at both widths — state in `$at`, which the ABI reserves, and a dispatcher of subtractions because MIPS has no flags |
 | `ObfuGuard/elf/elf_i386_cff.*` | i386 flattening — state in a general register backward liveness shows is dead wherever any block begins |

@@ -3,7 +3,9 @@
 #include "elf_arm64.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <set>
 
 namespace ObfuGuard::arm64 {
 namespace {
@@ -259,39 +261,26 @@ FixResult fix_body(csh cs, const ElfWriter& w, std::vector<uint8_t>& body,
 
 namespace {
 
-constexpr uint32_t kMrsNzcvX17 = 0xD53B4211u;   // mrs x17, nzcv
-constexpr uint32_t kMsrNzcvX17 = 0xD51B4211u;   // msr nzcv, x17
-
-// movz w16, #imm16
-uint32_t movz_w16(uint32_t imm16) {
-    return 0x52800000u | ((imm16 & 0xFFFFu) << 5) | 16u;
+// Whether `text` names register number `reg` in either width. Written out of the operand string and not asked of capstone's register lists, which give the first operand of a comparison as written and not as read, and give umov out of lane zero as touching nothing at all.
+bool names(const char* text, std::size_t len, unsigned reg) noexcept {
+    for (std::size_t i = 0; i < len; ++i) {
+        if (text[i] != 'x' && text[i] != 'w') continue;
+        if (i && (std::isalnum(static_cast<unsigned char>(text[i - 1])) || text[i - 1] == '_')) continue;
+        unsigned n = 0;
+        std::size_t k = i + 1;
+        for (; k < len && std::isdigit(static_cast<unsigned char>(text[k])); ++k) n = n * 10 + static_cast<unsigned>(text[k] - '0');
+        if (k > i + 1 && n == reg && (k == len || !std::isalnum(static_cast<unsigned char>(text[k])))) return true;
+    }
+    return false;
 }
 
-// cmp w16, #imm12  (subs wzr, w16, #imm12)
-uint32_t cmp_w16(uint32_t imm12) {
-    return 0x7100001Fu | ((imm12 & 0xFFFu) << 10) | (16u << 5);
-}
-
-// b.ne rel
-bool bne(int64_t rel, uint32_t& out) {
-    uint32_t w = 0x54000001u;                   // cond = NE
-    if (!set_imm19(w, rel)) return false;
-    out = w;
-    return true;
-}
-
-// b rel
-bool b_uncond(int64_t rel, uint32_t& out) {
-    uint32_t w = 0x14000000u;
-    if (!set_imm26(w, rel)) return false;
-    out = w;
-    return true;
-}
-
-void push_word(std::vector<uint8_t>& v, uint32_t w) {
-    const std::size_t at = v.size();
-    v.resize(at + kInsn);
-    put_word(v, at, w);
+// What names a register first and reads it: stores, comparisons, tests, the moves that replace only part of one, and the atomics that take their operand before their result.
+bool reads_its_first(const char* m) noexcept {
+    static const char* const starts[] = {"st", "cmp", "cmn", "tst", "ccm", "cb", "tb", "br", "blr", "movk", "bfi", "bfxil", "bfm", "bfc", "msr", "prfm", "cas",
+                                         "swp", "pac", "aut", "xpac", "ldadd", "ldclr", "ldset", "ldeor", "ldsmax", "ldsmin", "ldumax", "ldumin"};
+    for (const char* s : starts)
+        if (std::strncmp(m, s, std::strlen(s)) == 0) return true;
+    return false;
 }
 
 } // namespace
@@ -304,61 +293,139 @@ void set_word(std::vector<uint8_t>& body, std::size_t at, uint32_t w) noexcept {
     put_word(body, at, w);
 }
 
-bool transition(uint64_t at, uint32_t state, uint64_t dispatch, std::vector<uint8_t>& out) {
-    if (state > kMaxState) return false;
-    uint32_t jump = 0;
-    // The b sits two instructions in, which is what it must measure from.
-    const int64_t rel = static_cast<int64_t>(dispatch) -
-                        static_cast<int64_t>(at + 2 * kInsn);
-    if (!b_uncond(rel, jump)) return false;
-    out.clear();
-    out.reserve(kTransitionLen);
-    push_word(out, kMrsNzcvX17);
-    push_word(out, movz_w16(state));
-    push_word(out, jump);
-    return true;
+uint32_t put_state(unsigned reg, uint32_t state) noexcept {
+    return 0x52800000u | ((state & 0xFFFFu) << 5) | reg;
 }
 
-bool dispatch_arm(uint64_t at, uint32_t state, uint64_t next, uint64_t block,
-                  std::vector<uint8_t>& out) {
-    if (state > kMaxState) return false;
-    uint32_t skip = 0, enter = 0;
-    if (!bne(static_cast<int64_t>(next) - static_cast<int64_t>(at + kInsn), skip)) return false;
-    if (!b_uncond(static_cast<int64_t>(block) - static_cast<int64_t>(at + 3 * kInsn), enter))
-        return false;
-    out.clear();
-    out.reserve(kArmLen);
-    push_word(out, cmp_w16(state));
-    push_word(out, skip);
-    push_word(out, kMsrNzcvX17);
-    push_word(out, enter);
-    return true;
+uint32_t count_down(unsigned reg, int64_t by) noexcept {
+    const uint32_t step = static_cast<uint32_t>(by < 0 ? -by : by) & 0xFFFu;
+    return (by < 0 ? 0x11000000u : 0x51000000u) | (step << 10) | (reg << 5) | reg;
 }
 
-bool uses_scratch(csh cs, const cs_insn& in) noexcept {
-    auto is_scratch = [](unsigned r) {
-        return r == ARM64_REG_X16 || r == ARM64_REG_X17 ||
-               r == ARM64_REG_W16 || r == ARM64_REG_W17;
-    };
-    // Explicit operands first, then what the instruction touches without naming -- cs_regs_access reports both, but only when detail is on and the build knows this instruction, so the explicit pass is not redundant.
-    const cs_arm64& a = in.detail->arm64;
-    for (uint8_t i = 0; i < a.op_count; ++i) {
-        const cs_arm64_op& op = a.operands[i];
-        if (op.type == ARM64_OP_REG && is_scratch(op.reg)) return true;
-        if (op.type == ARM64_OP_MEM) {
-            if (op.mem.base && is_scratch(op.mem.base)) return true;
-            if (op.mem.index && is_scratch(op.mem.index)) return true;
+bool branch_if_zero(unsigned reg, uint64_t at, uint64_t to, uint32_t& word) noexcept {
+    word = 0x34000000u | reg;
+    return set_imm19(word, static_cast<int64_t>(to) - static_cast<int64_t>(at));
+}
+
+bool branch_to(uint64_t at, uint64_t to, uint32_t& word) noexcept {
+    word = 0x14000000u;
+    return set_imm26(word, static_cast<int64_t>(to) - static_cast<int64_t>(at));
+}
+
+bool address_pair(unsigned reg, uint64_t at, uint64_t to, uint32_t& page, uint32_t& low) noexcept {
+    page = 0x90000000u | reg;
+    low = 0x91000000u | (static_cast<uint32_t>(to & (kPage - 1)) << 10) | (reg << 5) | reg;
+    return set_adr_imm(page, (static_cast<int64_t>(page_of(to)) - static_cast<int64_t>(page_of(at))) / static_cast<int64_t>(kPage));
+}
+
+bool reads_register(const cs_insn& in, unsigned reg) noexcept {
+    const std::size_t m = std::strlen(in.mnemonic), n = std::strlen(in.op_str);
+    // pacia1716 and its kin sign x17 with x16 and name neither.
+    if (m > 4 && std::strcmp(in.mnemonic + m - 4, "1716") == 0) return reg > 15;
+    if (!names(in.op_str, n, reg)) return false;
+    const char* comma = std::strchr(in.op_str, ',');
+    const std::size_t first = comma ? static_cast<std::size_t>(comma - in.op_str) : n;
+    if (reads_its_first(in.mnemonic) || std::memchr(in.op_str, '[', first)) return true;
+    const char* rest = comma ? comma + 1 : in.op_str + n;
+    // A load of a pair writes two.
+    if (rest != in.op_str + n && (std::strncmp(in.mnemonic, "ldp", 3) == 0 || std::strcmp(in.mnemonic, "ldnp") == 0 ||
+                                  std::strcmp(in.mnemonic, "ldxp") == 0 || std::strcmp(in.mnemonic, "ldaxp") == 0)) {
+        const char* second = std::strchr(rest, ',');
+        rest = second ? second + 1 : in.op_str + n;
+    }
+    return names(rest, static_cast<std::size_t>(in.op_str + n - rest), reg);
+}
+
+bool writes_register(const cs_insn& in, unsigned reg) noexcept {
+    return !reads_its_first(in.mnemonic) && std::strcmp(in.mnemonic, "bl") != 0 && names(in.op_str, std::strlen(in.op_str), reg);
+}
+
+std::size_t Callees::decode(uint64_t at, std::size_t count, cs_insn** out) const {
+    std::vector<uint8_t> code;
+    for (std::size_t bytes = count * kInsn; bytes >= kInsn && code.empty(); bytes /= 2) code = w_.read(at, bytes);
+    return code.empty() ? 0 : cs_disasm(cs_, code.data(), code.size(), at, 0, out);
+}
+
+bool Callees::ends_in_a_call(const cs_insn& in, Branch b) const {
+    return b == Branch::Call && std::binary_search(starts_.begin(), starts_.end(), in.address + kInsn);
+}
+
+bool Callees::want(const cs_insn& in, unsigned reg) {
+    uint64_t to = 0;
+    const Branch b = branch_of(in, to);
+    // Through a register there is no telling where it goes. x16 and x17 are what a veneer on the way may overwrite, so nobody passes anything there; the others are only free by convention.
+    if (b == Branch::Indirect || std::strncmp(in.mnemonic, "blr", 3) == 0) return reg < 16;
+    return b == Branch::Call && want_called(to, reg);
+}
+
+bool Callees::want_called(uint64_t at, unsigned reg) {
+    const auto key = std::make_pair(at, reg);
+    const auto it = calls_.find(key);
+    if (it != calls_.end()) return it->second;
+    calls_[key] = false;                        // for a cycle of calls, which adds nothing to what its first pass finds
+    return calls_[key] = called(at, reg);
+}
+
+namespace {
+
+// unw_getcontext and its like: every register in turn, each at its own number times eight from x0. It reads them all and takes nothing, since what a temporary holds at a call is no more than what the caller happened to leave there. Every library with libunwind in it has one, and it is a straight line away from whatever throws, which operator new does.
+bool saves_every_register(const cs_insn* insn, std::size_t n) {
+    std::size_t pairs = 0;
+    for (std::size_t i = 0; i < n && pairs < 6; ++i) {
+        const cs_arm64& a = insn[i].detail->arm64;
+        if (std::strcmp(insn[i].mnemonic, "stp") != 0 || a.op_count != 3 || a.operands[2].type != ARM64_OP_MEM || a.operands[2].mem.base != ARM64_REG_X0) continue;
+        pairs += a.operands[0].reg == ARM64_REG_X0 + 2 * pairs && a.operands[1].reg == ARM64_REG_X0 + 2 * pairs + 1 && a.operands[2].mem.disp == static_cast<int>(16 * pairs);
+    }
+    return pairs == 6;
+}
+
+} // namespace
+
+bool Callees::called(uint64_t at, unsigned reg) {
+    cs_insn* insn = nullptr;
+    const std::size_t n = decode(at, 64, &insn);
+    if (!n) return reg < 16;
+    bool wants = false;
+    const std::size_t look = saves_every_register(insn, n) ? 0 : n;
+    for (std::size_t i = 0; i < look; ++i) {
+        uint64_t to = 0;
+        const Branch b = branch_of(insn[i], to);
+        if (reads_register(insn[i], reg) || want(insn[i], reg) || (b == Branch::Uncond && want_at(to, reg))) { wants = true; break; }
+        if (writes_register(insn[i], reg) || (b != Branch::None && b != Branch::Call) || ends_in_a_call(insn[i], b)) break;
+    }
+    cs_free(insn, n);
+    return wants;
+}
+
+bool Callees::want_at(uint64_t at, unsigned reg) {
+    const auto key = std::make_pair(at, reg);
+    const auto it = jumps_.find(key);
+    if (it != jumps_.end()) return it->second;
+    jumps_[key] = true;                         // for a path that comes back here by way of a call
+    bool wants = false;
+    std::set<uint64_t> seen;
+    std::vector<uint64_t> todo{at};
+    while (!todo.empty() && !wants) {
+        uint64_t from = todo.back();
+        todo.pop_back();
+        for (bool on = true; on && !wants;) {
+            cs_insn* insn = nullptr;
+            const std::size_t n = decode(from, 64, &insn);
+            if (!n) { wants = reg < 16; break; }
+            for (std::size_t i = 0; i < n && on && !wants; ++i) {
+                if (!seen.insert(insn[i].address).second) { on = false; break; }
+                uint64_t to = 0;
+                const Branch b = branch_of(insn[i], to);
+                // Further than any function a compiler writes, and not worth finding out.
+                wants = seen.size() > 20000 || reads_register(insn[i], reg) || want(insn[i], reg);
+                if (b == Branch::Uncond || b == Branch::Conditional) todo.push_back(to);
+                on = !writes_register(insn[i], reg) && !ends_in_a_call(insn[i], b) && (b == Branch::None || b == Branch::Call || b == Branch::Conditional);
+            }
+            from = insn[n - 1].address + kInsn;
+            cs_free(insn, n);
         }
     }
-    cs_regs read{}, written{};
-    uint8_t nread = 0, nwritten = 0;
-    if (cs_regs_access(cs, &in, read, &nread, written, &nwritten) == CS_ERR_OK) {
-        for (uint8_t i = 0; i < nread; ++i)
-            if (is_scratch(read[i])) return true;
-        for (uint8_t i = 0; i < nwritten; ++i)
-            if (is_scratch(written[i])) return true;
-    }
-    return false;
+    return jumps_[key] = wants;
 }
 
 Branch branch_of(const cs_insn& in, uint64_t& target) noexcept {

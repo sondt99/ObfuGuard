@@ -651,7 +651,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         };
 
         bool emitted_ok = true;
-        if (regen) pieces.push_back({dispatcher_at, shared_from, f.size() - dispatcher_at});
+        if (regen) pieces.push_back({dispatcher_at, shared_from, f.size() - dispatcher_at, true});
 
         for (std::size_t oi : order) {
             const Block& b = blocks[oi];
@@ -668,7 +668,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
             if (regen) {
                 // An instruction is never re-encoded to a different width here, so a block's kept instructions are as long as the bytes they came from and any rule inside them still lands where it did.
                 if (f.size() > block_at) pieces.push_back({block_at, b.start - e.start, f.size() - block_at});
-                pieces.push_back({f.size(), shared_from, 0});     // closed once the way out is written
+                pieces.push_back({f.size(), shared_from, 0, true});     // closed once the way out is written
             }
             if (b.exit == Block::Exit::Conditional) {
                 // jcc over the fall-through transition, into the taken one.
@@ -704,7 +704,7 @@ ElfCffReport elf_flatten(const std::string& in_path, const std::string& out_path
         }
         if (emitted_ok && f.size() != total) emitted_ok = false;
         if (!emitted_ok) { give_up(rep.rejected_rel8); continue; }
-        if (regen && f.size() > stubs_at) pieces.push_back({stubs_at, shared_from, f.size() - stubs_at});
+        if (regen && f.size() > stubs_at) pieces.push_back({stubs_at, shared_from, f.size() - stubs_at, true});
 
         // The rules for the layout just written. A body that got this far and cannot be described is dropped rather than moved: code that has moved, described by rules written for where it used to be, unwinds into whatever is at that address now.
         std::vector<uint8_t> new_cfi;

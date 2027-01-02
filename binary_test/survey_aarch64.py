@@ -162,7 +162,6 @@ class Body:
         self.indirect_call = 0
         self.indirect_safe = 0     # indirect branches moving cannot disturb
         self.bti = self.pac = 0
-        self.scratch = False           # the body uses x16 or x17 itself
         self.insns = 0
 
     @property
@@ -180,9 +179,6 @@ class Body:
         if self.adrp:
             needs.append("adrp")
         return " + ".join(needs) if needs else "moves as it is"
-
-
-SCRATCH = frozenset()   # filled in once capstone is imported
 
 
 def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
@@ -220,9 +216,6 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
 
         md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
         md.detail = True
-        global SCRATCH
-        SCRATCH = frozenset({capstone.arm64.ARM64_REG_X16, capstone.arm64.ARM64_REG_X17,
-                             capstone.arm64.ARM64_REG_W16, capstone.arm64.ARM64_REG_W17})
 
         bodies: list[Body] = []
         for start, size, has_personality in starts:
@@ -250,10 +243,6 @@ def survey(path: Path, min_size: int) -> tuple[list[Body], str]:
                 b.blocked = "decode did not cover the body"
                 continue
             b.insns = len(seen)
-            # Flattening needs two registers that stay free across a jump to the dispatcher and back: x16 takes the state, x17 the saved NZCV. AAPCS64 reserves both for a linker's veneers, so a body that names neither lends them for nothing -- no stack, no store, and SP never moves, which is what keeps every CFI rule true.
-            b.scratch = any(SCRATCH & (set(i.regs_access()[0]) | set(i.regs_access()[1]))
-                            for i in seen)
-
             # Every address something in this body jumps to. Reaching one of them while walking back from an indirect branch means control could have arrived there from elsewhere, so what came before it did not necessarily run.
             targets = set()
             for x in seen:
@@ -345,7 +334,7 @@ def main() -> int:
 
     verdicts: collections.Counter[str] = collections.Counter()
     kinds: collections.Counter[str] = collections.Counter()
-    total = bti = pac = calls = scratch = 0
+    total = bti = pac = calls = 0
     looked_at = 0
 
     for p in args.images:
@@ -368,7 +357,6 @@ def main() -> int:
             bti += b.bti
             pac += b.pac
             calls += b.indirect_call
-            scratch += 1 if b.scratch else 0
         if not args.quiet:
             movable = sum(1 for b in bodies if not b.blocked)
             print(f"{p.name:<34} {len(bodies):>6} bodies, {movable:>6} not blocked outright")
@@ -391,9 +379,6 @@ def main() -> int:
 
     print(f"\n  BTI landing pads: {bti}, pointer-authentication pairs: {pac}, "
           f"indirect calls: {calls} (these need nothing)")
-    readable = total - scratch
-    print(f"  bodies leaving x16 and x17 free, which is what a dispatcher needs: "
-          f"{readable} of {total} ({100 * readable / max(total, 1):.1f}%)")
     if bti or pac:
         print("    emitted code reached by an indirect branch needs its own bti,")
         print("    and paciasp/autiasp have to stay balanced across any rewrite")

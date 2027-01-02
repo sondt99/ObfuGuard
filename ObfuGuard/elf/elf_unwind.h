@@ -76,13 +76,15 @@ struct CfiRow { uint64_t at = 0; CfiState state; };
                                  std::vector<CfiRow>& out);
 
 // One run of bytes that kept its contents and changed its address: `bytes` of them, which used to sit at `from` and now sit at `at`, both measured from the start of their own function.
-struct CfiPiece { uint64_t at = 0; uint64_t from = 0; uint64_t bytes = 0; };
+//
+// `steady` is for bytes an engine wrote itself. They were never at `from`; it only names an instruction whose state holds for all of them. Without it a dispatcher is taken for a copy of whatever followed that instruction, and every rule that happened to fall within its length is applied part-way through it.
+struct CfiPiece { uint64_t at = 0; uint64_t from = 0; uint64_t bytes = 0; bool steady = false; };
 
 // A rule program describing `pieces`, in the layout they are now in, given the rows that described them where they were.
 //
 // The pieces are taken in the order given and must not overlap. Where a piece begins, the state is written out in full as a delta against whatever the program has already said, so a block that landed next to one it never followed is still described correctly. A run of pieces whose state does not change costs nothing beyond the advance.
 //
-// The bytes an engine wrote itself -- a dispatcher, its arms -- belong to no original instruction, and are described by giving them a piece whose `from` names any instruction whose state should hold there. For a flattened body that means any block that arrives at the dispatcher, which is only meaningful once the blocks have been shown to agree about the frame: `cfi_uniform_at` answers that, and it is the caller's job to ask.
+// The bytes an engine wrote itself -- a dispatcher, its arms -- belong to no original instruction, and are described by giving them a steady piece whose `from` names any instruction whose state should hold there. For a flattened body that means any block that arrives at the dispatcher, which is only meaningful once the blocks have been shown to agree about the frame: `cfi_uniform_at` answers that, and it is the caller's job to ask.
 //
 // False means the program could not be written, and then the body must not be moved.
 [[nodiscard]] bool cfi_for_layout(const std::vector<CfiRow>& rows,

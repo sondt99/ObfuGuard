@@ -616,7 +616,7 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
             push32(f, 0);
         }
 
-        if (regen) pieces.push_back({engine_at, shared_from, f.size() - engine_at});
+        if (regen) pieces.push_back({engine_at, shared_from, f.size() - engine_at, true});
 
         auto transition = [&](uint32_t to_id) {
             f.push_back(static_cast<uint8_t>(0xB8 + state_reg));
@@ -645,7 +645,7 @@ ElfI386CffReport elf_i386_flatten(const std::string& in_path, const std::string&
                 // The kept instructions of a block are a run that held its contents and changed its address, which is what a piece is. An instruction is never re-encoded to a different width here -- a displacement that would have to grow is a refusal, not a rewrite -- so the run is as long as the bytes it came from and the rules inside it still land where they did.
                 if (f.size() > block_at)
                     pieces.push_back({block_at, b.start - e.start, f.size() - block_at});
-                pieces.push_back({f.size(), shared_from, 0});     // filled in once the block's way out has been written
+                pieces.push_back({f.size(), shared_from, 0, true});     // filled in once the block's way out has been written
             }
             if (b.exit == Block::Exit::CondOut) {
                 // The condition keeps its own target, which is either another function or the head's new copy; the other way out is an ordinary transition.

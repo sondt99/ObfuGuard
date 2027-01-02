@@ -523,7 +523,7 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
             pieces.reserve(blocks.size() * 3 + 2);
             if (head) pieces.push_back({0, 0, shared_from});
             pieces.push_back({shared_from, shared_from,
-                              static_cast<uint64_t>(1 + arms_words) * kMipsInsn});
+                              static_cast<uint64_t>(1 + arms_words) * kMipsInsn, true});
             for (std::size_t oi : order) {
                 const Block& b = blocks[oi];
                 const uint64_t at = static_cast<uint64_t>(b.at) * kMipsInsn;
@@ -537,7 +537,7 @@ ElfMipsCffReport elf_mips_flatten(const std::string& in_path, const std::string&
                 }
                 const uint64_t own = (b.end == End::Uncond ? b.count - 1 : b.count) * kMipsInsn;
                 if (b.words * kMipsInsn > own)
-                    pieces.push_back({at + own, shared_from, b.words * kMipsInsn - own});
+                    pieces.push_back({at + own, shared_from, b.words * kMipsInsn - own, true});
             }
         }
 

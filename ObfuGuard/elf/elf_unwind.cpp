@@ -485,7 +485,7 @@ bool cfi_for_layout(const std::vector<CfiRow>& rows, const std::vector<CfiPiece>
 
         // And every change the rules made inside the piece, moved by the same distance. A piece is a run of bytes that kept its contents, so a rule that applied part-way into it still applies part-way into it.
         for (const CfiRow& row : rows) {
-            if (row.at <= p.from) continue;
+            if (p.steady || row.at <= p.from) continue;
             if (row.at >= p.from + p.bytes) break;
             const uint64_t here = p.at + (row.at - p.from);
             if (!put_advance(out, here - written, code_align)) return false;
@@ -589,13 +589,15 @@ bool rebuild_unwind(ElfWriter& w, const ElfIndex& idx, const std::vector<MovedBo
         std::vector<uint8_t> fde = w.read(m.fde->fde_vaddr, m.fde->fde_bytes);
         if (fde.empty()) return false;
         if (!m.cfi.empty()) {
-            // The entry keeps its header and gets a new tail. Only the plain 32-bit length form is rewritten: the escape to a 64-bit length puts the CIE pointer twelve bytes in instead of four, and no linker in this corpus writes one, so refusing is cheaper than carrying a second shape no test would reach.
-            if (m.fde->cie_pointer_at != 4 || m.fde->cfi_at < 8 || m.fde->cfi_at > fde.size())
+            // The entry keeps its header and gets a new tail. What counts towards the length is everything after the field that holds it, and with the escape to a 64-bit length that field is twelve bytes instead of four.
+            const std::size_t after = m.fde->cie_pointer_at;
+            if ((after != 4 && after != 12) || m.fde->cfi_at < after + 4 || m.fde->cfi_at > fde.size())
                 return false;
             fde.resize(m.fde->cfi_at);
             fde.insert(fde.end(), m.cfi.begin(), m.cfi.end());
             while (fde.size() % 4) fde.push_back(0x00);      // DW_CFA_nop, which is what the padding at the end of an entry is
-            if (fde.size() > UINT32_MAX || !put32(fde, 0, static_cast<int64_t>(fde.size() - 4)))
+            const int64_t length = static_cast<int64_t>(fde.size() - after);
+            if (fde.size() > UINT32_MAX || !(after == 12 ? put64(fde, 4, length) : put32(fde, 0, length)))
                 return false;
         }
         const uint64_t off = eh.size();

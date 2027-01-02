@@ -9,7 +9,7 @@ It matters because neither x86 engine copies the rules it was given any more. A 
 
 What a wrong program looks like: `_Unwind_RaiseException` cannot find a frame it believes in, calls `std::terminate`, and the process dies without printing the catch. A CFA off by four unwinds into the middle of the caller's frame and usually dies the same way; a saved-register rule pointing at the wrong slot restores rubbish into a callee-saved register and the caller computes the wrong answer with it. The three shapes below throw from three depths through three differently shaped bodies, so a rule that is wrong in only one of them still shows.
 
-The gate refuses to pass vacuously. The tool must report at least one body taken *because* its rules were written again, and the function the exception is thrown through must have a trampoline where it used to start -- otherwise nothing was flattened on the path the exception takes and the run proves nothing.
+The gate refuses to pass vacuously. The tool must report at least one body taken *because* its rules were written again -- on aarch64 that is every body it takes, so there is no such count and taking one is enough -- and the function the exception is thrown through must have a trampoline where it used to start -- otherwise nothing was flattened on the path the exception takes and the run proves nothing.
 
 The shape is a shared library flattened whole, called by a program that was not: that is where a native library on a phone lives, and it is the unwinder of a runtime built separately that has to walk out through the moved bodies. Building an executable instead would also have hidden the MIPS half, whose branches do not reach an appended section from a non-PIE program's `.text`.
 
@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -269,7 +270,7 @@ def one(tool: Path, t: Target, lib: Path, exe: Path, expected: str) -> list[str]
         return ["the tool wrote no output\n" + report]
 
     bad: list[str] = []
-    if "only because their unwind rules were written again" not in report:
+    if "only because their unwind rules were written again" not in report and not (t.name == "aarch64" and re.search(r"Flattened [1-9]", report)):
         bad.append("no body was taken because its rules were written again, so this run says "
                    "nothing about rules an engine composed")
 
