@@ -57,13 +57,15 @@ A 32-bit **x86 ELF** goes through the junk engine that reads x86-64, because `.e
 
 ### Which 32-bit machines can be flattened?
 
-All three: `armeabi-v7a`, `x86` and MIPS. Each needed a different answer to the same question, which is where the dispatcher keeps its state when there is no red zone to write to. ARM borrows a register the prologue has already pushed, MIPS uses `$at`, which its ABI reserves for the assembler, and i386 proves by liveness that a register is dead wherever any block begins, because it has neither.
+All three: `armeabi-v7a`, `x86` and MIPS. Each needed a different answer to the same question, which is where the dispatcher keeps its state when there is no red zone to write to. ARM needs a register only between two blocks and takes the first that no block reads before writing it, MIPS uses `$at`, which its ABI reserves for the assembler, and i386 proves by liveness that a register is dead wherever any block begins, because it has neither.
 
 Flattening still takes far fewer functions than junk injection does, and on i386 the reason is measurable: the bytes up to the last unwind rule are kept verbatim, and System V on i386 writes a rule for every argument pushed before every call, so that rule sits a median of 98 per cent of the way through the body. [control-flow-flattening.md](control-flow-flattening.md) has the counts and the reasons.
 
 ### Why does the tool leave so many armeabi-v7a functions alone?
 
-The commonest reason, by a distance, is that it could not establish whether a function is ARM or Thumb. Nothing in a stripped library states this outright: the `$a`/`$t` mapping symbols live in `.symtab`, which is stripped in 30 of 32 shipping libraries, and the low bit of a `.dynsym` FUNC value covers only exported symbols -- 20.7% of index entries across the corpus. For the rest the engine decodes the body both ways and accepts the answer only when exactly one decode consumes the whole body. When both work, it leaves the function alone rather than guess, because guessing wrong here reinterprets the entire function rather than corrupting one pointer.
+For flattening, mostly because there is nothing to take apart: of the functions it leaves, about half have fewer than three blocks or fewer than sixteen bytes. After that come functions with an exception handler, whose table of landing pads counts from where the function was. [control-flow-flattening.md](control-flow-flattening.md#the-32-bit-arm-engine) has the counts over six libraries.
+
+A few are left because nothing says whether they are ARM or Thumb. The `$a`/`$t` mapping symbols live in `.symtab`, which is stripped in 30 of 32 shipping libraries, and the low bit of a `.dynsym` FUNC value covers only exported symbols -- 20.7% of index entries across the corpus. Calls and pointers state the set of most of the rest, and a function between two of the same set is in that set too when it reads as code there. Where that fails the function is left alone, because guessing wrong here reinterprets the entire function rather than corrupting one pointer.
 
 ### Why are some functions not flattened?
 
@@ -127,7 +129,7 @@ A filter treated **any** underscore as dangerous. That is fixed: only **leading*
 cd path\to\vcpkg
 .\bootstrap-vcpkg.bat
 .\vcpkg integrate install
-.\vcpkg install "capstone[core,x86,arm,arm64]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+.\vcpkg install "capstone[core,x86,arm,arm64,mips]:x64-windows" keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
 ```
 
 ### Missing headers / link errors

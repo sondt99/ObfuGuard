@@ -247,7 +247,7 @@ def main() -> int:
 
     # resolve(), because the tool is run with cwd set to its own directory so that it finds the libraries beside it -- and a relative path like ./build/ObfuGuard then resolves against THAT directory and is not found. CI passes a relative path; every local run here passed an absolute one, which is why this only ever failed on a runner.
     tool = (Path(args.tool) if args.tool
-            else SCRIPT_DIR.parent / "x64" / "Release" / "ObfuGuard.exe").resolve()
+            else SCRIPT_DIR.parent / "build" / "Release" / "ObfuGuard.exe").resolve()
     if not tool.is_file():
         print(f"Obfuscator not found: {tool}\n    pass --tool or set OBFUGUARD_EXE")
         return 2

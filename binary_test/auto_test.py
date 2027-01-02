@@ -11,7 +11,7 @@ from pathlib import Path
 # Resolve repo-relative paths (override with OBFUGUARD_EXE env var)
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-DEFAULT_EXE = REPO_ROOT / "x64" / "Release" / "ObfuGuard.exe"
+DEFAULT_EXE = REPO_ROOT / "build" / "Release" / "ObfuGuard.exe"
 obfuguard_path = Path(os.environ.get("OBFUGUARD_EXE", str(DEFAULT_EXE)))
 root_dir = SCRIPT_DIR
 

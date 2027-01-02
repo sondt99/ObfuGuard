@@ -141,7 +141,7 @@ def main() -> int:
 
     # resolve(): the tool runs with cwd set to its own directory, so a relative path would be resolved against that directory instead of the caller's.
     tool = (Path(args.tool) if args.tool
-            else SCRIPT_DIR.parent / "x64" / "Release" / "ObfuGuard.exe").resolve()
+            else SCRIPT_DIR.parent / "build" / "Release" / "ObfuGuard.exe").resolve()
     if not tool.is_file():
         print(f"Obfuscator not found: {tool}")
         return 2

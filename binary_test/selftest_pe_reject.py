@@ -49,7 +49,7 @@ def tool_path() -> Path:
     if env:
         return resolved(env)
     for c in (REPO / "build" / "ObfuGuard",
-              REPO / "x64" / "Release" / "ObfuGuard.exe"):
+              REPO / "build" / "Release" / "ObfuGuard.exe"):
         if c.exists():
             return c.resolve()
     sys.exit("ObfuGuard not found; pass its path or set OBFUGUARD_EXE")

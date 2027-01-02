@@ -1,6 +1,6 @@
 # ObfuGuard
 
-> Post-compilation binary obfuscation for Windows PE and ELF, with structural safety gates and a verifier for every transform.
+> Post-compilation binary obfuscation for Windows PE and ELF, with structural safety gates and a verifier for every engine.
 
 [![CI](https://github.com/sondt99/ObfuGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/sondt99/ObfuGuard/actions/workflows/ci.yml)
 [![Release](https://github.com/sondt99/ObfuGuard/actions/workflows/release.yml/badge.svg)](https://github.com/sondt99/ObfuGuard/actions/workflows/release.yml)
@@ -8,7 +8,7 @@
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](CMakeLists.txt)
 [![Version](https://img.shields.io/badge/version-4.2.0-informational.svg)](CHANGELOG.md)
 
-ObfuGuard rewrites machine code inside an already-linked binary so that static analysis and decompilation cost more, while the program keeps doing what it did. It takes an executable or a shared library, not source, and it works on Windows and on Linux for either target format.
+ObfuGuard rewrites machine code inside an already-linked binary so that static analysis and decompilation cost more, while the program keeps doing what it did. It takes an executable or a shared library, not source. It runs on Windows and on Linux, and either host writes both formats.
 
 What separates it from a plain code mover is that it refuses to produce an image it cannot keep correct. Moving compiled code silently invalidates the unwind data an exception needs, the tables a `switch` reads, and every pointer that still names the old address. ObfuGuard checks each of those before it touches a function, leaves alone what it cannot show to be safe, and says in its output how many bodies it left and why.
 
@@ -49,20 +49,20 @@ Two transforms, eleven engines. An engine reads one container and one instructio
 | Container | Machine | Control flow flattening | Junk + trampoline |
 |---|---|:---:|:---:|
 | PE32+ | x86-64 | yes | yes |
-| PE32 | x86 | no, named and refused | no, named and refused |
+| PE32 | x86 | refused | refused |
 | ELF64 | x86-64 | yes | yes |
 | ELF64 | aarch64 | yes | yes |
 | ELF32 | ARM (`armeabi-v7a`) | yes | yes |
 | ELF32 | i386 | yes | yes |
-| ELF32/64 | MIPS, both widths | yes | yes |
+| ELF32/64 | MIPS, both widths, little-endian | yes | yes |
 
-Executables and shared libraries both, on either host. Between them the engines cover every ABI Android has shipped: `arm64-v8a`, `armeabi-v7a`, `armeabi`, `x86`, `x86_64`, and the `mips` and `mips64` the NDK dropped in r17.
+Executables and shared libraries both. Between them the engines cover every ABI Android has shipped: `arm64-v8a`, `armeabi-v7a`, `armeabi`, `x86`, `x86_64`, and the `mips` and `mips64` the NDK dropped in r17.
 
-Flattening on 32-bit ARM reads `.ARM.exidx` rather than `.eh_frame`; the i386 and MIPS flatteners read `.eh_frame` like the 64-bit ones.
+What runs here was run on x86-64 Windows and Linux, and everything for another machine under qemu. Nothing in this repository has been tried on a phone. `selftest_android_bionic.py` loads arm64 libraries with Android's own linker and libc, also under qemu.
 
-**Experimental, and not in the `ObfuGuard` binary:** arm64 Mach-O, through `binary_test/macho_obf.py`, which flattens and then scatters as the tool does for ELF and PE, or `binary_test/macho_cff.py` and `binary_test/macho_junk.py` for one engine at a time. A moved function keeps its unwind description, so an exception still passes through it. What they refuse by default is a function that catches or cleans up as an exception passes, and one the linker describes with an FDE. In jq and eighteen C and C++ libraries that leaves 98% of what can be moved; in a Rust program it can leave very little. `--move-unwinding` takes the rest as well, and is only right for a program in which nothing ever unwinds -- C, or Rust built with `panic=abort`. The output has to be re-signed.
+**Experimental, and not in the `ObfuGuard` binary:** arm64 Mach-O, through `binary_test/macho_obf.py`, which flattens and then scatters as the tool does for ELF and PE, or `binary_test/macho_cff.py` and `binary_test/macho_junk.py` for one engine at a time. A moved function keeps its unwind description, so an exception still passes through it. By default they refuse a function that catches or cleans up as an exception passes, and one the linker describes with an FDE; `--move-unwinding` takes those as well, and is only right for a program in which nothing ever unwinds, such as C, or Rust built with `panic=abort`. The output has to be signed again. CI runs small programs of its own through them on a Mac; no released program has been run on one.
 
-**Not supported, deliberately:** statically linked images, which have no `PT_GNU_EH_FRAME` for a rebuilt unwind table to be found through, and are named and refused rather than written without a usable description.
+**Not supported, deliberately:** a program linked with `-static`. It finds its unwind tables through addresses the linker put into the code, so a rebuilt table would be read by nothing, and the image is refused. A static PIE has the program header a table is found through, and is taken.
 
 A matching **PDB** is optional for PE. With one, functions keep their real names, which is what the name blacklist matches on; without one, bounds come from the exception directory and names are synthetic.
 
@@ -71,6 +71,8 @@ A matching **PDB** is optional for PE. With one, functions keep their real names
 ### Prebuilt
 
 Build output is not committed. Each tagged release carries `ObfuGuard-<tag>-win-x64.zip` (tool, runtime DLLs, `blacklist_default.txt`) and `SHA256SUMS.txt`, produced by [`release.yml`](.github/workflows/release.yml). Download from **Releases**, then verify the checksum.
+
+The last one, v4.2.0, is from before the ELF engines and takes PE only. For everything else on this page, build from source.
 
 ### Build from source
 
@@ -81,68 +83,66 @@ Dependencies come from [vcpkg](https://github.com/microsoft/vcpkg): Capstone, Ke
 ```bash
 git clone https://github.com/sondt99/ObfuGuard.git && cd ObfuGuard
 git clone --depth 1 https://github.com/microsoft/vcpkg.git && ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
-./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64]' keystone lief asmjit zydis
+./vcpkg/vcpkg install --triplet x64-linux 'capstone[core,x86,arm,arm64,mips]' keystone lief asmjit zydis
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake"
 cmake --build build -j"$(nproc)"
 ```
 
-`capstone[core,x86,arm,arm64]` is not optional and no part of it is: the port declares no default features, so a plain `capstone` builds a library that cannot read half the images here.
+No part of `capstone[core,x86,arm,arm64,mips]` is optional. The port has no default features, and a machine that is left out builds without a word and is refused when the tool runs.
 
 **Windows**
 
 ```powershell
-vcpkg install 'capstone[core,x86,arm,arm64]:x64-windows' keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
-# cmake -B build -S . -A x64 -DCMAKE_TOOLCHAIN_FILE=vcpkg/scripts/buildsystems/vcpkg.cmake
-# cmake --build build --config Release
+git clone https://github.com/sondt99/ObfuGuard.git; cd ObfuGuard
+git clone --depth 1 https://github.com/microsoft/vcpkg.git; ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+./vcpkg/vcpkg.exe install 'capstone[core,x86,arm,arm64,mips]:x64-windows' keystone:x64-windows lief:x64-windows asmjit:x64-windows zydis:x64-windows
+cmake -B build -S . -A x64 -DCMAKE_TOOLCHAIN_FILE="$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake"
+cmake --build build --config Release --parallel
 ```
 
-Output lands in `build/ObfuGuard` or `build\Release\ObfuGuard.exe`. The same CMake file works on Windows if you prefer it to the solution. Changing anything that does not touch the ELF half needs none of these libraries: [docs/installation.md](docs/installation.md) has the dependency-free build the fast CI job uses, and the full steps for both hosts.
-
-The same source builds on both hosts, and CI proves it on every push rather than claiming it: a Linux job, a Windows job, and a third that fails the build if the two produce different bytes from the same input and seed.
+The tool is `build/ObfuGuard` on Linux and `build\Release\ObfuGuard.exe` on Windows. CI builds it on both, at the vcpkg commit named in [`ci.yml`](.github/workflows/ci.yml), and fails when the two write different bytes for the same input and seed. More on either host: [docs/installation.md](docs/installation.md).
 
 ## Usage
 
-The tool is a menu that reads two answers from stdin, so it runs interactively or from a script.
-
-```
-$ ./build/ObfuGuard
-========================================
-         ObfuGuard Tool - sondt
-========================================
-
-Select obfuscation mode:
-  1. Obfuscate (flatten, then inject junk)
-  0. Exit
-```
-
 ```bash
-./build/ObfuGuard --obfuscate /path/to/libnative.so   # both, in the order that works
+./build/ObfuGuard --obfuscate /path/to/libnative.so   # flatten, then inject junk
 ./build/ObfuGuard --cff       /path/to/libnative.so   # control flow flattening alone
 ./build/ObfuGuard --junk      /path/to/libnative.so   # junk + trampoline alone
 printf '1\n' | ./build/ObfuGuard --junk /path/to/target.exe   # a PE, picking functions automatically
 ```
 
-The output is written beside the input: `libnative_obf.so` for a combined run, and `libnative_cff.so` or `libnative_junk.so` when one engine is asked for on its own; on PE the names are `target.cff.exe` and `target.junk.exe`. `--junk` on a PE asks whether to pick functions automatically or by hand, which is the one question left; the ELF engines run straight through.
+The output is written beside the input.
 
-The two are not alternatives and not interchangeable in order. Flattening first and then injecting leaves a program behaving as it did -- measured over forty x86-64 programs, run and compared byte for byte -- while the other order is refused by the flattener, because the junk engine leaves a branch where the prologue was.
+| Option | ELF | PE |
+|---|---|---|
+| `--obfuscate` | `libnative_obf.so` | `target.obf.exe` |
+| `--cff` | `libnative_cff.so` | `target.cff.exe` |
+| `--junk` | `libnative_junk.so` | `target.junk.exe` |
+
+`--junk` on a PE asks whether to pick functions automatically or by hand; nothing else asks anything. Without an argument the tool shows a menu with the combined run in it and asks for the path.
+
+`--obfuscate` is the one to use. The order is fixed: after the junk engine has been through a file the flattener refuses it, because there is a jump where each function began.
 
 Every run ends with how many bodies were transformed and a breakdown of the rest by reason:
 
 ```
-Flattened 195 of 649 eligible function(s).
-  left alone: 644 with an exception handler, 11 reached through an indirect jump, 2765 whose unwind rules reach too far in, 347 branching out of the prologue, 86 with too few blocks, 8 entered below the top, 6 with nowhere below rsp shown to be free for the state, 2494 of a shape this does not emit.
-Rebuilt 17 switch table(s), 318 case(s), each case entering the dispatcher.
+Flattened 2505 of 3344 eligible function(s).
+  2310 of them only because their unwind rules were written again for the new layout.
+  left alone: 644 with an exception handler, 113 reached through an indirect jump, 70 whose unwind rules reach too far in, 11 whose blocks do not agree about the frame, 477 branching out of the prologue, 186 with too few blocks, 8 entered below the top, 47 with nowhere below rsp shown to be free for the state, 2495 of a shape this does not emit.
+Rebuilt 81 switch table(s), 1183 case(s), each case entering the dispatcher.
 ```
 
-That is `libconscrypt_jni.so` for `x86_64`, and the breakdown is the point: a run that transformed a fifth of what it looked at is exactly when somebody wants to know what happened to the rest.
+That is `--cff` on `libconscrypt_jni.so` for `x86_64`, from conscrypt-android 2.10.0. The functions left alone run as they did and read as they did, so the breakdown says how much of a file is still in the open.
 
 ### Environment variables
 
 | Variable | Effect |
 |---|---|
-| `OBFUGUARD_SEED` | Pins the random choices, so the same input gives the same bytes. Every run prints the seed it drew. |
+| `OBFUGUARD_SEED` | Pins the random choices, so the same input gives the same bytes. Without it a PE run draws a seed and prints it, and an ELF run uses the same one every time: two builds of a library are only shuffled differently when this is different. |
 | `OBFUGUARD_CFF_FRAME` | `0` restores the PE flattener that refuses any function with a frame to describe. |
+| `OBFUGUARD_CFF_SECTION_MAX` | The most bytes the PE flattener may reserve for its section, instead of ten million. |
+| `OBFUGUARD_OPAQUE_STATE` | `1` makes the ELF x86-64 flattener compute the number of the next block instead of writing it down. Bigger and slower. |
 | `OBFUGUARD_UNWIND_POLICY` | `permissive` disables the PE unwind gate. For research only: the result crashes on any exception crossing a moved frame. |
 | `OBFUGUARD_ARM32_MAX_MOVES` | Caps how many 32-bit ARM bodies may move, to bisect an image down to the one body that breaks it. |
 
@@ -154,19 +154,24 @@ A seed that can be pinned is a seed that can be swept, and `binary_test/sweep_se
 
 The basic blocks of a function are cut apart, shuffled, and put back behind a dispatcher that decides at run time which one comes next, so the order they sit in no longer says anything about the order they run in.
 
-The dispatcher needs somewhere to keep its state and the flags without disturbing what the unwind data promises about the frame. Each machine answers that differently: on ELF x86-64 it uses sixteen bytes below `rsp`, in a slot the body itself is shown not to use; on aarch64 it needs a register only between the end of one block and the start of the next, takes the first of eight temporaries that no block reads before writing it, and counts down with instructions that leave the flags alone, so nothing is saved at all; on 32-bit ARM it uses `r12` where the body leaves it free, and refuses when there is nowhere to keep the state without moving `sp`; on MIPS it uses `$at`, which the ABI reserves for the assembler, so nothing is saved and no frame grows, and refuses a block that carries a value in it across an edge; on i386, where there is no red zone, no reserved register and nothing unused -- measured over 2,548 bodies, not one leaves a general register untouched from end to end -- it walks liveness backwards over the block graph and takes a register that is dead wherever a block begins, along with the flags; on PE it widens the function's own stack allocation and takes a slot from the top of it, rewriting `UWOP_ALLOC_SMALL` to match.
+The dispatcher needs somewhere to keep the number of the next block, and must not disturb the flags or what the unwind data says about the frame. Each machine answers that differently:
 
-Everywhere but on aarch64, where all of a body is reordered and its rules are always written again, the bytes up to and including the last unwind rule stay verbatim at the front, so those rules keep meaning what they meant. That front is grown further when something in it branches into the part about to be reordered, until the target is inside it: the copy is contiguous and in order, so a branch within it still reaches what it reached. Over the 31 Android x86 libraries in the corpus, 110,432 of the 211,976 bodies that are otherwise the right shape have such a branch, and without this every one of them would be refused.
+| Machine | Where the number is | The flags |
+|---|---|---|
+| ELF x86-64 | sixteen bytes below `rsp` that the body is shown not to use | saved there as well |
+| ELF aarch64 | the first of eight temporaries that no block reads before writing it | never touched: the dispatcher counts down |
+| ELF 32-bit ARM | the first register that no dispatched block reads before writing it | destroyed, so a block that wants them is written out behind the one that sets them |
+| ELF i386 | a register that is dead wherever a block begins | dead there too, or the body is refused |
+| ELF MIPS | `$at`, which the ABI keeps for the assembler | there are none |
+| PE x86-64 | a slot at the top of the function's own frame, made sixteen bytes bigger | saved there as well |
 
-What this front costs is the measured ceiling on every engine that keeps one, and it costs i386 the most. System V on i386 passes arguments on the stack, so the compiler emits a `DW_CFA_def_cfa_offset` for every `push` before every call. Over 540,777 bodies in that corpus the last rule sits a median of 168 bytes in, which is a median of 98 per cent of the way through the body, and 533,524 of them have a rule past their first byte. It leaves 364,750 i386 bodies alone for that one reason, more than every other reason put together, and it shortens what the dispatcher gets to shuffle in the ones it does take. Lifting it means generating a fresh unwind program for the new layout rather than preserving the old one, which would lift it for all four flatteners that read `.eh_frame` at once; it is not done here.
+Unwind rules are read by address, so moving blocks would make them wrong. They stay right in one of two ways: the bytes up to the last rule stay at the front in their old order, or the rules are written again for the new layout. ELF engines do the second where the first would leave too little to shuffle, and aarch64 always does. 32-bit ARM has one rule for a whole function, and it holds wherever the blocks are.
 
 ### Junk + trampoline
 
 Each eligible body is copied into one added section and the original entry gets a jump to the copy, so the function's address no longer holds the function. Branches, PC-relative operands and recovered switch tables are re-encoded for the new address, and the unwind index is rebuilt so the copy is described where it now lives.
 
 Only the bytes the jump occupies are overwritten, and nothing else in the range the unwind entry describes. That extent is not a promise that it holds one function: in a static glibc image a 25-byte entry covers a second function that nothing branches to, and in a PE a function reached only through a pointer in `.rdata` sat inside another's range. Filling either range erased a function that still worked, and no structural check saw it.
-
-The added section is named `.og0`, or the first number free in an image that already has one. Naming it after the function it held, as this used to, collided with a section an input already had.
 
 Detail: [docs/control-flow-flattening.md](docs/control-flow-flattening.md), [docs/junk-code-injection.md](docs/junk-code-injection.md).
 
@@ -201,35 +206,48 @@ Junk and trampoline: the entry keeps its address and holds a jump, and the body 
 
 ## Measured results
 
-The pinned mobile corpus is 21 artifacts, 141 libraries, 282 engine runs, from real Android and JNI packages. The figures below are the whole corpus, run on this revision.
+**How many functions are flattened**, by the engines as they are now.
 
-| | |
-|---|---|
-| Obfuscated and structurally verified | **203** |
-| Refused with a stated reason | **79** |
-| Verification failures | **0** |
+| Target | Files | Flattened | Of |
+|---|---|---:|---:|
+| ELF aarch64 | nine Android libraries | 19,988 | 33,026 functions (61%) |
+| ELF 32-bit ARM | six Android libraries | 31,882 | 74,990 functions (43%) |
+| ELF x86-64 | five programs of a desktop Linux | 9,137 | 24,090 functions (38%) |
+| PE x86-64 | 28 images | 5,546 | 45,192 functions (12%) |
 
-Of the 141, **79 are built for an Android ABI: 77 are obfuscated by at least one engine, 52 by both.** The two that no engine takes are the same file for two ABIs, and its `.text` is zero bytes.
+Most of what is left of the Android libraries has fewer than three blocks, is smaller than sixteen bytes, or has an exception handler. Every function flattened in them was read back against its original, down every path, 3.8 million instructions in all, and none was wrong.
 
-These are structural results. Behaviour is proven separately, on programs and libraries the suite builds and runs, because a structural check passes a binary that computes the wrong answer: that is how the red-zone and the branch-scan defects got as far as they did.
+**What it does to a function.** angr's cyclomatic complexity of a flattened function rises by a median of 200% on ELF x86-64 and 164% on PE. The junk engine leaves it where it was: it adds jumps and no decisions. What it changes is where the code is.
 
-Numbers and method: [docs/testing.md](docs/testing.md).
+**What it costs.** With both engines, medians over the same files:
+
+| Target | File size | Running time |
+|---|---:|---:|
+| ELF x86-64 | +108% (94 to 121) | from no difference to 11.6 times as long |
+| PE x86-64 | +72% (50 to 83) | 2.6 times as long for the Python distribution |
+
+The time depends on whether the inner loop of the program was flattened: `sha256sum` runs as fast as it did, `wc`, which is the same file, takes more than eleven times as long. The junk engine alone never cost more than 12.4%. The two ARM flatteners are newer than these measurements: what they cost in time and what they do to a graph has not been measured. Method, every table and what was wrong in earlier ones: [benchmark/README.md](benchmark/README.md). What each engine leaves and why: [docs/control-flow-flattening.md](docs/control-flow-flattening.md).
 
 ## Testing
 
 ```bash
-python3 binary_test/run_gates.py ./build/ObfuGuard          # every gate, Linux
-python3 binary_test/mobile_corpus.py --tool ./build/ObfuGuard --offline <dir>   # a corpus of real libraries
+pip install capstone pyelftools pyyaml keystone-engine
+python3 binary_test/run_gates.py ./build/ObfuGuard              # every gate this machine has the tools for
+python3 .github/ci_local.py                                     # the whole Linux job of CI, in a container
+python3 binary_test/mobile_corpus.py --tool ./build/ObfuGuard   # 141 real libraries, downloaded
 ```
 
 ```powershell
 cd binary_test
-python auto_test.py        # both modes over the program corpus
-python match_check.py      # exit code, stdout and stderr against the original
-python verify_pe.py --suite
+powershell -ExecutionPolicy Bypass -File build_tests.ps1   # needs cl.exe on PATH
+python auto_test.py --with-source       # both engines over every program
+python match_check.py --with-source     # exit code, stdout and stderr against the original
+python verify_pe.py --suite --with-source
 ```
 
-The suite is in two halves and both are needed. `match_check.py` and the selftests run the output and compare what it computes; `verify_pe.py`, `verify_elf.py`, `verify_arm32.py`, `verify_arm32_cff.py` and `verify_mips.py` read the output and check what the behavioural half cannot see — that untouched sections are byte-identical, that every moved body is described where it now lives, that no branch leaves the mapped image, and that nothing was overwritten that something else still points at.
+The suite is in two halves and both are needed. `match_check.py` and the selftests run the output and compare what it computes. The `verify_*.py` scripts, one for each container and machine, read the output and check what running it cannot show: that untouched sections are byte-identical, that every moved body is described where it now lives, that no branch leaves the mapped image, and that nothing was overwritten that something else still points at.
+
+A gate that finds no cross compiler or no qemu says so and is counted apart from the ones that passed.
 
 Details: [docs/testing.md](docs/testing.md).
 
@@ -238,24 +256,25 @@ Details: [docs/testing.md](docs/testing.md).
 ```
 ObfuGuard/
 ├── ObfuGuard/              C++20 sources
-│   ├── main.cpp            the CLI, one entry point per engine
+│   ├── main.cpp            the command line
 │   ├── common/             discovery, filtering, safety gates, .pdata rebuild
 │   ├── pe/                 manual PE map and section creation
 │   ├── pdbparser/          DbgHelp PDB reading (Windows)
 │   ├── obfuscatecff/       PE flattening engine
 │   ├── cfflattening/       the flattening algorithm itself
 │   ├── junkcode/           PE trampoline injector
-│   └── elf/                the ELF half: readers (elf_index, elf_writer, elf_unwind,
-│                           elf_arm_exidx, elf_jumptable, elf_scan), and the engines
-│                           elf_cff / elf_junk (x86-64, i386), elf_arm64_*  (aarch64),
-│                           elf_arm32_* (32-bit ARM), elf_mips_junk (MIPS)
+│   ├── func2rva/           the address of a function in a PE, by name or number
+│   └── elf/                the ELF half. Shared: elf_index, elf_writer, elf_unwind,
+│                           elf_arm_exidx, elf_jumptable, elf_scan. Engines: elf_cff and
+│                           elf_junk (x86-64, the second also i386), elf_i386_cff,
+│                           elf_arm64_*, elf_arm32_*, elf_mips_*
 ├── binary_test/            the program corpus, the selftests, and the verifiers
-├── benchmark/              static, runtime and reverse-engineering-time measurement
+├── benchmark/              size, running time and complexity measurement
 ├── docs/                   full documentation
 ├── PoC/                    screenshots
-├── CMakeLists.txt          the CMake build, for both hosts
+├── .github/                the CI workflows, and ci_local.py to run one here
+└── CMakeLists.txt          the build, for both hosts
 ```
-
 
 ## Documentation
 

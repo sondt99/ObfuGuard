@@ -155,6 +155,8 @@ Median of seven interleaved runs, every answer identical to the original's:
 
 One more thing about that corpus: `du`, `tr`, `wc`, `cut`, `head`, `sort`, `base64` and `sha256sum` are one binary. The coreutils here is uutils, a single multi-call image, so those eight rows are eight code paths through the same obfuscated file. That makes the spread sharper rather than weaker -- the same bytes cost +1002% on `wc` and are indistinguishable from the original on `sha256sum` -- and it is the clearest evidence that what matters is which path the program takes, not which program it is. `gzip`, `bzip2`, `xz` and `sed` are four more images, so the twelve rows are five binaries.
 
+The rows for `bzip2` and `xz` say nothing about the engines. Both programs do their work in a library, `libbz2.so.1.0` and `liblzma.so.5`, and only the program was obfuscated, so the time was spent in code nobody had touched. That leaves nine rows from three binaries.
+
 **The junk engine never cost more than 12.4%**, and on most of these it could not be told apart from the original. **Flattening ranges from free to eleven times slower.** `wc`, `sort` and `cut` are the same story: a small hot loop, flattened, is a small hot loop walking a dispatcher on every iteration. The combined mode tracks whichever engine did more, which is flattening wherever flattening applied.
 
 That spread is the point. Neither engine has one cost; the cost depends on whether what was flattened is what the program spends its time in, and a single headline percentage would hide a factor of eleven. Anyone choosing between them on a program that runs in a loop should measure that program.

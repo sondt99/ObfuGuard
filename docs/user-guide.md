@@ -32,7 +32,7 @@ ObfuGuard --junk      <file>    inject junk only              -> <stem>_junk<ext
 ObfuGuard --help
 ```
 
-A combined run leaves one file: the intermediate is removed, because two would leave the question of which to ship. If one engine refuses the image the other still runs, and only both refusing is a failure.
+A combined run leaves one file: the intermediate is removed, because two would leave the question of which to ship. An earlier `_cff` of the same file is left as it was. If one engine refuses the image the other still runs, and only both refusing is a failure.
 
 ## Prerequisites for every run
 
@@ -40,7 +40,7 @@ A combined run leaves one file: the intermediate is removed, because two would l
 2. **PDB** — *optional, and only on the PE path.* With one, functions keep their real names and the name blacklist works. Without one, bounds come from the exception directory and names are synthetic `sub_<rva>`, so the blacklist matches nothing; every structural gate still applies, because none of them look at names  
 3. **Architecture**  
    - PE: **x86-64 only**, both modes — a PE32 is rejected early  
-   - ELF: **x86-64, aarch64, 32-bit ARM** (Android `armeabi-v7a`), **i386 and MIPS**, all five in both modes. A statically linked program is refused for having no `PT_GNU_EH_FRAME`
+   - ELF: **x86-64, aarch64, 32-bit ARM** (Android `armeabi-v7a`), **i386 and MIPS**, all five in both modes. A program linked with `-static` is refused, because nothing in it would find a rebuilt unwind table; a static PIE is taken
 
 ## Control Flow Flattening, on its own
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-DEFAULT_EXE = REPO_ROOT / "x64" / "Release" / "ObfuGuard.exe"
+DEFAULT_EXE = REPO_ROOT / "build" / "Release" / "ObfuGuard.exe"
 EXE_PATH = Path(os.environ.get("OBFUGUARD_EXE", str(DEFAULT_EXE)))
 WORK_DIR = EXE_PATH.parent
 
