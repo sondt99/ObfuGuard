@@ -731,13 +731,15 @@ jobs:
           print(f"{mapping}: {len(bodies)} bodies moved, {len(flat)} of the two that exceptions pass flattened")
           PYCODE
           finish () { chmod +x "$1"; codesign -s - -f "$1"; }
+          # An unwinder sent down a frame chain that is not one can go round it for ever, and did, for twelve minutes. macOS has no timeout(1).
+          within () { perl -e 'alarm 20; exec @ARGV or die' "$@"; }
           dies () {
             finish "$1"
-            if got="$("./$1" 2>build-macho/stderr)" && [ "$got" = "$2" ]; then
+            if got="$(within "./$1" 2>build-macho/stderr)" && [ "$got" = "$2" ]; then
               echo "::error::$1 still printed the right answer, $3"
               exit 1
             fi
-            echo "$1: breaks, as it has to -- $(tail -1 build-macho/stderr | cut -c1-120)"
+            echo "$1: breaks, as it has to -- $(tail -1 build-macho/stderr | cut -c1-120 | grep . || echo "no message")"
           }
           for opt in O0 O2; do
             exe="build-macho/throws-$opt"
@@ -749,7 +751,7 @@ jobs:
               python build-macho/passed.py "$exe" "$exe-$how.json" "$how"
               cp "$exe-$how" "$exe-$how-before-signing"
               finish "$exe-$how"
-              got="$("./$exe-$how")" || got="it died"
+              got="$(within "./$exe-$how")" || got="it died"
               if [ "$want" != "$got" ]; then
                 echo "::error::$exe-$how printed [$got], and the original [$want]"
                 exit 1
