@@ -59,7 +59,7 @@ void print_usage() {
         "  --obfuscate <file>    flatten, then inject junk     -> <file>_obf\n"
         "  --cff <file>          flatten only                  -> <file>_cff\n"
         "  --junk <file>         inject junk only              -> <file>_junk\n"
-        "                        on PE this still asks which functions to take\n"
+        "                        on a PE it asks which functions to take, and takes all if nobody answers\n"
         "  --help                print this\n"
         "\n"
         "The suffixes above are how an ELF is named. A PE takes the same words with a dot,\n"
@@ -827,13 +827,13 @@ int junk_on(const std::string& probe, bool ask) {
             return 1;
         }
 
-        // 3. Choose mode, when there is somebody to choose. A caller that cannot answer gets the automatic one rather than a prompt nothing will read: asking anyway would consume whatever the next line of input happens to be, which for a script driving this is the path of the next file.
+        // 3. Choose mode, when there is somebody to choose. A script with nothing on its input gets the automatic one; it used to get an error, from --junk and from no other option.
         std::string mode_choice = "1";
         if (ask) {
             std::cout << "\nSelect injection mode:\n  1. Auto-inject functions\n  2. Manually choose multiple functions\nEnter your choice (1 or 2): ";
             if (!std::getline(std::cin, mode_choice)) {
-                std::cerr << "Error: Failed to read input.\n";
-                return 1;
+                std::cout << "\nNothing to read an answer from; taking every function.\n";
+                mode_choice = "1";
             }
         }
 
@@ -970,7 +970,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (args[0] == "--cff") return cff_on(args[1]);
-            // --junk still asks, because on PE there is a second question -- inject into everything, or pick by hand -- and hand-picking exists only for somebody who can answer it. An ELF never reaches that question, so an ELF caller needs no input at all.
+            // --junk may ask, because on a PE there is a second question: inject into everything, or pick by hand.
             if (args[0] == "--junk") return junk_on(args[1], true);
             return obfuscate_both(args[1], false);
         }
