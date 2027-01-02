@@ -35,6 +35,7 @@ that wins a complexity number by breaking a panic has not won anything.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import random
 import struct
@@ -130,7 +131,9 @@ def retarget(word: int, new_addr: int, target: int, form):
 
 
 def unwinding(data: bytes):
-    """{function address: encoding} for every function __unwind_info describes.
+    """[(offset from the image base, encoding)], sorted, for every range __unwind_info describes.
+
+    Ranges, not functions. The linker folds neighbours with the same encoding into one entry, so an address is described by the last entry at or below it: read this through encoding_at.
 
     Moving a body out of __TEXT leaves this table pointing at the address the body used to
     have, and nothing at all covering the address it now has. The instructions are all correct
@@ -147,15 +150,21 @@ def unwinding(data: bytes):
     """
     secs, _vm = sections(data)
     if ("__TEXT", "__unwind_info") not in secs:
-        return {}
+        return []
     addr, size, off = secs[("__TEXT", "__unwind_info")]
     if not size:
-        return {}
+        return []
     try:
-        return dict(unwind_entries(data[off:off + size], 0, 0))
+        return sorted(unwind_entries(data[off:off + size], 0, 0))
     except Exception:
         # A table this cannot read is a reason to refuse everything, not to move everything.
         return None
+
+
+def encoding_at(ranges, offset: int) -> int:
+    """The encoding covering an offset, or 0. An exact match here missed every folded function: all 1039 bodies it let through in jq were described."""
+    i = bisect.bisect_right(ranges, offset, key=lambda entry: entry[0]) - 1
+    return ranges[i][1] if i >= 0 else 0
 
 
 def text_of(data: bytes):
@@ -282,7 +291,7 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     rng = random.Random(seed)
 
-    unwind = {} if move_unwinding else unwinding(data)
+    unwind = [] if move_unwinding else unwinding(data)
     if unwind is None:
         raise Refused("__unwind_info is there and cannot be read, so which bodies are safe "
                       "to move is unknown; --move-unwinding says to move them anyway")
@@ -291,7 +300,7 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
     for addr, off, n in found:
         if limit and len(moved) >= limit:
             break
-        enc = unwind.get(addr - (vmaddr - 0), unwind.get(addr))
+        enc = encoding_at(unwind, addr - vmaddr)
         if enc:
             if enc & (UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK):
                 refused["catches or has cleanups, and would lose its unwind info"] = \
@@ -357,7 +366,7 @@ def run(path: Path, out_path: Path, chunks: int, seed: int, smallest: int, large
 
 # The image these gates work on is built by macho_selftest_image, which both engines' gates
 # share: one description of what a body can look like, rather than two that drift apart.
-from macho_selftest_image import SHAPES, build as build_image, bodies_expected   # noqa: E402
+from macho_selftest_image import build as build_image, bodies_expected   # noqa: E402
 
 
 def self_test() -> int:

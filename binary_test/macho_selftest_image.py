@@ -95,9 +95,9 @@ SHAPES = [
     ("framed, six blocks", [
         sub_sp(32),                 # 0
         str_x_sp(0, 8),             # 1
-        cbz(0, 16),                 # 2  -> +16
+        cbz(0, 12),                 # 2  -> 5
         add_imm(0, 0, 1),           # 3
-        b(12),                      # 4  -> skip two
+        b(8),                       # 4  -> 6, the compare; landing on 7 would take its flags from nowhere
         add_imm(0, 0, 2),           # 5   (target of the cbz)
         cmp_imm(0, 5),              # 6
         bcond(0xB, 8),              # 7  b.lt -> +8
@@ -120,6 +120,11 @@ SHAPES = [
         add_sp(48),
         RET,
     ], True, True),
+    # Both have the flattener's shape and neither may be flattened: the dispatcher would overwrite what one block left for the next.
+    ("framed, flags live across blocks", [sub_sp(32), cmp_imm(0, 5), bcond(0xB, 12), bcond(0x0, 8), add_imm(0, 0, 1),
+                                          add_imm(0, 0, 2), add_sp(32), RET], True, False),
+    ("framed, x16 live across blocks", [sub_sp(32), add_imm(16, 0, 1), cbz(0, 8), add_imm(0, 0, 1), cbz(1, 8),
+                                        add_imm(0, 0, 2), add_imm(0, 16, 0), add_sp(32), RET], True, False),
 ]
 
 

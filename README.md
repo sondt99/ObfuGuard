@@ -60,7 +60,9 @@ Executables and shared libraries both, on either host. Between them the engines 
 
 Flattening on 32-bit ARM reads `.ARM.exidx` rather than `.eh_frame`; the i386 and MIPS flatteners read `.eh_frame` like the 64-bit ones.
 
-**Not supported, deliberately:** Mach-O -- `binary_test/survey_macho.py` counts what such an engine would face, and the keystone is not the container but the unwind table: Apple's linker describes a body in `__unwind_info` and emits a DWARF FDE only when it cannot, so over 288 real arm64 images holding 495,087 functions an `.eh_frame` reader finds 1.4% of them. Statically linked images, which have no `PT_GNU_EH_FRAME` for a rebuilt unwind table to be found through, and are named and refused rather than written without a usable description.
+**Experimental, and not in the `ObfuGuard` binary:** arm64 Mach-O, through `binary_test/macho_cff.py` and `binary_test/macho_junk.py`. Neither can move a function the unwinder describes without leaving it undescribed, and Apple's linker describes nearly every function, so by default they refuse almost everything; `--move-unwinding` goes ahead, and is only right for a program in which nothing ever unwinds -- C, or Rust built with `panic=abort`. The output has to be re-signed.
+
+**Not supported, deliberately:** statically linked images, which have no `PT_GNU_EH_FRAME` for a rebuilt unwind table to be found through, and are named and refused rather than written without a usable description.
 
 A matching **PDB** is optional for PE. With one, functions keep their real names, which is what the name blacklist matches on; without one, bounds come from the exception directory and names are synthetic.
 

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT Copyright (c) 2025 Thai Son Dinh (sondt)
+"""Run what the Mach-O engines emit, on a host that cannot run a Mach-O.
+
+The two engines rewrite arm64 instructions and then put them in a Mach-O, and only the second half needs a Mac. This takes the first half -- macho_cff.flatten and macho_junk.relocate, the same functions and not copies of them -- applies it to functions of an aarch64 Linux program, and runs that under qemu. The output has to be what the untouched program printed.
+
+The checkers next to this read the result, and a reader only finds what it was told to look for: the flattener's agreed with all 173 bodies of jq while eight of them took their flags or x16 from the far side of a dispatcher that overwrites both. So each rule that keeps such a body out is switched off here in turn, and the program has to stop printing the right answer. A rule whose removal changes nothing is not being tested.
+
+What this does not cover is everything about the container: the segment, the load commands, the signature and the unwinder. Those are the macOS job's.
+"""
+from __future__ import annotations
+
+import pathlib
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+try:
+    import capstone
+    from elftools.elf.elffile import ELFFile
+except ImportError as missing:
+    print(f"skipped: {missing.name} is not installed")
+    sys.exit(2)
+
+import macho_cff
+import macho_junk
+
+GCC, QEMU = "aarch64-linux-gnu-gcc", "qemu-aarch64"
+
+# The big arrays are there for the frame: below about five hundred bytes gcc opens one with a pre-indexed store, which the flattener refuses, and above it with the constant sub sp it needs. og_dirty does what the stub of any external call is allowed to do to x16, x17 and the flags.
+SOURCE = r"""
+#include <stdio.h>
+#include <string.h>
+typedef long L;
+#define F __attribute__((noinline, noclone))
+F void og_dirty(void) { __asm__ volatile("mov x16, #-1\n mov x17, #-1\n cmp sp, #0\n" ::: "x16", "x17", "cc"); }
+F L og_fill(L *v, L n, L s) { for (L i = 0; i < n; ++i) { v[i] = s * 31 + i; s ^= v[i] >> 3; if (i % 7 == 0) og_dirty(); } return s; }
+F L og_calls(L n) {
+    L v[90], acc = og_fill(v, 90, n);
+    for (L i = 0; i < 90; ++i) {
+        if (v[i] & 1) { acc += v[i]; og_dirty(); } else if (v[i] % 3 == 0) acc ^= i; else { acc -= 1; if (acc < 0) { og_dirty(); acc = -acc; } }
+    }
+    return acc;
+}
+F L og_recurse(L n) { L v[80]; og_fill(v, 80, n); if (n <= 0) return v[3]; if (n & 1) return v[n] + og_recurse(n - 1); og_dirty(); return og_recurse(n - 2) ^ v[n + 1]; }
+F L og_stackargs(L a, L b, L c, L d, L e, L f, L g, L h, L i, L j, L k) {
+    L v[80]; og_fill(v, 80, a + k);
+    L r = i * 3 + j * 5 + k * 7;
+    for (L q = 0; q < 12; ++q) { if ((a + q) % 2) r += b * i; else if (c > q) r ^= d + j; else r += e + f + g + h + k; r += v[q]; }
+    return r;
+}
+typedef struct { L w[6]; } S;
+F L og_vectors(const S *in, L n) {
+    S t[14]; L r = 0;
+    for (L i = 0; i < n; ++i) { t[i % 14] = in[i]; if (in[i].w[0] & 2) { S u = t[(i * 5) % (i % 14 + 1)]; t[i % 14] = u; og_dirty(); } r += t[i % 14].w[i % 6]; if (r % 5 == 0) r += t[0].w[5]; }
+    return r;
+}
+F double og_floats(double x) {
+    double v[80]; for (int i = 0; i < 80; ++i) { v[i] = x / (i + 1); if (i % 9 == 4) og_dirty(); }
+    double a = 0; for (int i = 0; i < 80; ++i) { if (v[i] > 0.5) a += v[i]; else if (i & 1) a -= v[i] * 2; else a *= 1.01; }
+    return a;
+}
+F L og_string(const char *s) { char b[700]; L r = 7; strncpy(b, s, sizeof b - 1); b[699] = 0; for (char *p = b; *p; ++p) { if (*p >= 'a' && *p <= 'm') r = r * 31 + *p; else if (*p == ' ') r ^= 0x5a; else r += *p; } return r; }
+L og_flags(L);
+L og_scratch(L, L);
+/* Hand-written, because a compiler emits these shapes when it feels like it and a gate needs them every time. */
+__asm__(
+".text\n.globl og_flags\n.type og_flags,%function\nog_flags:\n sub sp, sp, #32\n cmp x0, #5\n b.lt 1f\n b.eq 2f\n mov x0, #300\n b 3f\n"
+"1: mov x0, #100\n b 3f\n2: mov x0, #200\n3: add sp, sp, #32\n ret\n.size og_flags, .-og_flags\n"
+".globl og_scratch\n.type og_scratch,%function\nog_scratch:\n sub sp, sp, #32\n add x16, x0, #7\n cbz x0, 1f\n add x0, x0, #1\n"
+"1: cbz x1, 2f\n add x0, x0, #2\n2: add x0, x0, x16\n add sp, sp, #32\n ret\n.size og_scratch, .-og_scratch\n"
+".section .text.ogspace,\"ax\",%progbits\n.globl og_space\n.balign 4096\nog_space:\n .space 1048576\n.text\n");
+int main(void) {
+    S s[20]; for (int i = 0; i < 20; ++i) for (int k = 0; k < 6; ++k) s[i].w[k] = i * 17 + k * 5 + (i ^ k);
+    for (L n = 0; n < 12; ++n) printf("%ld %ld %ld %ld %ld\n", og_calls(n), og_recurse(n), og_stackargs(n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 + n), og_flags(n), og_scratch(n, n & 1));
+    printf("%ld %.9f %ld\n", og_vectors(s, 20), og_floats(9.5), og_string("the quick brown fox, jumped over 13 lazy dogs"));
+    return 0;
+}
+"""
+
+
+def transform(path: pathlib.Path, out: pathlib.Path, how: str, seed: int) -> dict[str, str]:
+    """Rewrite every og_ function that `how` accepts. Returns {name: why not} for the others."""
+    data = bytearray(path.read_bytes())
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    md.detail = True
+    with path.open("rb") as fh:
+        elf = ELFFile(fh)
+        syms = {s.name: (s["st_value"], s["st_size"]) for s in elf.get_section_by_name(".symtab").iter_symbols()
+                if s.name.startswith("og_")}
+        loads = [(p["p_vaddr"], p["p_offset"], p["p_filesz"]) for p in elf.iter_segments() if p["p_type"] == "PT_LOAD"]
+
+    def off(a):
+        return next(o + a - v for v, o, n in loads if v <= a < v + n)
+
+    rng, at, refused = random.Random(seed), syms.pop("og_space")[0], {}
+    for name, (addr, size) in sorted(syms.items()):
+        body = bytes(data[off(addr):off(addr) + size])
+        if how == "cff":
+            blob, plan, why = macho_cff.flatten(body, addr, at, md, rng)
+            entry = plan["entry"] if blob else None
+        else:
+            blob, placed, why = macho_junk.relocate(body, addr, at, md, rng, 4)
+            entry = placed[0] if blob else None
+        if blob is None:
+            refused[name] = why
+            continue
+        data[off(at):off(at) + len(blob)] = blob
+        struct.pack_into("<I", data, off(addr), macho_junk.write_imm(0x14000000, macho_junk.FORMS[0], entry - addr))
+        at += len(blob)
+    out.write_bytes(data)
+    out.chmod(0o755)
+    refused["__done__"] = str(len(syms) - len(refused))
+    return refused
+
+
+def run(path: pathlib.Path) -> str:
+    try:
+        got = subprocess.run([QEMU, str(path)], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return "it did not finish"
+    return got.stdout if got.returncode == 0 else f"exit {got.returncode}"
+
+
+def main() -> int:
+    for tool in (GCC, QEMU):
+        if not shutil.which(tool):
+            print(f"skipped: no {tool}")
+            return 0
+    bad = 0
+    totals = {"cff": 0, "junk": 0}
+    with tempfile.TemporaryDirectory() as tmp:
+        work = pathlib.Path(tmp)
+        (work / "p.c").write_text(SOURCE)
+        for opt in ("-O0", "-O1", "-O2", "-Os"):
+            exe = work / f"p{opt}"
+            made = subprocess.run([GCC, opt, "-static", "-no-pie", "-fomit-frame-pointer", "-fno-stack-protector",
+                                   "-o", str(exe), str(work / "p.c")], capture_output=True, text=True)
+            if made.returncode:
+                print(f"  {opt} did not build: {made.stderr.strip()[:400]}")
+                return 1
+            want = run(exe)
+            if want.count("\n") != 13:
+                print(f"  {opt}: the untouched program said {want[:80]!r}")
+                return 1
+            for how in ("cff", "junk"):
+                for seed in range(3):
+                    refused = transform(exe, work / "t", how, seed)
+                    done = int(refused.pop("__done__"))
+                    got = run(work / "t")
+                    if got != want:
+                        bad += 1
+                        print(f"  {opt} {how} seed {seed}: {done} functions rewritten and the output changed: {got[:80]!r}")
+                totals[how] += done
+                if how == "cff":
+                    print(f"  {opt}: {done} flattened; refused " + "; ".join(f"{k[3:]}: {v}" for k, v in sorted(refused.items())))
+                    for name in ("og_flags", "og_scratch"):
+                        if name not in refused:
+                            bad += 1
+                            print(f"  {opt}: {name} was flattened, and the dispatcher overwrites what it relies on")
+
+        exe = work / "p-O1"
+        want = run(exe)
+        for what, name, stand_in in (
+                ("the flags rule", "needs_flags", lambda block: False),
+                ("the x16 rule", "uses_scratch", lambda ins: False),
+                ("the sp shift", "shift_sp", lambda word, ins, frame: (word, None))):
+            kept = getattr(macho_cff, name)
+            setattr(macho_cff, name, stand_in)
+            try:
+                transform(exe, work / "t", "cff", 0)
+            finally:
+                setattr(macho_cff, name, kept)
+            if run(work / "t") == want:
+                bad += 1
+                print(f"  without {what} the program still printed the right answer, so nothing here tests it")
+    if totals["cff"] < 12:
+        bad += 1
+        print(f"  only {totals['cff']} functions were flattened over four optimisation levels, which is too few to mean anything")
+    print(f"{bad} thing(s) wrong" if bad else
+          f"{totals['cff']} flattened and {totals['junk']} scattered functions over four optimisation levels, three seeds each, "
+          "ran under qemu and printed what the untouched program printed; each of three rules, switched off, broke it")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

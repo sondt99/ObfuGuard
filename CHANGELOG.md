@@ -2,23 +2,21 @@
 
 All notable changes to ObfuGuard are documented in this file. Format follows [Semantic Versioning](https://semver.org/).
 
-## The Mach-O engine
-
-`binary_test/macho_junk.py` moves arm64 Mach-O function bodies. Until now the Mach-O work could read an image and add a segment to it, which is not an engine.
-
-It reads every function start from `LC_FUNCTION_STARTS`, cuts each body into chunks, emits them shuffled into a new `__OBFU` segment joined by unconditional branches, rewrites every pc-relative immediate against a map from old address to new, and overwrites only the body's first instruction with a branch to where its entry went. The original bytes stay where they were, so anything that jumped into the middle of a body still finds the original instructions at the original addresses; only the entry moves.
-
-**Correctness is established by reading, and then by running.** `selftest_macho_junk.py` checks every relocated instruction -- 576,049 of them across jq, fd and ripgrep -- and builds its own arm64 image so it runs as a gate on all three CI hosts without needing a corpus. It then breaks its own output four ways and requires each to be caught. The macOS job goes further and is the only place in the project where a moved arm64 body executes: a C program obfuscated, re-signed with `codesign -s - -f`, and run, printing exactly what it printed before.
-
-**Two defects only running could find.**
-
-`--reclaim` was giving up `LC_UUID`. It reads like metadata and frees twenty-four bytes of exactly the header padding a new segment needs, but dyld refuses to start a main executable without one -- a crash at launch, not a warning. It is kept for `MH_EXECUTE` now and still reclaimed for libraries. The cost is real: ripgrep has 64 bytes of padding against the 152 a segment command needs, so with its UUID kept it is an image this cannot write, and the earlier figure of 3608 bodies moved in ripgrep described a file that would never have started.
-
-A body moved out of `__TEXT` loses the unwind information that describes it. `__unwind_info` maps a program counter to how to unwind that frame, and a program counter in `__OBFU` is in no such table, so a throw inside a moved body reaches no catch and the process dies. Every instruction was correct and the checker said so; what was wrong was not in the code. The engine now refuses any body the unwinder describes, naming which of three reasons applies, and `--move-unwinding` moves them anyway for images where nothing ever unwinds. jq is C and goes from 1464 bodies to 1039; fd is Rust and unwinds its panics, so it goes from 2707 to 171. An engine that moved all 2707 would produce a binary that works until the first panic.
-
 ## [Unreleased]
 
 > **Build status:** the tool builds and runs on both hosts, and CI proves it rather than claiming it. `ci.yml`'s `linux-build` job builds with CMake and vcpkg and runs the Linux gates; `build` does the same with MSVC and runs the behavioural oracle over the corpus.
+
+### Added (arm64 Mach-O, as two experimental scripts)
+
+- **`binary_test/macho_junk.py` scatters a body and `binary_test/macho_cff.py` flattens one.** Both take function starts from `LC_FUNCTION_STARTS`, write the new code into an `__OBFU` segment, and overwrite only the first instruction of the original, so anything that jumps into the middle of a body still finds it. The flattener keeps its block number in sixteen bytes added to the function's own frame, because no register both survives a call and is free to take.
+
+- **By default they refuse nearly everything, and that is the correct answer.** `__unwind_info` is a table of address ranges, and code in a new segment is in none of them, so an exception thrown through a moved body ends the process: the macOS job shows one doing it. Apple's linker describes nearly every function. Of the 1,535 eligible bodies in jq none is undescribed, and in fd one is. `--move-unwinding` goes ahead for programs in which nothing unwinds. With it, **jq has 1,464 bodies scattered or 481 flattened, and fd 2,707 or 552**; fd is Rust and unwinds its panics, so its output is right only until the first one. ripgrep cannot be written at all: with the `LC_UUID` dyld insists on it is 24 bytes short of room for a segment command.
+
+- **The first version looked an address up in that table by exact match, and the linker folds neighbours with the same encoding into one entry.** It reported 1,039 bodies of jq and 171 of fd as safe to move. All 1,039 and 170 of the 171 were described by the entry below them.
+
+- **The first version of the flattener miscompiled 8 of the 173 bodies it took from jq, and its checker passed all of them.** The dispatcher compares, so it overwrites the flags, and it carries the block number in x16; four bodies took their flags from the far side of it and four used x16 or x17 themselves. The checker had been told to compare instructions and was not asked what the dispatcher destroys. Both are refused now, the checker looks for both, and it also checks where each block goes next, which it had claimed to do and did only for a conditional's fallthrough.
+
+- **`binary_test/selftest_macho_engines_run.py` runs what they emit.** It applies the same two functions to an aarch64 Linux program and runs it under qemu at four optimisation levels. It then switches off the flags rule, the x16 rule and the stack shift in turn, and each has to break the program. The macOS job covers what this cannot: the segment, the signature and the loader. `--reclaim` used to give up `LC_UUID`, and only starting the result showed that dyld will not run an executable without one.
 
 ### Changed (one option, because the two engines were never alternatives)
 

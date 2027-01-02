@@ -39,9 +39,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
-from macho_junk import (FORMS, UNWIND_HAS_LSDA, UNWIND_PERSONALITY_MASK, classify, retarget,
-                        target_of, text_of, bodies, unwinding, write_imm)
-from survey_macho import MODE_DWARF, MODE_MASK
+from macho_junk import (FORMS, UNWIND_HAS_LSDA, UNWIND_PERSONALITY_MASK, classify, encoding_at,
+                        retarget, target_of, text_of, bodies, unwinding, write_imm)
 
 try:
     import capstone
@@ -61,8 +60,28 @@ COND = ("b.eq", "b.ne", "b.hs", "b.lo", "b.mi", "b.pl", "b.vs", "b.vc",
         "b.hi", "b.ls", "b.ge", "b.lt", "b.gt", "b.le", "cbz", "cbnz", "tbz", "tbnz")
 
 
+READS_FLAGS = {"csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg", "ccmp", "ccmn",
+               "fcsel", "fccmp", "fccmpe", "adc", "adcs", "sbc", "sbcs", "ngc", "ngcs", "mrs"}
+SETS_FLAGS = {"cmp", "cmn", "tst", "adds", "subs", "ands", "bics", "negs", "fcmp", "fcmpe", "bl", "blr"}
+
+
 class Refused(Exception):
     pass
+
+
+def needs_flags(block) -> bool:
+    """Whether a block reads the flags before setting them. The dispatcher compares, so they do not survive it."""
+    for i in block:
+        if i.mnemonic.startswith("b.") or i.mnemonic in READS_FLAGS:
+            return True
+        if i.mnemonic in SETS_FLAGS:
+            return False
+    return False
+
+
+def uses_scratch(ins) -> bool:
+    """Whether an instruction touches x16 or x17. The dispatcher carries block numbers in x16, so neither may hold anything between blocks."""
+    return re.search(r"\b[xw]1[67]\b", ins.op_str) is not None
 
 
 def movz_w(reg: int, value: int) -> int:
@@ -110,6 +129,8 @@ def shift_sp(word: int, ins, frame: int):
         return None, "sp copied to a register"
     mm = ADD_SP.match(op)
     if mm:
+        if int(mm.group(2), 0) + SLOT > 0xFFF:
+            return None, "the address has no room for the slot"
         return word + (SLOT << 10), None              # add xN, sp, #k+SLOT
     if "[sp" in op:
         if "!" in op:
@@ -165,10 +186,18 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
             return None, None, "indirect branch"
         if i.mnemonic == "udf":
             return None, None, "udf in the body"
+        if uses_scratch(i):
+            return None, None, "the body uses x16 or x17, which the dispatcher overwrites"
+        if "[sp, #-" in i.op_str and "!" not in i.op_str:
+            return None, None, "it reaches below sp, where the slot goes"
+        if "sp, #" in i.op_str and "lsl" in i.op_str:
+            return None, None, "a shifted sp immediate"
 
     frame = frame_of(ins)
     if not frame:
         return None, None, "the frame is not a constant sub sp"
+    if frame + SLOT > 0xFFF:
+        return None, None, "the frame has no room for the slot"
     heads = leaders_of(ins, addr, len(body))
     if len(heads) < 4:
         return None, None, "fewer than four basic blocks, so there is nothing to flatten"
@@ -191,6 +220,17 @@ def flatten(body: bytes, addr: int, base: int, md, rng):
         return None, None, "the first block does not start at the entry"
     if blocks[0][1] < 2:
         return None, None, "the first block is only the prologue"
+    for lo, hi in blocks:
+        last = ins[hi - 1]
+        inside = last.mnemonic in COND or last.mnemonic == "b"
+        t = last.operands[-1].imm if inside else None
+        if t == addr:
+            return None, None, "a branch back to the prologue"
+        if needs_flags(ins[lo:hi]):
+            return None, None, "the flags are live into a block, and the dispatcher sets them"
+        leaves = last.mnemonic == "ret" or (last.mnemonic == "b" and not addr <= t < addr + 4 * n)
+        if not leaves and any(i.op_str.startswith("sp, sp, #") and i.mnemonic == "add" for i in ins[lo:hi]):
+            return None, None, "it goes on after popping its frame, where the slot is the caller's"
 
     def first_of(b):
         """Where a block's instructions start once the entry has taken the prologue.
@@ -367,7 +407,9 @@ def run(path: Path, out_path: Path, seed: int, smallest: int, largest: int, limi
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
     rng = random.Random(seed)
-    unwind = {} if move_unwinding else (unwinding(data) or {})
+    unwind = [] if move_unwinding else unwinding(data)
+    if unwind is None:
+        raise Refused("__unwind_info is there and cannot be read; --move-unwinding goes ahead anyway")
 
     payload, done, refused = bytearray(), [], {}
     def no(why):
@@ -375,7 +417,7 @@ def run(path: Path, out_path: Path, seed: int, smallest: int, largest: int, limi
     for addr, off, n in found:
         if limit and len(done) >= limit:
             break
-        enc = unwind.get(addr - vmaddr, unwind.get(addr))
+        enc = encoding_at(unwind, addr - vmaddr)
         if enc:
             no("the unwinder describes it" if not (enc & (UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK))
                else "it catches or has cleanups")

@@ -37,8 +37,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
-from macho_cff import COND, SLOT, run as engine_run
+from macho_cff import COND, SLOT, STR_W16_SP, run as engine_run
 from macho_junk import classify, target_of, text_of
+from selftest_macho_junk import imm_mask
 
 try:
     import capstone
@@ -46,6 +47,9 @@ except ImportError:
     capstone = None
 
 BRK1 = 0xD4200020
+if capstone is not None:
+    from capstone.arm64 import ARM64_REG_NZCV as NZCV, ARM64_REG_W16, ARM64_REG_W17, ARM64_REG_X16, ARM64_REG_X17
+    SCRATCH = {ARM64_REG_W16, ARM64_REG_W17, ARM64_REG_X16, ARM64_REG_X17}
 
 
 def obfu_span(data: bytes):
@@ -156,7 +160,8 @@ def check_body(plan, words, out, ob, oa, oo, md):
     if len(arms) != len(blocks):
         bad.append(f"the dispatcher has {len(arms)} arms for {len(blocks)} blocks")
 
-    by_first = {b["first"]: b for b in blocks}
+    # Block zero starts at instruction one, its prologue having been taken by the entry, but it is still the block headed by instruction zero.
+    by_head = {(0 if k == 0 else b["first"]): b["id"] for k, b in enumerate(blocks)}
     for b in blocks:
         lo, hi, here = b["first"], b["last"], b["at"]
         last = one(md, words[hi - 1], addr + 4 * (hi - 1))
@@ -171,19 +176,56 @@ def check_body(plan, words, out, ob, oa, oo, md):
                 bad.append(f"block {b['id']}, instruction {k}: {why}")
                 break
         pos = here + 4 * (hi - 1 - lo)
+        end = addr + 4 * len(words)
+        target = last.operands[-1].imm if kind in ("b", "cond") else None
+
+        def number(a, head, what):
+            """a must hold `mov w16, #id` for the block starting at original instruction `head`."""
+            want, got = by_head.get(head), one(md, at(a), a)
+            if want is None or got is None or got.mnemonic != "mov" or not got.op_str.startswith("w16, ") \
+                    or got.operands[-1].imm != want:
+                bad.append(f"block {b['id']} does not write the number of its {what}")
+
+        def dispatches(a):
+            f = classify(at(a + 4))
+            if at(a) != STR_W16_SP or f is None or f[0] != "b" or target_of(at(a + 4), a + 4, f) != disp:
+                bad.append(f"block {b['id']} does not store its number and go to the dispatcher")
+
         if kind == "cond":
-            want = by_first.get(hi)
-            got = one(md, at(pos), pos)
-            if got is None or got.mnemonic != "mov":
-                bad.append(f"block {b['id']} does not begin its condition with a number")
-            elif want is not None:
-                fallmv = one(md, at(pos + 8), pos + 8)
-                if fallmv is None or fallmv.operands[-1].imm != want["id"]:
-                    bad.append(f"block {b['id']} does not write the fallthrough's number")
-        elif kind == "ret":
-            r = one(md, at(pos), pos)
-            if r is None or r.mnemonic != "ret":
-                bad.append(f"block {b['id']} should return and does not")
+            number(pos, (target - addr) // 4, "taken branch")
+            f, g = classify(words[hi - 1]), classify(at(pos + 4))
+            if g is None or f[0] != g[0] or (at(pos + 4) ^ words[hi - 1]) & imm_mask(f) \
+                    or target_of(at(pos + 4), pos + 4, g) != pos + 12:
+                bad.append(f"block {b['id']} does not choose with its original condition")
+            number(pos + 8, hi, "fallthrough")
+            dispatches(pos + 12)
+        elif kind == "b" and addr <= target < end:
+            number(pos, (target - addr) // 4, "branch")
+            dispatches(pos + 4)
+        elif kind in ("ret", "b"):
+            ok, why = same(md, words[hi - 1], addr + 4 * (hi - 1), at(pos), pos, True)
+            if not ok:
+                bad.append(f"block {b['id']} does not leave the way it did: {why}")
+        elif hi < len(words):
+            number(pos + 4, hi, "successor")
+            dispatches(pos + 8)
+        else:
+            f = classify(at(pos + 4))
+            if f is None or f[0] != "b" or target_of(at(pos + 4), pos + 4, f) != end:
+                bad.append(f"block {b['id']} ran on past the body and no longer does")
+
+        # What the dispatcher overwrites must not be wanted on the other side of it. Asked of the disassembler's own register lists, not of the engine's list of mnemonics.
+        written = set()
+        for k in range(lo, hi):
+            reads, writes = one(md, words[k], addr + 4 * k).regs_access()
+            # Capstone lists the flags among what cbz and cbnz read. They compare a register with zero and neither read nor set a flag, and believing it failed 79 correct bodies in jq.
+            if NZCV in reads and NZCV not in written and one(md, words[k], 0).mnemonic not in ("cbz", "cbnz"):
+                bad.append(f"block {b['id']}, instruction {k} needs flags from before the dispatcher")
+                break
+            if (set(reads) | set(writes)) & SCRATCH:
+                bad.append(f"block {b['id']}, instruction {k} uses x16 or x17, which the dispatcher overwrites")
+                break
+            written |= set(writes)
     return bad
 
 
@@ -245,6 +287,11 @@ def self_test() -> int:
         image = bytearray(out.read_bytes())
         ob_base, _sz, ob_off = obfu_span(bytes(image))
         plan = json.loads(mp.read_text())
+        got = {b["addr"] for b in plan["bodies"]}
+        for addr, name, _moves, flattens in mk.bodies_expected():
+            if (addr in got) != flattens:
+                print(f"  {name!r} was {'flattened' if addr in got else 'refused'}, which is wrong")
+                bad += 1
         body = plan["bodies"][0]
 
         def poke(buf, a, w):

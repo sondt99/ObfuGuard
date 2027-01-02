@@ -37,7 +37,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import macho_segment as seg
-from macho_junk import build_image, classify, run as engine_run, target_of, text_of
+from macho_junk import build_image, classify, encoding_at, run as engine_run, target_of, text_of
 
 try:
     import capstone
@@ -193,6 +193,11 @@ def self_test() -> int:
         print("capstone is not installed, so the engine cannot be exercised")
         return 2
     bad = 0
+    # Entries are ranges: an address between two of them belongs to the one below it.
+    ranges = [(0x10, 7), (0x40, 0), (0x80, 9)]
+    if [encoding_at(ranges, a) for a in (0x0, 0x10, 0x20, 0x40, 0x50, 0x90)] != [0, 7, 7, 0, 0, 9]:
+        print("an address inside an unwind range was not recognised as described")
+        bad += 1
     data = build_image()
     with tempfile.TemporaryDirectory() as tmp:
         src, out, mp = Path(tmp) / "synthetic", Path(tmp) / "junk", Path(tmp) / "map.json"
